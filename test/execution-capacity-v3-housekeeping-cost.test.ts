@@ -140,8 +140,15 @@ async function mixedFixture(N: number) {
     waiting.push(port.reserve(p, c.signal).catch(() => undefined));
   }
   await vi.advanceTimersByTimeAsync(1000); // actual setup timers/notice ACKs finish before measurement
+  // reserve() performs cold dynamic imports and durable admission before its
+  // queued wait begins. Fake time alone cannot guarantee that real module I/O
+  // has completed under a loaded runner, so wait for the actual queued records.
+  await vi.waitFor(() => {
+    for (const p of prepared) {
+      expect(record(p.subject.subjectId)).toMatchObject({ phase: 'waiting_for_capacity', pending: [{ id: p.requestId }], inFlight: [] });
+    }
+  }, { timeout: 5_000, interval: 10 });
   for (const p of prepared) {
-    expect(record(p.subject.subjectId)).toMatchObject({ phase: 'waiting_for_capacity', pending: [{ id: p.requestId }], inFlight: [] });
     expect(record(p.subject.subjectId).token).toBeUndefined();
     expect(executionCapacitySubjectDriver(p.subject.subjectId)).toBeDefined();
     expect(store.getOwnedSession(p.subject.subjectId)).toBeUndefined();

@@ -767,14 +767,32 @@ describe('native group REST mention identity and owner self-trigger', () => {
     }
   });
 
-  it('admits a colleague prefixless @owner question when prefixes are optional', async () => {
+  it.each([
+    { label: 'relaxed prefix preference', patch: { groupRequirePrefix: false } },
+    { label: 'trusted sender', patch: { groupRequirePrefix: false, trustedSenderOpenIds: ['ou_guest'] } },
+    { label: 'explicitly empty group prefixes', patch: { groupTriggerPrefixes: [] } },
+  ])('settles a prefixless @owner question without executing: $label', async ({ patch }) => {
     const { store, handled, poller } = await startWith([
       restMessage('om_rest_bare', '@_user_1 hello', { mentions: [REST_OWNER_MENTION] }),
+    ], patch);
+    try {
+      await settled(store, ['om_rest_bare']);
+      expect(handled).toHaveLength(0);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('does not open another turn for a bare follow-up after a valid prefixed opening', async () => {
+    const { store, handled, poller } = await startWith([
+      restMessage('om_rest_opening', '@_user_1 /bot first question', { mentions: [REST_OWNER_MENTION] }),
+      restMessage('om_rest_bare_followup', '@_user_1 bare follow-up', { mentions: [REST_OWNER_MENTION] }),
     ], { groupRequirePrefix: false });
     try {
-      await eventually(() => expect(handled).toHaveLength(1));
-      expect(handled[0].substituteTrigger.promptText).toBe('hello');
-      await settled(store, ['om_rest_bare']);
+      await settled(store, ['om_rest_opening', 'om_rest_bare_followup']);
+      expect(handled).toHaveLength(1);
+      expect(handled[0].messageId).toBe('om_rest_opening');
+      expect(handled[0].substituteTrigger.promptText).toBe('first question');
     } finally {
       await poller.stop();
     }
@@ -1156,6 +1174,21 @@ describe('native group REST mention identity and owner self-trigger', () => {
     try {
       await settled(store, ['om_no_mention']);
       expect(handled).toHaveLength(0);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('admits a prefix-only native message when requireMention is false', async () => {
+    const { store, handled, poller } = await startWith([
+      restMessage('om_prefix_only', '/bot hello', { mentions: [] }),
+    ], { requireMention: false });
+    try {
+      await eventually(() => expect(handled).toHaveLength(1));
+      expect(handled[0].substituteTrigger.promptText).toBe('hello');
+      expect(handled[0].substituteTrigger.personalEvidence.targetMentioned).toBe(false);
+      expect(handled[0].substituteTrigger.personalEvidence.bridge.prefixedRequest).toBe(true);
+      await settled(store, ['om_prefix_only']);
     } finally {
       await poller.stop();
     }

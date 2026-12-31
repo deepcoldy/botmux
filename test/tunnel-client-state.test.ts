@@ -6,6 +6,7 @@ import {
   applyClientDefaults,
   setPlatformTeams,
   removePlatformBinding,
+  setPlatformSubdomainSeparator,
 } from './helpers/tunnel-client-ip-family-mocks.js';
 
 vi.mock('ws', () => ({ WebSocket: FakeWebSocket, createWebSocketStream }));
@@ -14,6 +15,7 @@ vi.mock('node:net', () => ({ default: { connect: netConnect } }));
 vi.mock('../src/platform/binding.js', () => ({
   setPlatformTeams: (...args: unknown[]) => setPlatformTeams(...args),
   removePlatformBinding: (...args: unknown[]) => removePlatformBinding(...args),
+  setPlatformSubdomainSeparator: (...args: unknown[]) => setPlatformSubdomainSeparator(...args),
 }));
 
 import {
@@ -96,6 +98,7 @@ beforeEach(() => {
   applyClientDefaults.mockClear();
   setPlatformTeams.mockClear();
   removePlatformBinding.mockClear();
+  setPlatformSubdomainSeparator.mockReset();
 });
 
 afterEach(() => {
@@ -131,6 +134,54 @@ describe('platform tunnel health snapshots', () => {
     second.emit('close', 1006);
     second.emit('message', JSON.stringify({ type: 'registered', machineId: 'm-1' }));
     expect(bot.states).toHaveLength(count);
+  });
+
+  it('reconciles subdomainSeparator on every registered ACK; absence means default "."', () => {
+    setup();
+    const sock = controlSocket();
+    sock.readyState = FakeWebSocket.OPEN;
+    sock.emit('open');
+    sock.emit('message', JSON.stringify({
+      type: 'registered', machineId: 'm-1', subdomainSeparator: '-',
+    }));
+    expect(setPlatformSubdomainSeparator).toHaveBeenLastCalledWith(
+      '-',
+      'https://platform.test',
+      expect.objectContaining({ machineId: 'm-1', machineToken: 'machine-token-never-log' }),
+      [expect.objectContaining({ platformUrl: 'https://platform.test', machineId: 'm-1' })],
+    );
+    // Server omits the field in "." mode; the client must clear a stale "-".
+    sock.emit('message', JSON.stringify({ type: 'registered', machineId: 'm-1' }));
+    expect(setPlatformSubdomainSeparator).toHaveBeenLastCalledWith(
+      undefined,
+      'https://platform.test',
+      expect.objectContaining({ machineId: 'm-1' }),
+    );
+  });
+
+  it('schedules durable OAuth repair after changes and again while a prior repair remains pending', async () => {
+    const onOAuthRedirectRepairRequired = vi.fn();
+    setup({ onOAuthRedirectRepairRequired });
+    const sock = controlSocket();
+    sock.readyState = FakeWebSocket.OPEN;
+    sock.emit('open');
+
+    setPlatformSubdomainSeparator.mockReturnValueOnce({ separator: '-', changed: true, repairRevision: 7, updatedPlatformUrls: [] });
+    sock.emit('message', JSON.stringify({ type: 'registered', machineId: 'm-1', subdomainSeparator: '-' }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onOAuthRedirectRepairRequired).toHaveBeenCalledExactlyOnceWith(7);
+
+    // A process restart or failed remote batch leaves the durable revision in
+    // place; an otherwise idempotent ACK must still re-arm the reconciliation.
+    setPlatformSubdomainSeparator.mockReturnValueOnce({ separator: '-', changed: false, repairRevision: 7, updatedPlatformUrls: [] });
+    sock.emit('message', JSON.stringify({ type: 'registered', machineId: 'm-1', subdomainSeparator: '-' }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onOAuthRedirectRepairRequired).toHaveBeenCalledTimes(2);
+
+    setPlatformSubdomainSeparator.mockReturnValueOnce({ separator: '-', changed: false, repairRevision: 0, updatedPlatformUrls: [] });
+    sock.emit('message', JSON.stringify({ type: 'registered', machineId: 'm-1', subdomainSeparator: '-' }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onOAuthRedirectRepairRequired).toHaveBeenCalledTimes(2);
   });
 
   it('records controlOutageSince at disconnect and carries it on the recovery snapshot', async () => {

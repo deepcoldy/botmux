@@ -975,7 +975,13 @@ export function sanitizeCotText(text: string, stripSentinels = true): string {
 
 function hasVisibleCotEntries(entries: readonly CotEntry[], showThinking: boolean, stripSentinels = true): boolean {
   return entries.some(entry => {
-    if (entry.kind === 'thinking') return showThinking;
+    if (entry.kind === 'thinking') {
+      // The terminal cap ellipsis is a size-limit notice rather than private
+      // reasoning: admit it even when thinking is hidden, otherwise a cap-only
+      // snapshot creates no bubble and the renderer's visible-text fallback is
+      // unreachable (old workers / a live `/cot thinking off`).
+      return showThinking || entry.text === '…';
+    }
     if (entry.kind === 'text') return sanitizeCotText(entry.text, stripSentinels).length > 0;
     return true;
   });
@@ -1793,7 +1799,25 @@ function rewriteCotSidebarLinks(text: string, larkAppId: string): string {
 
 function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index: number): CotEvent[] {
   if (entry.kind === 'thinking') {
-    if (!cotThinkingEnabled(ds)) return [];
+    if (!cotThinkingEnabled(ds)) {
+      // Preserve the worker's terminal cap ellipsis even when internal thinking
+      // is hidden (e.g. live `/cot thinking off` or older workers), so users
+      // still see that the timeline reached its size cap instead of freezing silently.
+      if (entry.text !== '…') return [];
+      const mid = textId(state, index);
+      const events: CotEvent[] = [];
+      if (state.reasoningOpenId) {
+        events.push(ev('REASONING_END', { messageId: state.reasoningOpenId }, state));
+        state.reasoningOpenId = undefined;
+      }
+      state.lastParentId = mid;
+      events.push(
+        ev('TEXT_MESSAGE_START', { messageId: mid, role: 'assistant' }, state),
+        ...contentDeltaEvents('TEXT_MESSAGE_CONTENT', mid, '…', state),
+        ev('TEXT_MESSAGE_END', { messageId: mid }, state),
+      );
+      return events;
+    }
     const mid = reasoningId(state, index);
     const events: CotEvent[] = [];
     if (!state.reasoningOpenId) {

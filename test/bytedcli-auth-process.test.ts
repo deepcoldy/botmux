@@ -35,7 +35,7 @@ describe('bytedcli provider process boundary', () => {
     mkdirSync(tools);
     const real = join(tools, 'bytedcli');
     writeFileSync(real, `#!/bin/sh
-if [ -n "$BOTMUX_IDENTITY_BIN$BOTMUX_SESSION_ID$BYTEDCLI_USER_CLOUD_JWT$AIME_USER_CLOUD_JWT$BYTEDCLI_PROFILE$BYTECLOUD_AUTH_ACCESS_KEY_ID$AIME_WORKSPACE_PATH$AIME_CURRENT_USER" ]; then
+if [ -n "$BOTMUX_IDENTITY_BIN$BOTMUX_SESSION_ID$BYTEDCLI_USER_CLOUD_JWT$BYTEDCLI_USER_CLOUD_JWT_CN$BYTEDCLI_USER_CLOUD_JWT_I18N_TT$AIME_USER_CLOUD_JWT$BYTEDCLI_PROFILE$BYTECLOUD_AUTH_ACCESS_KEY_ID$AIME_WORKSPACE_PATH$AIME_CURRENT_USER" ]; then
   exit 77
 fi
 [ "$BYTECLOUD_AUTH_AS" = user ] || exit 78
@@ -57,6 +57,8 @@ esac
     vi.stubEnv('BOTMUX_IDENTITY_BIN', wrappers);
     vi.stubEnv('BOTMUX_SESSION_ID', 'old-session');
     vi.stubEnv('BYTEDCLI_USER_CLOUD_JWT', 'unrelated-identity');
+    vi.stubEnv('BYTEDCLI_USER_CLOUD_JWT_CN', 'unrelated-identity');
+    vi.stubEnv('BYTEDCLI_USER_CLOUD_JWT_I18N_TT', 'unrelated-identity');
     vi.stubEnv('AIME_USER_CLOUD_JWT', 'unrelated-identity');
     vi.stubEnv('BYTEDCLI_PROFILE', 'unrelated-profile');
     vi.stubEnv('AIME_WORKSPACE_PATH', root);
