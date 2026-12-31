@@ -348,6 +348,14 @@ export class CodexAppCotCollector {
     this.messagePhases.clear();
   }
 
+  /** Flush every unfinished public stream once, then clear all turn state. */
+  drain(): CotEntry[] {
+    const entries = [...this.streams.keys()].flatMap(key =>
+      this.completeStream(key, key.startsWith('reasoning:') ? 'thinking' : 'text'));
+    this.reset();
+    return entries;
+  }
+
   private appendStream(key: string, delta: string): TextStreamState {
     const existing = this.streams.get(key);
     const state = existing ?? { full: '', emitted: 0 };

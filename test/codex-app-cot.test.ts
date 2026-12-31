@@ -141,6 +141,29 @@ describe('CodexAppCotCollector', () => {
     expect(sendCjk('完成!下一步')).toEqual([{ kind: 'thinking', text: '完成!' }]);
   });
 
+  it.each(['reasoning', 'commentary'] as const)('drains a deferred %s sentence once and isolates the next stream', mode => {
+    const collector = new CodexAppCotCollector();
+    const id = 'item';
+    if (mode === 'commentary') {
+      collector.observe('item/started', { item: { id, type: 'agentMessage', phase: 'commentary' } });
+    }
+    const send = (delta: string) => collector.observe(
+      mode === 'reasoning' ? 'item/reasoning/summaryTextDelta' : 'item/agentMessage/delta',
+      { itemId: id, delta },
+    );
+    const kind = mode === 'reasoning' ? 'thinking' : 'text';
+
+    expect(send('Working!')).toEqual([]);
+    expect(collector.drain()).toEqual([{ kind, text: 'Working!' }]);
+    expect(collector.drain()).toEqual([]);
+
+    if (mode === 'commentary') {
+      collector.observe('item/started', { item: { id, type: 'agentMessage', phase: 'commentary' } });
+    }
+    expect(send('Next?')).toEqual([]);
+    expect(collector.drain()).toEqual([{ kind, text: 'Next?' }]);
+  });
+
   it('streams complete sentences and flushes a final numeric period exactly once', () => {
     const collector = new CodexAppCotCollector();
     const send = (delta: string) => collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta });
