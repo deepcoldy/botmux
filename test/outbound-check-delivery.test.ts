@@ -2,7 +2,7 @@
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 const replyToDocCommentMock = vi.fn(async () => {});
 const uploadFileMock = vi.fn(async () => 'file_key');
@@ -97,6 +97,7 @@ import { onFinalOutputDeliverySettled } from '../src/core/final-output-delivery-
 import { checkOutboundText } from '../src/core/outbound-check.js';
 import { turnFinalText } from '../src/core/turn-outcome.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { setVisitorPolicyResolver } from '../src/core/guest-guard/visitor-policy-switch.js';
 import {
   initWorkerPool,
   __testOnly_deliverDirectFinalOutputWithJournal as deliverDirect,
@@ -447,6 +448,31 @@ describe('outbound.submit gate on automatically forwarded text', () => {
       expect.objectContaining({ type: 'final_output_settled' })), { timeout: 8_000 });
     expect(sentBodies(reply)).toEqual([expect.stringContaining(NOTICE)]);
     expect(turnFinalText(ds, msg.turnId, dataDir)).toBe(NOTICE);
+  }, 20_000);
+
+  it.each([
+    ['the original text', `reply({ decision: 'allow' });`],
+    ['the replacement', `reply({ decision: 'allow', content: 'now ' + body.content });`],
+  ])('masks credentials in %s before it is saved or recorded for a Bot with a visitor policy', async (_label, answer) => {
+    onTestFinished(setVisitorPolicyResolver(() => true));
+    gate(answer);
+    const reply = pool();
+    const ds = makeDs({ initConfig: { finalOutputHandoff: { version: 2, token: 'tok', frozenImOnly: true } } });
+    const worker = ds.worker as any;
+    const key = 'abcdEFGH1234567890abcdEFGH12345';
+    const msg = finalMsg({ content: `use Bearer ${key}` });
+    const journal = outputDeliveryJournal(dataDir, 'cli_test');
+    journal.rememberSink('sid-outbound', msg.turnId, { kind: 'im', chatId: 'oc_chat', chatType: 'group',
+      answerRequired: true, context: { target: { mode: 'thread', rootMessageId: 'om_root' } } } as any);
+    const snapshot = outputSnapshot('cli_test', msg as any);
+    setupWorkerHandlers(ds, worker);
+    worker.emit('message', { ...msg, handoff: { version: 2, token: 'tok', id: snapshot.id, fingerprint: snapshot.fingerprint } });
+    await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'final_output_settled' })), { timeout: 8_000 });
+    const saved = journal.readTransport(snapshot.id, 'outbound-check')?.content;
+    expect(saved).toContain('use Bearer');
+    for (const text of [saved, turnFinalText(ds, msg.turnId, dataDir), ...sentBodies(reply)]) expect(text).not.toContain(key);
+    expect(turnFinalText(ds, msg.turnId, dataDir)).toBe(saved);
   }, 20_000);
 
   it.each(['sync', 'async'] as const)('never hands meeting output to a %s hook', async mode => {

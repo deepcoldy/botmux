@@ -6,6 +6,7 @@
 import { localeForBot, t } from '../i18n/index.js';
 import { evaluateOutboundGate, hasOutboundHook, type OutboundGateBody } from '../services/hook-runner.js';
 import type { OutputDeliveryControl } from '../services/output-delivery-coordinator.js';
+import { withoutReplySecrets } from './guest-guard/secret-redaction.js';
 import type { DaemonSession } from './types.js';
 
 export interface CheckedText {
@@ -38,7 +39,7 @@ export function checkOutboundText(
   return (async () => {
     if (!saved) {
       const decision = await evaluateOutboundGate(body);
-      const checked: CheckedText = decision.allowed ? { text: decision.content, blocked: false }
+      const checked: CheckedText = decision.allowed ? { text: withoutReplySecrets(ds.larkAppId, decision.content), blocked: false }
         : { text: t('worker.outbound_check_blocked', undefined, localeForBot(ds.larkAppId)), blocked: true };
       if (!journal) return checked;
       saved = journal.freezeTransport(OUTBOUND_CHECK_TRANSPORT,
