@@ -7,11 +7,12 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { grokBridgeSpec } from '../src/adapters/cli/grok.js';
+import { checkpointCodexAdoptTurns, restoreCodexAdoptTurns } from '../src/services/codex-adopt-recovery.js';
+import { CodexBridgeQueue, pruneExpiredPreStartHeadsAndEmit, selectStaleRestoredJournalTurns } from '../src/services/codex-bridge-queue.js';
 import {
   planBridgeTurnRecovery,
   readBridgeTurnJournal,
   selectRestorableBridgeTurns,
-  writeBridgeTurnJournal,
 } from '../src/services/bridge-turn-journal.js';
 import { resolveFileBridgePath } from '../src/services/file-bridge-path.js';
 import {
@@ -78,6 +79,43 @@ function writeLegacy(sessionId: string, text: string, mtimeMs: number): string {
   writeFileSync(join(dir, 'summary.json'), JSON.stringify({ info: { id: sessionId, cwd } }));
   utimesSync(path, mtimeMs / 1000, mtimeMs / 1000);
   return path;
+}
+
+function checkpointNativeRecovery(env: Record<string, any>, journalPath: string, queue: CodexBridgeQueue): void {
+  if (!env.codexBridgeRolloutPath || !env.structuredBridgeRecoveryAttempted) return;
+  checkpointCodexAdoptTurns(journalPath, env.codexBridgeRolloutPath, queue, env.codexBridgeOffset);
+}
+
+function loadRecoveryPrune(env: Record<string, any>): (source: string) => boolean {
+  Object.assign(env, {
+    antigravityEligibilityRecoveryEvalDepth: 0,
+    cliSubmissionInFlight: null, cliSpawnGeneration: 0, cliRestartInProgress: false,
+    holdStructuredStartLeasesWhileCliStarting: () => {},
+    holdStructuredStartLeasesWhileCliHoldsInput: () => {},
+    holdStructuredStartLeaseWhileDriverAwaitsInput: () => {},
+    holdStructuredStartLeasesWhileProgramStatusBusy: () => {},
+    holdStructuredStartLeasesWhileTraexNativeContinuation: () => {},
+    maybeRecoverAntigravityEligibilityFailure: () => 'none',
+    pruneExpiredPreStartHeadsAndEmit,
+    checkpointCodexAdoptRecovery: () => {},
+    rpcTurnOwnerKey: (id: unknown) => JSON.stringify(id),
+    rpcLifecycleFailClosedOwners: new Map(),
+    clearRpcLifecycleFailClosedOwner: () => false,
+    clearAwaitingRpcActivation: () => {},
+    deferredFreshRpcTurn: undefined, codexRpcEngine: undefined,
+    openCodeOpeningPrompt: undefined,
+    preStartDiagnosticReaders: new Map(),
+    structuredTurnHasFinalSendEvidence: () => false,
+    retireStructuredTurnAttribution: () => {},
+    uncollectedTurnsNeedingNotice: () => [],
+    structuredTurnsWithSubmitNotice: new Set(),
+    inputDeliveryEvidence: { writeStartedAtMs: () => undefined },
+    submitActivityEvidenceSince: () => undefined,
+    notifyUncollectedStructuredTurns: () => {},
+    redriveRejectedStructuredReady: () => {},
+    uncollectedStructuredTurnNotice: () => 'expired',
+  });
+  return loadWorkerFunction<(source: string) => boolean>('pruneExpiredStructuredHeadsAndEmit', env);
 }
 
 describe('Grok unified host-native transcript', () => {
@@ -188,6 +226,24 @@ describe('Grok unified host-native transcript', () => {
       text: 'new answer', terminalStatus: 'completed', nativeTurnId: 'request-prompt-new',
     });
     expect(result.newOffset).toBe(2);
+  });
+
+  it('treats a cancelled turn with an unfinished successor as superseded before the new terminal', () => {
+    const store = fixture();
+    store.setTurns([
+      { ...turn('prompt-old-running', 'old request', 'stale partial'), statusCode: 2 },
+      { ...turn('prompt-new-running', 'new request', 'still running'), statusCode: null },
+    ]);
+    const result = drainGrokTranscript(store.sqlitePath, 0);
+    expect(result.events).toMatchObject([
+      { kind: 'user', text: 'old request' },
+      {
+        kind: 'assistant_final', text: '', terminalStatus: 'ambiguous',
+        terminalErrorCode: 'grok_turn_cancelled',
+      },
+      { kind: 'user', text: 'new request' },
+    ]);
+    expect(result.newOffset).toBe(1);
   });
 
   it('filters harness-only user blocks without rewriting the literal query', () => {
@@ -347,7 +403,7 @@ describe('Grok unified worker baseline', () => {
     expect(env.codexBridgeBaselineDone).toBe(true);
   });
 
-  it('defers a torn unified baseline for a later poll instead of committing it', () => {
+  it.each([false, true])('defers a torn unified baseline without changing recovery latch=%s', recoveryAttempted => {
     const store = fixture();
     store.setTurns([turn('prompt-retry', 'retry me', 'eventual answer')]);
     let baselineCalls = 0;
@@ -360,6 +416,7 @@ describe('Grok unified worker baseline', () => {
     };
     const startTimer = vi.fn();
     const env: Record<string, any> = {
+      structuredBridgeRecoveryAttempted: recoveryAttempted,
       lastInitConfig: { cliId: 'grok', adoptMode: false },
       structuredBridgeIs: (id: string) => id === 'grok',
       bridgeSpecFor: () => unavailableSpec,
@@ -384,19 +441,32 @@ describe('Grok unified worker baseline', () => {
     expect(env.codexBridgePendingSessionId).toBe(SID);
     expect(env.piPendingSessionAttachMode).toBe('baseline-existing');
     expect(env.codexBridgeBaselineDone).toBe(false);
+    expect(env.structuredBridgeRecoveryAttempted).toBe(recoveryAttempted);
     expect(startTimer).toHaveBeenCalledOnce();
   });
 
-  it('replays the same journal after a post-baseline recovery failure', () => {
+  it.each(['drain', 'ingest'] as const)('retries the same journal after a deferred recovery %s failure', failureAt => {
+    let now = Date.now();
     const store = fixture();
-    store.setTurns([turn('prompt-journal-retry', 'recover me', 'completed answer')]);
-    const journalPath = join(home, 'bridge-turn-journal.json');
-    writeBridgeTurnJournal(journalPath, [{
-      turnId: 'pending-turn', markTimeMs: Date.now(), jsonlPath: store.sqlitePath, offsetAtMark: 0,
-    }]);
+    store.setTurns([turn('prompt-recovery-retry', 'recover me', 'recovered answer')], now);
+    const journalPath = join(home, 'structured-journal.json');
+    const previous = new CodexBridgeQueue(() => now);
+    previous.mark('om_recover', 'recover me', now - 1_000, undefined, {
+      jsonlPath: store.sqlitePath,
+      offsetAtMark: 0,
+    });
+    checkpointCodexAdoptTurns(journalPath, store.sqlitePath, previous);
+
+    const queue = new CodexBridgeQueue(() => now);
     let drainCalls = 0;
-    const readJournal = vi.fn(readBridgeTurnJournal);
-    const restore = vi.fn(() => ({ history: [], live: [], restored: 1 }));
+    let ingestCalls = 0;
+    let journalReads = 0;
+    const ingest = queue.ingest.bind(queue);
+    queue.ingest = ((...args: Parameters<CodexBridgeQueue['ingest']>) => {
+      ingestCalls++;
+      if (failureAt === 'ingest' && ingestCalls === 1) throw new Error('transient queue ingest failure');
+      return ingest(...args);
+    }) as CodexBridgeQueue['ingest'];
     const env: Record<string, any> = {
       lastInitConfig: { cliId: 'grok', adoptMode: false },
       structuredBridgeIs: (id: string) => id === 'grok',
@@ -411,40 +481,145 @@ describe('Grok unified worker baseline', () => {
       codexSubagentLimitTracker: { clear() {} },
       fsWatch: () => ({ close() {} }),
       codexBridgeStartTimer: () => {},
-      checkpointStructuredBridgeRecovery: () => {},
+      checkpointStructuredBridgeRecovery: () => checkpointNativeRecovery(env, journalPath, queue),
       log: vi.fn(),
       existsSync,
-      readBridgeTurnJournal: readJournal,
-      selectRestorableBridgeTurns,
-      planBridgeTurnRecovery,
-      antigravityScheduledEntriesForAttach: () => [],
-      structuredBridgeIngestPath: () => {
-        drainCalls++;
-        if (drainCalls === 1) throw new Error('injected recovery read failure');
-        return { events: [], newOffset: 1, pendingTail: '', readKind: 'read' };
+      statSync,
+      readBridgeTurnJournal: (path: string) => {
+        journalReads++;
+        return readBridgeTurnJournal(path);
       },
-      restoreCodexAdoptTurns: restore,
-      codexBridgeQueue: { peek: () => [], absorb: vi.fn(), ingest: vi.fn() },
+      selectRestorableBridgeTurns,
+      antigravityScheduledEntriesForAttach: () => [],
+      planBridgeTurnRecovery,
+      structuredBridgeIngestPath: (path: string, offset: number) => {
+        drainCalls++;
+        if (failureAt === 'drain' && drainCalls === 1) throw new Error('transient SQLite snapshot failure');
+        return drainGrokUnifiedTranscript(path, offset);
+      },
+      restoreCodexAdoptTurns,
+      codexBridgeQueue: queue,
       reapplyAntigravityScheduledFireRouting: () => {},
+      selectStaleRestoredJournalTurns,
       shouldSynthesizeJournalInterruption: () => false,
-      selectStaleRestoredJournalTurns: () => [],
       emitReadyCodexTurns: () => {},
-      idleDetector: { fireIdle: () => {} },
+      idleDetector: { fireIdle: vi.fn() },
+      refreshActiveRuntimeContract: () => {},
+      send: vi.fn(),
     };
     const attach = loadWorkerFunction<(path: string, mode: string) => void>('codexBridgeAttach', env);
+
     attach(store.sqlitePath, 'baseline-existing');
-    expect(env.codexBridgeRolloutPath).toBeUndefined();
     expect(env.codexBridgeBaselineDone).toBe(false);
     expect(env.structuredBridgeRecoveryAttempted).toBe(false);
     expect(drainCalls).toBe(1);
+    expect(queue.drainEmittable()).toEqual([]);
+
+    now += 21_000;
+    loadRecoveryPrune(env)('deferred recovery test tick');
+    expect(env.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'turn_input_superseded' }));
+    expect(readBridgeTurnJournal(journalPath).map(entry => entry.turnId)).toEqual(['om_recover']);
+    expect(queue.peek().map(turn => turn.turnId)).toEqual(failureAt === 'ingest' ? ['om_recover'] : []);
 
     attach(store.sqlitePath, 'baseline-existing');
     expect(drainCalls).toBe(2);
-    expect(readJournal).toHaveBeenCalledTimes(2);
-    expect(restore).toHaveBeenCalledOnce();
-    expect(env.codexBridgeRolloutPath).toBe(store.sqlitePath);
+    expect(ingestCalls).toBe(failureAt === 'ingest' ? 2 : 1);
+    expect(journalReads).toBeGreaterThan(1);
     expect(env.codexBridgeOffset).toBe(1);
     expect(env.codexBridgeBaselineDone).toBe(true);
+    expect(queue.drainEmittable()).toMatchObject([{
+      turnId: 'om_recover', finalText: 'recovered answer', terminalStatus: 'completed',
+    }]);
+    expect(env.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'user_notify' }));
+    expect(env.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'turn_input_superseded' }));
+  });
+
+  it('defers a real skip recovery snapshot without expiring its journal owner', () => {
+    let now = Date.now();
+    const store = fixture();
+    const nativeTurn = turn('prompt-skip-retry', 'recover me', 'recovered answer');
+    store.setTurns([nativeTurn], now);
+    const journalPath = join(home, 'skip-journal.json');
+    const previous = new CodexBridgeQueue(() => now);
+    previous.mark('om_skip', 'recover me', now - 1_000, undefined, {
+      jsonlPath: store.sqlitePath,
+      offsetAtMark: 0,
+    });
+    checkpointCodexAdoptTurns(journalPath, store.sqlitePath, previous);
+
+    const queue = new CodexBridgeQueue(() => now);
+    let corruptOnNextDrain = true;
+    let drainResult: ReturnType<typeof drainGrokUnifiedTranscript> | undefined;
+    const spec = {
+      ...grokBridgeSpec,
+      baselineExisting: (path: string) => {
+        const cursor = baselineGrokUnifiedTranscript(path);
+        if (corruptOnNextDrain) {
+          corruptOnNextDrain = false;
+          const rootHex = JSON.parse(readFileSync(store.metaPath, 'utf8')).latestRootBlobIdHex as string;
+          store.db.prepare('UPDATE cursorDiskKV SET value = ? WHERE key = ?')
+            .run(Buffer.from('torn root'), `agentKv:blob:${rootHex}`);
+        }
+        return cursor;
+      },
+    };
+    const env: Record<string, any> = {
+      lastInitConfig: { cliId: 'grok', adoptMode: false },
+      structuredBridgeIs: (id: string) => id === 'grok',
+      bridgeSpecFor: () => spec,
+      grokSessionIdFromPath,
+      nativeSessionForkPending: () => false,
+      baselineJsonlCursor: () => { throw new Error('JSONL byte baseline must not be called'); },
+      scanRestartInterruption: () => {},
+      structuredBridgeJournalPath: () => journalPath,
+      codexAdoptJournalPath: () => undefined,
+      reconcileAntigravityDaemonStateAfterAttach: () => {},
+      codexSubagentLimitTracker: { clear() {} },
+      fsWatch: () => ({ close() {} }),
+      codexBridgeStartTimer: () => {},
+      checkpointStructuredBridgeRecovery: () => checkpointNativeRecovery(env, journalPath, queue),
+      log: vi.fn(),
+      existsSync,
+      statSync,
+      readBridgeTurnJournal,
+      selectRestorableBridgeTurns,
+      antigravityScheduledEntriesForAttach: () => [],
+      planBridgeTurnRecovery,
+      structuredBridgeIngestPath: (path: string, offset: number) => {
+        drainResult = drainGrokUnifiedTranscript(path, offset);
+        return drainResult;
+      },
+      restoreCodexAdoptTurns,
+      codexBridgeQueue: queue,
+      reapplyAntigravityScheduledFireRouting: () => {},
+      selectStaleRestoredJournalTurns,
+      shouldSynthesizeJournalInterruption: () => false,
+      emitReadyCodexTurns: () => {},
+      idleDetector: { fireIdle: vi.fn() },
+      refreshActiveRuntimeContract: () => {},
+      send: vi.fn(),
+    };
+    const attach = loadWorkerFunction<(path: string, mode: string) => void>('codexBridgeAttach', env);
+
+    attach(store.sqlitePath, 'baseline-existing');
+    expect(drainResult?.readKind).toBe('skip');
+    expect(env.codexBridgeBaselineDone).toBe(false);
+    expect(env.structuredBridgeRecoveryAttempted).toBe(false);
+    expect(env.codexBridgeRolloutPath).toBeUndefined();
+    expect(queue.peek()).toEqual([]);
+
+    now += 21_000;
+    loadRecoveryPrune(env)('deferred skip test tick');
+    expect(env.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'turn_input_superseded' }));
+    expect(readBridgeTurnJournal(journalPath).map(entry => entry.turnId)).toEqual(['om_skip']);
+
+    store.setTurns([nativeTurn], now + 1_000);
+    attach(store.sqlitePath, 'baseline-existing');
+    expect(env.codexBridgeBaselineDone).toBe(true);
+    expect(env.codexBridgeOffset).toBe(1);
+    expect(queue.drainEmittable()).toMatchObject([{
+      turnId: 'om_skip', finalText: 'recovered answer', terminalStatus: 'completed',
+    }]);
   });
 
   it('keeps baseline-existing across consecutive deferred late retries', () => {

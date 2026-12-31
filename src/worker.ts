@@ -28775,9 +28775,6 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     const nativeId = grokSessionIdFromPath(rolloutPath);
     codexBridgeRolloutPath = undefined;
     codexBridgeBaselineDone = false;
-    // A recovery failure must not consume the one-shot recovery gate: the same
-    // unconsumed journal has to be planned again on the next late attach.
-    structuredBridgeRecoveryAttempted = false;
     codexBridgePendingTail = '';
     codexBridgePendingSessionId = nativeId;
     // Late-attach otherwise defaults to fresh-empty, which would replay the
@@ -29086,6 +29083,13 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     // Cursor's JSONL transcript lacks per-event timestamps and stamps wall-clock Date.now() on drain;
     // timestamp-cutoff replay cannot partition Cursor history, so Cursor stays on the offset EOF baseline.
     const canRecover = journalPath && !structuredBridgeRecoveryAttempted && !structuredBridgeIs('cursor');
+    const deferJournalRecovery = (error: unknown): void => {
+      // Roll back only THIS attach's uncommitted recovery latch. A native
+      // baseline failure on a later CLI generation must not re-arm the
+      // process-wide one-shot restore and duplicate an already-owned turn.
+      if (canRecover) structuredBridgeRecoveryAttempted = false;
+      deferNativeRecovery(error);
+    };
     const restorable = canRecover ? selectRestorableBridgeTurns(readBridgeTurnJournal(journalPath), { currentJsonlPath: rolloutPath }) : [];
     const scheduledRecoveryEntries = canRecover ? antigravityScheduledEntriesForAttach(rolloutPath) : [];
     scheduledRecoveryUsed = scheduledRecoveryEntries.length > 0;
@@ -29190,6 +29194,14 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
               expectedAntigravityTrailingFinal: verifiedColdResumeFinal,
             } : {},
           );
+          if (nativeCursor && result.readKind === 'skip') {
+            // Unified read failures are values, not exceptions. A skip is not an
+            // empty recovered turn: defer before restoring marks or committing
+            // any cursor/baseline state, or normal lease expiry can erase the
+            // untouched journal while the native snapshot is still unreadable.
+            deferJournalRecovery(new Error('unified transcript snapshot unavailable during journal recovery'));
+            return;
+          }
           const scheduledRecoveryFromOffset = scheduledRecoveryEntries.length > 0
             ? Math.min(...scheduledRecoveryEntries.map(entry => entry.offsetAtMark))
             : undefined;
@@ -29280,7 +29292,10 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
         } catch (error) {
           // A native drain/queue failure after a valid baseline is also
           // retryable. Never turn it into a fresh EOF skip of the same journal.
-          if (nativeCursor) { deferNativeRecovery(error); return; }
+          if (nativeCursor) {
+            deferJournalRecovery(error);
+            return;
+          }
           skipRecovery(`drain-failed: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
@@ -33179,6 +33194,15 @@ function pruneExpiredStructuredHeadsAndEmit(source: string): boolean {
   // would let generic pre-start expiry settle the turn before the outer frame
   // can apply the more specific Eligibility Check decision.
   if (antigravityEligibilityRecoveryEvalDepth > 0) return false;
+  if (structuredBridgeIs('grok') && !codexBridgeBaselineDone && codexBridgePendingSessionId
+    && codexBridgeQueue.peek().some(turn => turn.restoredFromJournal)) {
+    // A unified recovery can restore old marks before a later ingest fails.
+    // While its native baseline is deferred, the on-disk journal is the only
+    // committed owner and checkpointing is deliberately gated off. Ordinary
+    // expiry would retire the in-memory mark now and restore it on the next
+    // attach, producing repeated expiry notices before the eventual answer.
+    return false;
+  }
   // A slow adapter receipt can outlive STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS
   // while writeInput still owns the exact mark. Expiring it here would retire a
   // live turn before armInputDeliveryQuarantine() can attach its deferred
