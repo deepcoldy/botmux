@@ -717,15 +717,15 @@ function finishBackgroundAuthorized(
 ): 'authorized' | 'superseded' {
   // A single-bot logout stops this poller without revoking the shared store.
   if (poller.stopped) return 'superseded';
-  // A retry on another daemon may have published a new failure during status
-  // readback. Check the generation under the same lock as the removal.
+  // Check the generation, remove this generation's marker and publish in one
+  // critical section so another daemon's retry cannot overtake the notification.
   const current = withChallengeLock(ctx, () => {
     if (poller.generation !== readRetryGeneration(ctx)) return false;
     forgetNotSavedUnlocked(ctx);
+    notifyListeners(completionListeners, openId, ctx.tenant);
     return true;
   });
   if (!current) return 'superseded';
-  notifyListeners(completionListeners, openId, ctx.tenant);
   return 'authorized';
 }
 
@@ -745,8 +745,16 @@ async function finishBackgroundNotSaved(
     return 'superseded';
   }
   if (status === 'authorized') return finishBackgroundAuthorized(openId, ctx, poller);
+  if (status === 'missing') {
+    // Keep the final fence and terminal event in the same critical section:
+    // a cross-daemon retry may otherwise start a new generation in between.
+    return withChallengeLock(ctx, () => {
+      if (poller.stopped || generation !== readRetryGeneration(ctx)) return 'superseded' as const;
+      reportNotSaved(openId, tenant);
+      return status;
+    });
+  }
   if (poller.stopped || generation !== readRetryGeneration(ctx)) return 'superseded';
-  if (status === 'missing') reportNotSaved(openId, tenant);
   return status;
 }
 
