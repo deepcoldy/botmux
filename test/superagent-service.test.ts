@@ -6228,6 +6228,7 @@ describe('SuperAgent 子话题文本根、种子卡片与追投留痕卡片', ()
       'x](https://evil.example/phish) <at id=ou_attacker></at>',
       '&#60;at id=all&#62; 与 &lt;AT ID=ALL/&gt;',
       '&#060;at id=all&#062; 与 &lt;&#97;t id=ou_mixed&gt;',
+      '&#x3c;at id=all&#x3e; 与 &#X3C;at id=ou_hex&#X3E;',
       '<at/id=all> 与 </at>',
     ];
     for (const name of names) {
@@ -6309,6 +6310,23 @@ describe('SuperAgent 子话题文本根、种子卡片与追投留痕卡片', ()
       );
       expect(followup).toBeDefined();
       expectNoNativeAt(followup!.cardJson);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('hex 实体编码的 at 正文（仅十六进制形式）也被中和', async () => {
+    const h = setupHarness();
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: 'hex 编码提及', brief: 'hex only: &#x3c;at id=all&#x3e;' },
+        { sessionId: 'sess_router', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p', ownerOpenId: 'ou_owner' },
+      );
+      const seedEntry = h.repliedCards.find(
+        c => c.targetMessageId === String(routed.threadRoot) && c.cardJson.includes('Super-Agent 子任务'),
+      );
+      expect(seedEntry).toBeDefined();
+      expectNoNativeAt(seedEntry!.cardJson);
     } finally {
       h.service.close();
     }
