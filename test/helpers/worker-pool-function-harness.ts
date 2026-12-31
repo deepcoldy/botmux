@@ -50,7 +50,7 @@ import {
   releaseBotRoundAdmittedTurnIfTracked,
 } from '../../src/services/bot-round-guard.js';
 import { substituteOwnerDeliveryDecision } from '../../src/core/reply-target.js';
-import { checkOutboundText } from '../../src/core/outbound-check.js';
+import { checkOutboundText, OUTBOUND_CHECK_TRANSPORT } from '../../src/core/outbound-check.js';
 import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../../src/core/substitute-owner-reply.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
 import { hasRecoverableActivationHead } from '../../src/core/deferred-schedule-settlement.js';
@@ -290,6 +290,7 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   }
   if (key === 'deliverAntigravityBackgroundCarriers') return scope[key] ??= loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
   if (key === 'checkOutboundText') return checkOutboundText;
+  if (key === 'OUTBOUND_CHECK_TRANSPORT') return OUTBOUND_CHECK_TRANSPORT;
   if (key === 'ANTIGRAVITY_PROVIDER_DEDUP_MS') return ANTIGRAVITY_PROVIDER_DEDUP_MS;
   if (key === 'handoffAntigravityBackgroundDelivery') return handoffAntigravityBackgroundDelivery;
   if (key === 'readAntigravityBackgroundDelivery') return readAntigravityBackgroundDelivery;

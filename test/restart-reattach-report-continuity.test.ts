@@ -1338,6 +1338,22 @@ describe('historical follow-up reply delivery', () => {
     expect(deliveryReceipts).toEqual([{ type: 'absorbed_reply_delivered', turnId: 'om_fold', replyUuid: 'a1' }]);
   });
 
+  it.each([
+    ['posts a retired worker\'s reply once a host check allowed it', false, false],
+    ['keeps a reply replayable when its session changed hands during a host check', true, true],
+  ])('%s', async (_label, ownedAtStart, dropped) => {
+    let owned = ownedAtStart;
+    const { effects, handle, message } = realHistoricalReplyHarness({
+      ownsLifecycleMutation: () => owned,
+      checkOutboundText: async () => { await Promise.resolve(); owned = false; return { text: 'checked', blocked: false }; },
+      scopedReply: async () => { effects.push('post'); return 'om_reply'; },
+    });
+    if (dropped) await expect(handle(message)).rejects.toThrow();
+    else await handle(message);
+    expect(effects.includes('post')).toBe(!dropped);
+    expect(effects.includes('ack')).toBe(!dropped);
+  });
+
   it('does not acknowledge a historical reply whose delivery did not complete', async () => {
     const { effects, deliveryReceipts, handle, message } = realHistoricalReplyHarness({
       deliverWithRetry: async () => ({ delivered: false }),

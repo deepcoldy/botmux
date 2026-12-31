@@ -321,7 +321,7 @@ import { personalReplyPolicy } from './personal-substitute-signature.js';
 import { personalFinalFormat } from './personal-substitute-reply-plan.js';
 import { personalSubstituteReactions } from './personal-substitute-reactions.js';
 import { reconcileNativeThreadReceipt, sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError, type SubstituteOwnerFinalInput } from './substitute-owner-reply.js';
-import { checkOutboundText } from './outbound-check.js';
+import { checkOutboundText, OUTBOUND_CHECK_TRANSPORT, type CheckedText } from './outbound-check.js';
 import { substituteOwnerFailureNoticeKey, terminalSubstituteOwnerSendFailure } from './substitute-owner-send-policy.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import { personalSubstituteOwnerDmFrozenCard, personalSubstituteOwnerDmRequired, personalSubstituteOwnerDmTarget } from './personal-substitute-owner-dm-card.js';
@@ -3364,7 +3364,8 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
             recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, turnId, settled.receipt.messageId);
             recordBotRoundEffectiveReply(ds, turnId, settled.receipt.messageId);
             noteFinalOutputReceipt(ds, turnId,
-              { text: settled.receipt.owner === REUSED_IM_FINAL_RECEIPT ? undefined : content },
+              { text: settled.receipt.owner === REUSED_IM_FINAL_RECEIPT ? undefined
+                : journal.readTransport(settled.id, OUTBOUND_CHECK_TRANSPORT)?.content ?? content },
               { exactAttempt: { dispatchAttempt } });
             // A worker-less session in the same daemon can still own this exact
             // in-memory hold. After a daemon restart the CoT and hold are gone;
@@ -37762,7 +37763,9 @@ function setupWorkerHandlers(
             recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, turnId, record.receipt.messageId);
             recordBotRoundEffectiveReply(ds, turnId, record.receipt.messageId);
           }
-          noteFinalOutputReceipt(ds, turnId, { text: reusedImFinal ? undefined : content },
+          // What was posted, not what the model wrote: this text is relayed onwards.
+          noteFinalOutputReceipt(ds, turnId, { text: reusedImFinal ? undefined
+            : completionJournal.readTransport(record.id, OUTBOUND_CHECK_TRANSPORT)?.content ?? content },
             { exactAttempt: { dispatchAttempt: record.output.dispatchAttempt } });
           // A delivered reply alone is not terminal evidence. Only an exact hold
           // or the registered completed turn may settle the reaction.
@@ -48503,18 +48506,36 @@ function setupWorkerHandlers(
             break;
           }
         }
+        const skipPersonalAbsorbedReply = () => {
+          if (!isPersonalSubstituteTurn(ds, msg.turnId)) return false;
+          // Standalone progress/final carriers belong to the public source chat.
+          // Release Antigravity's preview barrier without claiming delivery; the
+          // authoritative owner-authored final still follows its existing path.
+          if (effectiveCliId === 'antigravity' && !worker.killed) worker.send({
+            type: 'absorbed_reply_skipped', turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, replyUuid: msg.replyUuid,
+          });
+          return true;
+        };
+        if (skipPersonalAbsorbedReply()) break;
         const loc = localeForBot(ds.larkAppId);
         // Cut at the cap the worker uses to decide what it may leave out of the
         // host turn's final: only a reply posted whole is.
         let text = backgroundProgress ? backgroundIdentity.text : msg.answer;
-        const checking = checkOutboundText(ds, msg, 'follow_up', text);
+        const checking = checkOutboundText(ds, msg.turnId, 'follow_up', text);
         if (checking) {
+          // A retired worker's late reply never owned the session; only a change
+          // during the wait means this reply would now go to the wrong place.
+          const owned = ownsLifecycleMutation();
+          const home = `${ds.chatId}:${sessionAnchorId(ds)}`;
           // Graceful shutdown waits for this reply from here on. Release only after
           // the synchronous code below has registered the delivery itself.
           const finishCheck = msg.progress && !backgroundProgress ? undefined : beginFinalOutputDelivery(ds, msg.turnId);
           try { text = (await checking).text; }
           finally { if (finishCheck) queueMicrotask(finishCheck); }
-          if (ds.session.status === 'closed') break;
+          if ((owned && !ownsLifecycleMutation()) || `${ds.chatId}:${sessionAnchorId(ds)}` !== home) {
+            if (!finishCheck) break;
+            throw new Error('Follow-up reply delivery did not complete');
+          }
         }
         const answer = text.length > ABSORBED_REPLY_MAX_CHARS
           ? `${truncateUtf16WellFormed(text, ABSORBED_REPLY_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}`
@@ -48552,17 +48573,6 @@ function setupWorkerHandlers(
         const replyTarget = isMeetingDrivenTurn(ds, msg.turnId, msg.dispatchAttempt)
           ? undefined
           : frozenReplyContextForTurn(ds, fallbackTurnId(ds, msg.turnId)).target;
-        const skipPersonalAbsorbedReply = () => {
-          if (!isPersonalSubstituteTurn(ds, msg.turnId)) return false;
-          // Standalone progress/final carriers belong to the public source chat.
-          // Release Antigravity's preview barrier without claiming delivery; the
-          // authoritative owner-authored final still follows its existing path.
-          if (effectiveCliId === 'antigravity' && !worker.killed) worker.send({
-            type: 'absorbed_reply_skipped', turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, replyUuid: msg.replyUuid,
-          });
-          return true;
-        };
-        if (skipPersonalAbsorbedReply()) break;
         const backgroundReceipt = backgroundProgress
           ? beginAntigravityBackgroundDelivery(backgroundPath, backgroundIdentity, msg.replyUuid, msg.antigravityPreservedFinal === true) : undefined;
         const uuid = absorbedReplyUuid(ds.session.sessionId, msg.turnId, backgroundReceipt?.replyUuid ?? msg.replyUuid);
@@ -48633,7 +48643,7 @@ function setupWorkerHandlers(
             recordTurnTerminalCarrier(ds, msg.turnId, { messageId: result.value, kind: 'non_patchable', responseKind: 'final' });
             recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, result.value);
             recordBotRoundEffectiveReply(ds, msg.turnId, result.value);
-            noteFinalOutputReceipt(ds, msg.turnId, { text: msg.answer });
+            noteFinalOutputReceipt(ds, msg.turnId, { text });
           }
           // IPC arrival is not delivery. Only the successful POST lets the
           // producer exclude this text from its host final. Address the exact
@@ -51936,6 +51946,7 @@ function deliverFinalOutput(
     adaptiveBubble?: { msgType: string; content: string } | null;
     plainTextFallback?: CardPlainTextFallbackState;
     hadUncertainCardAttempt?: boolean;
+    outbound?: CheckedText;
   } = { omitImages: false },
   handoff?: HandoffDeliveryContext,
   outputControl?: OutputDeliveryControl,
@@ -52541,9 +52552,9 @@ function deliverFinalOutput(
   let outboundBlocked = false;
   /** The host's outbound.submit gate, asked once per output. A no-op unless configured. */
   const checkOutbound = async (text: string): Promise<string> => {
-    const checking = checkOutboundText(ds, msg, 'final', text, outputControl);
+    const checking = imageFallback.outbound ?? checkOutboundText(ds, msg.turnId, 'final', text, outputControl);
     if (!checking) return text;
-    const checked = await checking;
+    const checked = imageFallback.outbound = await checking;
     if (!ownsOpenSession()) throw new Error('Final output ownership changed or session closed');
     outboundBlocked = checked.blocked;
     return checked.text;

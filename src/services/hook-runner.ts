@@ -658,7 +658,8 @@ function runHooksFireAndForget(
     const tag = `${event}[${i}] (${hook.command.slice(0, 60)})`;
     void runHookCommand(hook, hookPayload, { fireAndForget: true }).then(result => {
       if (!result.ok) {
-        logger.warn(`[hooks] ${tag} failed: ${result.error ?? `code=${result.code} signal=${result.signal ?? 'none'}`}`);
+        logger.warn(`[hooks] ${tag} failed: ${event === 'outbound.submit' ? outboundHookFailure(result)
+          : result.error ?? `code=${result.code} signal=${result.signal ?? 'none'}`}`);
       } else {
         logger.debug(`[hooks] ${tag} completed`);
       }
@@ -945,8 +946,8 @@ export async function evaluatePromptGate(
 
 // ─── Outbound gate (`outbound.submit`) ──────────────────────────────────────
 
-/** The gate holds the turn's send lock, whose other waiters give up after 60s. */
-const OUTBOUND_GATE_MAX_TIMEOUT_MS = 30_000;
+/** For all hooks together: graceful shutdown waits 20s for a reply being sent. */
+const OUTBOUND_GATE_BUDGET_MS = 15_000;
 /** A replacement body can be as long as the longest final (8 MB before JSON escaping). */
 const OUTBOUND_GATE_STDOUT_LIMIT = 32_000_000;
 
@@ -969,6 +970,13 @@ function outboundGateHooks(body: OutboundGateBody): HookConfig[] {
     && filterMatches(hook.filter, { ...body, event: 'outbound.submit' }));
 }
 
+/** Why an `outbound.submit` hook failed, without its stderr: that may quote the text. */
+function outboundHookFailure(result: HookRunResult): string {
+  return result.timedOut ? 'timed out'
+    : typeof result.code === 'number' ? `exit code ${result.code}`
+      : result.signal ? `killed by ${result.signal}` : result.error ?? 'could not run';
+}
+
 export function hasOutboundHook(body: OutboundGateBody): boolean {
   return outboundGateHooks(body).length > 0;
 }
@@ -989,13 +997,15 @@ export async function evaluateOutboundGate(body: OutboundGateBody): Promise<Outb
   const payload: HookPayload = { ...body, event: 'outbound.submit', emittedAt: new Date().toISOString() };
   const observers = matching.filter(hook => hook.mode !== 'sync');
   if (observers.length > 0) runHooksFireAndForget('outbound.submit', payload, observers);
+  const deadline = Date.now() + OUTBOUND_GATE_BUDGET_MS;
   for (const hook of matching) {
     if (hook.mode !== 'sync') continue;
     const source = hook.command.slice(0, 60);
-    const timeoutMs = Math.min(timeoutFor(hook), OUTBOUND_GATE_MAX_TIMEOUT_MS);
-    const result = await runHookCommand({ ...hook, timeoutMs }, prepareHookPayload(hook, { ...payload, content }),
-      { captureStdout: true, stdoutLimit: OUTBOUND_GATE_STDOUT_LIMIT })
-      .catch((err: any): HookRunResult => ({ ok: false, error: err?.message ?? String(err) }));
+    const timeoutMs = Math.min(timeoutFor(hook), deadline - Date.now());
+    const result: HookRunResult = timeoutMs <= 0 ? { ok: false, timedOut: true }
+      : await runHookCommand({ ...hook, timeoutMs }, prepareHookPayload(hook, { ...payload, content }),
+        { captureStdout: true, stdoutLimit: OUTBOUND_GATE_STDOUT_LIMIT })
+        .catch((err: any): HookRunResult => ({ ok: false, error: err?.message ?? String(err) }));
     const verdict = parseHookVerdict(result.stdout);
     if (verdict?.decision === 'deny') {
       logger.info(`[hooks] gate outbound.submit DENIED by ${source} (${where})${verdict.reason ? `: ${verdict.reason}` : ''}`);
@@ -1007,11 +1017,8 @@ export async function evaluateOutboundGate(body: OutboundGateBody): Promise<Outb
       logger.info(`[hooks] gate outbound.submit replaced the text (${where}, by ${source})`);
       continue;
     }
-    const failure = result.timedOut ? 'timed out'
-      : typeof result.code === 'number' ? `no valid verdict, exit code ${result.code}`
-        : result.signal ? `killed by ${result.signal}` : result.error ?? 'could not run';
     const failOpen = hook.onError !== 'deny';
-    logger.warn(`[hooks] gate ${source} gave no answer for outbound.submit (${where}): ${failure} → onError=${failOpen ? 'allow' : 'deny'}`);
+    logger.warn(`[hooks] gate ${source} gave no valid verdict for outbound.submit (${where}): ${outboundHookFailure(result)} → onError=${failOpen ? 'allow' : 'deny'}`);
     if (!failOpen) return { allowed: false };
   }
   return { allowed: true, content };

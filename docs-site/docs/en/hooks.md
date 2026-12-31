@@ -309,11 +309,11 @@ Unlike `prompt.submit`, the **exit code is ignored**: a crashing script also exi
 
 Notes:
 
-- A withheld turn ends normally: it doesn't hang and isn't sent again. When the same reply is retried after a failed send or a daemon restart, the first verdict is reused and the hook isn't asked again.
+- A withheld turn ends normally: it doesn't hang and isn't sent again. When a failed send is retried, the first verdict is reused and the hook isn't asked again. After a daemon restart, only final answers with a saved delivery record keep their verdict; replies without one (such as mid-turn follow-ups) are checked again.
 - Several hooks run in order, each receiving the text the previous one produced; hooks after the first `deny` don't run.
-- The check delays the reply. Aim for 1–3 s; a `timeoutMs` above 30000 counts as 30000.
+- The check delays the reply. Aim for 1–3 s. All hooks together get at most 15 s per check; a hook with no verdict by then follows its own `onError`.
 - When a reply sent under a person's own identity is withheld, the notice is not posted in that person's name; the Bot reports it as a failed delivery.
-- Neither the text nor the script's stderr is logged.
+- The text is never logged, and neither is anything a script for this event writes to stderr (`async` notifications included).
 - It can only be configured on the machine running botmux, never from a chat. If `hooks.json` fails to parse, no hook in it runs, this gate included, so check the log after editing.
 
 **What does not pass through this gate:**
@@ -325,6 +325,7 @@ Notes:
 | Thinking process (CoT), and progress inside the unified card or the status card | Text the model writes before it finishes is shown live. Use `cotEnabled: false`, `replyCardMode: "legacy"` (default), and `followUpReply: false` (default) |
 | `/btw` answers, the previous exchange shown when adopting a session, and prompts mirrored from the terminal | Not checked |
 | Turns triggered over HTTP | The result goes back to the caller, not to a chat |
+| Meeting (VC) receiver sessions | Their content comes from outside meeting participants and is never handed to hooks, `sync` or `async`. Replies are sent as usual |
 
 `examples/hooks/outbound-gate.sh` in the source repo is a good starting point.
 

@@ -1109,6 +1109,30 @@ describe('sync gate hooks', () => {
       expect(await evaluateOutboundGate(body)).toEqual({ allowed: true, content: '长'.repeat(300_000) });
     });
 
+    it('spends one time budget across all hooks', async () => {
+      const hang = (name: string) => ({ event: 'outbound.submit' as const, mode: 'sync' as const, timeoutMs: 12_000,
+        command: writeHook(name, `setTimeout(() => {}, 60_000);`) });
+      gateHooks([hang('hang-1.js'), hang('hang-2.js'), { ...hang('hang-3.js'), onError: 'deny' }]);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      try {
+        const decision = vi.fn();
+        void evaluateOutboundGate(body).then(decision);
+        await vi.advanceTimersByTimeAsync(20_000); // the graceful-shutdown wait for a reply being sent
+        expect(decision).toHaveBeenCalledExactlyOnceWith({ allowed: false }); // the hook that got no time follows onError
+      } finally { vi.useRealTimers(); }
+    });
+
+    it('keeps the stderr of a failing notification hook out of the log', async () => {
+      const lines: string[] = [];
+      vi.spyOn(logger, 'warn').mockImplementation(line => { lines.push(String(line)); });
+      try {
+        gateHooks([{ event: 'outbound.submit', command: writeHook('noisy.js', `console.error('quoted-body'); process.exit(3);`, observerDir()) }]);
+        await evaluateOutboundGate(body);
+        await vi.waitFor(() => expect(lines.join()).toContain('exit code 3'), { timeout: 5_000 });
+        expect(lines.join()).not.toContain('quoted-body');
+      } finally { vi.restoreAllMocks(); }
+    });
+
     it('still notifies async hooks when nothing gates the event', async () => {
       const dir = observerDir();
       const seen = join(dir, 'seen');

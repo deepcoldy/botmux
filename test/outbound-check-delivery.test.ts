@@ -93,7 +93,9 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({
 }));
 
 import { config } from '../src/config.js';
-import { __testOnly_resetOutboundVerdicts, checkOutboundText } from '../src/core/outbound-check.js';
+import { onFinalOutputDeliverySettled } from '../src/core/final-output-delivery-drain.js';
+import { checkOutboundText } from '../src/core/outbound-check.js';
+import { turnFinalText } from '../src/core/turn-outcome.js';
 import type { DaemonSession } from '../src/core/types.js';
 import {
   initWorkerPool,
@@ -102,9 +104,10 @@ import {
   __testOnly_setupWorkerHandlers as setupWorkerHandlers,
 } from '../src/core/worker-pool.js';
 import { t } from '../src/i18n/index.js';
-import { OutputDeliveryJournal } from '../src/services/output-delivery-journal.js';
+import { OutputDeliveryJournal, outputDeliveryJournal } from '../src/services/output-delivery-journal.js';
 import type { HookConfig } from '../src/services/hook-runner.js';
 import { __testOnly_closeSkillFeedbackStores } from '../src/services/skill-feedback-store.js';
+import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 import type { WorkerToDaemon } from '../src/types.js';
 import { logger } from '../src/utils/logger.js';
 
@@ -165,7 +168,6 @@ const sentBodies = (reply: ReturnType<typeof vi.fn>): string[] => reply.mock.cal
 describe('outbound.submit gate on automatically forwarded text', () => {
   beforeEach(() => {
     botConfig.current = {};
-    __testOnly_resetOutboundVerdicts();
     replyToDocCommentMock.mockClear();
     sendOwnerMock.mockReset();
     uploadFileMock.mockClear();
@@ -185,7 +187,7 @@ describe('outbound.submit gate on automatically forwarded text', () => {
   it('does nothing without a matching hook', async () => {
     gate(`reply({ decision: 'deny' });`, { filter: { larkAppId: 'cli_other' } });
     const ds = makeDs();
-    expect(checkOutboundText(ds, { turnId: 'om_x' }, 'final', SECRET)).toBeUndefined();
+    expect(checkOutboundText(ds, 'om_x', 'final', SECRET)).toBeUndefined();
     const reply = pool();
     expect(await deliver(ds, finalMsg())).toEqual({ owned: true, messageId: 'om_sent' });
     expect(sentBodies(reply)[0]).toContain(SECRET);
@@ -290,7 +292,6 @@ describe('outbound.submit gate on automatically forwarded text', () => {
     expect((await deliverDirect(makeDs(), msg, 't', first, sink, () => alive)).owned).toBe(false);
     first.close();
 
-    __testOnly_resetOutboundVerdicts();
     const now = Date.now.bind(Date);
     vi.spyOn(Date, 'now').mockImplementation(() => now() + 60_000); // past the journal's retry delay
     const second = new OutputDeliveryJournal(dataDir, 'cli_test');
@@ -340,11 +341,101 @@ describe('outbound.submit gate on automatically forwarded text', () => {
     expect(warn.mock.calls.filter(([line]) => String(line).includes('retrying'))).toEqual([]);
   });
 
+  const adopted = { adoptedFrom: { tmuxTarget: '0:1.0', originalCliPid: 1, sessionId: 'x', cliId: 'claude-code', cwd: '/tmp' } };
+
+  it.each([
+    ['the session closed', (ds: DaemonSession) => { ds.session.status = 'closed'; }],
+    ['another worker took over', (ds: DaemonSession) => { ds.worker = Object.assign(new EventEmitter(), { killed: false, send: vi.fn() }) as any; }],
+    ['the session moved to another chat', (ds: DaemonSession) => { ds.chatId = 'oc_other'; }],
+    ['the session moved to another topic', (ds: DaemonSession) => { ds.session.rootMessageId = 'om_other_root'; }],
+  ])('does not post a follow-up when %s while the hook is running', async (_label, change) => {
+    gate(`setTimeout(() => reply({ decision: 'allow' }), 300);`);
+    botConfig.current = { followUpReply: true };
+    const reply = pool();
+    const ds = makeDs(adopted);
+    const worker = ds.worker as any;
+    setupWorkerHandlers(ds, worker);
+    const settled = new Promise<void>(resolve => { const off = onFinalOutputDeliverySettled(() => { off(); resolve(); }); });
+    worker.emit('message', { type: 'absorbed_reply', turnId: 'om_moved', answer: SECRET, replyUuid: 'r1', source: 'text' });
+    await vi.waitFor(() => expect(hookCalls()).toHaveLength(1), { timeout: 5_000 });
+    change(ds);
+    await settled;
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(reply).not.toHaveBeenCalled();
+    expect(worker.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'absorbed_reply_delivered' }));
+  });
+
+  it('keeps a graceful shutdown waiting from the check through the post of a follow-up', async () => {
+    gate(`reply({ decision: 'allow' });`);
+    botConfig.current = { followUpReply: true };
+    pool();
+    const ds = makeDs(adopted);
+    const worker = ds.worker as any;
+    setupWorkerHandlers(ds, worker);
+    const stillPending: number[] = [];
+    const off = onFinalOutputDeliverySettled(target => { stillPending.push(target.finalOutputDeliveriesInFlight?.size ?? 0); });
+    try {
+      worker.emit('message', { type: 'absorbed_reply', turnId: 'om_drain', answer: SECRET, replyUuid: 'r1', source: 'text' });
+      await vi.waitFor(() => expect(stillPending).toHaveLength(2), { timeout: 5_000 });
+      expect(stillPending).toEqual([1, 0]);
+    } finally { off(); worker.removeAllListeners(); }
+  });
+
+  it('does not ask about a follow-up that is never posted because the owner answers in person', async () => {
+    gate(`reply({ decision: 'allow' });`);
+    botConfig.current = { followUpReply: true };
+    const reply = pool();
+    const ds = makeDs(adopted, { replyTargets: { om_owner: { rootMessageId: 'om_root', substitute: true, substituteOwnerDelivery: true,
+      substituteOwnerPolicy: { personal: true, personalOwner: { openId: 'ou_owner' } }, updatedAt: new Date().toISOString() } } });
+    const worker = ds.worker as any;
+    setupWorkerHandlers(ds, worker);
+    worker.emit('message', { type: 'absorbed_reply', turnId: 'om_owner', answer: SECRET, replyUuid: 'r1', source: 'text' });
+    await new Promise(resolve => setTimeout(resolve, 500));
+    expect(hookCalls()).toEqual([]);
+    expect(reply).not.toHaveBeenCalled();
+  });
+
+  it('records what was posted, not the original, when a follow-up is the turn\'s answer', async () => {
+    gate(`reply({ decision: 'deny' });`);
+    botConfig.current = { followUpReply: true };
+    pool();
+    const ds = makeDs(adopted);
+    const worker = ds.worker as any;
+    setupWorkerHandlers(ds, worker);
+    worker.emit('message', { type: 'absorbed_reply', turnId: 'om_answer', answer: SECRET, replyUuid: 'r1', source: 'text', turnReply: true });
+    await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'absorbed_reply_delivered' })), { timeout: 5_000 });
+    expect(turnFinalText(ds, 'om_answer', dataDir)).toBe(NOTICE);
+  });
+
+  it('records what was posted, not the original, for a durably delivered final', async () => {
+    gate(`reply({ decision: 'deny' });`);
+    const reply = pool();
+    const ds = makeDs({ initConfig: { finalOutputHandoff: { version: 2, token: 'tok', frozenImOnly: true } } });
+    const worker = ds.worker as any;
+    const msg = finalMsg();
+    outputDeliveryJournal(dataDir, 'cli_test').rememberSink('sid-outbound', msg.turnId, { kind: 'im', chatId: 'oc_chat', chatType: 'group',
+      answerRequired: true, context: { target: { mode: 'thread', rootMessageId: 'om_root' } } } as any);
+    const snapshot = outputSnapshot('cli_test', msg as any);
+    setupWorkerHandlers(ds, worker);
+    worker.emit('message', { ...msg, handoff: { version: 2, token: 'tok', id: snapshot.id, fingerprint: snapshot.fingerprint } });
+    await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'final_output_settled' })), { timeout: 8_000 });
+    expect(sentBodies(reply)).toEqual([expect.stringContaining(NOTICE)]);
+    expect(turnFinalText(ds, msg.turnId, dataDir)).toBe(NOTICE);
+  }, 20_000);
+
+  it.each(['sync', 'async'] as const)('never hands meeting output to a %s hook', async mode => {
+    gate(`reply({ decision: 'deny' });`, { mode });
+    const ds = makeDs({ scope: 'chat' }, { scope: 'chat', vcMeetingReceiver: { meetingId: 'm1', listenerAppId: 'cli_test' } });
+    expect(checkOutboundText(ds, 'om_meeting', 'final', SECRET)).toBeUndefined();
+  });
+
   it('covers follow-up replies posted while the turn is still running', async () => {
     gate(`setTimeout(() => reply({ decision: 'deny' }), 300);`);
     botConfig.current = { followUpReply: true };
     const reply = pool();
-    const ds = makeDs({ adoptedFrom: { tmuxTarget: '0:1.0', originalCliPid: 1, sessionId: 'x', cliId: 'claude-code', cwd: '/tmp' } });
+    const ds = makeDs(adopted);
     const worker = ds.worker as any;
     setupWorkerHandlers(ds, worker);
     try {
