@@ -7,11 +7,9 @@ import * as runtime from '../src/core/personal-substitute-runtime.js';
 import * as policy from '../src/core/personal-substitute-config.js';
 import * as planning from '../src/core/personal-substitute-reply-plan.js';
 import * as stateStore from '../src/services/personal-substitute-state-store.js';
-import { legacyPersonalSubstituteOwnerOnlyForScene, personalSubstituteSessionLaneForReadOnly } from '../src/core/personal-substitute-session-lane.js';
+import { legacyPersonalSubstituteOwnerOnlyForScene, personalSubstituteSessionLaneForTurn } from '../src/core/personal-substitute-session-lane.js';
 import { supportsSubstituteDelivery } from '../src/core/personal-substitute-target-policy.js';
 import { config } from '../src/config.js';
-import { resolveBotCodexRpcInput } from '../src/services/codex-rpc-input-policy.js';
-import { substituteReadOnlySupportReason } from '../src/core/substitute-mode-policy.js';
 import { createPersonalSubstituteInboundDelivery, PersonalSubstituteMessageDedupLedger } from '../src/core/personal-substitute-inbound.js';
 import { PersonalSubstituteNativeP2pPoller } from '../src/core/personal-substitute-native-p2p-poller.js';
 import { PersonalSubstituteNativeP2pStore } from '../src/services/personal-substitute-native-p2p-store.js';
@@ -46,9 +44,9 @@ vi.mock('../src/platform/platform-http.js', () => ({ postJson: fixture.post, get
 const { app, chat, owner } = fixture;
 const now = Date.now();
 const prepare = loadDaemonFunction('prepareSubstituteModeAdmission', {
-  ...runtime, ...planning, ...policy, ...stateStore, personalSubstituteSessionLaneForReadOnly,
-  legacyPersonalSubstituteOwnerOnlyForScene, supportsSubstituteDelivery, config, resolveBotCodexRpcInput,
-  substituteReadOnlySupportReason,
+  ...runtime, ...planning, ...policy, ...stateStore, personalSubstituteSessionLaneForTurn,
+  legacyPersonalSubstituteOwnerOnlyForScene, supportsSubstituteDelivery, config,
+  restrictedLaneUnsupportedReason: () => undefined,
   freezePersonalSubstituteOwnerDmCardContext,
   isSubstituteEnabledForChat: () => true,
 });

@@ -93,6 +93,7 @@ export interface PiInputQueuedEntryData {
   behavior: 'steer' | 'followUp';
 }
 
+import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 
 function writeSessionState(
@@ -206,6 +207,7 @@ interface PiTurnBoundaryExtensionApi {
   on(event: 'agent_settled', handler: (event: unknown, ctx?: PiSessionContextLike) => void): void;
   on(event: 'before_agent_start', handler: (event: PiBeforeAgentStartEvent | undefined) => { systemPrompt?: string | string[] } | void | Promise<{ systemPrompt?: string | string[] } | void>): void;
   on(event: 'input', handler: (event: unknown) => void): void;
+  on(event: 'tool_call', handler: (event: { toolName: string; input: unknown }, ctx?: PiSessionContextLike) => Promise<{ block: true; reason: string } | undefined>): void;
   appendEntry(customType: string, data?: unknown): void;
 }
 
@@ -283,7 +285,34 @@ export function lastAssistantStopReason(event: unknown): string | undefined {
   return undefined;
 }
 
+/** Resolves to a refusal, or to undefined when the call may run. */
+function askGuestGuard(payload: unknown): Promise<{ block: true; reason: string } | undefined> {
+  return new Promise((resolve) => {
+    const refuse = (reason?: string) => resolve({ block: true, reason: reason || 'Botmux guest guard could not check this call, so it was not run.' });
+    try {
+      const { hook } = JSON.parse(process.env.BOTMUX_GUEST_GUARD!) as { hook: { cmd: string; args: string[] } };
+      const child = spawn(hook.cmd, hook.args, { stdio: ['pipe', 'pipe', 'ignore'] });
+      let output = '';
+      child.stdout.on('data', (chunk) => { output += chunk; });
+      child.on('error', () => refuse());
+      child.on('close', (code) => {
+        if (code !== 0) return refuse();
+        if (!output.trim()) return resolve(undefined);
+        try { refuse(JSON.parse(output).reason); } catch { refuse(); }
+      });
+      child.stdin.on('error', () => {});
+      child.stdin.end(JSON.stringify(payload));
+    } catch { refuse(); }
+  });
+}
+
 export default function registerBotmuxTurnBoundaryExtension(pi: PiTurnBoundaryExtensionApi): void {
+  if (process.env.BOTMUX_GUEST_GUARD !== undefined) {
+    pi.on('tool_call', (event, ctx) => askGuestGuard({
+      tool_name: event.toolName, tool_input: event.input, cwd: process.cwd(), session_id: ctx?.sessionManager?.getSessionId?.(),
+    }));
+  }
+
   // Tracks the most recent agent run. Pi emits one `agent_end` per ATTEMPT
   // (retries included) and a single `agent_settled` once the turn is really
   // over, so the value standing at settle time is the outcome that decides

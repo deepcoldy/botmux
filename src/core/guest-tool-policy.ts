@@ -1,9 +1,20 @@
 import type { BotConfig } from '../bot-registry.js';
 import type { PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
 
-/** The single per-Bot visitor tool policy. Missing means legacy-compatible read;
- * an explicit value, including "off", is authoritative for AI-substitute turns. */
-export type GuestToolPolicy = 'off' | 'readonly';
+/** The single per-Bot visitor tool policy, for ordinary visitors and the AI
+ * substitute alike. Missing means legacy-compatible read; an explicit value,
+ * including "off", is authoritative for AI-substitute turns.
+ *
+ *   off      — visitors get the same tools as the owner
+ *   guarded  — safe reads run, everything else waits for the owner's approval
+ *   readonly — a fixed set of host-side read tools, no shell, no approvals */
+export const GUEST_TOOL_POLICIES = ['off', 'guarded', 'readonly'] as const;
+export type GuestToolPolicy = (typeof GUEST_TOOL_POLICIES)[number];
+/** Under these policies a turn without proof of its sender is a visitor's. */
+export function isGuestRestrictingPolicy(policy: GuestToolPolicy | undefined): boolean {
+  return policy === 'readonly' || policy === 'guarded';
+}
+
 export type GuestToolPolicySource = 'configured' | 'legacy-substitute' | 'legacy-sandbox' | 'default';
 
 export interface ResolvedGuestToolPolicy {
@@ -20,9 +31,10 @@ export function normalizeGuestToolPolicy(
 ): GuestToolPolicy | undefined {
   if (raw === undefined) return undefined;
   if (raw === 'tiered' && !options.rejectLegacyTiered) return 'readonly';
-  if (raw === 'off' || raw === 'readonly') return raw;
-  if (raw === 'tiered') throw new Error('guestToolPolicy "tiered" has been removed; use off or readonly');
-  throw new Error(`guestToolPolicy must be off or readonly, got ${JSON.stringify(raw)}`);
+  if (GUEST_TOOL_POLICIES.includes(raw as GuestToolPolicy)) return raw as GuestToolPolicy;
+  const allowed = GUEST_TOOL_POLICIES.join(', ');
+  if (raw === 'tiered') throw new Error(`guestToolPolicy "tiered" has been removed; use one of ${allowed}`);
+  throw new Error(`guestToolPolicy must be one of ${allowed}, got ${JSON.stringify(raw)}`);
 }
 
 type LegacyPersonal = Pick<PersonalSubstituteGlobalConfig,
@@ -95,9 +107,11 @@ export function applyGuestToolPolicyToPersonalSubstitute<T extends {
   } as NonNullable<T>;
 }
 
-/** Only removing read-only restrictions expands tool authority. */
+const GUEST_TOOL_AUTHORITY: Record<GuestToolPolicy, number> = { readonly: 0, guarded: 1, off: 2 };
+
+/** Any step towards more visitor authority needs informed consent. */
 export function guestToolPolicyChangeRequiresConfirmation(before: GuestToolPolicy, after: GuestToolPolicy): boolean {
-  return before !== after && after === 'off';
+  return GUEST_TOOL_AUTHORITY[after] > GUEST_TOOL_AUTHORITY[before];
 }
 
 type PolicySwitches = {
@@ -118,17 +132,19 @@ export function widensPersonalSubstituteAudience(before: PolicySwitches, after: 
     || before.targetBotAppId !== after.targetBotAppId;
 }
 
-function readOnlyByDefault(config: PolicySwitches): boolean {
-  return config.effectiveGuestToolPolicy !== undefined
-    ? config.effectiveGuestToolPolicy === 'readonly'
-    // Legacy human-DM activation and raw tiered blocks implied the retired
-    // restricted lane. Treat both as restricted so stale saves cannot unlock.
-    : config.readOnlyTools !== false || config.enableDm !== false || config.tieredAccessEnabled === true;
+function guestToolPolicyOf(config: PolicySwitches): GuestToolPolicy {
+  if (config.effectiveGuestToolPolicy !== undefined) return config.effectiveGuestToolPolicy;
+  // Legacy human-DM activation and raw tiered blocks implied the retired
+  // restricted lane. Treat both as restricted so stale saves cannot unlock.
+  return config.readOnlyTools !== false || config.enableDm !== false || config.tieredAccessEnabled === true
+    ? 'readonly' : 'off';
 }
 
 /** Enabling an unrestricted owner substitute, moving it to another Bot, or
- * changing read-only to off requires explicit informed consent. */
+ * giving its visitors more authority requires explicit informed consent. */
 export function loosensGuestAccess(before: PolicySwitches, after: PolicySwitches): boolean {
-  if (after.enabled !== true || readOnlyByDefault(after)) return false;
-  return !before.enabled || before.targetBotAppId !== after.targetBotAppId || readOnlyByDefault(before);
+  if (after.enabled !== true) return false;
+  const next = guestToolPolicyOf(after);
+  if (!before.enabled || before.targetBotAppId !== after.targetBotAppId) return next === 'off';
+  return guestToolPolicyChangeRequiresConfirmation(guestToolPolicyOf(before), next);
 }

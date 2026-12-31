@@ -30,7 +30,8 @@ import { extractLarkBusinessCode } from '../im/lark/lark-errors.js';
 import { beginReplyTargetTurn } from '../core/reply-target.js';
 import { isSilentMessageListenerSession } from '../core/message-listener-silence.js';
 import { isSerialGroupInput } from '../core/trusted-session-controller.js';
-import { activeSessionKey, sessionAnchorId, sessionKey, type DaemonSession } from '../core/types.js';
+import { activeSessionKey, sessionAnchorId, type DaemonSession } from '../core/types.js';
+import { sessionAdmitsBotReadOnlyTurn, sessionBirthRoute } from '../core/bot-read-only-routing.js';
 import { sessionPromptInjection } from '../core/prompt-injection.js';
 import { plannedOpeningBackendType } from '../core/opening-backend.js';
 import { markSessionActivity } from '../core/session-activity.js';
@@ -135,7 +136,11 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
   };
   const secret = (larkAppId: string) => cardClickTurnSecret(deps.dataDir(), larkAppId);
 
-  function findSession(larkAppId: string, claims: CardClickTurnClaims): CardClickBoundSession | undefined {
+  /** The clicker is an authenticated person: their session is the one their next message would reach. */
+  const clickerRoute = (larkAppId: string, chatId: string, operatorOpenId: string) => sessionBirthRoute(
+    larkAppId, chatId, { requestLarkAppId: larkAppId, requestUserOpenId: operatorOpenId, senderType: 'user' });
+
+  function findSession(larkAppId: string, claims: CardClickTurnClaims, operatorOpenId: string): CardClickBoundSession | undefined {
     if (claims.sessionId) {
       for (const ds of deps.activeSessions.values()) {
         if (ds.session.sessionId === claims.sessionId && ds.larkAppId === larkAppId) return boundFrom(ds);
@@ -143,7 +148,7 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
       return undefined;
     }
     if (!claims.chatId) return undefined;
-    const ds = deps.activeSessions.get(sessionKey(claims.chatId, larkAppId));
+    const ds = deps.activeSessions.get(clickerRoute(larkAppId, claims.chatId, operatorOpenId).key);
     return ds ? boundFrom(ds) : undefined;
   }
 
@@ -157,13 +162,13 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     // 个人助理模式：会话归该 chat 的主人、cwd 在主人 work/（不用卡片里签的目录）；未认领不建。
     const assistantSpawn = resolveAssistantSpawn(larkAppId, claims.chatId, chatType, senderOpenId);
     if (assistantSpawn.kind === 'unclaimed') return { ok: false, reason: 'assistant_unclaimed' };
-    const key = sessionKey(claims.chatId, larkAppId);
+    const { key, botReadOnly } = clickerRoute(larkAppId, claims.chatId, senderOpenId);
     const registered = await withActiveSessionKeyLock(deps.activeSessions, key, async () => {
       const current = deps.activeSessions.get(key);
       if (current) return { ds: current, created: false };
       const title = claims.prompt.replace(/\s+/g, ' ').slice(0, 40) || 'card click';
       const session = sessionStore.createSession(
-        claims.chatId!, claims.chatId!, title, chatType, 'chat', { source: 'ordinary-feishu' },
+        claims.chatId!, claims.chatId!, title, chatType, 'chat', { source: 'ordinary-feishu', botReadOnly },
       );
       const now = Date.now();
       session.larkAppId = larkAppId;
@@ -502,9 +507,13 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
       bindSessionWorkingDir(ds.session, dir);
       sessionStore.updateSession(ds.session);
     },
-    sessionBlockedShape: (session) => {
+    sessionBlockedShape: (session, operatorOpenId) => {
       if (session && liveSession(session).session.principalLane) return 'principal_lane';
       if (config.crossPrincipalInterruption) return 'cross_principal';
+      // A continuation button carries text the clicker may edit, so a visitor's
+      // click must not reach a session that runs with the owner's authority.
+      if (session && !sessionAdmitsBotReadOnlyTurn(liveSession(session).session,
+        clickerRoute(larkAppId, session.chatId, operatorOpenId).botReadOnly)) return 'owner_session';
       return 'ok';
     },
     nextStepCurrent,

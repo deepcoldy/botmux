@@ -1808,9 +1808,17 @@ describe('repo select card — plain switch', () => {
       },
     };
 
+    const oldSession = ds.session;
     await handleCardAction(event, deps, APP_ID);
 
-    expect(createSession).toHaveBeenCalledWith(CHAT_ID, originalRoot, 'beta (main)', 'group', 'chat', { source: 'ordinary-feishu' });
+    expect(createSession).toHaveBeenCalledWith(
+      CHAT_ID,
+      originalRoot,
+      'beta (main)',
+      'group',
+      'chat',
+      expect.objectContaining({ source: 'ordinary-feishu', replaces: oldSession }),
+    );
     expect(ds.session.scope).toBe('chat');
     expect(ds.session.rootMessageId).toBe(originalRoot);
     expect(ds.currentReplyTarget).toBeUndefined();

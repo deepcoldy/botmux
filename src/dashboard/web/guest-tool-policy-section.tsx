@@ -14,12 +14,16 @@ import {
   type ReadOnlyToolOptions,
 } from '../../core/read-only-tool-options.js';
 import {
+  GUEST_TOOL_POLICIES,
   guestToolPolicyChangeRequiresConfirmation,
   type GuestToolPolicy,
   type ResolvedGuestToolPolicy,
 } from '../../core/guest-tool-policy.js';
+import { guestGuardSupport } from '../../core/guest-guard/support.js';
+
 const GUEST_POLICY_LABEL_KEYS: Record<GuestToolPolicy, string> = {
   off: 'botDefaults.guestToolPolicyOff',
+  guarded: 'botDefaults.guestToolPolicyGuarded',
   readonly: 'botDefaults.guestToolPolicyReadonly',
 };
 
@@ -57,9 +61,15 @@ export function GuestToolPolicySection(props: { bot: BotDefaultsRow; patchBot: P
   }, [bot.larkAppId, bot.guestToolPolicy?.mode, bot.guestToolPolicy?.source, bot.sandboxMode, bot.readOnlyTools]);
 
   const readOnlySupport = readOnlyToolSupportForCli(bot.cliId);
+  const guardSupport = bot.guestGuard ?? guestGuardSupport({
+    cliId: bot.cliId ?? undefined, wrapperCli: bot.wrapperCli, cliLaunchMode: bot.cliLaunchMode,
+    backendType: bot.backendType ?? bot.defaultBackendType ?? undefined,
+  });
+  const unavailable = (mode: GuestToolPolicy) => (mode === 'readonly' && readOnlySupport === 'unknown')
+    || (mode === 'guarded' && !guardSupport.ok);
 
   async function save(next: GuestToolPolicy, nextTools: ReadOnlyToolOptions = readOnlyTools): Promise<void> {
-    if (busy || (next === 'readonly' && readOnlySupport === 'unknown')) return;
+    if (busy || unavailable(next)) return;
     const previous = selected;
     const previousTools = readOnlyTools;
     const replacesFileSandbox = next === 'readonly'
@@ -72,7 +82,7 @@ export function GuestToolPolicySection(props: { bot: BotDefaultsRow; patchBot: P
     if (requiresConfirmation) {
       const message = replacesFileSandbox
         ? tr('botDefaults.guestToolPolicyConfirmReadonlySandbox')
-        : tr('botDefaults.guestToolPolicyConfirmOff');
+        : tr(next === 'guarded' ? 'botDefaults.guestToolPolicyConfirmGuarded' : 'botDefaults.guestToolPolicyConfirmOff');
       const ok = await confirm({
         title: tr('botDefaults.guestToolPolicyConfirmTitle', { mode: tr(GUEST_POLICY_LABEL_KEYS[next]) }),
         message,
@@ -111,11 +121,12 @@ export function GuestToolPolicySection(props: { bot: BotDefaultsRow; patchBot: P
 
   const modeButton = (mode: GuestToolPolicy) => (
     <button
+      key={mode}
       type="button"
       className={`bd-seg-btn${selected === mode ? ' bd-seg-btn-active' : ''}`}
       data-action={`guest-tool-policy-${mode}`}
       aria-pressed={selected === mode}
-      disabled={busy || (mode === 'readonly' && readOnlySupport === 'unknown')}
+      disabled={busy || unavailable(mode)}
       onClick={() => void save(mode)}
     >
       {tr(GUEST_POLICY_LABEL_KEYS[mode])}
@@ -123,19 +134,35 @@ export function GuestToolPolicySection(props: { bot: BotDefaultsRow; patchBot: P
   );
   const readOnlySupportKey = readOnlySupport === 'full' ? 'botDefaults.readOnlyToolsSupportFull'
     : readOnlySupport === 'partial' ? 'botDefaults.readOnlyToolsSupportPartial' : 'botDefaults.readOnlyToolsSupportUnknown';
+  const guardSupportKey = !guardSupport.ok
+    ? guardSupport.reason === 'remote_backend' ? 'botDefaults.guestToolPolicyGuardedRemote' : 'botDefaults.guestToolPolicyGuardedShared'
+    : guardSupport.enforcement === 'hook' ? 'botDefaults.guestToolPolicyGuardedHook' : 'botDefaults.guestToolPolicyGuardedSandbox';
+
+  const guardedByHook = guardSupport.ok && guardSupport.enforcement === 'hook';
 
   return (
     <section className="bd-section" data-guest-tool-policy={selected} data-policy-source={savedPolicy.source}>
       <h3 className="bd-section-title">{tr('botDefaults.guestToolPolicy')}</h3>
       <p className="bd-section-note">{tr('botDefaults.guestToolPolicyHelp')}</p>
       <div className="bd-seg" role="group" aria-label={tr('botDefaults.guestToolPolicy')}>
-        {modeButton('off')}{modeButton('readonly')}
+        {GUEST_TOOL_POLICIES.map(modeButton)}
       </div>
       {savedPolicy.source !== 'configured' ? (
         <p className="bd-section-note" data-guest-policy-legacy="">{tr('botDefaults.guestToolPolicyLegacy')}</p>
       ) : null}
       {selected === 'off' ? (
         <p className="bd-section-note bd-warn" data-guest-policy-risk="off">{tr('botDefaults.guestToolPolicyOffWarning')}</p>
+      ) : null}
+      {selected === 'guarded' && guardedByHook ? (
+        <p className="bd-section-note" data-guest-policy-guarded="">{tr('botDefaults.guestToolPolicyGuardedHelp')}</p>
+      ) : null}
+      {selected === 'guarded' || !guardSupport.ok ? (
+        <p className={`bd-section-note${selected === 'guarded' && !guardedByHook ? ' bd-warn' : ''}`} data-guest-guard-support={guardSupport.ok ? guardSupport.enforcement : guardSupport.reason}>
+          {tr(guardSupportKey)}
+        </p>
+      ) : null}
+      {selected !== 'readonly' && readOnlySupport === 'unknown' ? (
+        <p className="bd-section-note" data-readonly-support="unknown">{tr(readOnlySupportKey)}</p>
       ) : null}
       {selected === 'readonly' ? (
         <div className="bd-readonly-tools" data-readonly-tools>

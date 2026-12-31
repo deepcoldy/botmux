@@ -1,4 +1,5 @@
 import type { TrustedCaller } from '../types.js';
+import { botReadOnlySessionRoutingAnchor } from './bot-read-only-admission.js';
 import { activeSessionKey, sessionKey, type DaemonSession } from './types.js';
 
 /** 受管自续跑的滑动窗口预算与投递目标校验。 */
@@ -47,8 +48,9 @@ export type SelfContinueDeliveryTarget =
 
 /**
  * Self-continue 只允许普通非 adopt 的 Lark thread/chat/p2p 会话。可见锚点必须与
- * activeSessionKey 完全一致：principal-lane、deferred schedule、doc/HTTP/headless
- * 等虚拟或合成地址一律 fail closed，绝不退回 chatId 错投或另建会话。
+ * activeSessionKey 完全一致（机主/访客车道后缀除外，它不改变投递地址）：principal-lane、
+ * deferred schedule、doc/HTTP/headless 等虚拟或合成地址一律 fail closed，绝不退回
+ * chatId 错投或另建会话。
  */
 export function resolveSelfContinueDeliveryTarget(ds: DaemonSession): SelfContinueDeliveryTarget {
   const chatId = typeof ds.chatId === 'string' ? ds.chatId.trim() : '';
@@ -66,7 +68,8 @@ export function resolveSelfContinueDeliveryTarget(ds: DaemonSession): SelfContin
   } else if (ds.scope !== 'chat') {
     return { ok: false, error: 'unsupported_session_anchor' };
   }
-  if (activeSessionKey(ds) !== sessionKey(anchor, ds.larkAppId)) {
+  const lane = ds.session.readOnlySessionLane;
+  if (activeSessionKey(ds) !== sessionKey(lane ? botReadOnlySessionRoutingAnchor(anchor, lane) : anchor, ds.larkAppId)) {
     return { ok: false, error: 'unsupported_session_anchor' };
   }
   return { ok: true, chatId, ...(threadRootId ? { threadRootId } : {}) };
