@@ -73,6 +73,7 @@ import { rememberVisibleThreadMessage } from './visible-thread-fallback.js';
 import {
   LATE_INBOUND_PRE_ACK_LOOKUP_TIMEOUT_MS,
   checkLateInboundMessageRecalled,
+  classifyMessageGoneError,
   isLateInboundMessageAge,
   isMessagePayloadMarkedDeleted,
   type LateInboundRecallCheckResult,
@@ -6203,6 +6204,19 @@ function selectExactReadbackMessage(readback: any, messageId: string): any | und
   }
   const wrapped = readback?.message;
   return wrapped && wrapped?.message_id === messageId ? wrapped : undefined;
+}
+
+// 编辑补 @ 和延迟复核共用单条详情回读。飞书也会用业务错误码代替 deleted 行，
+// 此时只知道请求的消息 ID，chat_id / chat_type 仍由各入口按原有规则确认。
+async function readExactMessageForMention(larkAppId: string, messageId: string): Promise<any> {
+  let detail: any;
+  try {
+    detail = await getMessageDetail(larkAppId, messageId, { userCardContent: false });
+  } catch (err) {
+    if (classifyMessageGoneError(err)) return { message_id: messageId, deleted: true };
+    throw err;
+  }
+  return selectExactReadbackMessage(detail, messageId);
 }
 
 // Recovery-only side channel. Non-enumerable symbols never enter the event
@@ -14325,9 +14339,9 @@ export function createLarkEventDispatcherRuntime(
       // 回读权威消息。回读失败时不盲触发（@ 状态无从确认），降级为忽略并记日志。
       // 若本条编辑事件此前已权威确认撤回（例如上次因群类型查询失败而安排重试），
       // 重试期回读瞬时失败必须继续返回 retry，不能把待补写的群上下文墓碑静默丢弃。
-      let readback: any;
+      let current: any;
       try {
-        readback = await getMessageDetail(larkAppId, messageId, { userCardContent: false });
+        current = await readExactMessageForMention(larkAppId, messageId);
       } catch (err) {
         if (primary && eventChatId && isRecentlyRecalledLocally(larkAppId, messageId, eventChatId, updatedTenantKey, updatedDomainScope)) {
           logger.warn(`[message-updated:${larkAppId}] 已确认撤回消息重试回读失败，稍后重试 msg=${messageId.substring(0, 12)}: ${err instanceof Error ? err.message : err}`);
@@ -14337,7 +14351,6 @@ export function createLarkEventDispatcherRuntime(
         return;
       }
       primary?.context.signal.throwIfAborted();
-      const current = selectExactReadbackMessage(readback, messageId);
       if (!current) {
         logger.warn(`[message-updated:${larkAppId}] 回读未包含请求消息，忽略编辑事件 msg=${messageId.substring(0, 12)}`);
         return;
@@ -14648,9 +14661,9 @@ export function createLarkEventDispatcherRuntime(
     const { larkAppId, messageId, chatId, source, tenantKey } = input;
     if (mentionReverifyClosed) return 'elsewhere';
     const reverifyDomainScope = recallDomainScope(larkAppId);
-    let readback: any;
+    let current: any;
     try {
-      readback = await getMessageDetail(larkAppId, messageId, { userCardContent: false });
+      current = await readExactMessageForMention(larkAppId, messageId);
     } catch (err) {
       logger.debug(
         `[mention-reverify:${larkAppId}] 回读失败（稍后重试） msg=${messageId.substring(0, 12)}: `
@@ -14659,7 +14672,6 @@ export function createLarkEventDispatcherRuntime(
       return 'retry';
     }
     if (mentionReverifyClosed) return 'elsewhere';
-    const current = selectExactReadbackMessage(readback, messageId);
     if (!current) {
       logger.debug(
         `[mention-reverify:${larkAppId}] 回读未包含请求消息（稍后重试） msg=${messageId.substring(0, 12)}`,

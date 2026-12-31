@@ -55,7 +55,8 @@ import {
   LARK_CODE_MONTHLY_QUOTA_EXCEEDED,
   LarkApiError,
 } from '../src/im/lark/lark-errors.js';
-import { _resetReverifyForTest } from '../src/im/lark/mention-reverify.js';
+import { _resetReverifyForTest, reverifyPendingCount } from '../src/im/lark/mention-reverify.js';
+import { threadPositionCache } from '../src/im/lark/thread-position-cache.js';
 import {
   clearVisibleThreadMessages,
   getVisibleThreadMessage,
@@ -1841,6 +1842,79 @@ describe('late recalled inbound redelivery via real event-dispatcher entry', () 
     await new Promise(resolve => setTimeout(resolve, 100));
     expect(bot.woke).toEqual([]);
     expect(lookupLog.filter(l => l.messageId === messageId)).toHaveLength(0);
+  });
+
+  const readbackErrors = [
+    { kind: 'httpError', status: 400, code: LARK_CODE_MESSAGE_WITHDRAWN, msg: 'withdrawn', gone: true },
+    { kind: 'codeError', code: LARK_CODE_MESSAGE_DELETED, msg: 'deleted', gone: true },
+    { kind: 'codeError', code: LARK_CODE_MESSAGE_INVISIBLE, msg: 'no access (code: 230011)', gone: false },
+  ] as const;
+
+  it.each(readbackErrors)('handles structured edit readback error $code in durable primary', async behavior => {
+    const persisted: string[] = [];
+    const bot = createBot({
+      runtimeOptions: {
+        enqueuePrimary: async () => true,
+        persistPrimaryGroupContextRecall: async r => { persisted.push(r.messageId); },
+      },
+    });
+    const { appId } = bot;
+    const chatId = 'oc_updated_readback';
+    const messageId = 'om_updated_readback';
+    const threadId = 'omt_updated_readback';
+    const live: string[] = [];
+    setSessionHistoryLiveObserver(ev => {
+      if (ev.kind === 'recall' && ev.chatId === chatId) live.push(ev.messageId);
+    });
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    ingestGroupContextEvent(appId, groupEvent(messageId, chatId, 'original', sentAgo(5_000)));
+    expect(getGroupContextMessage(appId, chatId, messageId)).toMatchObject({ deleted: false });
+    await threadPositionCache.refresh(appId, [threadId], async () => 9)!.settled;
+    threadPositionCache.observeMessage(appId, threadId, messageId);
+    messageBehaviors.set(behaviorKey(appId, messageId), behavior);
+    const result = await bot.runtime.processDurableMessage({
+      larkAppId: appId, eventId: 'ev:upd_error', eventType: 'lark.im.message.updated_v1',
+      partitionKey: `${appId}:${chatId}`, messageId,
+      data: { header: { event_id: 'evt_upd' }, message: { message_id: messageId, chat_id: chatId } },
+    }, {
+      claim: { event: { createdAt: Date.now() } }, claimToken: 'tok_upd',
+      signal: new AbortController().signal, isLeaseCurrent: () => true,
+    } as any);
+    if (behavior.gone) expect(result).toEqual({ kind: 'ignored', reason: 'message_recalled' });
+    expect(getGroupContextMessage(appId, chatId, messageId)).toMatchObject({ deleted: behavior.gone });
+    expect(persisted).toEqual(behavior.gone ? [messageId] : []);
+    expect(live).toEqual(persisted);
+    await threadPositionCache.refresh(appId, [threadId], async () => 8)?.settled;
+    expect(threadPositionCache.get(appId, threadId)).toBe(behavior.gone ? 8 : 9);
+    expect(bot.woke).toEqual([]);
+  });
+
+  it.each(readbackErrors)('settles mention reverify after structured readback error $code', async behavior => {
+    const bot = createBot();
+    const chatId = 'oc_reverify_error';
+    const messageId = 'om_reverify_error';
+    const live: string[] = [];
+    setSessionHistoryLiveObserver(ev => {
+      if (ev.kind === 'recall' && ev.chatId === chatId) live.push(ev.messageId);
+    });
+    setGroupContextSettingsResolver(() => ({ enabled: true, mode: 'history' }));
+    messageBehaviors.set(behaviorKey(bot.appId, messageId), behavior);
+    const previousDelays = process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS;
+    process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS = '10,20,40';
+    try {
+      await bot.receive(groupEvent(messageId, chatId, '@_user_1 unresolved', sentAgo(5_000)));
+      await vi.waitFor(() => {
+        expect(lookupLog.some(l => l.messageId === messageId)).toBe(true);
+        expect(reverifyPendingCount()).toBe(0);
+      }, 5000);
+      expect(lookupLog.filter(l => l.messageId === messageId)).toHaveLength(behavior.gone ? 1 : 3);
+      expect(getGroupContextMessage(bot.appId, chatId, messageId)).toMatchObject({ deleted: behavior.gone });
+      expect(live).toEqual(behavior.gone ? [messageId] : []);
+      expect(bot.woke).toEqual([]);
+    } finally {
+      if (previousDelays === undefined) delete process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS;
+      else process.env.BOTMUX_MENTION_REVERIFY_DELAYS_MS = previousDelays;
+    }
   });
 
   it('writes updated-event recall tombstone even when chat-mode refresh fails', async () => {
