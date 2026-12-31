@@ -39318,6 +39318,10 @@ function setupWorkerHandlers(
           logger.warn(`[${t}] Ignored stale local_process_attestation sequence=${ipcSequence} (current ${previous.ipcSequence})`);
           break;
         }
+        if (msg.cliPid !== undefined && msg.cliProcStart === undefined) {
+          // Nothing under this CLI can prove its lineage until another report.
+          logger.warn(`[${t}] CLI process attestation names pid ${msg.cliPid} without its start time (previous pid ${previous?.cliPid ?? '-'})`);
+        }
         const sameRpcEngine = msg.enginePid !== undefined
           && previous?.enginePid === msg.enginePid
           && previous.engineProcStart === msg.engineProcStart;
