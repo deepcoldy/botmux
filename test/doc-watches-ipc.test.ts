@@ -239,10 +239,12 @@ describe('DELETE /api/doc-watches/:fileToken', () => {
 });
 
 describe('POST /api/doc-watches（登记）', () => {
-  it.each(['POST', 'PUT'])('%s 保存使在途事件失去回滚权限，保留默认群与登记来源', async method => {
-    const base = await server({ docCommentDefaultChatId: 'oc_team' });
+  it.each(['POST', 'PUT'].flatMap(method =>
+    [undefined, 'oc_team'].map(defaultChat => ({ method, defaultChat })),
+  ))('$method 保存使在途事件失去回滚权限，保留原监听与登记来源（默认群 $defaultChat）', async ({ method, defaultChat }) => {
+    const base = await server({ docCommentDefaultChatId: defaultChat });
     const provisional = sub({
-      ...docSubsStore.docWatchRoute(TOKEN, 'oc_team'),
+      ...docSubsStore.docWatchRoute(TOKEN, defaultChat),
       autoCreated: true, autoCreatedAt: 10, autoSubRollbackId: 'first-event',
     });
     putDocSubscription(dir, APP, provisional);
@@ -256,7 +258,8 @@ describe('POST /api/doc-watches（登记）', () => {
     expect(result.status).toBe(200);
     docSubsStore.settleDocAutoSubscription(dir, APP, provisional, 'rollback');
     const saved = getDocSubscription(dir, APP, TOKEN);
-    expect(saved).toMatchObject({ sessionAnchor: 'oc_team', routeKind: 'default-chat', autoCreated: true, autoCreatedAt: 10 });
+    expect(saved).toMatchObject({ sessionAnchor: defaultChat ?? docWatchAnchor(TOKEN), autoCreated: true, autoCreatedAt: 10 });
+    expect(saved?.routeKind).toBe(defaultChat ? 'default-chat' : undefined);
     if (post) expect(saved?.workingDir).toBe(dir);
   });
 
