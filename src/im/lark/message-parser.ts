@@ -1111,6 +1111,136 @@ type LooseMention = {
   id_type?: string;
 };
 
+interface MentionFormMatcher {
+  pattern: RegExp;
+  strippableForms: ReadonlySet<string>;
+}
+
+const STRIP_MENTION_FENCE_RE = /^ {0,3}(`{3,}|~{3,})/;
+const PIPE_TABLE_DELIM_CELL_RE = /^\s*:?-+:?\s*$/;
+
+function buildMentionFormMatcher(
+  selfNames: ReadonlySet<string>,
+  otherNames: ReadonlySet<string>,
+  transform: (name: string) => string,
+): MentionFormMatcher | null {
+  const formOwners = new Map<string, { self: boolean; other: boolean }>();
+  const add = (name: string, isSelf: boolean) => {
+    const form = transform(name);
+    if (!form) return;
+    const owner = formOwners.get(form) ?? { self: false, other: false };
+    if (isSelf) owner.self = true;
+    else owner.other = true;
+    formOwners.set(form, owner);
+  };
+  for (const name of selfNames) add(name, true);
+  for (const name of otherNames) add(name, false);
+
+  const strippableForms = new Set<string>();
+  for (const [form, owner] of formOwners) {
+    if (owner.self && !owner.other) strippableForms.add(form);
+  }
+  if (strippableForms.size === 0) return null;
+
+  // 长名优先，否则 "@Claude" 会先吃掉 "@Claude分身" / "@ClaudeHelper" 的前半截，
+  // 留下孤儿（与 stripLeadingMentions 里同一条教训）。候选含他人全名，才能在
+  // "@BotHelper" 处先命中更长的他人名字而不是本 bot 的 "@Bot" 前缀。
+  const alternation = [...formOwners.keys()]
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegExp)
+    .join('|');
+  // 名字用捕获组（第 2 组），回调据此判断命中的到底是哪个全名。连同紧贴的**行内**
+  // 空白一起吃掉，只在 @ 两侧都有空白时补回一个空格：句中的 "干活 @bot 继续" 不粘连，
+  // 行首/行尾的 @ 不留下孤零零的空格。换行与正文缩进一个字符都不动。
+  return {
+    pattern: new RegExp(`([^\\S\\r\\n]*)@(${alternation})([^\\S\\r\\n]*)`, 'g'),
+    strippableForms,
+  };
+}
+
+function applyMentionFormMatcher(
+  text: string,
+  matcher: MentionFormMatcher | null,
+  extraStrings: readonly string[],
+): string {
+  if (!matcher || !text.includes('@')) return text;
+  return withProtectedSpansMasked(text, extraStrings, (masked) =>
+    masked.replace(matcher.pattern, (match, before: string, matchedForm: string, after: string) => {
+      if (!matcher.strippableForms.has(matchedForm)) return match;
+      return before && after ? ' ' : '';
+    }),
+  );
+}
+
+/** Split an outer-pipe Markdown table row (`| c1 | c2 |`) into raw cell slices,
+ *  respecting backslash escapes (`\|`, `\\|`) without scanning inline code
+ *  across column delimiters so unclosed backticks stay isolated per cell. */
+function splitOuterPipeTableRow(line: string): { prefix: string; cells: string[]; suffix: string } | null {
+  const leadMatch = /^([^\S\r\n]*)/.exec(line)!;
+  const prefix = leadMatch[1]!;
+  const trailMatch = /([^\S\r\n]*)$/.exec(line)!;
+  const suffix = trailMatch[1]!;
+  const start = prefix.length;
+  const end = line.length - suffix.length;
+  if (end - start < 2 || line[start] !== '|' || line[end - 1] !== '|') return null;
+  if (isEscapedChar(line, end - 1)) return null;
+
+  const innerStart = start + 1;
+  const innerEnd = end - 1;
+  const cells: string[] = [];
+  let cellStart = innerStart;
+  for (let i = innerStart; i < innerEnd; i++) {
+    if (line[i] === '\\' && i + 1 < innerEnd) {
+      i++;
+      continue;
+    }
+    if (line[i] === '|') {
+      cells.push(line.slice(cellStart, i));
+      cellStart = i + 1;
+    }
+  }
+  cells.push(line.slice(cellStart, innerEnd));
+  return { prefix, cells, suffix };
+}
+
+function findClosingFenceLine(
+  entries: readonly { line: string }[],
+  openIdx: number,
+  failedFenceMinLen: Record<string, number>,
+): number {
+  const line = entries[openIdx]!.line;
+  const m = STRIP_MENTION_FENCE_RE.exec(line);
+  const marker = m?.[1];
+  const rest = m ? line.slice(m[0].length) : '';
+  if (!marker || (marker[0] === '`' && rest.includes('`'))) return -1;
+  const fenceChar = marker[0]!;
+  const fenceLen = marker.length;
+  const knownFailedMin = failedFenceMinLen[fenceChar];
+  if (knownFailedMin !== undefined && fenceLen >= knownFailedMin) return -1;
+  for (let j = openIdx + 1; j < entries.length; j++) {
+    const closeMatch = STRIP_MENTION_FENCE_RE.exec(entries[j]!.line);
+    const closeMarker = closeMatch?.[1];
+    const closeRest = closeMatch ? entries[j]!.line.slice(closeMatch[0].length) : '';
+    if (closeMarker && closeMarker[0] === fenceChar && closeMarker.length >= fenceLen && !closeRest.trim()) {
+      return j;
+    }
+  }
+  failedFenceMinLen[fenceChar] = knownFailedMin === undefined
+    ? fenceLen
+    : Math.min(knownFailedMin, fenceLen);
+  return -1;
+}
+
+function isPipeTableHeaderAt(entries: readonly { line: string }[], idx: number): boolean {
+  if (idx + 1 >= entries.length || entries[idx + 1]!.line.includes('\\')) return false;
+  const delimRow = splitOuterPipeTableRow(entries[idx + 1]!.line);
+  if (!delimRow || delimRow.cells.length === 0 || !delimRow.cells.every(cell => PIPE_TABLE_DELIM_CELL_RE.test(cell))) {
+    return false;
+  }
+  const headerRow = splitOuterPipeTableRow(entries[idx]!.line);
+  return headerRow !== null && headerRow.cells.length === delimRow.cells.length;
+}
+
 /**
  * 剥掉**对本 bot** 的所有 `@名字`，不限位置。
  *
@@ -1148,49 +1278,97 @@ export function stripBotMentions(
     const appId = m?.appId ?? mentionAppId(m as any);
     const isSelf = (!!self.botOpenId && openId === self.botOpenId)
       || (!!self.larkAppId && appId === self.larkAppId);
-    if (typeof m?.name === 'string' && m.name.trim()) {
-      if (isSelf) selfNames.add(m.name);
-      else otherNames.add(m.name);
+    if (typeof m?.name === 'string') {
+      const trimmed = m.name.trim();
+      if (trimmed) {
+        if (isSelf) selfNames.add(trimmed);
+        else otherNames.add(trimmed);
+      }
     }
   }
   if (selfNames.size === 0) return content;
-  // 同名既指本 bot 又指他人：渲染文本无法区分归属，保守保留，绝不误删/误切。
-  const ambiguousNames = new Set([...selfNames].filter(name => otherNames.has(name)));
-  // 表格单元格会把名字中的 `|`、`\`、换行转义成 Markdown 表格形式；匹配时同时
-  // 接受原名和表格转义名，避免表格里的本 bot mention 绕过身份剥离。
-  const formToName = new Map<string, string>();
-  const ambiguousForms = new Set<string>();
-  const candidates: Array<{ form: string; name: string }> = [];
-  for (const name of new Set([...selfNames, ...otherNames])) {
-    for (const form of new Set([name, escapeCardTableCellText(name)])) {
-      const existingName = formToName.get(form);
-      if (existingName !== undefined && existingName !== name) ambiguousForms.add(form);
-      formToName.set(form, name);
-      candidates.push({ form, name });
-    }
+
+  // 正文与表格单元格分开建匹配器：正文只认原始名，避免把文档/代码/网址里的
+  // `@Bot\|Ops` / `@Bot<br>Ops` 当成本 bot 误删；表格数据行按单元格切分并只认
+  // `escapeCardTableCellText` 转义名，既保证含 `|`/`\`/换行的本 bot 名能被剥离，
+  // 又不跨列破坏分隔符，同时按上下文分别做同名/转义碰撞的保守隔离。
+  const rawMatcher = buildMentionFormMatcher(selfNames, otherNames, name => name);
+  const tableMatcher = buildMentionFormMatcher(selfNames, otherNames, escapeCardTableCellText);
+  if (!rawMatcher && !tableMatcher) return content;
+
+  const extraStrings = [...selfNames, ...otherNames];
+  if (!content.includes('|')) {
+    return applyMentionFormMatcher(content, rawMatcher, extraStrings).trim();
   }
-  // 长名优先，否则 "@Claude" 会先吃掉 "@Claude分身" / "@ClaudeHelper" 的前半截，
-  // 留下孤儿（与 stripLeadingMentions 里同一条教训）。候选含他人全名，才能在
-  // "@BotHelper" 处先命中更长的他人名字而不是本 bot 的 "@Bot" 前缀。
-  candidates.sort((a, b) => b.form.length - a.form.length);
-  const alternation = candidates
-    .map(candidate => escapeRegExp(candidate.form))
-    .join('|');
-  // 名字用捕获组（第 2 组），回调据此判断命中的到底是哪个全名。连同紧贴的**行内**
-  // 空白一起吃掉，只在 @ 两侧都有空白时补回一个空格：句中的 "干活 @bot 继续" 不粘连，
-  // 行首/行尾的 @ 不留下孤零零的空格。换行与正文缩进一个字符都不动。
-  const pattern = new RegExp(`([^\\S\\r\\n]*)@(${alternation})([^\\S\\r\\n]*)`, 'g');
-  return content
-    .replace(pattern, (match, before: string, matchedForm: string, after: string) => {
-      const name = formToName.get(matchedForm) ?? matchedForm;
-      // 命中的是他人 mention、同名歧义无法归属，或不同名字的转义形式发生碰撞时，
-      // 整段原样保留（含已消费的空白）。
-      if (!selfNames.has(name) || ambiguousNames.has(name) || ambiguousForms.has(matchedForm)) {
-        return match;
+
+  const entries = content.split('\n').map(raw => (
+    raw.endsWith('\r') ? { line: raw.slice(0, -1), cr: '\r' } : { line: raw, cr: '' }
+  ));
+  const out: string[] = [];
+  const proseBuffer: string[] = [];
+  const failedFenceMinLen: Record<string, number> = {};
+
+  const flushProse = () => {
+    if (proseBuffer.length === 0) return;
+    out.push(applyMentionFormMatcher(proseBuffer.join('\n'), rawMatcher, extraStrings));
+    proseBuffer.length = 0;
+  };
+
+  for (let i = 0; i < entries.length;) {
+    const closeIdx = findClosingFenceLine(entries, i, failedFenceMinLen);
+    if (closeIdx >= 0) {
+      flushProse();
+      for (let j = i; j <= closeIdx; j++) {
+        out.push(entries[j]!.line + entries[j]!.cr);
       }
-      return before && after ? ' ' : '';
-    })
-    .trim();
+      i = closeIdx + 1;
+      continue;
+    }
+
+    if (isPipeTableHeaderAt(entries, i)) {
+      flushProse();
+      // 表头行和分隔行不承载解析后的 mention，原样保留。
+      out.push(entries[i]!.line + entries[i]!.cr);
+      out.push(entries[i + 1]!.line + entries[i + 1]!.cr);
+      i += 2;
+      while (i < entries.length && !isPipeTableHeaderAt(entries, i)) {
+        const bodyRow = splitOuterPipeTableRow(entries[i]!.line);
+        if (!bodyRow) break;
+        if (!tableMatcher || !entries[i]!.line.includes('@')) {
+          out.push(entries[i]!.line + entries[i]!.cr);
+          i++;
+          continue;
+        }
+        let rowChanged = false;
+        const nextCells = bodyRow.cells.map(rawCell => {
+          const cellMatch = /^([^\S\r\n]*)([\s\S]*?)([^\S\r\n]*)$/.exec(rawCell)!;
+          const lead = cellMatch[1]!;
+          const inner = cellMatch[2]!;
+          const trail = cellMatch[3]!;
+          if (!inner || !inner.includes('@')) return rawCell;
+          const stripped = applyMentionFormMatcher(inner, tableMatcher, extraStrings);
+          if (stripped === inner) return rawCell;
+          rowChanged = true;
+          // 单元格剥空后保留标准双空格空位 `|  |`，避免压成 `| |`。
+          if (!stripped) return lead && trail ? '  ' : '';
+          return `${lead}${stripped}${trail}`;
+        });
+        out.push(
+          rowChanged
+            ? `${bodyRow.prefix}|${nextCells.join('|')}|${bodyRow.suffix}${entries[i]!.cr}`
+            : entries[i]!.line + entries[i]!.cr,
+        );
+        i++;
+      }
+      continue;
+    }
+
+    proseBuffer.push(entries[i]!.line + entries[i]!.cr);
+    i++;
+  }
+  flushProse();
+
+  return out.join('\n').trim();
 }
 
 /** 把用户可控的名字安全地嵌进正则（名字里可能有 `.` `+` `(` 等元字符）。 */
@@ -1214,12 +1392,14 @@ export function stripLeadingMentions(content: string, mentions?: { name: string 
     // could startsWith — otherwise the short name eats "@Claude" and leaves
     // "分身 @CoCo /close" stranded, breaking slash-command detection in
     // multi-bot @ chains like "@Claude @Claude分身 @CoCo /close".
-    const sortedMentions = [...mentions].sort((a, b) => b.name.length - a.name.length);
+    const candidateNames = [...new Set(
+      mentions.flatMap(m => (typeof m?.name === 'string' ? [m.name, m.name.trim()] : [])).filter(Boolean),
+    )].sort((a, b) => b.length - a.length);
     let changed = true;
     while (changed) {
       changed = false;
-      for (const m of sortedMentions) {
-        const tag = `@${m.name}`;
+      for (const name of candidateNames) {
+        const tag = `@${name}`;
         if (s.startsWith(tag)) {
           s = s.slice(tag.length).trimStart();
           changed = true;
@@ -1521,9 +1701,11 @@ export function resolveMentions(
         const end = start + fullMatch.length;
         const attrs = match[1] || '';
         const body = match[2];
+        const idAttrMatch = attrs.match(/\b(?:id|user_id)=["']?([^"'\s>]+)["']?/i);
+        const isAllTag = idAttrMatch?.[1]?.toLowerCase() === 'all';
         const mentionKeyMatch = attrs.match(/\bmention_key=["']?([^"'\s>]+)["']?/i);
         const mentionKey = mentionKeyMatch ? mentionKeyMatch[1]! : '';
-        if (mentionKey && (byKey.has(mentionKey) || slotByKey.has(mentionKey))) {
+        if (!isAllTag && mentionKey && (byKey.has(mentionKey) || slotByKey.has(mentionKey))) {
           mentionKeyClaimedKeys.add(mentionKey);
         }
         rawTagMatches.push({ fullMatch, start, end, attrs, body, mentionKey });
@@ -1573,6 +1755,7 @@ export function resolveMentions(
           continue;
         }
 
+        let namelessBoundSlot: any;
         if (tag.mentionKey) {
           const keyed = byKey.get(tag.mentionKey);
           if (keyed) {
@@ -1583,7 +1766,7 @@ export function resolveMentions(
             // A named mention_key keeps its rendering priority, but it is not
             // evidence that unkeyed tags share the same ID namespace in a
             // cross-app card. Only an exact ID match closes positional fallback.
-            if (tag.id && mentionList.some(m => matchesMentionId(m, tag.id))) {
+            if (tag.id && positionalSlots.some(m => matchesMentionId(m, tag.id))) {
               exactIdMatchCount++;
             }
             continue;
@@ -1592,10 +1775,17 @@ export function resolveMentions(
           if (namelessKeyed) {
             consumed.add(namelessKeyed);
             tag.boundNamelessSlot = true;
+            namelessBoundSlot = namelessKeyed;
+            // Even when the keyed slot is nameless, an exact ID match proves
+            // same-app namespace so unmatched tags must not borrow remaining
+            // slots; never fall through to bind a conflicting person's ID.
+            if (tag.id && positionalSlots.some(m => matchesMentionId(m, tag.id))) {
+              exactIdMatchCount++;
+            }
           }
         }
 
-        if (tag.id) {
+        if (!tag.boundNamelessSlot && tag.id) {
           const exact = mentionList.find(m => matchesMentionId(m, tag.id));
           if (exact) {
             consumed.add(exact);
@@ -1621,7 +1811,7 @@ export function resolveMentions(
           continue;
         }
 
-        if (tag.id) {
+        if (tag.id && (!namelessBoundSlot || matchesMentionId(namelessBoundSlot, tag.id))) {
           const knownName = (options?.enableLocalFill !== false ? options?.mentionNames?.get(tag.id)?.trim() : undefined)
             || lookupBotDisplayName(tag.id, options?.larkAppId);
           if (knownName) {

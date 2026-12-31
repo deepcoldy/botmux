@@ -14,8 +14,11 @@ import {
   parseApiMessage,
   parseEventMessage,
   resolveEventCard,
+  resolveMentions,
   resolveMergedCardContent,
   stripBotMentions,
+  stripCommandLaneMentions,
+  stripLeadingMentions,
 } from '../src/im/lark/message-parser.js';
 
 function restMessage(
@@ -732,5 +735,197 @@ describe('Feishu interactive card table cell & column alignment', () => {
       '| --- | --- | --- |',
       '| A-1 | 0 | 直降, 满减 |',
     ].join('\n'));
+  });
+
+  it('closes positional fallback on same-app nameless mention_key & key-vs-id conflicts while preserving cross-app mixed keyed/unkeyed tables', () => {
+    const sameAppNameless = [
+      { key: '@_user_1', id: 'ou_A', id_type: 'open_id', name: '' },
+      { key: '@_user_2', id: 'ou_C', id_type: 'open_id', name: 'Carol | SRE' },
+    ];
+    // Same-app exact ID on a nameless mention_key closes Pass 2 in both tag orders.
+    expect(resolveMentions(
+      '<at id=ou_A mention_key=@_user_1></at> 说 <at id=ou_unknown></at> 好',
+      sameAppNameless,
+    )).toBe('说 好');
+    expect(resolveMentions(
+      '<at id=ou_unknown></at> 说 <at id=ou_A mention_key=@_user_1></at> 好',
+      sameAppNameless,
+    )).toBe('说 好');
+
+    // Key-vs-identity conflict with nameless key must not fall through to bind Carol.
+    expect(resolveMentions(
+      '<at id=ou_C mention_key=@_user_1></at> 说 <at id=ou_unknown></at> 好',
+      sameAppNameless,
+    )).toBe('说 好');
+    expect(resolveMentions(
+      '<at id=ou_unknown></at> 说 <at id=ou_C mention_key=@_user_1></at> 好',
+      sameAppNameless,
+    )).toBe('说 好');
+
+    // Named key-vs-identity conflict keeps key priority and still closes Pass 2.
+    const sameAppNamed = [
+      { key: '@_user_1', id: 'ou_A', id_type: 'open_id', name: 'Alice' },
+      { key: '@_user_2', id: 'ou_C', id_type: 'open_id', name: 'Carol' },
+    ];
+    expect(resolveMentions(
+      '<at id=ou_C mention_key=@_user_1></at> 说 <at id=ou_unknown></at> 好',
+      sameAppNamed,
+    )).toBe('@Alice 说 好');
+    expect(resolveMentions(
+      '<at id=ou_unknown></at> 说 <at id=ou_C mention_key=@_user_1></at> 好',
+      sameAppNamed,
+    )).toBe('说 @Alice 好');
+    // Unknown mention_key falls back to exact ID and closes Pass 2.
+    expect(resolveMentions(
+      '<at id=ou_A mention_key=@_user_99></at> 说 <at id=ou_unknown></at> 好',
+      sameAppNamed,
+    )).toBe('@Alice 说 好');
+    // Broadcast <at id=all> never claims a structured mention_key away from prose.
+    expect(resolveMentions(
+      '<at id=all mention_key=@_user_1></at> 和 @_user_1',
+      sameAppNamed,
+    )).toBe('@所有人 和 @Alice');
+
+    // Cross-app mixed keyed + unkeyed card tables preserve both orders and cell escaping.
+    const crossMentions = [
+      { key: '@_user_1', id: 'ou_recv_A', id_type: 'open_id', name: 'Alice | Ops' },
+      { key: '@_user_2', id: 'ou_recv_B', id_type: 'open_id', name: 'Bob | SRE' },
+    ];
+    const makeCrossTable = (first: string, second: string) => parseApiMessage(restMessage('om_cross_mix', 'interactive', {
+      schema: '2.0',
+      body: {
+        elements: [{
+          tag: 'table',
+          columns: [
+            { name: 'first', display_name: 'First', data_type: 'lark_md' },
+            { name: 'second', display_name: 'Second', data_type: 'lark_md' },
+          ],
+          rows: [{ first, second }],
+        }],
+      },
+    }, { mentions: crossMentions })).content;
+
+    expect(makeCrossTable(
+      '<at id=ou_sender_A mention_key=@_user_1></at>',
+      '<at id=ou_sender_B></at>',
+    )).toBe([
+      '| First | Second |',
+      '| --- | --- |',
+      '| @Alice \\| Ops | @Bob \\| SRE |',
+    ].join('\n'));
+    expect(makeCrossTable(
+      '<at id=ou_sender_A></at>',
+      '<at id=ou_sender_B mention_key=@_user_2></at>',
+    )).toBe([
+      '| First | Second |',
+      '| --- | --- |',
+      '| @Alice \\| Ops | @Bob \\| SRE |',
+    ].join('\n'));
+  });
+
+  it('scopes escaped table self-mention stripping to table body cells, preserving alignment, headers, prose, code, URLs, and identity isolation', () => {
+    const selfPipe = { name: 'Bot|Ops', openId: 'ou_bot' };
+    const selfSpacedPipe = { name: 'Bot | Ops', openId: 'ou_bot' };
+    const selfSlash = { name: 'Bot\\Ops', openId: 'ou_bot' };
+    const selfNl = { name: 'Bot\nOps', openId: 'ou_bot' };
+    const otherSame = { name: 'Bot|Ops', openId: 'ou_other' };
+    const otherLonger = { name: 'Bot|OpsHelper', openId: 'ou_other' };
+    const otherEscapedPipe = { name: 'Bot\\|Ops', openId: 'ou_other' };
+    const otherBr = { name: 'Bot<br>Ops', openId: 'ou_other' };
+    const SELF = { botOpenId: 'ou_bot' };
+
+    // 1. Real parseEventMessage -> stripCommandLaneMentions on card with prose + table,
+    //    preserving empty-cell alignment `|  | 92 |`, table headers, and adjacent table headers.
+    const parsedCard = parseEventMessage({
+      sender: { sender_id: { open_id: 'ou_alice' }, sender_type: 'user' },
+      message: {
+        message_id: 'om_strip_table_lane',
+        message_type: 'interactive',
+        content: JSON.stringify({
+          schema: '2.0',
+          body: {
+            elements: [
+              { tag: 'markdown', content: '<at id=ou_bot></at> /status' },
+              {
+                tag: 'table',
+                columns: [
+                  { name: 'owner', display_name: '@Bot|Ops', data_type: 'lark_md' },
+                  { name: 'score', display_name: 'Score', data_type: 'number' },
+                ],
+                rows: [
+                  { owner: '<at id=ou_bot></at>', score: 92 },
+                  { owner: '看 `@Bot|Ops` 与 https://example.com/@Bot|Ops/docs <at id=ou_bot></at>', score: 88 },
+                ],
+              },
+              {
+                tag: 'table',
+                columns: [
+                  { name: 'title', display_name: '@Bot|Ops', data_type: 'lark_md' },
+                  { name: 'cmd', display_name: 'Cmd', data_type: 'lark_md' },
+                ],
+                rows: [{ title: 't2', cmd: '<at id=ou_bot></at> /check' }],
+              },
+            ],
+          },
+        }),
+        chat_id: 'oc_chat',
+        chat_type: 'group',
+        create_time: '1700000000000',
+        mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' }, name: ' Bot|Ops ' }],
+      },
+    }).parsed;
+
+    expect(stripLeadingMentions(parsedCard.content, parsedCard.mentions).startsWith('/status')).toBe(true);
+    expect(stripCommandLaneMentions(parsedCard.content, parsedCard.mentions, SELF)).toBe([
+      '/status',
+      '| @Bot\\|Ops | Score |',
+      '| --- | --- |',
+      '|  | 92 |',
+      '| 看 `@Bot\\|Ops` 与 https://example.com/@Bot\\|Ops/docs | 88 |',
+      '| @Bot\\|Ops | Cmd |',
+      '| --- | --- |',
+      '| t2 | /check |',
+    ].join('\n'));
+
+    // 2. Spaced-pipe bot name must never match across a column delimiter.
+    const twoCols = [
+      '| Col1 | Col2 |',
+      '| --- | --- |',
+      '| @Bot | Ops |',
+    ].join('\n');
+    expect(stripBotMentions(twoCols, [selfSpacedPipe], SELF)).toBe(twoCols);
+
+    // 3. Prose literal escaped forms, non-table pipe prose, inline code, URLs, and fenced code stay untouched.
+    expect(stripBotMentions('文档示例 @Bot\\|Ops 请看 @Bot|Ops', [selfPipe], SELF))
+      .toBe('文档示例 @Bot\\|Ops 请看');
+    expect(stripBotMentions('路径示例 @Bot\\\\Ops 请看 @Bot\\Ops', [selfSlash], SELF))
+      .toBe('路径示例 @Bot\\\\Ops 请看');
+    expect(stripBotMentions('HTML示例 @Bot<br>Ops 请看 @Bot\nOps', [selfNl], SELF))
+      .toBe('HTML示例 @Bot<br>Ops 请看');
+    expect(stripBotMentions('选项 A | @Bot\\|Ops | 选项 B @Bot|Ops', [selfPipe], SELF))
+      .toBe('选项 A | @Bot\\|Ops | 选项 B');
+    expect(stripBotMentions('看 `@Bot\\|Ops` 和 https://example.com/@Bot\\|Ops/docs @Bot|Ops', [selfPipe], SELF))
+      .toBe('看 `@Bot\\|Ops` 和 https://example.com/@Bot\\|Ops/docs');
+    expect(stripBotMentions('```markdown\n| Owner | Score |\n| --- | --- |\n| @Bot\\|Ops /status | 92 |\n```\n请查 @Bot|Ops', [selfPipe], SELF))
+      .toBe('```markdown\n| Owner | Score |\n| --- | --- |\n| @Bot\\|Ops /status | 92 |\n```\n请查');
+
+    // 4. Identity isolation: same-name, longer-name, other-only, and table vs prose form collisions.
+    const tableRow = (cell: string) => `| Owner | Score |\n| --- | --- |\n| ${cell} | 92 |`;
+    expect(stripBotMentions(tableRow('@Bot\\|Ops /status'), [selfPipe, otherSame], SELF))
+      .toBe(tableRow('@Bot\\|Ops /status'));
+    expect(stripBotMentions(tableRow('@Bot\\|OpsHelper @Bot\\|Ops /status'), [selfPipe, otherLonger], SELF))
+      .toBe(tableRow('@Bot\\|OpsHelper /status'));
+    expect(stripBotMentions(tableRow('@Bot\\|Ops /status'), [otherSame], SELF))
+      .toBe(tableRow('@Bot\\|Ops /status'));
+    // `Bot\nOps` and `Bot<br>Ops` collide in table cells (fail-closed) but stay distinct in prose.
+    expect(stripBotMentions(tableRow('@Bot<br>Ops /status'), [selfNl, otherBr], SELF))
+      .toBe(tableRow('@Bot<br>Ops /status'));
+    expect(stripBotMentions('找 @Bot<br>Ops 和 @Bot\nOps', [selfNl, otherBr], SELF))
+      .toBe('找 @Bot<br>Ops 和');
+    // `Bot|Ops` (`Bot\|Ops`) and `Bot\|Ops` (`Bot\\\|Ops`) stay distinct in BOTH table cells and prose.
+    expect(stripBotMentions(tableRow('@Bot\\\\\\|Ops @Bot\\|Ops /status'), [selfPipe, otherEscapedPipe], SELF))
+      .toBe(tableRow('@Bot\\\\\\|Ops /status'));
+    expect(stripBotMentions('找 @Bot\\|Ops 和 @Bot|Ops', [selfPipe, otherEscapedPipe], SELF))
+      .toBe('找 @Bot\\|Ops 和');
   });
 });
