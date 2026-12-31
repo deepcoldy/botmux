@@ -139,7 +139,7 @@ const INFRASTRUCTURE_HOST_LABEL_RE =
 const HOST_KV_RE =
   /\b(proxy_host|proxy-host|proxy_server|proxy-server|proxy_addr|proxy-addr|http_proxy|https_proxy|all_proxy|no_proxy|hostname|proxy|host|upstream|gateway|endpoint)\s*=\s*("[^"]*"|'[^']*'|[^\s,;)\]}]+)/gi;
 const POSIX_TARGET_HOST_RE =
-  /\b(ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH)(\s+)([a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?)(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])/g;
+  /\b(ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH)(\s+)([a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?)(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])/gi;
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

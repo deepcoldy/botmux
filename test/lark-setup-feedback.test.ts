@@ -153,6 +153,10 @@ describe('sanitizeLarkSetupText & network classification', () => {
     for (const benign of benignSamples) {
       expect(sanitizeLarkSetupText(benign), `must preserve: ${benign}`).toBe(benign);
     }
+
+    const uppercasePosixHost = sanitizeLarkSetupText('getaddrinfo ENOTFOUND GW.ACME.COMPANY');
+    expect(uppercasePosixHost).not.toContain('GW.ACME.COMPANY');
+    expect(uppercasePosixHost).toContain('ENOTFOUND');
   });
 
   it('never echoes untrusted upstream msg or unlisted internal domains from API failure bodies', () => {
@@ -1051,6 +1055,37 @@ describe('BotOnboardingManager.runManual end-to-end failure classification and r
     expect(snap.error).toBe(MANUAL_LARK_SETUP_ERRORS.unknown);
     expect(JSON.stringify(snap)).not.toContain(SYNTHETIC_SECRET);
     expect(JSON.stringify(snap)).not.toContain('proxy.corp.invalid');
+  });
+
+  it('does not echo raw owner-check exceptions or internal hosts into the final snapshot', async () => {
+    const mgr = new BotOnboardingManager({
+      botsJsonPath,
+      validateCredentials: async () => ({
+        ok: true as const,
+        tenantAccessToken: SYNTHETIC_TOKEN,
+        tokenExpiresIn: 7200,
+      }),
+      probeBotCapability: async () => ({ ok: true as const }),
+      detectUnusableOwners: async () => {
+        throw new Error('connect to bastion.ops.myfirm failed');
+      },
+    });
+    const job = mgr.start({
+      registrationMode: 'manual',
+      brand: 'feishu',
+      appId: 'cli_ownerthrow1',
+      appSecret: SYNTHETIC_SECRET,
+      allowedUsers: ['owner@example.com'],
+      cliId: 'claude-code',
+      workingDir: tmpDir,
+    });
+    await job.done;
+
+    const snap = mgr.get(job.id)!;
+    expect(snap.status).toBe('failed');
+    expect(snap.error).toBe('unexpected_error');
+    expect(JSON.stringify(snap)).not.toContain('bastion.ops.myfirm');
+    expect(snap.message).toContain('未预期错误');
   });
 });
 

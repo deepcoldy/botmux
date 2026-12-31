@@ -1677,10 +1677,15 @@ export class BotOnboardingManager {
             ? 'duplicate_app'
             : 'unexpected_error';
         const rawMessage = err instanceof Error ? err.message : String(err);
+        const sanitizedMessage = sanitizeErrorMessage(rawMessage);
+        logger.error(`[bot-onboarding] unexpected job failure (${error})`);
+        const message = error === 'unexpected_error'
+          ? '接入过程中发生未预期错误，请检查网络与应用配置后重试；详细信息已记录在服务日志。'
+          : sanitizedMessage;
         this.patch(id, {
           status: 'failed',
           error,
-          message: sanitizeErrorMessage(rawMessage),
+          message,
         });
       })
       .finally(() => {
