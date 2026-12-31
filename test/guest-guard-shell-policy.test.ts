@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { shellDecision, type ShellPolicyContext } from '../src/core/guest-guard/shell-policy.js';
+import { gitRemoteDecision } from '../src/core/guest-guard/git-disclosure.js';
 
 let root = '';
 let ctx: ShellPolicyContext;
@@ -38,6 +39,10 @@ beforeAll(() => {
   mkdirSync(join(repo, 'docs'), { recursive: true });
   writeFileSync(join(repo, 'docs/.env'), 'PORT=1\n');
   writeFileSync(join(repo, 'docs/readme.md'), 'PORT is documented here\n');
+  mkdirSync(join(repo, 'search-a/node_modules/pkg'), { recursive: true });
+  mkdirSync(join(repo, 'search-b'), { recursive: true });
+  writeFileSync(join(repo, 'search-a/node_modules/pkg/.npmrc'), '_authToken=pkgToken7291\n');
+  writeFileSync(join(repo, 'search-b/plain.txt'), 'ordinary\n');
   writeFileSync(join(repo, '.gitignore'), 'docs/.env\n');
   mkdirSync(join(repo, 'dashes'), { recursive: true });
   writeFileSync(join(repo, 'dashes/-o'), 'x\n');
@@ -89,6 +94,8 @@ describe('guest shell policy', () => {
     'rm -rf src', 'rm src/main.ts', 'sudo ls', 'kill 1', 'git push', 'git reset --hard', 'git checkout .', 'git config user.name x', 'ssh host', 'chmod 777 .', 'tmux ls', 'crontab -l', 'npm publish',
     'env', 'printenv HOME', 'export', 'echo $OPENAI_API_KEY', 'echo "${LARK_APP_SECRET}"', 'ps eww', 'ps auxe', "jq -n env", "jq -n '$ENV.X'",
     'cat .env', 'cat ./.en*', 'cat ~/.ssh/id_ed25519', 'cat link-to-keys/id_ed25519', 'cat ~/.aws/credentials', 'cat < .env', 'head -c 100 $HOME/.ssh/id_ed25519', 'cat /proc/self/environ', 'cp .env out',
+    'cat /etc/ssh/ssh_host_ed25519_key', 'cat .git/modules/sub/config', 'cat .git/worktrees/wt/config.worktree', 'cat ~/.config/git/credentials',
+    'grep -r pkgToken7291 search-a', 'diff -r search-a search-b',
     'git show HEAD', 'git show HEAD:.env', 'git diff HEAD~1', 'git log -p', 'git grep opensesame', 'rg --hidden SERVICE_PASSPHRASE', 'grep -r opensesame .', 'grep -rv nothing .', "grep -r '.*' .", "bash -c 'cat .env'",
     'echo x > ../other/file', 'echo x > .git/hooks/pre-commit', 'tee .claude/settings.json', 'mv src /etc/x', 'gh auth token',
     'botmux restart', 'botmux send --chat-id oc_x hi', 'botmux send --session-id=x hi', 'botmux schedule list', 'botmux sessions', 'botmux send --file .env', 'botmux send --file=.env',
@@ -108,6 +115,14 @@ describe('guest shell policy', () => {
     const blob = git('rev-parse', 'HEAD:.env');
     expect(verdict(`git show ${blob}`)).toBe('high');
     expect(verdict(`git show ${blob.slice(0, 8)}`)).toBe('high');
+  });
+
+  it('asks before printing any credential in a git remote URL', () => {
+    const remote = (url: string) => gitRemoteDecision(ctx.cwd, () => ({ status: 0, stdout: `origin\t${url} (fetch)\n` }));
+    expect(remote('https://user:password@example.com/acme/repo.git').action).toBe('ask');
+    expect(remote('https://pkgToken7291@example.com/acme/repo.git').action).toBe('ask');
+    expect(remote('https://example.com/acme/repo.git').action).toBe('allow');
+    expect(remote('git@example.com:acme/repo.git').action).toBe('allow');
   });
 
   it('does not use the owner\'s accounts on behalf of people outside the organisation', () => {

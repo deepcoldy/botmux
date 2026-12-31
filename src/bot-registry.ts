@@ -3397,7 +3397,7 @@ export function __testOnly_resetBotRegistry(): void {
 // a hard import cycle between `i18n` and `bot-registry`.
 setBotLookup((id) => bots.get(id));
 setHideLocalAddressesResolver(resolveHideLocalAddresses);
-setVisitorPolicyResolver(appId => isGuestRestrictingPolicy(resolveEffectiveGuestToolPolicy(appId)));
+setVisitorPolicyResolver(hasVisitorReplyPolicy);
 
 /** Path of the bot config file we loaded (so `/oncall` can persist bindings back). */
 let loadedConfigPath: string | undefined;
@@ -4547,6 +4547,18 @@ export function resolveEffectiveGuestToolPolicy(larkAppId: string): GuestToolPol
   }
   const snapshot = process.env.BOTMUX_LARK_APP_ID === larkAppId ? process.env[GUEST_TOOL_POLICY_ENV] : undefined;
   return GUEST_TOOL_POLICIES.find(policy => policy === snapshot) ?? 'off';
+}
+
+/** Reply redaction follows every visitor restriction that survives config
+ * precedence. An explicit off tool policy does not undo sandbox=readonly. */
+function hasVisitorReplyPolicy(larkAppId: string): boolean {
+  if (isGuestRestrictingPolicy(resolveEffectiveGuestToolPolicy(larkAppId))) return true;
+  const inMem = bots.get(larkAppId);
+  if (inMem) return inMem.config.sandbox === 'readonly';
+  const path = loadedConfigPath ?? botsConfigDiskPath();
+  if (!path) return false;
+  try { return selectDiskBotEntry(path, larkAppId)?.sandbox === 'readonly'; }
+  catch { return false; }
 }
 
 /**

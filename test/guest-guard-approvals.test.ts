@@ -5,6 +5,7 @@ import {
 } from '../src/core/guest-guard/approvals.js';
 import { createGuestGuardDaemon, isAuditedReadTool, type GuardedSession } from '../src/core/guest-guard/daemon.js';
 import { guestApprovalCard, guestApprovalResultCard, GUEST_APPROVAL_ACTION } from '../src/im/lark/guest-approval-card.js';
+import { guestToolView } from '../src/core/guest-guard/tool-view.js';
 
 const APP = 'cli_bot';
 const OWNER = 'ou_owner';
@@ -224,10 +225,15 @@ describe('guest approvals', () => {
       approvals.request(origin(), { reason: 'write_file', risk, view: { kind, tool: 'Write', text: 'x', omitted: 5 } });
     await expect(cut('command', 'normal')).resolves.toBe('too_long');
     await expect(cut('content', 'high')).resolves.toBe('too_long');
-    expect(sent).toHaveLength(0);
-    void cut('content', 'normal');
+    let contentOutcome: string | undefined;
+    const contentView = guestToolView({ name: 'Write', input: { file_path: 'a.txt', content: 'x'.repeat(8_000) } });
+    expect(contentView.omitted).toBeGreaterThan(0);
+    void approvals.request(origin(), { reason: 'write_file', risk: 'normal', view: contentView }).then(outcome => { contentOutcome = outcome; });
     await flush();
-    expect(sent).toHaveLength(1);
+    approvals.endSession('s1');
+    await flush();
+    expect(contentOutcome).toBe('too_long');
+    expect(sent).toHaveLength(0);
   });
 
   it('refuses when the card cannot be delivered, and may ask again', async () => {

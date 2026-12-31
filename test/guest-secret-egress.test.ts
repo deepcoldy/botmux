@@ -21,9 +21,9 @@ const element = { tag: 'markdown', element_id: 'body', content: leak };
 const card = JSON.stringify({ schema: '2.0', body: { elements: [element] } });
 let nextApp = 0;
 
-function bot(guestToolPolicy?: GuestToolPolicy) {
+function bot(guestToolPolicy?: GuestToolPolicy, sandbox?: 'readonly') {
   const app = `cli_egress_${nextApp++}`;
-  registerBot({ larkAppId: app, larkAppSecret: 's', cliId: 'claude-code', ...(guestToolPolicy ? { guestToolPolicy } : {}) });
+  registerBot({ larkAppId: app, larkAppSecret: 's', cliId: 'claude-code', ...(guestToolPolicy ? { guestToolPolicy } : {}), ...(sandbox ? { sandbox } : {}) });
   const writes: unknown[] = [];
   const write = async (args: unknown) => {
     writes.push(args);
@@ -72,6 +72,16 @@ describe('credentials at the Lark write boundary', () => {
     expect(JSON.stringify(prepareClickedCard(app, JSON.parse(card)))).not.toContain(secret);
   });
 
+  it('keeps redaction active when an explicit off policy still has a readonly sandbox', async () => {
+    const restricted = bot('off', 'readonly');
+    await sendMessage(restricted.app, 'oc_chat', leak);
+    expect(restricted.sent()).not.toContain(secret);
+
+    const unrestricted = bot('off');
+    await sendMessage(unrestricted.app, 'oc_chat', leak);
+    expect(unrestricted.sent()).toContain(secret);
+  });
+
   it('reach the owner, who decides on the exact command, and text the owner already approved', async () => {
     const owner = bot('guarded');
     await sendUserMessage(owner.app, 'ou_owner', card, 'interactive', undefined, undefined, { toOwner: true });
@@ -105,6 +115,13 @@ describe('the visitor policy a process sees', () => {
     onDisk(row);
     vi.stubEnv('BOTMUX_GUEST_TOOL_POLICY', snapshot);
     expect(resolveEffectiveGuestToolPolicy('cli_disk')).toBe(expected);
+  });
+
+  it('keeps the readonly-sandbox restriction when an explicit off policy is read from disk', () => {
+    onDisk({ guestToolPolicy: 'off', sandbox: 'readonly' });
+    vi.stubEnv('BOTMUX_GUEST_TOOL_POLICY', 'off');
+    expect(resolveEffectiveGuestToolPolicy('cli_disk')).toBe('off');
+    expect(hasVisitorPolicy('cli_disk')).toBe(true);
   });
 
   it('falls back to this session\'s own snapshot when bots.json is out of reach', () => {

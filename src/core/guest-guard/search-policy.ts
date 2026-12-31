@@ -18,8 +18,6 @@ import type { ShellWord } from './shell-parse.js';
 /** True unless it is certain that the search prints no line of `files`. */
 type PrintsFrom = (files: readonly string[]) => boolean;
 
-/** Large dependency and build trees hold no account data of their own. */
-const SKIPPED_TREES = new Set(['node_modules', 'bower_components', '__pycache__', '.venv', 'venv', 'target', '.next', '.turbo', '.cache', '.gradle']);
 const ENTRY_BUDGET = 200_000;
 const TIME_BUDGET_MS = 3_000;
 const MAX_INSPECTED_FILES = 64;
@@ -66,16 +64,15 @@ function sensitiveFilesBelow(start: string, root: string, followsLinks: boolean,
     if (entriesSeen > ENTRY_BUDGET || Date.now() - startedAt > TIME_BUDGET_MS) return askHigh('sensitive_path', root);
     for (const entry of entries) {
       const path = join(directory, entry.name);
-      if (entry.name === '.git' && !entry.isFile()) { sensitive.push(join(path, 'config')); continue; }
       if (entry.isDirectory()) {
-        if (SKIPPED_TREES.has(entry.name)) continue;
-        // A whole protected tree below the search root cannot be cleared file by file.
+        // grep and diff also descend into dependency, build and VCS directories.
+        // A directory named node_modules can contain .npmrc just like any other.
         const inside = readPathDecision(path, ctx);
         if (inside.action !== 'allow') return inside;
         stack.push(path);
       } else if (entry.isSymbolicLink() && !followsLinks) continue;
       else if (isSensitiveFileName(path)) sensitive.push(path);
-      else if (entry.isSymbolicLink() && !SKIPPED_TREES.has(entry.name)) {
+      else if (entry.isSymbolicLink()) {
         const target = readPathDecision(path, ctx);
         if (target.action !== 'allow') return target;
         const real = canonicalizeReadOnlyPath(path, ctx.cwd);

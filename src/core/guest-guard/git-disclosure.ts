@@ -110,9 +110,9 @@ export function gitObjectDecision(object: string, repo: string, query: GitQuery 
   return type.status === 0 && type.stdout.trim() === 'blob' ? askHigh('sensitive_path', `git cat-file ${object}`) : ALLOW;
 }
 
-/** Remote addresses are fine to show unless a password is embedded in one. */
+/** Remote addresses are fine to show unless their userinfo could carry a credential. */
 export function gitRemoteDecision(repo: string, query: GitQuery = queryGit): GuestGuardDecision {
   const remotes = query(repo, ['remote', '-v']);
   if (!remotes) return ask('command', { subject: 'git remote' });
-  return /:\/\/[^/\s@]*:[^/\s@]+@/.test(remotes.stdout) ? askHigh('sensitive_path', 'git remote') : ALLOW;
+  return /:\/\/[^/\s@]*:[^/\s@]+@|\bhttps?:\/\/[^/\s@]+@/i.test(remotes.stdout) ? askHigh('sensitive_path', 'git remote') : ALLOW;
 }

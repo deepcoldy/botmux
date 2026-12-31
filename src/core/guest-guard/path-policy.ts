@@ -29,10 +29,10 @@ const SENSITIVE_HOME_DIRECTORIES = [
   '.trae', '.config/google-chrome', '.config/chromium', '.mozilla', '.config/BraveSoftware',
   'Library/Application Support/Google/Chrome', 'Library/Application Support/Firefox', 'Library/Cookies', 'Library/Safari',
 ];
-/** Shell start-up files commonly export tokens. */
-const SENSITIVE_HOME_FILES = ['.bashrc', '.bash_profile', '.bash_login', '.profile', '.zshrc', '.zshenv', '.zprofile', '.zlogin', '.config/fish/config.fish', '.config/environment.d'];
+/** Shell start-up and per-account configuration files commonly contain tokens. */
+const SENSITIVE_HOME_FILES = ['.bashrc', '.bash_profile', '.bash_login', '.profile', '.zshrc', '.zshenv', '.zprofile', '.zlogin', '.config/fish/config.fish', '.config/environment.d', '.config/git/credentials'];
 const SENSITIVE_SYSTEM_PATHS = ['/etc/environment', '/etc/shadow', '/etc/gshadow', '/etc/sudoers', '/etc/sudoers.d', '/etc/ssl/private', '/root/.ssh', '/var/run/docker.sock', '/run/docker.sock'];
-const SENSITIVE_FILENAMES = /^(?:.*_history|auth\.json|token\.json|tokens\.json|secrets?\.(?:ya?ml|json|toml|env)|.*\.tfstate(?:\.backup)?|.*\.kdbx|.*\.ppk|\.dockercfg|\.pgpass|\.my\.cnf|service[-_]account.*\.json|cookies(?:\.sqlite|\.db)?)$/i;
+const SENSITIVE_FILENAMES = /^(?:.*_history|auth\.json|token\.json|tokens\.json|secrets?\.(?:ya?ml|json|toml|env)|.*\.tfstate(?:\.backup)?|.*\.kdbx|.*\.ppk|\.dockercfg|\.pgpass|\.my\.cnf|service[-_]account.*\.json|cookies(?:\.sqlite|\.db)?|ssh_host_(?:dsa|ecdsa|ed25519|rsa)_key)$/i;
 /** Files that a later session or a git command would execute or obey. */
 const CONTROL_DIRECTORY_NAMES = new Set([
   '.git', '.husky', '.claude', '.codex', '.opencode', '.cursor', '.gemini', '.grok', '.trae', '.pi', '.omp', '.agents', '.vscode', '.idea',
@@ -99,8 +99,12 @@ function withinAny(roots: readonly string[], candidate: string, cwd: string): bo
 
 /** Judged by name alone, wherever the file is. */
 export function isSensitiveFileName(path: string): boolean {
-  return isCredentialFilename(path) || SENSITIVE_FILENAMES.test(basename(path))
-    || path.split(sep).some(part => SENSITIVE_DIRECTORY_NAMES.has(part));
+  const parts = path.split(sep);
+  const name = basename(path).toLowerCase();
+  const gitConfig = (name === 'config' || name === 'config.worktree')
+    && parts.slice(0, -1).some(part => part.toLowerCase() === '.git');
+  return gitConfig || isCredentialFilename(path) || SENSITIVE_FILENAMES.test(name)
+    || parts.some(part => SENSITIVE_DIRECTORY_NAMES.has(part));
 }
 
 /** Attachments live at `<root>/<app>/<message>/…` (or `<app>/u/<person>/<message>/…`).

@@ -116,8 +116,8 @@ export class GuestApprovals {
     if (execution.refused.has(fingerprint)) return 'denied';
     // Waiting the full time once more for every further call would block the turn for hours.
     if (execution.ownerAway) return 'timed_out';
-    // Nobody can vouch for the part of a command they were not shown.
-    if (request.view.omitted > 0 && (request.view.kind === 'command' || request.risk === 'high')) return 'too_long';
+    // Nobody can vouch for any part of a call they were not shown.
+    if (request.view.omitted > 0) return 'too_long';
     if (execution.asked >= MAX_APPROVALS_PER_TURN) return 'too_many';
     execution.asked++;
 

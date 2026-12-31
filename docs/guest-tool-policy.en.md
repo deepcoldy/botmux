@@ -38,7 +38,7 @@ Before going back to a Botmux version without **Ask the owner**, switch every Bo
 - Environment variables, internal addresses, unlisted MCP tools, messages to other chats.
 - Commands too complex to judge.
 
-The card is sent to the owner in private. It shows who asked, from which chat, what they wrote, why it needs a decision, and the full content. The owner can allow it once or decline; ordinary requests also offer "allow similar ones for this turn", which does not extend to sub-agents. Deleting, force-pushing, deploying and reading secrets are always decided one at a time.
+The card is sent to the owner in private. It shows who asked, from which chat, what they wrote, why it needs a decision, and the full content. If the content is too long to show in full, no card is sent and the call is refused. The owner can allow it once or decline; ordinary requests also offer "allow similar ones for this turn", which does not extend to sub-agents. Deleting, force-pushing, deploying and reading secrets are always decided one at a time.
 
 The chat gets one notice that the owner has been asked. An AI Twin that replies as the owner stays silent about it.
 
