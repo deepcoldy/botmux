@@ -848,6 +848,13 @@ const BYTEDCLI_SITE_ALIASES: Readonly<Record<string, string>> = {
   euttp: 'eu-ttp', 'ttp-eu': 'eu-ttp',
 };
 
+// Native site-specific variables take precedence over the single selected
+// ticket. Never let an inherited site credential override the turn identity.
+const BYTEDCLI_SCOPED_JWT_KEYS = [...new Set([
+  ...Object.keys(BYTEDCLI_SITE_REGIONS), ...Object.values(BYTEDCLI_SITE_REGIONS).flat(),
+  ...Object.keys(BYTEDCLI_SITE_ALIASES), ...Object.values(BYTEDCLI_SITE_ALIASES),
+])].map(site => 'BYTEDCLI_USER_CLOUD_JWT_' + site.toUpperCase().replaceAll('-', '_'));
+
 /**
  * Who was asked for an identity's regional ByteCloud JWTs. A region with no
  * token means different things depending on that, and the person reading the
@@ -985,10 +992,14 @@ function bytedcliGlobalSite(): string[] {
   return [
     // The global site: the last --site among the root options, which end at
     // the first command the way bytedcli's getFirstCommandArgIndex finds it.
-    '  __botmux_gsite=',
+    // Inspect the command path in a function so shifting root options cannot
+    // change the argv eventually passed to the real CLI.
+    '__botmux_global_site() {',
+    '  __botmux_gsite=; __botmux_tcc_cn=; __botmux_auth_site=',
     '  __botmux_next=',
     '  __botmux_skip=',
     '  for __botmux_arg in "$@"; do',
+    '    shift',
     '    if [ -n "$__botmux_next" ]; then __botmux_gsite=$__botmux_arg; __botmux_next=; continue; fi',
     '    if [ -n "$__botmux_skip" ]; then __botmux_skip=; continue; fi',
     '    case "$__botmux_arg" in',
@@ -996,13 +1007,22 @@ function bytedcliGlobalSite(): string[] {
     '      --site|--cloud-site) __botmux_next=1 ;;',
     '      --site=*) __botmux_gsite=${__botmux_arg#--site=} ;;',
     '      --cloud-site=*) __botmux_gsite=${__botmux_arg#--cloud-site=} ;;',
-    `      ${rootValueOptions.join('|')}) __botmux_skip=1 ;;`,
+    '      --auth-site) __botmux_auth_site=1; __botmux_skip=1 ;;',
+    '      --auth-site=*) __botmux_auth_site=1 ;;',
+    `      ${rootValueOptions.filter(option => option !== '--auth-site').join('|')}) __botmux_skip=1 ;;`,
     '      -*) ;;',
+    // The Bits TCC import APIs explicitly use authSite=cn independently of
+    // the destination. Match only this exact path, never a flag value.
+    '      bits)',
+    '        if [ "$1" = develop ] && [ "$2" = import-tcc-configs ] && [ -z "$__botmux_auth_site$__botmux_sc_unknown$__botmux_sc_help" ]; then __botmux_tcc_cn=1; fi',
+    '        break ;;',
     '      *) break ;;',
     '    esac',
     '  done',
     '  if [ -z "$__botmux_gsite" ]; then __botmux_gsite=${BYTEDCLI_CLOUD_SITE:-}; fi',
     ...bytedcliSiteTrim('__botmux_gsite'),
+    '}',
+    '__botmux_global_site "$@"',
   ];
 }
 
@@ -1023,6 +1043,11 @@ function bytedcliSelectedSite(): string[] {
     '  done',
     '  if [ -z "$__botmux_site" ]; then __botmux_site=${BYTEDCLI_CLOUD_SITE:-}; fi',
     ...bytedcliSiteTrim('__botmux_site'),
+    '  if [ -n "$__botmux_tcc_cn" ]; then',
+    '    __botmux_tcc_region=',
+    ...bytedcliSiteRegionCase('__botmux_gsite', undefined, '__botmux_tcc_region'),
+    '    case "$__botmux_tcc_region" in i18n|i18nbd|tx) __botmux_site=cn ;; *) __botmux_tcc_cn= ;; esac',
+    '  fi',
   ];
 }
 
@@ -1074,10 +1099,15 @@ function bytedcliRegionalSelection(): string[] {
     '  fi',
     '  __botmux_regional=',
     ...bytedcliSiteRegionCase('__botmux_site', '__botmux_regional'),
+    // An unverified default must not substitute for the required CN ticket.
+    '  if [ -n "$__botmux_tcc_cn" ] && [ -z "$__botmux_regional" ]; then',
+    `    printf '%s\\n' 'botmux: Bits TCC 导入还需要发起人的 cn 分区凭据，命令未执行。' '[reason=regional_jwt_missing]' >&2`,
+    `    exit ${IDENTITY_DENIED_EXIT_CODE}`,
+    '  fi',
     // Once the fallback was selected, a concurrent publication that gains a
     // regional JWT must not replace the default ticket we actually resolved.
     '  if [ -n "$__botmux_regional" ] && [ "$__botmux_followup_region" != default ]; then BYTEDCLI_USER_CLOUD_JWT=$__botmux_regional; fi',
-    `  unset __botmux_site __botmux_gsite __botmux_next __botmux_skip __botmux_arg __botmux_region __botmux_regional __botmux_state __botmux_requested_region __botmux_codebase __botmux_global_region __botmux_selected_region __botmux_global_regional __botmux_followup_region ${BYTEDCLI_REGIONAL_SOURCE_VAR} ${BYTEDCLI_REGIONAL_RETRY_VAR} ${BYTEDCLI_PLATFORM_CREDENTIALS_URL_VAR} ${Object.values(BYTEDCLI_REGIONAL_JWT_VARS).join(' ')} ${Object.values(BYTEDCLI_REGIONAL_STATE_VARS).join(' ')}`,
+    `  unset __botmux_tcc_cn __botmux_tcc_region __botmux_auth_site __botmux_site __botmux_gsite __botmux_next __botmux_skip __botmux_arg __botmux_region __botmux_regional __botmux_state __botmux_requested_region __botmux_codebase __botmux_global_region __botmux_selected_region __botmux_global_regional __botmux_followup_region ${BYTEDCLI_REGIONAL_SOURCE_VAR} ${BYTEDCLI_REGIONAL_RETRY_VAR} ${BYTEDCLI_PLATFORM_CREDENTIALS_URL_VAR} ${Object.values(BYTEDCLI_REGIONAL_JWT_VARS).join(' ')} ${Object.values(BYTEDCLI_REGIONAL_STATE_VARS).join(' ')}`,
   ];
 }
 
@@ -2152,6 +2182,7 @@ export function renderIdentityWrapper(
     `  ${HOME_VAR}=`,
     ...(tool === 'bytedcli' ? [`  ${MEEGO_HOME_VAR}=`, `  ${MEEGO_CONSENT_VAR}=`] : []),
     ...(isBytecloudFamily ? [`  unset ${exportKeys}`] : []),
+    ...(tool === 'bytedcli' ? [`  unset ${BYTEDCLI_SCOPED_JWT_KEYS.join(' ')}`] : []),
     '  __botmux_live=',
     '  __botmux_live_caller=',
     '  __botmux_live_identity=',
@@ -2241,7 +2272,7 @@ export function renderIdentityWrapper(
       // A subcommand site only selects a regional ticket when the published
       // identity has one. Preserve the default fallback for an absent ticket.
       '  __botmux_followup_region=default',
-      '  if __botmux_has_selected_regional; then',
+      '  if [ -n "$__botmux_tcc_cn" ] || __botmux_has_selected_regional; then',
       '    __botmux_followup_region=$__botmux_selected_region',
       '  fi',
       '  [ "$__botmux_followup_region" != "$__botmux_requested_region" ] || return 0',

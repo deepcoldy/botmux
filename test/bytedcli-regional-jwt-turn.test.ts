@@ -176,7 +176,7 @@ function bytedcliWithEnv(env: Record<string, string>, ...args: string[]): { stat
 
 function runBytedcli(args: string[], {
   env = {}, followup,
-}: { env?: Record<string, string>; followup?: { region: 'tx' | 'default'; body: string } } = {}): { status: number; jwt: string; stderr: string } {
+}: { env?: Record<string, string>; followup?: { region: 'tx' | 'cn' | 'default'; body: string } } = {}): { status: number; jwt: string; stderr: string } {
   const tool = join(dir, 'real-bytedcli.sh');
   writeFileSync(tool, '#!/bin/sh\nprintf "%s" "$BYTEDCLI_USER_CLOUD_JWT"\n');
   chmodSync(tool, 0o755);
@@ -236,6 +236,35 @@ describe.each(['single', 'proven'] as const)('%s identity storage', model => {
 beforeEach(() => { storageModel = model; });
 
 describe('local authorization (this machine mints from the sender\'s login)', () => {
+  it('selects only CN for Bits TCC import while retaining the global site gate', async () => {
+    const row = jwt('i18n', 'alice');
+    const cn = jwt('cn', 'alice');
+    const command = ['bits', 'develop', 'import-tcc-configs', '--dev-id', '123'];
+    localJwts.set(ALICE, { cloudJwt: row, regionalCloudJwts: { i18n: row, cn } });
+    await publishFor('local', ALICE);
+    expect(bytedcli('--site', 'i18n-tt', ...command)).toMatchObject({ status: 0, jwt: cn });
+    if (storageModel === 'proven') expect(resolverArgs()).toBe('bytedcli --region i18n\nbytedcli --region cn');
+    expect(bytedcli('-j', '--cloud-site=ROW', ...command)).toMatchObject({ status: 0, jwt: cn });
+    expect(bytedcliWithEnv({ BYTEDCLI_CLOUD_SITE: 'i18n-tt' }, ...command)).toMatchObject({ status: 0, jwt: cn });
+    for (const args of [
+      ['bits', 'develop', 'list'], ['bits', 'develop', '--', 'import-tcc-configs'],
+      ['--jq', 'bits', 'develop', 'import-tcc-configs'], ['aa', ...command],
+    ]) expect(bytedcli('--site', 'i18n-tt', ...args)).toMatchObject({ status: 0, jwt: row });
+
+    localJwts.set(BOB, { cloudJwt: jwt('cn', 'bob') });
+    await publishFor('local', BOB, 'om_turn_2');
+    expectRefused(bytedcli('--site', 'i18n-tt', ...command), 'i18n');
+  });
+
+  it('refuses Bits TCC import when only the global site is granted', async () => {
+    const row = jwt('i18n', 'alice');
+    localJwts.set(ALICE, { cloudJwt: row, regionalCloudJwts: { i18n: row } });
+    await publishFor('local', ALICE);
+    const result = bytedcli('--site', 'i18n-tt', 'bits', 'develop', 'import-tcc-configs');
+    expect(result).toMatchObject({ status: IDENTITY_DENIED_EXIT_CODE, jwt: '' });
+    expect(result.stderr).toContain('[reason=regional_jwt_missing]');
+  });
+
   it('uses the sender\'s CN token for Oncall while ROW remains the default', async () => {
     const row = jwt('i18n', 'alice');
     const rowEnv = { BYTEDCLI_CLOUD_SITE: 'i18n-tt' };
@@ -580,6 +609,18 @@ it.each([
   } else {
     expect(result).toMatchObject({ status: 0, jwt: renewed });
   }
+});
+
+it('refuses Bits TCC import if the CN lookup belongs to another requester', async () => {
+  storageModel = 'proven';
+  platform.partitions.on_alice = ['i18n'];
+  await publishFor('platform', ALICE);
+  const body = renderIdentityEnv({ tool: 'bytedcli', openId: BOB, turnId: 'om_turn_1',
+    cloudJwt: jwt('cn', 'on_bobby'), regionalCloudJwts: { i18n: jwt('i18n', 'on_bobby') } });
+  const result = runBytedcli(['--site', 'i18n-tt', 'bits', 'develop', 'import-tcc-configs'],
+    { followup: { region: 'cn', body } });
+  expect(result).toMatchObject({ status: IDENTITY_DENIED_EXIT_CODE, jwt: '' });
+  expect(result.stderr).toContain('[reason=lineage_unproven]');
 });
 
 it('keeps the resolved default fallback if a concurrent publication adds the selected token', async () => {
