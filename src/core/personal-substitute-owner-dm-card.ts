@@ -74,11 +74,25 @@ export function personalSubstituteOwnerDmFrozenCard(
   };
 }
 
+/** Exact durable proof that an already-published card still occupies an owner DM.
+ * A current proof survives until a matching per-turn publication records withdrawal;
+ * after replacement, the retained per-turn proof still protects late settlement. */
+function hasRetainedPersonalSubstituteOwnerDmCard(ds: DaemonSession, turnId: string | undefined): boolean {
+  if (!turnId) return false;
+  const publication = ds.session.replyTargets?.[turnId]?.ownerDmCardPublication;
+  const current = ds.session.ownerDmStreamCard;
+  if (current?.turnId === turnId) {
+    return !(publication?.messageId === current.messageId && publication.withdrawn === true);
+  }
+  return publication !== undefined && publication.withdrawn !== true;
+}
+
 /** Whether this exact personal turn must keep its live card in the owner DM.
  * This is a routing requirement, independent of the feature toggle and of
- * whether an owner can currently be resolved. A Bot-WS group turn has no
+ * whether an owner can currently be resolved. A new Bot-WS group turn has no
  * per-turn bridge/native-group evidence and instead uses the ordinary
- * source-group card.
+ * source-group card, unless an exact existing publication proves that its live
+ * card was already emitted to the owner DM before an upgrade.
  * Missing exact policy on a dedicated personal session stays owner-DM-only:
  * without that evidence there is no safe source-chat fallback. */
 export function personalSubstituteOwnerDmRequired(
@@ -88,6 +102,7 @@ export function personalSubstituteOwnerDmRequired(
   if (!isPersonalSubstituteTurn(ds, turnId)) return false;
   const policy = turnId ? ds.session.replyTargets?.[turnId]?.substituteOwnerPolicy : undefined;
   if (policy?.personal !== true) return true;
+  if (hasRetainedPersonalSubstituteOwnerDmCard(ds, turnId)) return true;
   const chatType = policy.ownerDmCard?.chatType ?? policy.personalBridge?.source?.chatType ?? ds.chatType;
   return policy.personalBridge !== undefined
     || chatType === 'p2p'

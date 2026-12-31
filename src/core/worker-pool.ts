@@ -9685,13 +9685,19 @@ export async function recallFrozenCards(ds: DaemonSession): Promise<string[]> {
   const larkAppId = ds.larkAppId;
   const ownsRecall = (messageId: string): boolean => ds.session === session
     && ds.larkAppId === larkAppId && ds.streamCardId !== messageId;
+  const hasRetainedOwnerDmProof = (messageId: string): boolean =>
+    Object.values(session.replyTargets ?? {}).some(entry =>
+      entry.ownerDmCardPublication?.messageId === messageId
+      || entry.ownerDmCardSettlement?.cardId === messageId);
   for (const messageId of targets) {
     if (!ownsRecall(messageId)) continue;
     try {
       // A current owner-DM publication makes current-ds rendering private by
-      // construction. Never repaint a predecessor with it: withdrawal may fail
-      // and notification previews can preserve that private frame forever.
-      if (!ds.session.ownerDmStreamCard && !personalSubstituteOwnerDmRequired(ds)) {
+      // construction. Per-turn proofs also identify private predecessors after
+      // the current turn moved to a source-group card. Never repaint either
+      // kind: withdrawal may fail and previews can preserve that frame forever.
+      if (!hasRetainedOwnerDmProof(messageId)
+        && !ds.session.ownerDmStreamCard && !personalSubstituteOwnerDmRequired(ds)) {
         await updateMessage(larkAppId, messageId, buildStreamingCardJson(ds, 'idle'), {
           beforeWrite: () => {
             if (!ownsRecall(messageId)) {
