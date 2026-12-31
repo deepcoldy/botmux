@@ -220,11 +220,22 @@ function makeAbortError(reason?: unknown): Error {
 export function isAbortCancellationError(err: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) return true;
   if (!err || typeof err !== 'object') return false;
-  if (err instanceof LarkCallTimeoutError) return false;
-  const record = err as { name?: unknown; code?: unknown; cause?: unknown };
-  if (record.name === 'AbortError' || record.name === 'CanceledError') return true;
-  if (record.code === 'ERR_CANCELED' || record.code === 'ABORT_ERR') return true;
-  if (record.cause && record.cause !== err && isAbortCancellationError(record.cause)) return true;
+
+  // Iterative, de-duplicated cause walk: mutual `cause` cycles must not recurse
+  // into a RangeError and mask the original failure classification.
+  const seen = new Set<unknown>();
+  const queue: unknown[] = [err];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (!current || typeof current !== 'object' || seen.has(current)) continue;
+    seen.add(current);
+    if (current instanceof LarkCallTimeoutError) continue;
+
+    const record = current as { name?: unknown; code?: unknown; cause?: unknown };
+    if (record.name === 'AbortError' || record.name === 'CanceledError') return true;
+    if (record.code === 'ERR_CANCELED' || record.code === 'ABORT_ERR') return true;
+    if (record.cause && typeof record.cause === 'object') queue.push(record.cause);
+  }
   return false;
 }
 

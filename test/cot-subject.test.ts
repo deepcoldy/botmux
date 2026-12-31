@@ -38,6 +38,18 @@ describe('subjectFromInputObject', () => {
     expect(subjectFromInputObject({ toolAction: 'Analyzing repository' })).toBe('Analyzing repository');
     expect(subjectFromInputObject({ toolSummary: 'Repo analysis' })).toBe('Repo analysis');
   });
+  it('picks subagent and swarm parameters (Role, name, title, Prompt, brief, action)', () => {
+    expect(subjectFromInputObject({ Role: '财务视觉质检', TypeName: 'research', Prompt: '检查图片' })).toBe('财务视觉质检');
+    expect(subjectFromInputObject({ action: 'add', name: 'billing-auditor', brief: '审计计费引擎' })).toBe('billing-auditor');
+    expect(subjectFromInputObject({ action: 'title', title: '计费排查' })).toBe('计费排查');
+    expect(subjectFromInputObject({ TypeName: 'research', Prompt: '检查图片' })).toBe('检查图片');
+    expect(subjectFromInputObject({ action: 'status' })).toBe('status');
+  });
+  it('keeps pre-existing fallback precedence ahead of Antigravity-only fields', () => {
+    expect(subjectFromInputObject({ description: '子任务', name: 'worker', action: 'add' })).toBe('子任务');
+    expect(subjectFromInputObject({ prompt: '做点事', Prompt: '大写提示', Role: '角色' })).toBe('做点事');
+    expect(subjectFromInputObject({ code: 'return 1;', action: 'status', name: 'worker' })).toBe('return 1;');
+  });
   it('description / prompt / code as last resort (preserving higher-priority fields)', () => {
     expect(subjectFromInputObject({ description: '子任务', prompt: '做点事', code: 'return 1;' })).toBe('子任务');
     expect(subjectFromInputObject({ prompt: '做点事', code: 'return 1;' })).toBe('做点事');

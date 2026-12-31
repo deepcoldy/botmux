@@ -427,6 +427,8 @@ export interface CliAdapter {
     /** Dedicated substitute read-only session. Adapters that cannot hard-enforce
      * the policy reject it at admission; no adapter may silently ignore it. */
     substituteReadOnly?: boolean;
+    /** Guarded guest session: install the pre-tool hook, or refuse to start. */
+    guestGuard?: boolean;
     /** Frozen six-category manifest for a hard read-only session. */
     readOnlyTools?: import('../../core/read-only-tool-options.js').ReadOnlyToolOptions;
     /** Lead-only chat manager session (claude-code only; ignored by other CLIs): block
@@ -1782,6 +1784,9 @@ export interface StructuredBridgeDrainContext {
 export interface StructuredBridgeSpec {
   /** Incrementally read the transcript at `path` from `offset`. */
   drain(path: string, offset: number, ctx: StructuredBridgeDrainContext): StructuredBridgeDrainResult;
+  /** Current native cursor for resume/recovery when the source is not a byte
+   *  addressed JSONL file. Undefined means the path uses the ordinary baseline. */
+  baselineExisting?(path: string): { newOffset: number; pendingTail: string } | undefined;
   /** Pure view of the driver state: the driver is waiting at a native record
    *  of the NEXT pending input whose prompt record has not been read yet
    *  (Doubao: a request row ahead of its assignment section). The worker keeps
@@ -1808,6 +1813,9 @@ export interface StructuredBridgeSpec {
     bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string, adapterSessionId?: string): string | undefined;
     /** Absent for drivers addressed only by id (oh-my-pi, ebsd). */
     byPid?(pid: number, nativeSessionDir?: string): string | undefined;
+    /** Optional workspace-aware variant for hosts whose shared agent process
+     *  holds multiple sessions. Existing byPid call shapes stay unchanged. */
+    byPidInWorkspace?(pid: number, cwd?: string): string | undefined;
   };
   /** Spawn-time attach policy (botmux-spawned session). Absent = this CLI keeps
    *  a dedicated spawn branch in the worker (coco: deterministic path + stale-dir

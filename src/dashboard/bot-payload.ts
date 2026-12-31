@@ -5,6 +5,14 @@ function oncallImprovementConfig(raw: unknown): OncallSelfImprovementConfig | nu
   try { return normalizeOncallSelfImprovementConfig(raw) ?? null; }
   catch { return null; }
 }
+import { GUEST_TOOL_POLICIES } from '../core/guest-tool-policy.js';
+import type { GuestGuardSupport } from '../core/guest-guard/support.js';
+
+function guestGuardForClient(raw: any): GuestGuardSupport | null {
+  if (raw?.ok === true && (raw.enforcement === 'hook' || raw.enforcement === 'sandbox')) return { ok: true, enforcement: raw.enforcement };
+  if (raw?.ok === false && (raw.reason === 'remote_backend' || raw.reason === 'shared_server')) return { ok: false, reason: raw.reason };
+  return null;
+}
 import { defaultSummaryRangePrefs, summaryRangeFromLegacyContentTriggers } from '../services/summary-range-store.js';
 import { selectionKeyForBot } from '../setup/cli-selection.js';
 import { normalizeReplyFooter, type ReplyFooterPreferences } from '../services/reply-footer.js';
@@ -329,16 +337,18 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
       ? j.sandboxMode
       : (j?.sandbox === 'scratch' ? 'scratch' : j?.sandbox === 'readonly' ? 'readonly' : j?.sandbox === true || j?.sandbox === 'oncall' ? 'oncall' : 'off'),
     guestToolPolicy: typeof j?.guestToolPolicy === 'string'
-      && ['off', 'readonly', 'tiered'].includes(j.guestToolPolicy)
+      && [...GUEST_TOOL_POLICIES, 'tiered'].includes(j.guestToolPolicy)
       ? { mode: j.guestToolPolicy === 'tiered' ? 'readonly' : j.guestToolPolicy, source: 'configured' }
       : j?.guestToolPolicy && typeof j.guestToolPolicy === 'object'
-        && ['off', 'readonly', 'tiered'].includes(j.guestToolPolicy.mode)
+        && [...GUEST_TOOL_POLICIES, 'tiered'].includes(j.guestToolPolicy.mode)
         ? {
             mode: j.guestToolPolicy.mode === 'tiered' ? 'readonly' : j.guestToolPolicy.mode,
             source: ['configured', 'legacy-substitute', 'legacy-sandbox', 'default'].includes(j.guestToolPolicy.source)
               ? j.guestToolPolicy.source : 'default',
           }
         : null,
+    /** How this Bot can hold visitors on the approval mode; null from older daemons. */
+    guestGuard: guestGuardForClient(j?.guestGuard),
     readOnlyTools: readOnlyToolsForClient(j?.readOnlyTools),
     scratchStorage: j?.scratchStorage === 'disk' || j?.scratchStorage === 'tmpfs' ? j.scratchStorage : null,
     // tmpfs-vs-disk selection exists only on Linux (full-root overlay). On

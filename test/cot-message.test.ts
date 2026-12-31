@@ -2521,6 +2521,24 @@ describe('AG-UI event ordering and tool call parent binding', () => {
     }
   });
 
+  it('renders dedicated subagent and swarm labels and task icons', async () => {
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([
+      { kind: 'tool_call', id: 'sub1', name: 'invoke_subagent', args: JSON.stringify({ Role: '财务视觉质检', TypeName: 'research' }), subject: '财务视觉质检 (research)' },
+      { kind: 'tool_result', id: 'sub1', result: 'ok' },
+      { kind: 'tool_call', id: 'sw1', name: 'swarm', args: JSON.stringify({ action: 'add', name: 'billing-auditor' }), subject: 'add billing-auditor' },
+      { kind: 'tool_result', id: 'sw1', result: 'ok' },
+    ]));
+    await flush();
+    const starts = pushedEvents().filter(e => e.type === 'TOOL_CALL_START');
+    const subStart = starts.find(e => e.content.toolCallId === 'sub1')!.content;
+    const swStart = starts.find(e => e.content.toolCallId === 'sw1')!.content;
+    expect(subStart.icon).toBe('task');
+    expect(subStart.title).toBe('子代理 · 财务视觉质检 (research)');
+    expect(swStart.icon).toBe('task');
+    expect(swStart.title).toBe('Swarm 协作 · add billing-auditor');
+  });
+
   it('skips CoT creation for non-Lark virtual chatIds such as schedule-private:*', async () => {
     const ds = makeDs({ chatId: 'schedule-private:52c23661' });
     expect(handleCotThinkingUpdate(ds, upd([think('scheduled step')]))).toBe(false);
@@ -2784,6 +2802,48 @@ describe('AG-UI event ordering and tool call parent binding', () => {
     } finally {
       setCotAppendRetryDelaysForTest();
     }
+  });
+
+  it('keeps the terminal cap ellipsis visible when cotShowThinking is false', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, cotShowThinking: false } } as any);
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([think('hidden reasoning'), say('visible step'), think('…')]));
+    await flush();
+    const events = pushedEvents();
+    expect(events.some(e => e.type === 'REASONING_MESSAGE_CONTENT')).toBe(false);
+    const texts = events.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta);
+    expect(texts).toEqual(['visible step', '…']);
+  });
+
+  it('closes an open reasoning span before the cap ellipsis after a live thinking hide', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true } } as any);
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([think('reasoning')]));
+    await flush();
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, cotShowThinking: false } } as any);
+    // Cumulative snapshot: only the new terminal marker (index 1) is pumped.
+    handleCotThinkingUpdate(ds, upd([think('reasoning'), think('…')]));
+    await flush();
+    const events = pushedEvents();
+    const ellipsisContent = events.findIndex(e =>
+      e.type === 'TEXT_MESSAGE_CONTENT' && e.content.delta === '…');
+    expect(ellipsisContent).toBeGreaterThanOrEqual(0);
+    expect(events.slice(0, ellipsisContent).some(e => e.type === 'REASONING_END')).toBe(true);
+    // The ellipsis must not reopen a reasoning node.
+    expect(events.slice(ellipsisContent).some(e => e.type.startsWith('REASONING_'))).toBe(false);
+  });
+
+  it('admits a cap-only hidden-thinking snapshot so the ellipsis notice is not dropped before create', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, cotShowThinking: false } } as any);
+    const ds = makeDs();
+    const accepted = handleCotThinkingUpdate(ds, upd([think('hidden reasoning'), think('…')]));
+    expect(accepted).toBe(true);
+    await flush();
+    const creates = request.mock.calls.filter(([req]) => req.method === 'POST').length;
+    expect(creates).toBe(1);
+    const events = pushedEvents();
+    expect(events.some(e => e.type === 'REASONING_MESSAGE_CONTENT')).toBe(false);
+    expect(events.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta)).toEqual(['…']);
   });
 });
 

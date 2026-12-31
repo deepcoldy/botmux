@@ -27,6 +27,7 @@ import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
 import { repaintAnsweredReplyCard, sweepInterruptedReplyCards, updateTurnReplyCard } from '../src/core/turn-reply-card.js';
 import { getSessionUsageSnapshot } from '../src/core/cost-calculator.js';
 import { TASK_PROGRESS_TURN_ELEMENT_ID } from '../src/im/lark/task-progress-element-id.js';
+import { SuperAgentStore, superAgentDbPath } from '../src/core/superagent/store.js';
 
 const APP = 'cli_late_answer';
 const TURN = 'om_turn';
@@ -356,13 +357,35 @@ describe('answer sent after its card had settled', () => {
       expect(progressLine()).toContain('2/3');
     });
 
-    it('still reads the list of a turn that is the latest one', async () => {
-      await settled('completed', 'completed', 'pending');
-      latestInput(TURN);
-      write(plan('completed', 'completed', 'completed'));
-      expect(await store.noteExternalFinal(key(), 'oc_source')).toBe(true);
+    it('keeps recovered SuperAgent scope on the persisted card destination after a session transfer', async () => {
+      emit('turn_input_committed');
+      await phase('working');
+      registerBot({
+        larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'unified',
+        taskProgressInCard: true, disableStreamingCard: true, silentTurnReactions: true,
+        superAgent: { enabled: true, routerSessionMode: 'unified', routerHomeChatId: 'oc_new_home' },
+      });
+      const tickets = new SuperAgentStore(superAgentDbPath(config.session.dataDir));
+      try {
+        tickets.createTicket({
+          routerAppId: APP, title: 'PRIVATE NEW-HOME TICKET', status: 'running',
+          originChatId: 'oc_unrelated_dm', originMessageId: 'om_private', now: 1000,
+        });
+      } finally {
+        tickets.close();
+      }
+
+      ds.session.chatId = 'oc_new_home';
+      ds.session.rootMessageId = 'oc_new_home';
+      ds.session.scope = 'chat';
+      ds.chatId = 'oc_new_home';
+      ds.scope = 'chat';
+      sessionStore.updateSession(ds.session);
       await restart();
-      expect(progressLine()).toContain('3/3');
+
+      expect(store.read(key())).toMatchObject({ chatId: 'oc_source', rootId: 'om_source' });
+      expect(mocks.patch).toHaveBeenCalled();
+      expect(progressLine()).not.toContain('PRIVATE NEW-HOME TICKET');
     });
   });
 

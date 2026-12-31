@@ -40,6 +40,7 @@ export function resolveFileBridgePath(
     if (bySid) return bySid;
   }
   if (pid != null && Number.isInteger(pid) && pid > 0) {
+    if (spec.locate.byPidInWorkspace) return spec.locate.byPidInWorkspace(pid, cwd);
     return spec.locate.byPid?.(pid, opts.nativeSessionDir);
   }
   return undefined;

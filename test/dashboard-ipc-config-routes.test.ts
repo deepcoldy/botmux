@@ -171,6 +171,9 @@ const CASES: readonly Case[] = [
   ['/api/bot-guest-tool-policy', JSON.stringify({ mode: 'readonly', readOnlyTools: ALL_READ_ONLY_TOOLS_OFF }), 200, {
     ok: true, sandbox: true, sandboxMode: 'readonly', guestToolPolicy: { mode: 'readonly', source: 'configured' }, readOnlyTools: ALL_READ_ONLY_TOOLS_OFF,
   }, { sandbox: 'readonly', guestToolPolicy: 'readonly', readOnlyTools: ALL_READ_ONLY_TOOLS_OFF }],
+  ['/api/bot-guest-tool-policy', JSON.stringify({ mode: 'guarded' }), 200, {
+    ok: true, sandbox: false, sandboxMode: 'off', guestToolPolicy: { mode: 'guarded', source: 'configured' },
+  }, { guestToolPolicy: 'guarded' }],
   ['/api/bot-guest-tool-policy', JSON.stringify({ mode: 'everything' }), 400, {
     ok: false, error: 'bad_guest_tool_policy',
   }],
@@ -871,6 +874,25 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(confirmed.status).toBe(200);
     expect(await confirmed.json()).toMatchObject({ ok: true, guestToolPolicy: { mode: 'off', source: 'configured' } });
     expect(persistedBot()).toMatchObject({ guestToolPolicy: 'off' });
+    expect(persistedBot()).not.toHaveProperty('sandbox');
+  });
+
+  it('switches between approval and read-only without losing or keeping the wrong sandbox', async () => {
+    const start = (row: object) => {
+      writeFileSync(configPath, JSON.stringify([{ larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', ...row }]));
+      __testOnly_resetBotRegistry();
+      loadBotConfigs().forEach(registerBot);
+    };
+    // The Bot's own file sandbox is a separate choice and stays.
+    start({ sandbox: 'oncall' });
+    expect((await put('/api/bot-guest-tool-policy', JSON.stringify({ mode: 'guarded' }))).status).toBe(200);
+    expect(persistedBot()).toMatchObject({ sandbox: 'oncall', guestToolPolicy: 'guarded' });
+    // Read-only came with its own sandbox, which must not outlive it.
+    start({ sandbox: 'readonly', guestToolPolicy: 'readonly' });
+    expect((await put('/api/bot-guest-tool-policy', JSON.stringify({ mode: 'guarded' }))).status).toBe(409);
+    expect(persistedBot()).toMatchObject({ sandbox: 'readonly', guestToolPolicy: 'readonly' });
+    expect((await put('/api/bot-guest-tool-policy', JSON.stringify({ mode: 'guarded', confirmAccessExpansion: true }))).status).toBe(200);
+    expect(persistedBot()).toMatchObject({ guestToolPolicy: 'guarded' });
     expect(persistedBot()).not.toHaveProperty('sandbox');
   });
 

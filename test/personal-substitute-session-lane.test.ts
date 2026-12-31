@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   legacyPersonalSubstituteOwnerOnlyForScene,
-  personalSubstituteSessionLaneForReadOnly,
+  personalSubstituteSessionLaneForTurn,
   personalSubstituteSessionLaneMatches,
   personalSubstituteSessionRoutingAnchor,
 } from '../src/core/personal-substitute-session-lane.js';
@@ -27,7 +27,7 @@ function openSession(
 ): DaemonSession {
   const admission = personalSubstituteTrustAdmission(policy, { external: false }, { ownerSender });
   if (!admission.allow) throw new Error('internal admission unexpectedly denied');
-  const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly);
+  const sessionLane = personalSubstituteSessionLaneForTurn(admission.readOnly, { effectiveGuestToolPolicy: 'readonly' }, 'group');
   const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(visibleAnchor, sessionLane);
   const key = sessionKey(runtimeRoutingAnchor, 'cli_owner');
   const existing = active.get(key);
@@ -135,10 +135,7 @@ describe('personal substitute privilege-separated session slots', () => {
       enabled: true, targetBotAppId: 'cli_owner', targets: [{ openId: 'ou_owner' }],
       enableDm: false, readOnlyTools: false, tieredAccessEnabled: true,
     }, { strict: true })!;
-    const lane = personalSubstituteSessionLaneForReadOnly(
-      false,
-      legacyPersonalSubstituteOwnerOnlyForScene(legacy, 'group'),
-    );
+    const lane = personalSubstituteSessionLaneForTurn(false, legacy, 'group');
     expect(lane).toBe('owner');
     const rows = (['owner', 'unrestricted'] as const).map((personalSubstituteSessionLane, index) => ({
       sessionId: `closed-${personalSubstituteSessionLane}`,

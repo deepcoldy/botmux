@@ -23,6 +23,7 @@ import { LARK_CODE_USER_SCOPE_MISSING, structuredLarkCode } from './lark-errors.
 import { getDocSubscription, type CommentTriggerMode } from '../../services/doc-subs-store.js';
 import { compareReplyIds } from '../../core/doc-comment-poller.js';
 import { config } from '../../config.js';
+import { withoutReplySecrets } from '../../core/guest-guard/secret-redaction.js';
 
 /**
  * bot 回复的隐形哨兵：追加在 bot 发表的评论末尾（零宽字符，用户不可见）。
@@ -1066,7 +1067,7 @@ export async function replyToDocComment(
   mentionOpenId?: string,
   options: DocProviderEffectOptions = {},
 ): Promise<{ replyId?: string; commentId?: string }> {
-  const elements = buildCommentElements(text, mentionOpenId);
+  const elements = buildCommentElements(withoutReplySecrets(larkAppId, text), mentionOpenId);
   let res: any;
   try {
     res = await driveApiCall(larkAppId, {
@@ -1134,7 +1135,7 @@ export async function createDocComment(
   mentionOpenId?: string,
   options: DocProviderEffectOptions = {},
 ): Promise<{ commentId: string; replyId?: string }> {
-  const elements = buildCommentElements(text, mentionOpenId);
+  const elements = buildCommentElements(withoutReplySecrets(larkAppId, text), mentionOpenId);
   const res = await driveApiCall(larkAppId, {
     method: 'POST',
     path: `/open-apis/drive/v1/files/${encodeURIComponent(file.fileToken)}/comments`,

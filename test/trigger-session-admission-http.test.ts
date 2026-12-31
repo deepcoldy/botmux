@@ -31,6 +31,8 @@ import {
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import * as processIdentity from '../src/utils/process-identity.js';
+import { hasOnlyInFlightOpeningAdmission } from '../src/core/opening-route.js';
+import { MissingWorkingDirError } from '../src/core/working-dir-recovery.js';
 import type { NativeStatusRelayWitness } from '../src/types.js';
 
 const app = 'local_admission_test';
@@ -100,6 +102,53 @@ function fakeWorker() {
     stdout: new EventEmitter(), stderr: new EventEmitter(), send: vi.fn(() => true), kill: vi.fn(() => true) });
   return child as unknown as ChildProcess;
 }
+
+it.each([
+  'retained_activation_head',
+  'buffered_followup',
+  'protected_ledger_control',
+] as const)('keeps an existing owner ahead of an in-flight HTTP sibling: %s', async kind => {
+  const { post } = await startFixture();
+  const spawn = vi.fn(() => fakeWorker());
+  workerPool.__testOnly_setWorkerSpawner(spawn);
+  const checkAdmission = vi.spyOn(workerBudget, 'checkWorkerAdmission')
+    .mockReturnValueOnce(memoryAvailable(3900))
+    .mockReturnValue(memoryAvailable(8192));
+  let releaseReclaim!: () => void;
+  const reclaim = vi.spyOn(idleSweeper, 'reclaimIdleWorkersForAdmissionAfterTurnDrain')
+    .mockImplementation(() => new Promise(resolve => { releaseReclaim = () => resolve([]); }));
+  const opening = await post(`existing-owner-a-${kind}`);
+  const { sessionId } = opening.body.target;
+  await vi.waitFor(() => expect(reclaim).toHaveBeenCalledOnce());
+  const ds = workerPool.findActiveBySessionId(sessionId)!;
+  if (kind === 'retained_activation_head') {
+    ds.session.queuedActivationInput = { content: 'RETAINED_HEAD' };
+    ds.session.queuedActivationTurnId = 'om_retained_head';
+    ds.session.queuedActivationToken = 'retained-token';
+  } else if (kind === 'buffered_followup') {
+    ds.pendingFollowUps = ['BUFFERED_FOLLOWER'];
+  } else {
+    ds.session.codexAppDispatchLedger = [{ state: 'accepted', dispatchId: 'd1', turnId: 't1' } as any];
+  }
+  const onlyInFlight = hasOnlyInFlightOpeningAdmission(ds);
+  let sibling: Awaited<ReturnType<typeof post>>;
+  let siblingSpawnCalls = 0;
+  try {
+    sibling = await post(`existing-owner-b-${kind}`, sessionId);
+    siblingSpawnCalls = spawn.mock.calls.length;
+    expect(sibling.body).toMatchObject({ ok: false, errorCode: 'session_not_runnable' });
+    expect(siblingSpawnCalls).toBe(0);
+    expect(onlyInFlight).toBe(kind === 'protected_ledger_control');
+  } finally {
+    const admissionCallsBeforeRelease = checkAdmission.mock.calls.length;
+    releaseReclaim();
+    // Drain the shared marginal episode even when an assertion regresses. The
+    // rejected sibling performs no check, but a bypassed sibling may already
+    // have contributed one, so compare against the count at this exact boundary.
+    await vi.waitFor(() => expect(checkAdmission.mock.calls.length)
+      .toBeGreaterThan(admissionCallsBeforeRelease), { timeout: 3500 });
+  }
+});
 
 it.each([
   ['negative membership', { code: 0, data: { is_in_chat: false } }, 403, 'bot_not_in_chat'],
@@ -192,6 +241,93 @@ it.each([
   registry.clear();
   expect(await read()).toMatchObject({ status: 200, body: failure });
   if (key) expect(await post(key)).toMatchObject({ status: 200, body: { ...failure, idempotent: true } });
+});
+
+it.each([false, true].flatMap(keyed => [false, true].map(strictWriteFails => ({ keyed, strictWriteFails }))))(
+  'fresh async missing-directory terminal is durable (keyed=$keyed, strictWriteFails=$strictWriteFails)',
+  async ({ keyed, strictWriteFails }) => {
+    const { post, poll } = await startFixture();
+    const spawn = vi.fn(() => { throw new Error('missing-directory setup reached the worker spawner'); });
+    workerPool.__testOnly_setWorkerSpawner(spawn);
+    const createSession = vi.spyOn(sessionStore, 'createSession');
+    const writeFailure = strictWriteFails
+      ? vi.spyOn(asyncTriggerStore, 'recordFailedStrict').mockImplementation(() => { throw new Error('strict result store unavailable'); })
+      : undefined;
+    const dataRoot = root!;
+    root = join(dataRoot, 'deleted-working-directory');
+    try {
+      const key = keyed ? 'missing-directory-terminal-key' : undefined;
+      const opened = await post(key);
+      const sessionId = opened.body.target.sessionId as string;
+      const triggerId = opened.body.triggerId as string;
+      expect(triggerId).toEqual(expect.any(String));
+      expect(sessionStore.getOwnedSession(sessionId)?.status).toBe('active');
+      expect(asyncTriggerStore.lookup(sessionId, triggerId)?.result.status)
+        .toBe(strictWriteFails ? 'pending' : 'failed');
+
+      if (strictWriteFails) {
+        expect(opened).toMatchObject({ status: 500, body: { ok: false, errorCode: 'trigger_failed', triggerId } });
+        expect(opened.body.state).toBeUndefined();
+        const pollDuringFault = await poll(sessionId, triggerId);
+        expect(pollDuringFault).toMatchObject({
+          status: 500,
+          body: { ok: false, errorCode: 'trigger_failed', triggerId },
+        });
+        expect(pollDuringFault.body.state).toBeUndefined();
+        if (keyed) {
+          const retryDuringFault = await post(key);
+          expect(retryDuringFault).toMatchObject({
+            status: 500,
+            body: { ok: false, errorCode: 'trigger_failed', triggerId, idempotent: true },
+          });
+          expect(retryDuringFault.body.state).toBeUndefined();
+        }
+        writeFailure.mockRestore();
+      } else {
+        expect(opened).toMatchObject({ status: 200, body: { ok: false, state: 'failed', errorCode: 'no_output', triggerId } });
+      }
+
+      // Recovery must settle the SAME trigger without dispatching another turn.
+      expect(await poll(sessionId, triggerId)).toMatchObject({
+        status: 200,
+        body: { ok: true, state: 'failed', errorCode: 'no_output', triggerId },
+      });
+      expect(asyncTriggerStore.lookup(sessionId, triggerId)?.result.status).toBe('failed');
+      if (keyed) {
+        expect(await post(key)).toMatchObject({
+          status: 200,
+          body: { ok: false, state: 'failed', errorCode: 'no_output', triggerId, idempotent: true },
+        });
+      }
+      expect(createSession).toHaveBeenCalledTimes(1);
+      expect(spawn).not.toHaveBeenCalled();
+    } finally {
+      root = dataRoot;
+      writeFailure?.mockRestore();
+    }
+  },
+);
+
+it('reuses a late completed result when a keyed terminal convergence is retried', async () => {
+  const { post, poll } = await startFixture();
+  vi.spyOn(workerPool, 'forkWorker').mockImplementationOnce(() => {
+    throw new MissingWorkingDirError(root!);
+  });
+  const terminalWrite = vi.spyOn(asyncTriggerStore, 'recordFailedStrict').mockImplementation(() => {
+    throw new Error('fixture terminal write failed');
+  });
+  const first = await post('keyed-missing-dir-late-completion');
+  const sessionId = first.body.target.sessionId as string;
+  const triggerId = first.body.triggerId as string;
+  expect(first.body.state).toBeUndefined();
+  terminalWrite.mockRestore();
+  asyncTriggerStore.recordCompleted(sessionId, triggerId, 'LATE_COMPLETED', Date.now(), app);
+
+  const retry = await post('keyed-missing-dir-late-completion');
+  expect(retry.body).toMatchObject({ ok: true, action: 'queued', idempotent: true });
+  expect((await poll(sessionId, triggerId)).body).toMatchObject({
+    ok: true, state: 'completed', output: { content: 'LATE_COMPLETED' },
+  });
 });
 
 it.each([false, true])('a marginal retry with healthy memory converges cleanly without a host-memory terminal (launch error=%s)', async launchError => {

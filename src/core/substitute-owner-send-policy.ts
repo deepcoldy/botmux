@@ -27,6 +27,7 @@ const TERMINAL_OWNER_SEND_CODES = new Set([
   'steward_authority_changed',
   'request_aborted',
   'lark_send_rejected',
+  'outbound_check_blocked',
 ]);
 
 const AUTHORIZATION_NOTICE_CODES = new Set([

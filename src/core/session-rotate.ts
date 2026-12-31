@@ -39,7 +39,7 @@ export function sessionRotateBlockReason(ds: DaemonSession): string | undefined 
   const session = ds.session;
   if ((ds.scope ?? session.scope) !== 'thread') return 'thread_scope_only';
   if (isSharedAdoptSession(ds)) return 'adopt_unsupported';
-  if (session.workflowNode || session.headless || session.vcMeetingReceiver || session.substituteReadOnly
+  if (session.workflowNode || session.headless || session.vcMeetingReceiver || session.substituteReadOnly || session.guestGuard
     || session.personalSubstituteSessionLane || session.principalLane || isHttpVirtualSession(ds.chatId)) {
     return 'managed_session_unsupported';
   }

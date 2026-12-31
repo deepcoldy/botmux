@@ -311,6 +311,7 @@ import { personalSubstituteRevision } from './core/personal-substitute-revision.
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
 import { DEFAULT_NATIVE_P2P_DONE_REACTION_EMOJI, DEFAULT_NATIVE_P2P_REACTION_EMOJI, DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT, effectivePersonalSubstituteTriggerPrefixes, personalSubstituteTransport } from './core/personal-substitute-config.js';
 import { resolveGuestToolPolicy, type ResolvedGuestToolPolicy } from './core/guest-tool-policy.js';
+import { guestGuardSupport } from './core/guest-guard/support.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { validatePersonalSubstituteTargetBot } from './core/personal-substitute-target-policy.js';
 import { resolveOAuthRedirectBase, type OAuthRedirectBaseSource } from './utils/oauth-redirect.js';
@@ -537,6 +538,7 @@ import {
   type PlatformBinding,
 } from './platform/binding.js';
 import { startPlatformTunnelClient, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
+import { createPlatformOAuthRedirectRepairTrigger } from './platform/oauth-redirect-repair.js';
 import { readPlatformBotsInfo } from './platform/bots-info.js';
 import { probeLarkCapabilities } from './platform/lark-capabilities-client.js';
 import {
@@ -1977,6 +1979,7 @@ interface ResolvedDashboardSettings {
       online: boolean;
       legacyReplyAsOwner: boolean;
       readOnlySupported: boolean;
+      guestGuardSupported: boolean;
       guestToolPolicy: ResolvedGuestToolPolicy;
       sandbox: BotConfig['sandbox'];
       ownerGroupFollow: { enabled: boolean };
@@ -2203,6 +2206,7 @@ function personalSubstituteBotOptions(
       online: onlineByAppId.has(bot.larkAppId),
       legacyReplyAsOwner: bot.substituteMode?.replyAsOwner === true,
       readOnlySupported: substituteReadOnlySupportReason(bot) === undefined,
+      guestGuardSupported: guestGuardSupport(bot).ok,
       guestToolPolicy: resolveGuestToolPolicy(bot, personal),
       sandbox: bot.sandbox,
       ownerGroupFollow: { enabled: bot.ownerGroupFollow?.enabled === true },
@@ -10841,6 +10845,7 @@ const server = createServer(async (req, res) => {
               chatId, content, column, role, coworkers,
               images: parsedImages.images,
               postBanner: appId === creatorLarkAppId,
+              ...(allowOwnerActor ? { actor: 'owner' } : {}),
             }),
           });
           const b = await up.json().catch(() => null);
@@ -11264,6 +11269,9 @@ const hostedTunnelStateReporter = new HostedTunnelStateReporter({
     }
   },
 });
+const requestPlatformOAuthRedirectRepair = createPlatformOAuthRedirectRepairTrigger({
+  log: message => logger.warn(`[platform-tunnel] ${message}`),
+});
 const platformTunnels = new PlatformTunnelSupervisor({
   readBindings: readPlatformBindings,
   removeBinding: (platformUrl, expected) => removePlatformBinding(platformUrl, expected),
@@ -11303,6 +11311,7 @@ const platformTunnels = new PlatformTunnelSupervisor({
       binding,
       representedBindings: hooks.representedBindings,
       onRepresentedBindingsChanged: hooks.onRepresentedBindingsChanged,
+      onOAuthRedirectRepairRequired: requestPlatformOAuthRedirectRepair,
       getDashboardPort: () => boundDashboardPort,
       getDashboardToken: currentDashboardToken,
       getVersion: () => version,

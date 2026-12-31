@@ -52,14 +52,15 @@
 
 ## 访客工具权限
 
-目标 Bot 的「Bot 配置 → 权限与安全 → 访客工具权限」只提供两档：**关闭（不限制）**与**只读工具**。AI 分身页只展示目标 Bot 的生效策略、只读支持状态和跳转入口，不另设一套工具权限开关。
+目标 Bot 的「Bot 配置 → 权限与安全 → 访客工具权限」提供三档：**关闭（不限制）**、**按需审批**与**只读工具**，普通 Bot 和 AI 分身共用，完整说明见[访客工具权限](./guest-tool-policy.md)。AI 分身页只展示目标 Bot 的生效策略、只读支持状态和跳转入口，不另设一套工具权限开关。
 
 - **关闭（不限制）**：已核验的内部访客可使用普通工具权限。将只读改为关闭、启用不受限的分身目标，或把该策略切换到另一个 Bot，都必须显式确认。
-- **只读工具**：复用既有六类硬只读约束、独立会话冻结准入与 output-delivery-journal 幂等发送。只有具备认证身份的内部 owner 本人可以豁免；显示名、转发、引用和正文不能证明本人身份。**机主在同事单聊中用显式前缀触发的回合不适用这个豁免**：回复对同事可见，无论访客工具策略如何都强制进入只读车道。支持范围见[本人身份代答与只读工具](./substitute-owner-read-only.md)。
+- **按需审批**：只读操作直接执行，其余操作先私聊机主审批。外部会话或内外部属性未知时，`gh`、飞书查询、公网网页和已登记的 MCP 工具也需要审批。对外仍以机主身份回复，不会在群里提示正在等待审批。
+- **只读工具**：复用既有六类硬只读约束、独立会话冻结准入与 output-delivery-journal 幂等发送。只有具备认证身份的内部 owner 本人可以豁免；显示名、转发、引用和正文不能证明本人身份。**机主在同事单聊中用显式前缀触发的回合不适用这个豁免**：回复对同事可见，因此按访客处理——目标 Bot 选了按需审批时逐项审批，否则（包括“关闭”）强制进入只读车道。支持范围见[本人身份代答与只读工具](./substitute-owner-read-only.md)。
 
 省略 Bot 的 `guestToolPolicy` 时，旧全局 `tieredAccessEnabled: true`、旧版默认私聊分权规则，以及缺省/true 的 `readOnlyTools` 都按只读生效，绝不静默降级为“关闭”。读取旧 `bots.json` 中的 `guestToolPolicy: "tiered"` 也会 fail-closed 归一化为 `readonly`，不会导致启动失败；新 API 写入该旧值会被明确拒绝。旧全局键在下次保存全局配置时移除；Bot 或全局旧分权配置的唯一 owner 约束统一以 `legacyUniqueOwnerRequired` 兼容标记保留，只用于收紧 owner 豁免，不会启用审批流程。显式保存 Bot 策略后，`guestToolPolicy` 成为唯一权威。
 
-`enableDm` 只控制是否接收真人私聊，不改变工具权限。开启私聊会扩大分身受众，即使访客仍为只读，也需要显式确认。外部群、外部联系人或内外部属性未知的回合始终使用裁剪后的硬只读边界；`allowExternal=false` 时则直接拒绝。
+`enableDm` 只控制是否接收真人私聊，不改变工具权限。开启私聊会扩大分身受众，即使访客仍为只读，也需要显式确认。外部群、外部联系人或内外部属性未知的回合始终受限：目标 Bot 选了按需审批时逐项审批，否则使用裁剪后的硬只读边界；`allowExternal=false` 时则直接拒绝。
 
 ## 场景与回复方式
 
@@ -77,7 +78,7 @@
 平台发送通道下，启用全局分身与群聊、且未显式固定 `inboundTransport: "plugin"` 时，原生群聊链路自动生效，不需要再选择一种“群聊模式”：
 
 - 目标 Bot 已在群：由实时 WebSocket 接收。`PersonalSubstituteNativeGroupMembership` 以权威 Bot 群名单和 WebSocket 进退群事件维护成员状态。
-- 目标 Bot 不在群：由私有 Bot 使用机主用户态令牌增量读取群消息。Bot 后续入群/退群会切换接收路径，跨入口共用 `PersonalSubstituteMessageDedupLedger`，不会因路径交叠重复回复。
+- 目标 Bot 不在群：由私有 Bot 使用机主用户态令牌增量读取群消息。Bot 后续入群/退群会切换接收路径，跨入口共用 `PersonalSubstituteMessageDedupLedger`，不会因路径交叠重复回复。**无 Bot 群始终必须带有效触发前缀且前缀后有正文**；`groupRequirePrefix: false`、`trustedSenderOpenIds` 均不能豁免，前缀列表显式留空时直接不触发。由合法带前缀消息开启的话题，其后续追问也必须逐条带有效前缀，裸消息不会开启新会话或续投。无法证明目标 Bot 在群内的插件桥接群聊遵循同一边界；只有 Bot WebSocket 入站可按下方开关免前缀。
 - 下方「私有 Bot 群聊读取权限」的一键增量授权共请求 4 项零审批权限：`im:chat:read`、`im:message.p2p_msg:get_as_user`、`im:message.group_msg:get_as_user`、`im:message.reactions:write_only`，**不申请** `im:message.send_as_user`；最终回复仍复用中心平台的本人发送授权。缺少读取授权时不启动相应轮询，缺少发送授权时投递 fail-closed。
 - 「自动跟随主人进新群」已收进「高级选项」。它只增加 Bot 实时接收的覆盖范围，不是无 Bot 群轮询的前置条件。
 
@@ -86,6 +87,7 @@
 | 场景 | 浅色 | 深色 |
 | --- | --- | --- |
 | AI 分身主面板（四段紧凑布局） | ![AI 分身主面板（浅色）](./screenshots/ai-twin-main-light.png) | ![AI 分身主面板（深色）](./screenshots/ai-twin-main-dark.png) |
+| 空前缀时的群聊规则提示 | ![空前缀群聊规则（浅色）](./assets/personal-substitute-group-prefix/empty-prefixes-light.png) | ![空前缀群聊规则（深色）](./assets/personal-substitute-group-prefix/empty-prefixes-dark.png) |
 | 高级设置（代答对象、人员过滤、回复方式与提示词） | ![高级设置（浅色）](./screenshots/ai-twin-advanced-light.png) | ![高级设置（深色）](./screenshots/ai-twin-advanced-dark.png) |
 | 不支持 send_as_user 时的群内代答引导 | ![群内代答回落引导（浅色）](./assets/ai-twin-config-ia/ai-twin-send-unsupported-light.png) | ![群内代答回落引导（深色）](./assets/ai-twin-config-ia/ai-twin-send-unsupported-dark.png) |
 | 单 Bot 群内代答与旧配置迁移提示 | ![单 Bot 群内代答（浅色）](./assets/ai-twin-config-ia/bot-group-auto-reply-light.png) | ![单 Bot 群内代答（深色）](./assets/ai-twin-config-ia/bot-group-auto-reply-dark.png) |
@@ -178,17 +180,17 @@
 
 交给模型的正文为 `这个问题怎么回答？`，不包含 `/ai`。前缀按完整首 token 匹配，`/ai` 不会匹配 `/aix` 或 `/ai-pause`。剥离只发生在模型输入车道；`/ai /stop` 不会变成管理命令。
 
-插件收件并由平台回复时，在范围内的内部群里，绑定本人可以直接发送 `/ai 问题`。Bot WebSocket 会为插件提问让路，显式 @Bot 仍按 Bot 消息处理。开放所有内部群时，其他成员默认须在开头真实 @本人并带完整前缀。免前缀提问仍须在内部群开头真实 @本人。旧插件仅匹配共有前缀，按场景独立改词和免前缀收件需要支持[新策略字段](plugin-im-user-bridge.md)的插件。
+插件收件并由平台回复时，在范围内的内部群里，绑定本人可以直接发送 `/ai 问题`。Bot WebSocket 会为插件提问让路，显式 @Bot 仍按 Bot 消息处理。开放所有内部群时，其他成员默认须在开头真实 @本人并带完整前缀。**无 Bot 群与插件桥接群聊始终需要有效前缀**；免前缀群聊只适用于目标 Bot 已在群内的 Bot WebSocket 入站，仍须满足 `requireMention` 等条件。旧插件仅匹配共有前缀，按场景独立改词和私聊免前缀收件需要支持[新策略字段](plugin-im-user-bridge.md)的插件。
 
 平台代发在发出请求前按来源消息和投递阶段记账。重放成功投递时复用已存回执。超时、断连、服务端错误或进程中断导致结果不明时，先核对原会话，系统不会自动二发或更换通道。可选的用户状态表情由私有 Bot 以本人令牌维护，只撤回本轮持有精确回执 ID 的处理中表情，确认终稿送达后才按配置标记完成表情（默认 `DONE`，显式 `""` 关闭）。
 
 - `requireMention`：群聊是否必须 @本人，默认 `true`。设为 `false` 后可由前缀单独触发。
-- `triggerPrefixes` 默认使用 `['/ai', '!ai']`，支持逗号或空格分隔，不得与内置命令或 `/substitute` 冲突。显式保存 `[]` 会停用对应的强制前缀开关，重新填入后恢复原偏好。省略时保留默认前缀。
-- `groupTriggerPrefixes` / `dmTriggerPrefixes`：分别覆盖群聊与私聊的独立前缀列表；显式 `[]` 只放宽对应场景。未填写拆分字段的旧配置逐场景回退到 `triggerPrefixes`，行为不变。
-- `groupRequirePrefix`：群聊是否必须有前缀，默认 `true`。
+- `triggerPrefixes` 默认使用 `['/ai', '!ai']`，支持逗号或空格分隔，不得与内置命令或 `/substitute` 冲突。显式保存 `[]` 会停用对应场景的可选强制前缀开关；无 Bot 群和插件桥接群聊则直接不触发。省略时保留默认前缀。
+- `groupTriggerPrefixes` / `dmTriggerPrefixes`：分别覆盖群聊与私聊的独立前缀列表；显式 `[]` 只放宽允许免前缀的场景，不会放开无 Bot 群或插件桥接群聊。未填写拆分字段的旧配置逐场景回退到 `triggerPrefixes`，行为不变。
+- `groupRequirePrefix`：Bot 所在群是否必须有前缀，默认 `true`。关闭后，Bot WebSocket 群聊可在满足 `requireMention` 等条件时免前缀；无 Bot 群与无法证明 Bot 在群内的插件桥接群聊不受此开关影响，始终要求有效前缀。
 - `dmRequirePrefix` 默认开启。原生私聊始终需要有效前缀，清空列表也不会取消此要求。插件收件、平台回复时，清空私聊前缀或关闭强制开关，允许内部同事在提供匹配的 `p2pPeer` 身份证明后直接提问。本人发给同事的普通消息不能据此触发。自聊还要求插件已绑定自聊 ID、允许本人提问，两端使用相同的固定单行签名。普通笔记也可能触发，斜杠开头的自聊文本和签名回显不会触发。
-- 插件免前缀提问仅限内部会话，须关闭 `allowExternal`。缺少同步策略、身份不符、转发或带附件的消息均不受理。发送人与访客只读规则仍生效。
-- `trustedSenderOpenIds` 允许 Bot WebSocket 路径放宽普通前缀限制，仍受提及要求、权限、只读和外部会话限制。插件收件、平台回复时不能绕过场景强制前缀。
+- 插件免前缀提问仅限内部私聊，须关闭 `allowExternal`；插件群聊一律要求有效前缀。缺少同步策略、身份不符、转发或带附件的消息均不受理。发送人与访客只读规则仍生效。
+- `trustedSenderOpenIds` 只允许 Bot WebSocket 路径放宽普通前缀限制，仍受提及要求、权限、只读和外部会话限制。无 Bot 群、插件桥接群聊及原生私聊均不能用它绕过强制前缀。
 - `ignoredSenderOpenIds`：始终忽略这些发送者。
 - `ignoreMentionsBetweenTargets`：抑制配置对象之间的互触发。
 
@@ -198,12 +200,12 @@
 - `personalSubstitute.ownerSendSignature` 决定全局个人分身的代答签名。未配置该字段时，使用内置签名「本条消息由AI回答」。在 Dashboard 清空并保存（或显式设置为 `""`）后，代答不附加签名。填写自定义签名后，代答使用该签名。全局个人分身不会继承 `steward.ownerSendSignature`。
   - 使用插件收件、平台回复且允许免前缀私聊时，需要保留不含变量的固定单行签名，以便识别自聊中的代答。
   - 签名模板按回合冻结，变量按该回合回复快照渲染；正文末尾已有相同签名时不会重复追加。带本人代答署名的桥接消息不会再次触发自替身，也不会被记作本人主动发言；成功投递的桥接消息 ID 还会作为有界持久证据记录，因此后续修改签名也不会让旧答案重新触发。若独立证据写入失败，当前进程会先保留内存围栏，恢复时还会只读复用 output-delivery-journal 中已投递回执，不重发消息。
-- `guestToolPolicy`：目标 Bot 只支持 `off | readonly` 两档。`readonly` 复用既有六类硬只读约束、owner 豁免、独立会话冻结准入与 output-delivery-journal 幂等发送。只读能力支持范围见 [本人身份代答与只读工具](./substitute-owner-read-only.md)。普通历史会话不会被回溯降格为个人替身会话；旧 `personalSubstitute.readOnlyTools` 与旧分权标记仅在 Bot 字段缺失时提供 fail-closed 兼容兜底。
+- `guestToolPolicy`：目标 Bot 支持 `off | guarded | readonly` 三档，见[访客工具权限](./guest-tool-policy.md)。`readonly` 复用既有六类硬只读约束、owner 豁免、独立会话冻结准入与 output-delivery-journal 幂等发送。只读能力支持范围见 [本人身份代答与只读工具](./substitute-owner-read-only.md)。普通历史会话不会被回溯降格为个人替身会话；旧 `personalSubstitute.readOnlyTools` 与旧分权标记仅在 Bot 字段缺失时提供 fail-closed 兼容兜底。
 
 ## 外部会话
 
 - `allowExternal=false`（默认）：外部群、外部联系人或无法确认 `external === false` 的会话直接静默，不触发个人替身。
-- `allowExternal=true` 允许外部会话，并强制使用裁剪后的只读工具。即使 Bot 选择“关闭”，外部会话或状态未知的 AI 分身回合仍硬只读；owner 身份也不能豁免这一边界。
+- `allowExternal=true` 允许外部会话，并强制限制工具：目标 Bot 选了按需审批时逐项审批，否则使用裁剪后的只读工具。即使 Bot 选择“关闭”，外部会话或状态未知的 AI 分身回合仍硬只读；owner 身份也不能豁免这一边界。
 
 ## 兼容与配置热生效
 

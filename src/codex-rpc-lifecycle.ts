@@ -149,6 +149,8 @@ export function codexRpcEligible(cfg: InitCfg, runtime: CodexRpcRuntimeGates = {
     codexRpcPaneBackend(cfg.backendType) &&
     cfg.adoptMode !== true && cfg.readIsolation !== true && cfg.sandbox !== true && cfg.sandbox !== 'oncall' && cfg.sandbox !== 'scratch' && runtime.sandboxForced !== true &&
     cfg.disableCliBypass !== true &&
+    // The guard's hook is passed to the CLI process, not to an app-server.
+    !cfg.guestGuard &&
     !cfg.startupCommands?.length &&
     !cfg.wrapperCli && runtimeExecutableEligible &&
     (!!cfg.prompt || wantResume)
