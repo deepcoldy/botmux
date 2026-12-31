@@ -249,6 +249,7 @@ describe('local authorization (this machine mints from the sender\'s login)', ()
     for (const args of [
       ['bits', 'develop', 'list'], ['bits', 'develop', '--', 'import-tcc-configs'],
       ['--jq', 'bits', 'develop', 'import-tcc-configs'], ['aa', ...command],
+      ['--auth-site', 'cn', ...command], ['--bogus', ...command],
     ]) expect(bytedcli('--site', 'i18n-tt', ...args)).toMatchObject({ status: 0, jwt: row });
 
     localJwts.set(BOB, { cloudJwt: jwt('cn', 'bob') });
@@ -263,6 +264,25 @@ describe('local authorization (this machine mints from the sender\'s login)', ()
     const result = bytedcli('--site', 'i18n-tt', 'bits', 'develop', 'import-tcc-configs');
     expect(result).toMatchObject({ status: IDENTITY_DENIED_EXIT_CODE, jwt: '' });
     expect(result.stderr).toContain('[reason=regional_jwt_missing]');
+    // The first body can omit CN; the wrapper must still ask the daemon for the
+    // CN partition in the second, turn-bound resolution instead of stopping at
+    // the default ticket.
+    if (storageModel === 'proven') {
+      expect(resolverArgs()).toBe('bytedcli --region i18n\nbytedcli --region cn');
+    }
+  });
+
+  it('selects the CN ticket for TCC import from every overseas destination region', async () => {
+    const tokens = {
+      i18n: jwt('i18n', 'alice'), i18nbd: jwt('i18nbd', 'alice'),
+      tx: jwt('tx', 'alice'), cn: jwt('cn', 'alice'),
+    };
+    localJwts.set(ALICE, { cloudJwt: tokens.cn, regionalCloudJwts: tokens });
+    await publishFor('local', ALICE);
+    for (const site of ['i18n-tt', 'eu-ttp', 'i18n-bd', 'us-ttp']) {
+      expect(bytedcli('--site', site, 'bits', 'develop', 'import-tcc-configs'))
+        .toMatchObject({ status: 0, jwt: tokens.cn });
+    }
   });
 
   it('uses the sender\'s CN token for Oncall while ROW remains the default', async () => {
