@@ -145,6 +145,44 @@ describe('ownerDmCardTerminalUrlFor', () => {
     expect(ownerDmCardTerminalUrlFor(ds, 'https://fallback.example')).toBe('https://fallback.example');
   });
 
+  it('uses only the exact current owner-DM publication as the restored-turn fallback', () => {
+    const ds = armOwnerDs({
+      currentTurnId: undefined,
+      streamCardId: 'om_current_owner_card',
+      streamCardNonce: 'current-owner-nonce',
+    });
+    ds.session.ownerDmStreamCard = {
+      messageId: 'om_current_owner_card', turnId: TURN, ownerOpenId: OWNER, nonce: 'current-owner-nonce',
+    };
+
+    expect(resolveStreamingCardTurnId(ds)).toBe(TURN);
+    const url = ownerDmCardTerminalUrlFor(ds, 'https://terminal.example/s/sess-owner?viewToken=read-secret');
+    expect(new URL(url).searchParams.get('next')).toBe(`/s/${SESSION_ID}?twinTurn=${TURN}`);
+
+    // Legacy durable records predate nonce persistence; exact message identity
+    // remains usable, while a present nonce must still match exactly.
+    ds.session.ownerDmStreamCard.nonce = undefined;
+    expect(resolveStreamingCardTurnId(ds)).toBe(TURN);
+  });
+
+  it.each([
+    { name: 'message', messageId: 'om_replaced_card', nonce: 'current-owner-nonce', runtimeNonce: 'current-owner-nonce', suppressBearer: false },
+    { name: 'nonce', messageId: 'om_current_owner_card', nonce: 'stale-owner-nonce', runtimeNonce: 'current-owner-nonce', suppressBearer: true },
+    { name: 'missing runtime nonce', messageId: 'om_current_owner_card', nonce: 'current-owner-nonce', runtimeNonce: undefined, suppressBearer: true },
+  ])('never borrows a stale owner-DM turn on $name mismatch', ({ messageId, nonce, runtimeNonce, suppressBearer }) => {
+    const ds = armOwnerDs({
+      currentTurnId: undefined,
+      streamCardId: 'om_current_owner_card',
+      streamCardNonce: runtimeNonce,
+    });
+    ds.session.ownerDmStreamCard = { messageId, turnId: TURN, ownerOpenId: OWNER, nonce };
+
+    expect(resolveStreamingCardTurnId(ds)).toBeUndefined();
+    expect(personalOwnerDmSsoTerminalUrl(ds)).toBeUndefined();
+    expect(ownerDmCardTerminalUrlFor(ds, 'https://terminal.example/s/sess-owner?viewToken=read-secret'))
+      .toBe(suppressBearer ? '' : 'https://terminal.example/s/sess-owner?viewToken=read-secret');
+  });
+
   it('suppresses the owner terminal entry when the platform entry is inactive', () => {
     platformActive.value = false;
     const fallback = 'https://terminal.example/s/sess-owner?viewToken=read-secret';

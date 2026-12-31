@@ -889,6 +889,96 @@ describe('personal substitute owner-DM streaming card actions', () => {
     return out;
   }
 
+  function bindOpeningOwnerPublication(ds: DaemonSession): void {
+    ds.currentTurnId = undefined;
+    ds.streamCardDisplayTarget = undefined;
+    ds.session.ownerDmStreamCard = {
+      messageId: ds.streamCardId!, turnId, ownerOpenId: OWNER, nonce,
+    };
+  }
+
+  it('authorizes close and a more-panel action on the opening card without currentTurnId', async () => {
+    const closed = clickOwnerCard('close', OWNER, bindOpeningOwnerPublication);
+    await closed.result;
+    expect(closeSessionMock).toHaveBeenCalledTimes(1);
+
+    const more = clickOwnerCard('toggle_display', OWNER, bindOpeningOwnerPublication);
+    const result = await more.result;
+    expect(result?.toast?.type).not.toBe('warning');
+    expect(more.ds.displayMode).toBe('screenshot');
+  });
+
+  it('issues the opening card legacy terminal callback through exact published-turn SSO', async () => {
+    const allowed = clickOwnerCard('get_write_link', OWNER, ds => {
+      bindOpeningOwnerPublication(ds);
+      ds.workerPort = 9123;
+      ds.workerToken = 'fixture-write-token';
+    });
+    const result = await allowed.result;
+    expect(result.toast.type).toBe('success');
+    const cardJson = vi.mocked(sendUserMessage).mock.calls[0][2];
+    const terminalCard = JSON.parse(cardJson);
+    const href = terminalCard.elements.find((element: any) => element.tag === 'action').actions[0].url;
+    expect(new URL(href).searchParams.get('next')).toBe(`/s/${SID}?twinTurn=${turnId}`);
+    expect(cardJson).not.toContain('fixture-write-token');
+    expect(cardJson).not.toContain('viewToken');
+  });
+
+  it.each([
+    {
+      name: 'non-owner', clicker: ADMIN,
+      mutate: (ds: DaemonSession, _data: any) => bindOpeningOwnerPublication(ds),
+    },
+    {
+      name: 'tampered nonce', clicker: OWNER,
+      mutate: (ds: DaemonSession, data: any) => {
+        bindOpeningOwnerPublication(ds);
+        data.action.value.card_nonce = 'tampered-nonce';
+      },
+    },
+    {
+      name: 'conflicted nonce with display-turn hint', clicker: OWNER,
+      mutate: (ds: DaemonSession, data: any) => {
+        bindOpeningOwnerPublication(ds);
+        ds.streamCardDisplayTarget = {
+          messageId: ds.streamCardId!, publication: 1, mode: 'follow-live', turnId,
+        };
+        ds.streamCardNonce = 'runtime-conflict-nonce';
+        data.action.value.card_nonce = ds.streamCardNonce;
+      },
+    },
+    {
+      name: 'conflicted nonce with current-turn hint', clicker: OWNER,
+      mutate: (ds: DaemonSession, data: any) => {
+        bindOpeningOwnerPublication(ds);
+        ds.currentTurnId = turnId;
+        ds.streamCardNonce = 'runtime-conflict-nonce';
+        data.action.value.card_nonce = ds.streamCardNonce;
+      },
+    },
+    {
+      name: 'replaced card', clicker: OWNER,
+      mutate: (ds: DaemonSession, _data: any) => {
+        bindOpeningOwnerPublication(ds);
+        ds.streamCardId = 'om_second_turn_card';
+        ds.session.ownerDmStreamCard = {
+          messageId: 'om_second_turn_card', turnId: 'om_second_turn', ownerOpenId: OWNER, nonce: 'second-nonce',
+        };
+      },
+    },
+    {
+      name: 'stale publication proof', clicker: OWNER,
+      mutate: (ds: DaemonSession, _data: any) => {
+        bindOpeningOwnerPublication(ds);
+        ds.session.ownerDmStreamCard!.messageId = 'om_withdrawn_opening_card';
+      },
+    },
+  ])('rejects an opening-card callback with $name', async ({ clicker, mutate }) => {
+    const denied = clickOwnerCard('close', clicker, mutate);
+    expect((await denied.result).toast.type).toBe('warning');
+    expect(closeSessionMock).not.toHaveBeenCalled();
+  });
+
   it('rejects an ordinary operator who is not the personal owner, then routes close for the owner', async () => {
     const denied = clickOwnerCard('close', ADMIN);
     expect((await denied.result).toast.type).toBe('warning');

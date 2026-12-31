@@ -188,6 +188,7 @@ import { sessionReasoningControl, updateCodexAppEffort, updateCodexCliEffort, to
 import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.js';
 import {
   authorizePersonalSubstituteOwnerDmCardAction,
+  currentPersonalSubstituteOwnerDmTurnId,
   PERSONAL_SUBSTITUTE_OWNER_DM_ACTION_MARKER,
 } from '../../core/personal-substitute-owner-dm-card.js';
 import { cancelQuotaFallbackChainSwitch } from '../../core/quota-fallback-switch-cancel.js';
@@ -7396,7 +7397,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const locDs = localeForBot(ds.larkAppId);
       const native = nativeSessionWebLink(ds);
       if (authorizedPersonalOwnerDmAction) {
-        const turnId = ds.streamCardDisplayTarget?.turnId ?? ds.currentTurnId;
+        const turnId = ds.streamCardDisplayTarget?.turnId ?? ds.currentTurnId
+          ?? currentPersonalSubstituteOwnerDmTurnId(ds);
         // Strict SSO-only resolver: this legacy callback cannot fall back to a
         // bearer URL. It also needs the same session-level route witness as a
         // frozen card; otherwise reply "not ready" instead of issuing a link to

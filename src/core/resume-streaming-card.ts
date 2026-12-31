@@ -16,6 +16,7 @@ import type { DaemonSession } from './types.js';
 import { activeSessionKey, sessionAnchorId } from './types.js';
 import { persistStreamCardState } from './session-manager.js';
 import { fallbackTurnId, frozenReplyContextForTurn, replyTargetKey } from './reply-target.js';
+import { personalSubstituteOwnerDmCardIdentityConflict } from './personal-substitute-owner-dm-card.js';
 import {
   acquireResumeStreamingCardPostSlot,
   classifyStreamingCardPostError,
@@ -53,6 +54,10 @@ export async function reconcileResumedStreamingCard(
   staleCardId: string,
   postCard: (cardJson: string, uuid?: string) => Promise<string>,
 ): Promise<ResumeStreamingCardReconcileResult> {
+  // Resume normally reposts through the caller's current public route. A
+  // conflicted owner-DM proof cannot authorize that downgrade, nor withdrawing
+  // the private predecessor. Leave both untouched for an exact later successor.
+  if (personalSubstituteOwnerDmCardIdentityConflict(ds)) return { status: 'superseded' };
   const botCfg = getBot(ds.larkAppId).config;
   const shouldRepost = !privateReplyEnabled(ds.session) && botCfg.disableStreamingCard !== true
     && !botCfg.noCardChats?.includes(ds.chatId);
