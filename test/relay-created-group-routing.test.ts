@@ -279,6 +279,7 @@ it('bases the destination guard on the transfer-committed revision, not a pre-ca
     row.chatId = chatId;
     row.rootMessageId = chatId; // placeholder targetRootMessageId = newChatId
     row.scope = 'chat';
+    Object.assign(ds, { chatId, scope: 'chat' });
     sessions.updateSession(row);
     activeSessions.delete(sessionKey('oc_direct', app));
     activeSessions.set(sessionKey(chatId, app), ds);

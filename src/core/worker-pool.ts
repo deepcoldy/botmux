@@ -2,6 +2,7 @@ import { markRoutePin, rememberRoutedPin, stampRoute, workerRoute } from './code
 import { codexAppRootCanReceiveSteer, codexAppSteerFields } from '../utils/codex-app-steerable.js';
 import { effectiveReadOnlyToolOptions } from './read-only-tool-options.js';
 import { frozenReadOnlyWorkerInitFields } from './bot-read-only-admission.js';
+import { guestGuardSupport } from './guest-guard/support.js';
 import { recordInternalWorkerOutputException } from '../services/internal-task-output-policy.js';
 import { hasInternalTaskWorkerSession } from '../services/internal-task-transport.js';
 import { InternalParentWaitStore } from './internal-parent-wait.js';
@@ -133,7 +134,7 @@ import { canTalk, evaluateBotTalk, evaluateTalk, isKnownPeerBot } from '../im/la
 import { cancelDeploymentContinuation, deploymentActivationConsumed, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
 import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-progress-notice.js';
-import { executionDisplayTurnId, sessionExecutionActivity, sessionExecutionSource } from './session-execution-activity.js';
+import { bindRecoveredAppProgress, displayExecution, executionDisplayTurnId, recoveredAppProgress, sessionExecutionActivity, sessionExecutionSource } from './session-execution-activity.js';
 import { streamCardExecutionLabel } from './stream-card-activity.js';
 import { sessionWaiting, recordMemoryWaiting, clearMemoryWaiting } from './session-waiting.js';
 import { clearWorkerCliInputBacklog, hasReportedCliInputBacklog, recordWorkerCliInputBacklog } from './cli-input-backlog.js';
@@ -461,6 +462,7 @@ import type { CliLaunchMode } from './cli-launch-mode.js';
 import { traeHome } from '../services/traex-paths.js';
 import { botLocale, localeForBot, t as tr } from '../i18n/index.js';
 import { prepareReplyFile, type PreparedReplyFile } from '../im/lark/reply-file.js';
+import { withoutReplySecrets } from './guest-guard/secret-redaction.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../im/lark/turn-reply-card-size.js';
 import { LocalAddressOutboundError, prepareLocalAddressContent, sanitizeLocalAddressText } from '../im/lark/local-address-policy.js';
 import { localAddressContextForBot, replayVettedBody, sendableCardLink } from '../im/lark/local-address-context.js';
@@ -509,7 +511,7 @@ import { repairReplyMarkdown } from '../services/reply-markdown.js';
 import { renderBrandTemplate } from '../im/lark/brand-template.js';
 import {
   handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn,
-  cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled, codexAppDetailsButton, deferCodexAppDetails, openCodexAppDetails,
+  stageAppCotCompletion, trackAppCotFinalInFlight, cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled, codexAppDetailsButton, deferCodexAppDetails, openCodexAppDetails,
 } from '../im/lark/cot-message.js';
 import { adaptiveBubble, adaptiveRepliesEnabled } from '../im/lark/adaptive-reply.js';
 import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, interruptSupersededTurnReplyCard, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, settlePendingTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard, closeReplyCardForSeparateAnswer } from './turn-reply-card.js';
@@ -1579,7 +1581,7 @@ function commentaryExecution(ds: DaemonSession) {
   const attempt = high?.turnId === turnId ? high.dispatchAttempt : source?.dispatchAttempt;
   if ((source && (source.turnId !== turnId || source.dispatchAttempt !== attempt))
     || ds.lastScreenStatusFromSuppressedFrame || ds.streamCardDisplayTarget?.mode === 'waiting-exact-turn') return;
-  const execution = ds.replyExecutionStarts?.get(JSON.stringify([turnId, attempt ?? null]));
+  const execution = displayExecution(ds, turnId, attempt);
   if (!execution || execution.completed || execution.workerGeneration !== ds.workerGeneration
     || ds.session.hiddenThinkingTurns?.includes(turnId) || ds.session.headless || ds.session.adoptedFrom
     || ds.adoptedFrom || ds.initConfig?.adoptMode || ds.docCommentTurns?.has(turnId)
@@ -1611,7 +1613,7 @@ export function notePublicCommentary(ds: DaemonSession, turnId: string, attempt:
  *  Matches the bounded form that was stored; returns whether anything changed. */
 export function discardPublicCommentaryText(ds: DaemonSession, turnId: string, attempt: number | undefined, text: string): boolean {
   const bounded = typeof text === 'string' ? boundedPublicCommentary(text) : undefined;
-  const execution = ds.replyExecutionStarts?.get(JSON.stringify([turnId, attempt ?? null]));
+  const execution = displayExecution(ds, turnId, attempt);
   const history = execution?.commentary;
   if (!bounded || !history || history.notes.length === 0) return false;
   const next = history.notes.filter(note => note !== bounded);
@@ -4453,7 +4455,18 @@ export function refreshElapsedCards(
     const startup = activeRemoteStartupStage(ds);
     const working = startup ? undefined : activeRemoteWorkingSince(ds);
     const timer = startup ?? working;
-    if (ds.suppressRecoveryCard || !ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL || ds.streamCardPending) {
+    if (ds.suppressRecoveryCard) {
+      const progress = recoveredAppProgress(ds);
+      if (!progress || progress.startedAtMs === undefined || ds.cardPatchInFlight || ds.pendingCardJson || streamingStatusCardSuppressed(ds)
+        || !canPatchRecoveredProgress(ds) || commentaryExecution(ds)?.execution !== progress
+        || now - (ds.localActivityPatchedAt ?? 0) < WORKING_ELAPSED_TICK_MS) continue;
+      // Reuse the state-edge renderer and its exact-card write/retry fences.
+      refreshStreamingCardUsage(ds, { stateChange: true });
+      ds.localActivityPatchedAt = now;
+      refreshed += 1;
+      continue;
+    }
+    if (!ds.streamCardId || ds.streamCardId === CARD_POSTING_SENTINEL || ds.streamCardPending) {
       continue;
     }
     if (ds.streamCardNonce && ds.parkedStreamCardNonce === ds.streamCardNonce) continue;
@@ -5002,6 +5015,14 @@ function clearQoderLiveMetadata(ds: DaemonSession): void {
   } catch { /* best-effort live SSE metadata clear patch */ }
 }
 
+function canPatchRecoveredProgress(ds: DaemonSession): boolean {
+  const progress = recoveredAppProgress(ds);
+  return !!progress && isRealStreamingCardId(ds.streamCardId) && !isStreamingCardParkedOrPending(ds)
+    && !ds.lastScreenStatusFromSuppressedFrame && ds.streamCardDisplayTarget?.mode !== 'waiting-exact-turn'
+    && !streamingCardDisabled(ds, progress.turnId)
+    && !screenshotSourceSuppressed(ds, progress.turnId, progress.dispatchAttempt);
+}
+
 /** Publish fresh Dashboard usage and, when eligible, re-render the streaming
  *  card on the same bounded tick. The two deliveries have independent gates:
  *  no-card sessions never receive a Feishu PATCH but still emit SSE usage.
@@ -5022,12 +5043,14 @@ export function refreshStreamingCardUsage(
   }
   const usage = usageRefreshShouldRun(ds);
   const waiting = waitingRefreshShouldRun(ds);
+  const recovered = ds.suppressRecoveryCard ? recoveredAppProgress(ds) : undefined;
   if (!usage && !waiting) {
     if (!liveUsage) clearUsageRefreshTimer(ds);
     // State edges still repaint when usage is hidden, startup is pending, or
     // the CLI has no native usage transcript. Keep exact card handoff fences.
     if (!options?.stateChange || ds.session.status !== 'active' || streamingStatusCardSuppressed(ds)
-      || ds.suppressRecoveryCard || ds.streamCardPending || !ds.streamCardId
+      || (ds.suppressRecoveryCard && (!recovered || !canPatchRecoveredProgress(ds)))
+      || ds.streamCardPending || !ds.streamCardId
       || ds.streamCardId === CARD_POSTING_SENTINEL) return;
   }
   const botCfg = getBot(ds.larkAppId).config;
@@ -5080,6 +5103,8 @@ export function refreshStreamingCardUsage(
   if (options?.onSettled) postTerminalCardSettles.delete(ds);
   scheduleCardPatch(ds, cardJson, undefined, {
     visibleStatus: options?.statusOverride ?? (waiting && !usage ? effectiveCardRenderStatus(ds) : renderStatus),
+    ...(recovered ? { owns: () => recoveredAppProgress(ds) === recovered && canPatchRecoveredProgress(ds)
+      && commentaryExecution(ds)?.execution === recovered } : {}),
     ...(options?.onSettled ? { onSettled: options.onSettled } : {}),
   });
 }
@@ -26290,7 +26315,7 @@ export async function transferSession(
   const ds = findActiveBySessionId(sessionId);
   if (!ds || ds.session.status !== 'active') return { ok: false, error: 'session_not_active' };
   const sourceSession = ds.session;
-  const readOnlyMarker = sourceSession.substituteReadOnly;
+  const readOnlyMarker = sourceSession.substituteReadOnly ?? sourceSession.guestGuard;
   if (sourceSession.chatId !== targetChatId && readOnlyMarker?.source === 'im-user-bridge' && !readOnlyMarker.external) {
     return { ok: false, error: 'cross_chat_bridge_trust_unproven' };
   }
@@ -27078,7 +27103,7 @@ async function forkFromSource(
     // Bridge provenance is scoped to its authenticated source chat. Cold launch
     // deliberately trusts that evidence without a new Lark lookup, so it must
     // never carry internal authority into a different chat's fork/resume.
-    const readOnlyMarker = ds.session.substituteReadOnly;
+    const readOnlyMarker = ds.session.substituteReadOnly ?? ds.session.guestGuard;
     if (ds.session.chatId !== targetChatId && readOnlyMarker?.source === 'im-user-bridge' && !readOnlyMarker.external) {
       return { ok: false, error: 'cross_chat_bridge_trust_unproven' };
     }
@@ -31297,6 +31322,13 @@ export function resolveQuarantinedForkPlan(
   };
 }
 
+function guestNeedsSandbox(ds: DaemonSession, botCfg: Pick<BotConfig, 'cliId' | 'wrapperCli' | 'cliLaunchMode'>): boolean {
+  if (!ds.session.guestGuard) return false;
+  const selected = ds.session.cliLaunchSnapshot;
+  const support = guestGuardSupport({ ...(selected ?? botCfg), cliId: sessionCliId(ds, botCfg), backendType: ds.session.backendType });
+  return support.ok && support.enforcement === 'sandbox';
+}
+
 /**
  * Freeze the worker's sandbox DECISION on the session record — the SAME fields
  * forkWorker's SpawnOpts consumes (`sandbox` tri-state + path/network/scratch
@@ -31324,17 +31356,27 @@ export function resolveQuarantinedForkPlan(
  *
  * Idempotent: an already-frozen session (`sandbox !== undefined`) keeps its
  * recorded decision — a historical session is never retroactively re-frozen
- * from a toggled live flag. A `resume` session with no recorded decision
+ * from a toggled live flag. A guarded session whose CLI now needs the sandbox
+ * gains it; nothing ever loses it here. A `resume` session with no recorded decision
  * predates the sandbox feature and stays NOT sandboxed.
  */
 export function freezeSessionSandboxDecision(
   ds: DaemonSession,
-  botCfg: Pick<BotConfig, 'sandbox' | 'guestToolPolicy' | 'readIsolation' | 'readOnlyTools' | 'readOnlyExtensions' | 'sandboxPaths' | 'sandboxHidePaths' | 'sandboxReadonlyPaths' | 'sandboxNetwork' | 'sandboxNetworkPolicy' | 'sandboxWithholdBotSecret' | 'protectedResults' | 'protectedResultTools' | 'scratchStorage' | 'scratchTmpfsSizeMb' | 'scratchDenyPaths'>,
+  botCfg: Pick<BotConfig, 'cliId' | 'wrapperCli' | 'cliLaunchMode' | 'sandbox' | 'guestToolPolicy' | 'readIsolation' | 'readOnlyTools' | 'readOnlyExtensions' | 'sandboxPaths' | 'sandboxHidePaths' | 'sandboxReadonlyPaths' | 'sandboxNetwork' | 'sandboxNetworkPolicy' | 'sandboxWithholdBotSecret' | 'protectedResults' | 'protectedResultTools' | 'scratchStorage' | 'scratchTmpfsSizeMb' | 'scratchDenyPaths'>,
   opts: { resume?: boolean } = {},
 ): void {
-  if (ds.session.sandbox !== undefined) return;
+  // Guests of a CLI without a tool hook are held by the file sandbox instead.
+  const guestSandbox = guestNeedsSandbox(ds, botCfg);
+  if (ds.session.sandbox !== undefined) {
+    // The session may since have moved to such a CLI (quota fallback, `/cli`).
+    if (!guestSandbox || ds.session.sandbox === true) return;
+    ds.session.sandbox = true;
+    ds.session.sandboxScratch = undefined;
+    sessionStore.updateSession(ds.session);
+    return;
+  }
   if (!opts.resume) {
-    const resolved = botConfigSandboxMode(botCfg);
+    const resolved = guestSandbox ? 'oncall' : botConfigSandboxMode(botCfg);
     ds.session.guestToolPolicy = botCfg.guestToolPolicy;
     ds.session.sandbox = resolved === 'scratch' || resolved === 'readonly' ? resolved : resolved === 'oncall' ? true : false;
     // Grant snapshots belong to the restricted tool policy, not the OS sandbox
@@ -34531,6 +34573,7 @@ function forkWorkerPrepared(
     ...(botCfg.triggerUserAuth ? { triggerUserAuth: botCfg.triggerUserAuth } : {}),
     ...(bytedcliContainment ? { bytedcliContainment } : {}),
     ...(frozenReadOnlyWorkerInitFields(ds.session) ?? {}),
+    ...(ds.session.guestGuard ? { guestGuard: { ...ds.session.guestGuard } } : {}),
     larkToolBinding: botCfg.larkToolBinding !== false,
     // Startup commands run on every fresh spawn (incl. resume) so session-only
     // settings like `/effort ultracode` are re-established. Adopt sessions are
@@ -37330,6 +37373,11 @@ function setupWorkerHandlers(
           const key = `${ds.session.sessionId}:${settlement.generation}:${settlement.seq}`;
           let inFlight = codexAppFinalSettlementInFlight.get(key);
           if (!inFlight) {
+            // Keep an exact CoT recovery state alive across a worker loss while
+            // this visible final is between its ACK and durable settlement.
+            const releaseCot = (preview.settledEntry.deliverySink === undefined || preview.settledEntry.deliverySink === 'lark')
+              && codexAppSettlementOutcome(msg).status === 'completed'
+              ? trackAppCotFinalInFlight(ds, msg) : undefined;
             inFlight = (async () => {
               const unavailableSinkFailClosed = codexAppDeliveryMustFailClosed(
                 ds,
@@ -37474,7 +37522,10 @@ function setupWorkerHandlers(
                   await releaseAtomicallySettledCodexAppActivation(atomicallyClearedActivationToken);
                 }
               }
-            })().finally(() => codexAppFinalSettlementInFlight.delete(key));
+            })().finally(() => {
+              codexAppFinalSettlementInFlight.delete(key);
+              releaseCot?.();
+            });
             codexAppFinalSettlementInFlight.set(key, inFlight);
           }
           const persisted = await inFlight;
@@ -38848,6 +38899,13 @@ function setupWorkerHandlers(
         markDirectSubmitEpisode(ds);
         break;
       }
+      case 'codex_app_progress_binding': {
+        if (ownsLifecycleMutation() && isCodexAppCliId(effectiveCliId)
+          && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) {
+          bindRecoveredAppProgress(ds, msg, workerGeneration);
+        }
+        break;
+      }
       case 'codex_commentary': {
         if (!ownsLifecycleMutation()
           || (!isCodexAppCliId(effectiveCliId) && effectiveCliId !== 'traex' && !isClaudeFamilyCliId(effectiveCliId))
@@ -38869,7 +38927,7 @@ function setupWorkerHandlers(
           cliNotices.reconnected(msg.turnId, msg.dispatchAttempt, workerGeneration);
         } else if (msg.event === 'progress') {
           // A signed progress marker need not contain a visible tool or model delta.
-          const execution = ds.replyExecutionStarts?.get(JSON.stringify([msg.turnId, msg.dispatchAttempt ?? null]));
+          const execution = displayExecution(ds, msg.turnId, msg.dispatchAttempt);
           if (execution?.workerGeneration === workerGeneration && !execution.completed) execution.lastProgressAtMs = Date.now();
           cliNotices.progress(msg.turnId, msg.dispatchAttempt, workerGeneration);
         }
@@ -38878,9 +38936,9 @@ function setupWorkerHandlers(
       case 'turn_progress': {
         if (!ownsLifecycleMutation() || (msg.stage !== 'model_output'
           && msg.stage !== 'tool_started' && msg.stage !== 'tool_returned')) break;
-        const execution = ds.replyExecutionStarts?.get(JSON.stringify([msg.turnId, msg.dispatchAttempt ?? null]));
+        const execution = displayExecution(ds, msg.turnId, msg.dispatchAttempt);
         if (execution?.workerGeneration === workerGeneration) {
-          if (observeDelivery(ds, msg)) publishWaitingStateChange(ds);
+          if (!('dispatchId' in execution) && observeDelivery(ds, msg)) publishWaitingStateChange(ds);
           const activity = msg.stage === 'tool_started' && supportsTaskSummary(effectiveCliId)
             && isToolActivity(msg.toolActivity) ? msg.toolActivity : undefined;
           const changed = execution.stage !== msg.stage || execution.toolActivity !== activity;
@@ -50162,7 +50220,7 @@ async function deliverAntigravityBackgroundCarriers(
   // Fail the normal output attempt explicitly instead of hanging execution or
   // falsely acknowledging delivery. Its durable output result remains retryable.
   const canonicalUuid = record?.replyUuid ?? replyUuid;
-  const text = identity.text;
+  const text = withoutReplySecrets(ds.larkAppId, identity.text);
   // final 接管时没有预览卡，首次投递生成一次，后续沿用同一份 JSON。
   if (!state.snapshot) {
     const loc = localeForBot(ds.larkAppId);
@@ -50689,10 +50747,15 @@ function persistCodexAppRecoverySettlement(
 ): void {
   const priorLedger = ds.session.codexAppDispatchLedger;
   const priorCommits = ds.session.codexAppGenerationCommits;
+  const priorCot = ds.session.codexAppCotCompletions;
   const priorRecovery = ds.session.ordinaryTurnRecovery;
   const priorActivationJournal = matchedActivationToken
     ? snapshotQueuedActivationJournal(ds.session)
     : undefined;
+  // Undefined is the ledger's documented legacy-Lark sink; explicit HTTP/doc/
+  // suppressed destinations never acquire a CoT completion receipt.
+  const successfulLarkCompletion = (sink === undefined || sink === 'lark')
+    && codexAppSettlementOutcome(msg).status === 'completed';
   ds.session.codexAppDispatchLedger = committed.ledger;
   ds.session.codexAppGenerationCommits = committed.commits;
   if (matchedActivationToken) {
@@ -50701,8 +50764,11 @@ function persistCodexAppRecoverySettlement(
   if (sink === 'lark' && ordinaryTurnRecoveryEligible(ds)) {
     stageOrdinaryTurnRecoveryTerminal(ds.session, { turnId: msg.turnId, ...codexAppSettlementOutcome(msg) });
   }
-  try { sessionStore.updateSession(ds.session); }
-  catch (error) {
+  try {
+    if (successfulLarkCompletion) stageAppCotCompletion(ds, msg);
+    sessionStore.updateSession(ds.session);
+  } catch (error) {
+    ds.session.codexAppCotCompletions = priorCot;
     ds.session.codexAppDispatchLedger = priorLedger;
     ds.session.codexAppGenerationCommits = priorCommits;
     ds.session.ordinaryTurnRecovery = priorRecovery;
@@ -52560,7 +52626,7 @@ function deliverFinalOutput(
       if (docTurn) {
         // 嵌套回复到用户那条评论 thread（已挂在其下，无需再 ↪ 前缀）。这是兜底路径
         // （模型没显式 botmux send），默认 @ 回原评论人，仅首块加。
-        const chunks = chunkCommentText(sanitizeLocalAddressText(msg.content,
+        const chunks = chunkCommentText(sanitizeLocalAddressText(withoutReplySecrets(ds.larkAppId, msg.content),
           localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir)));
         for (let i = 0; i < chunks.length; i++) {
           if (!isStillOwned()) { onComplete?.(false); return; }
@@ -52753,9 +52819,8 @@ function deliverFinalOutput(
       // Meeting-derived text is untrusted card markdown. A model-authored
       // native <at> tag and the ordinary owner footer would both create a
       // second addressing side effect outside the action ledger.
-      const safeAssistantText = managedReceiver
-        ? neutralizeLarkAtTags(visibleAssistantText)
-        : visibleAssistantText;
+      const replyText = withoutReplySecrets(ds.larkAppId, visibleAssistantText);
+      const safeAssistantText = managedReceiver ? neutralizeLarkAtTags(replyText) : replyText;
       const safeUserText = managedReceiver && msg.userText !== undefined
         ? neutralizeLarkAtTags(msg.userText)
         : msg.userText;
@@ -54330,10 +54395,12 @@ export function adoptSandboxBlocked(
     chatId?: string;
     readOnlySessionLane?: import('./bot-read-only-admission.js').ReadOnlySessionLane;
     substituteReadOnly?: unknown;
+    guestGuard?: unknown;
   },
 ): boolean {
   return session?.readOnlySessionLane === 'read-only'
     || session?.substituteReadOnly != null
+    || session?.guestGuard != null
     || sandboxBoolValue(botCfg.sandbox)
     || botCfg.readIsolation === true
     // A core-only (apiOnly) bot — or a session on a synthetic HTTP virtual chat —

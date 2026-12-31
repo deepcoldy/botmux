@@ -15,7 +15,7 @@ BotMux 有**两种 OS 文件沙盒和一种工具权限模式**，统一为四�
 
 ## 四模式的配置
 
-- Dashboard 的「文件沙盒」可选关闭、白名单隔离或 scratch 一次性。访客的只读工具权限单独设置。选择 scratch 时还可以选内存或磁盘存储。
+- Dashboard 的「文件沙盒」可选关闭、白名单隔离或 scratch 一次性。访客能动用哪些工具由[访客工具权限](./guest-tool-policy.md)单独设置。选择 scratch 时还可以选内存或磁盘存储。
 - `bots.json`：`"sandbox": true`（=oncall，向后兼容）、`"sandbox": "readonly"`、`"sandbox": "oncall"`、`"sandbox": "scratch"`、省略/`false`/`"off"`。
 - 环境变量：`BOTMUX_SANDBOX=1`（=oncall，向后兼容）、`BOTMUX_SANDBOX=scratch`；未识别取值**报错拒绝启动**（绝不静默关沙盒）。`readonly` 目前只能通过 Dashboard / `bots.json` 按 Bot 配置，`BOTMUX_SANDBOX=readonly` 也属于非法值并拒绝启动。
 - 优先级：`BOTMUX_SANDBOX` 为 `1`/`oncall`/`scratch` > 旧字段 `readIsolation: true`（= oncall）> bot 自己的 `sandbox`。未设、空、`0`、`false` 都是「不强制」，按 bot 配置走，**不会关掉 bot 自己开的沙盒**——这个变量只能全局强制开，不能全局关。

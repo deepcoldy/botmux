@@ -5,7 +5,7 @@ import type { DurableInboxPrimaryDispatchResult } from './durable-inbox-primary-
 import type { DurableLarkMessageClaim } from './durable-inbox-shadow.js';
 import type { DurableCoordinationStore, DurableSessionRecord } from './durable-coordination.js';
 import { parseDurablePrimarySessionRecord } from './durable-session-primary.js';
-import { personalSubstituteSessionRoutingAnchor } from '../core/personal-substitute-session-lane.js';
+import { PERSONAL_SUBSTITUTE_SESSION_LANES, personalSubstituteSessionRoutingAnchor } from '../core/personal-substitute-session-lane.js';
 import type { DurableInboxAdmissionEvidence } from './durable-inbox-admission-evidence.js';
 import { durableLarkOutboxMessage } from './durable-lark-outbox.js';
 
@@ -96,9 +96,7 @@ export async function durableInboxCanonicalInputCommitEvidence(
     // as well as the legacy visible key before inviting the user to rerun.
     for (const runtimeAnchor of [
       anchor,
-      personalSubstituteSessionRoutingAnchor(anchor, 'unrestricted'),
-      personalSubstituteSessionRoutingAnchor(anchor, 'read-only'),
-      personalSubstituteSessionRoutingAnchor(anchor, 'owner'),
+      ...PERSONAL_SUBSTITUTE_SESSION_LANES.map(lane => personalSubstituteSessionRoutingAnchor(anchor, lane)),
     ]) {
       let record: DurableSessionRecord | undefined;
       try {

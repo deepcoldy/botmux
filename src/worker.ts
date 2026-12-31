@@ -24,6 +24,9 @@ import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, isCurrentReadOnl
 import { substituteReadOnlyMcpTools, substituteReadOnlySupportReason, substituteReadOnlyToolOptions } from './core/substitute-mode-policy.js';
 import { executeSubstituteSessionReadTool } from './core/substitute-session-read.js';
 import { substituteReadOnlyAttachmentsRoot } from './core/substitute-read-only-files.js';
+import { GUEST_GUARD_ENV, guestHookHomes, guestPathContext, type GuestGuardLaunch } from './core/guest-guard/hook.js';
+import { guardGuestMessage } from './core/guest-guard/prompt.js';
+import { guestGuardDelegation, guestSandboxPaths, requireGuestGuardLaunch } from './core/guest-guard/support.js';
 import { assertSubstituteReadOnlyExecutionPolicy, resolveSubstituteReadOnlyLaunchPolicy } from './core/substitute-read-only-runtime.js';
 import { resolveDetachedSubstituteChatTrust as resolveSubstituteChatTrust } from './services/substitute-chat-trust.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
@@ -612,6 +615,7 @@ import {
   resolveShowUsageQuota,
   resolveCostDisplay,
   resolveBotPricingOverrides,
+  resolveEffectiveGuestToolPolicy,
   resolveReplyFooterPreferences,
   type BotConfig,
 } from './bot-registry.js';
@@ -622,6 +626,7 @@ import { syncClientAssertionApp } from './im/lark/lark-auth.js';
 import { normalizeBrand } from './im/lark/lark-hosts.js';
 import { protectedSessionToolRelayOptions } from './services/protected-session-tool-read.js';
 import { HIDE_LOCAL_ADDRESSES_ENV, hideLocalAddressesEnvValue } from './im/lark/local-address-switch.js';
+import { GUEST_TOOL_POLICY_ENV } from './core/guest-guard/visitor-policy-switch.js';
 import { ADAPTIVE_REPLIES_ENV, adaptiveRepliesEnabled } from './im/lark/adaptive-reply.js';
 import { REPLY_DELIVERY_ENV } from './services/send-completion-hint.js';
 import { paneReplyDeliveryFromProcessTree } from './services/pane-reply-delivery.js';
@@ -706,7 +711,7 @@ import {
   setCodexAppThreadName,
 } from './services/codex-app-threads.js';
 import { buildBotmuxLarkNativeSessionTitle } from './core/session-title.js';
-import { CODEX_RATE_LIMIT_ERROR_CODE, CODEX_CAPACITY_ERROR_CODE, CODEX_AUTH_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, drainCodexRollout, findCodexRolloutBySessionId, findCodexRolloutByPid, findCodexRolloutSetByPid, readCodexLiveSessionId, codexHistorySidIsOwned, splitCodexEventsByCutoff, recoverAntigravitySplitOpenInputs, extractLastCodexTurn, codexGenerationSessionIdFromRolloutPath, isCodexRateLimitEvent, codexSessionsRootFromRolloutPath, scanCodexThreadSettings, readLatestCodexRuntime, codexRolloutHasAsyncQuestionReply, findPendingCodexAsyncQuestion, selectNewCodexAsyncQuestions, type CodexAsyncQuestionRecord, type CodexBridgeEvent, type CodexDrainResult } from './services/codex-transcript.js';
+import { CODEX_RATE_LIMIT_ERROR_CODE, CODEX_CAPACITY_ERROR_CODE, CODEX_AUTH_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_MODEL_POLICY_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, drainCodexRollout, findCodexRolloutBySessionId, findCodexRolloutByPid, findCodexRolloutSetByPid, readCodexLiveSessionId, codexHistorySidIsOwned, splitCodexEventsByCutoff, recoverAntigravitySplitOpenInputs, extractLastCodexTurn, codexGenerationSessionIdFromRolloutPath, isCodexRateLimitEvent, codexSessionsRootFromRolloutPath, scanCodexThreadSettings, readLatestCodexRuntime, codexRolloutHasAsyncQuestionReply, findPendingCodexAsyncQuestion, selectNewCodexAsyncQuestions, type CodexAsyncQuestionRecord, type CodexBridgeEvent, type CodexDrainResult } from './services/codex-transcript.js';
 import { parseCodexAsyncQuestions } from './services/codex-async-user-input.js';
 import { codexConsumedRolloutEvents, codexEventsWithStableIds, isSameRolloutFile } from './services/codex-rollout-replay.js';
 import {
@@ -983,7 +988,9 @@ import { decideTurnIdleReport } from './utils/turn-idle-report.js';
 import { restoredTurnLabel } from './services/restored-turn-label.js';
 import { claudeJsonlPathForSession, resolveClaudeJsonlPath, resolveJsonlFromPid, resolveJsonlFromPidState, findOpenClaudeSessionIds, findOpenClaudeTranscriptPaths, readClaudeLiveSessionId, sanitizeClaudeInput, syncClaudeResumeTargetToCwd, resolveShadowedStatusLine, DEFAULT_CLAUDE_DATA_DIR } from './adapters/cli/claude-code.js';
 import { resolveShadowedAntigravityStatusLine } from './adapters/cli/antigravity.js';
-import { sessionReadyHookCommand, turnIdleHookCommand } from './adapters/hook-command.js';
+import { guestGuardHookCommandParts, sessionReadyHookCommand, turnIdleHookCommand } from './adapters/hook-command.js';
+import { prepareGuestGuardHooks } from './adapters/guest-guard-hooks.js';
+import { expandHomePath } from './utils/working-dir.js';
 import { cliProcessAliveFromBackend } from './adapters/cli/backend-liveness.js';
 import { clearStatuslineSnapshot, statuslineDir } from './services/statusline-snapshot.js';
 import { ClaudeEffortObserver } from './services/claude-effort-observer.js';
@@ -4581,11 +4588,12 @@ function readOnlyMcpToolsForInit(
 async function refreshSubstituteReadOnlyTrustForLaunch(
   cfg: Extract<DaemonToWorker, { type: 'init' }>,
 ): Promise<void> {
+  const field = cfg.substituteReadOnly ? 'substituteReadOnly' : 'guestGuard';
   const resolved = await resolveSubstituteReadOnlyLaunchPolicy(
-    cfg.substituteReadOnly,
+    cfg[field],
     () => resolveSubstituteChatTrust(cfg.larkAppId, cfg.chatId),
   );
-  cfg.substituteReadOnly = resolved.marker;
+  cfg[field] = resolved.marker;
   // spawnCliBody normalizes the backend on a shallow CLONE of the init object,
   // and restart/RPC callers can pass other clones. The dequeue trust gate
   // (assertSubstituteReadOnlyExecutionTrust) and the MCP gateway host both read
@@ -4593,7 +4601,7 @@ async function refreshSubstituteReadOnlyTrustForLaunch(
   // otherwise a cold-start internal→unknown downgrade is compared against the
   // stale internal snapshot and the first input is rejected before any CLI write.
   if (lastInitConfig && lastInitConfig.sessionId === cfg.sessionId) {
-    lastInitConfig.substituteReadOnly = resolved.marker;
+    lastInitConfig[field] = resolved.marker;
   }
   if (resolved.downgraded) log(`[substitute] cold launch downgraded internal snapshot to trust=${resolved.marker?.trust ?? 'unknown'}`);
 }
@@ -4602,7 +4610,7 @@ async function assertSubstituteReadOnlyExecutionTrust(): Promise<void> {
   const cfg = lastInitConfig;
   if (!cfg) return;
   await assertSubstituteReadOnlyExecutionPolicy(
-    cfg.substituteReadOnly,
+    cfg.substituteReadOnly ?? cfg.guestGuard,
     () => resolveSubstituteChatTrust(cfg.larkAppId, cfg.chatId),
   );
 }
@@ -4884,7 +4892,7 @@ async function prepareCliPluginGenerationAndGateway(
   forRpc = false,
   isolatedDataHome?: string,
 ): Promise<SessionMcpRuntimeManifest | null> {
-  if (cfg.substituteReadOnly) await refreshSubstituteReadOnlyTrustForLaunch(cfg);
+  if (cfg.substituteReadOnly || cfg.guestGuard) await refreshSubstituteReadOnlyTrustForLaunch(cfg);
   const isolatedRpcHome = forRpc && cfg.cliId === 'codex' ? prepareIsolatedCodexRpcHome(cfg) : undefined;
   if (cfg.cliInstanceBinding && cfg.cliInstanceBinding.source !== 'legacy') {
     // RPC calls this before spawnCli. Fence the surviving pane before changing
@@ -21133,6 +21141,9 @@ function emptyCompletedBridgeFallbackContent(): string {
 }
 
 function failedBridgeFailureText(errorCode?: string, summary?: string): string {
+  if (errorCode === CODEX_MODEL_POLICY_ERROR_CODE) {
+    return t('worker.empty_final_failed_model_policy');
+  }
   if (errorCode === CODEX_MODEL_UNAVAILABLE_ERROR_CODE) {
     return t('worker.empty_final_failed_model_unavailable');
   }
@@ -41355,6 +41366,17 @@ async function handleTrustedCodexAppMarker(
       rejectCodexAppControlMarker('invalid signed state');
       return false;
     }
+    // Progress only. A signed busy state names the surviving reply owner,
+    // including a steered group. Never synthesize a native input/start event.
+    if (control && state.busy && state.tracksTurn !== false && typeof payload.activeReplyTurnId === 'string'
+      && lastInitConfig?.codexAppRecoveredDispatches?.length) {
+      const owner = codexAppTurnDispatchQueue.findByTurnId(payload.activeReplyTurnId);
+      if (owner?.recovered && owner.dispatchId) {
+        send({ type: 'codex_app_progress_binding', dispatchId: owner.dispatchId, turnId: owner.turnId,
+          dispatchAttempt: owner.dispatchAttempt,
+          ...(typeof payload.activeStartedAtMs === 'number' ? { startedAtMs: payload.activeStartedAtMs } : {}) });
+      }
+    }
     // Old surviving runners omit this signed capability, so the worker
     // does not send a control record they cannot parse.
     const sideThreadId = payload.sideQuestionThreadId;
@@ -48104,7 +48126,7 @@ async function flushPending(): Promise<void> {
       : adoptInputReady ? pendingAdoptMessages
         : pendingMessages;
     const trustHead = trustQueue[0];
-    if (trustHead && lastInitConfig?.substituteReadOnly) {
+    if (trustHead && (lastInitConfig?.substituteReadOnly || lastInitConfig?.guestGuard)) {
       try {
         // This is the actual dequeue/write boundary, after any daemon or worker
         // queue wait. Every turn in an internal read-only session is checked,
@@ -54638,6 +54660,7 @@ async function spawnCliBody(
       BOTMUX_COST_DISPLAY: resolveCostDisplay(cfg.larkAppId),
       BOTMUX_CARD_PRICING: JSON.stringify(resolveBotPricingOverrides(cfg.larkAppId) ?? {}),
       [HIDE_LOCAL_ADDRESSES_ENV]: hideLocalAddressesEnvValue(cfg.hideLocalAddresses === true),
+      [GUEST_TOOL_POLICY_ENV]: resolveEffectiveGuestToolPolicy(cfg.larkAppId),
       [ADAPTIVE_REPLIES_ENV]: adaptiveRepliesEnabledForWorker(cfg.larkAppId) ? '1' : '0',
       [PLUGIN_CARD_ACTION_CAPABILITIES_ENV]: cardActionCapabilities,
     };
@@ -54682,6 +54705,7 @@ async function spawnCliBody(
       BOTMUX_REPLY_FOOTER: JSON.stringify(resolveReplyFooterPreferences(cfg.larkAppId)),
       BOTMUX_REPLY_STYLE: JSON.stringify(cfg.replyStyle ?? {}),
       [HIDE_LOCAL_ADDRESSES_ENV]: hideLocalAddressesEnvValue(cfg.hideLocalAddresses === true),
+      [GUEST_TOOL_POLICY_ENV]: resolveEffectiveGuestToolPolicy(cfg.larkAppId),
       [ADAPTIVE_REPLIES_ENV]: adaptiveRepliesEnabledForWorker(cfg.larkAppId) ? '1' : '0',
       [PLUGIN_CARD_ACTION_CAPABILITIES_ENV]: cardActionCapabilities,
     };
@@ -54758,6 +54782,7 @@ async function spawnCliBody(
     // riff env merge so a stale/forged backendConfig.env cannot turn the bot's
     // hideLocalAddresses policy off in the remote pane.
     mergedEnv[HIDE_LOCAL_ADDRESSES_ENV] = hideLocalAddressesEnvValue(cfg.hideLocalAddresses === true);
+    mergedEnv[GUEST_TOOL_POLICY_ENV] = resolveEffectiveGuestToolPolicy(cfg.larkAppId);
     // Adaptive replies are a host-resolved presentation snapshot too. Always
     // freeze the effective value (including legacy/apiOnly gates) after raw env
     // merges so stale config cannot enable or disable it inside the remote pane.
@@ -54940,6 +54965,15 @@ async function spawnCliBody(
     envValue: process.env.BOTMUX_SANDBOX,
   });
   const fileSandboxMode = fileSandboxOnlyMode(sandboxMode);
+  const guestGuard = cfg.guestGuard ? requireGuestGuardLaunch(cfg) : undefined;
+  if (guestGuard === 'sandbox') {
+    // The daemon froze `oncall` into the session; only a machine-wide
+    // BOTMUX_SANDBOX override can say otherwise, and scratch shows the whole disk.
+    if (fileSandboxMode !== 'oncall') {
+      throw new Error(`${cfg.cliId} can hold guests only in the "oncall" file sandbox, not in "${sandboxMode}"`);
+    }
+    cfg.sandboxPaths = guestSandboxPaths(cfg.sandboxPaths ?? migrateLegacySandboxFields({ ...cfg, sandbox: fileSandboxMode })?.sandboxPaths, cfg.workingDir);
+  }
   if (cfg.sharedServer && fileSandboxMode !== 'off') {
     throw new Error(`Antigravity shared server attachment cannot run under sandbox (${sandboxMode}) or readIsolation`);
   }
@@ -54981,8 +55015,8 @@ async function spawnCliBody(
   });
   const scratchRequested = sandboxMode === 'scratch';
   const sandboxRequested = fileSandboxMode !== 'off';
-  if (cfg.substituteReadOnly && runtimePlugin) {
-    throw new Error('Runtime plugin cannot prove the read-only tool contract; launch refused');
+  if ((cfg.substituteReadOnly || cfg.guestGuard) && runtimePlugin) {
+    throw new Error('Runtime plugin cannot prove the visitor tool restriction; launch refused');
   }
   if (cliAdapter.executesOutsideWorker) {
     // Provisioning always supplies a policy with the internal FD redaction.
@@ -55019,7 +55053,7 @@ async function spawnCliBody(
   // lastInitConfig for the whole generation and must not stay 'transcript'
   // while the new spawn prompts for `botmux send`.
   if (cfg.replyDelivery === 'transcript'
-      && !(isCodexAppCliId(cfg.cliId) && cfg.substituteReadOnly)
+      && !(isCodexAppCliId(cfg.cliId) && (cfg.substituteReadOnly || cfg.guestGuard))
       && !supportsTranscriptReplyDeliveryForBot(cfg.cliId, {
         sandbox: fileSandboxMode,
         env: cfg.env,
@@ -57444,6 +57478,7 @@ async function spawnCliBody(
     mcpGatewayActive: !!sessionMcpGatewayHost && !cfg.adoptMode,
     solo: cfg.solo,
     substituteReadOnly: !!cfg.substituteReadOnly,
+    guestGuard: guestGuard === 'hook',
     readOnlyTools: cfg.readOnlyTools,
     leadOnly: cfg.leadOnly,
     locale: cfg.locale,
@@ -57938,6 +57973,7 @@ async function spawnCliBody(
   // A sandboxed `botmux send` cannot read bots.json; it keeps this bot's
   // local-address policy from the snapshot taken when the worker was forked.
   childEnv[HIDE_LOCAL_ADDRESSES_ENV] = hideLocalAddressesEnvValue(cfg.hideLocalAddresses === true);
+  childEnv[GUEST_TOOL_POLICY_ENV] = resolveEffectiveGuestToolPolicy(cfg.larkAppId);
   // The reply delivery this pane's prompt was built with (after the resolved-
   // sandbox degrade above). `botmux send` words its post-send hint from it: in
   // a transcript session a progress send is answered with "the final reply is
@@ -57965,6 +58001,17 @@ async function spawnCliBody(
   // stale rcfile/tmux env (mirrors the chatBotDiscovery injection above).
   // K2: mapping pinned by paneSwitchEnv's unit test; this apply is wiring.
   Object.assign(childEnv, paneSwitchEnv());
+  if (guestGuard === 'hook') {
+    childEnv[GUEST_GUARD_ENV] = JSON.stringify({
+      v: 1, workspace: buildArgsWorkingDir, dataDir: config.session.dataDir,
+      external: cfg.guestGuard!.external, delegation: guestGuardDelegation(cfg.cliId),
+      approvals: spawnNetworkShape.loopbackShared,
+      readable: [cliAdapter.skillsDir, cliAdapter.pluginDir, cfg.skillPluginDir, ...(cfg.skillReadonlyRoots ?? []), ...(cfg.wikiReadonlyRoots ?? [])]
+        .filter(dir => !!dir).map(dir => expandHomePath(dir!)),
+      hook: guestGuardHookCommandParts(),
+    } satisfies GuestGuardLaunch);
+    Object.assign(perBotInjectEnv, prepareGuestGuardHooks(cliAdapter.id, { ...childEnv, ...perBotInjectEnv }));
+  } else delete childEnv[GUEST_GUARD_ENV];
   if (cfg.workflowNodeSession === true) childEnv[WORKFLOW_NODE_SESSION_ENV] = '1';
   else delete childEnv[WORKFLOW_NODE_SESSION_ENV];
   if (cliAdapter.injectsReadyHook) childEnv.BOTMUX_READY_COMMAND = sessionReadyHookCommand();
@@ -74422,6 +74469,11 @@ function dispatchDaemonMessage(raw: unknown, handle: unknown): unknown {
   // Input for the CLI first gets the terminal's focus back (if botmux had
   // reported it away for an away summary), except for a deferred auto-compact.
   if (msg.type !== 'request_next_step') restoreFocusForDaemonMessage(msg);
+  const guest = msg.type === 'init' ? msg : lastInitConfig;
+  if (guest?.guestGuard || guest?.substituteReadOnly) {
+    // Before the text is queued, so the transcript is matched against what was sent.
+    guardGuestMessage(msg, guestPathContext({ workspace: guest.workingDir, dataDir: config.session.dataDir, readable: [] }, guestHookHomes()));
+  }
   const execution = msg.sessionCommand?.execution;
   if (execution) workerSessionEventScope?.rememberExecution(execution);
   if (binding && workerSessionEventScope && msg.type !== 'init') return workerSessionEventScope.run(binding, () => handleContractDaemonMessage(msg, handle), execution, msg.sessionCommand?.operationId);

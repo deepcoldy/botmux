@@ -1620,6 +1620,31 @@ describe('CodexRpcEngine — transient failure taxonomy reaches recovery', () =>
     }
   }, 20_000);
 
+  it('keeps explicit compliance 409 responses out of RPC transient recovery', async () => {
+    const terminals: any[] = [];
+    const engine = makeEngine({
+      sessionId: 'rpc-model-policy',
+      env: {
+        ...process.env,
+        FAKE_TURN_STATUS: 'failed',
+        FAKE_TURN_ERROR_CODE: 'stream_error',
+        FAKE_TURN_ERROR_MESSAGE: 'unexpected status 409 Conflict: 当前模型因隐私合规要求不可用，请切换到 example-alpha',
+        FAKE_TURN_ERROR_INFO: 'internal_server_error',
+      },
+      onTurnTerminal: terminal => terminals.push(terminal),
+    });
+    try {
+      await engine.start();
+      await engine.startThread();
+      await engine.sendTurn('native model policy rejection', owner('turn-rpc-model-policy', 10));
+      await vi.waitFor(() => expect(terminals).toHaveLength(1));
+      expect(terminals[0]).toMatchObject({ status: 'failed', errorCode: 'codex_model_policy_rejected' });
+      expect(JSON.stringify(terminals[0])).not.toContain('example-alpha');
+    } finally {
+      engine.stop();
+    }
+  }, 20_000);
+
   it('keeps the native code/message fallback for non-transient RPC errors', async () => {
     const terminals: any[] = [];
     const engine = makeEngine({

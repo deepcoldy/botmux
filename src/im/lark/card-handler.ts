@@ -274,6 +274,7 @@ import { resolveEffectiveSubstituteMode } from '../../core/personal-substitute-r
 import { blocksAdoptRestart, cardAdoptMode, isSharedAdoptSession } from '../../core/shared-adopt.js';
 import { cancelQueuedWorkerTurn } from '../../core/worker-pool.js';
 import { codexAppFollowUpModeState } from '../../core/trusted-session-controller.js';
+import { GUEST_APPROVAL_ACTION } from './guest-approval-card.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────
 
@@ -310,6 +311,8 @@ export interface CardHandlerDeps {
   /** Provider-neutral external actor authorization cards. */
   externalAuthorizationCardAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
   secretaryReviewAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
+  /** Owner's answer to a guest's tool call (core/guest-guard); checks the operator itself. */
+  guestApprovalAction?: (data: CardActionData, larkAppId: string) => unknown;
   /** 授权成功后重放之前被拦截的消息，让用户无需再 @ 一遍。 */
   replayGrantedMessage?: (data: any, larkAppId: string) => void;
   /** Durable/awaitable bot-round held message replay (primary enqueues into Durable Inbox; standalone awaits processMessageEvent and returns explicit admission outcome). */
@@ -1803,7 +1806,7 @@ export async function commitRepoSelection(
           dirLabel,
           current.chatType,
           current.scope,
-          { source: 'ordinary-feishu' },
+          { source: 'ordinary-feishu', replaces: oldSession },
         );
         current.session = session;
         current.lastUserPrompt = undefined;
@@ -2611,6 +2614,7 @@ function cardClickTurnToastKey(reason: string): string {
     case 'handled': return 'card.click_turn.handled';
     case 'principal_lane': return 'card.click_turn.principal_lane';
     case 'cross_principal': return 'card.click_turn.cross_principal';
+    case 'owner_session': return 'card.click_turn.owner_session';
     case 'assistant_group': return 'card.click_turn.assistant_group';
     default: return 'card.click_turn.rejected';
   }
@@ -2814,6 +2818,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
 
   if (value?.action === 'secretary_review' && deps.secretaryReviewAction && larkAppId) {
     return deps.secretaryReviewAction(data, larkAppId);
+  }
+  if (value?.action === GUEST_APPROVAL_ACTION && deps.guestApprovalAction && larkAppId) {
+    return deps.guestApprovalAction(data, larkAppId);
   }
   if (value?.action?.startsWith('external_actor_authorization_') && deps.externalAuthorizationCardAction && larkAppId) {
     return deps.externalAuthorizationCardAction(data, larkAppId);
@@ -3814,7 +3821,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           'stale_next_step', 'expired', 'blocked', 'not_allowed', 'grant_blocked',
           'chat_mismatch', 'quota_denied', 'session_not_found', 'working_dir_mismatch',
           'working_dir_required', 'working_dir_missing', 'chat_type_mismatch',
-          'principal_lane', 'cross_principal', 'assistant_group',
+          'principal_lane', 'cross_principal', 'owner_session', 'assistant_group',
         ]);
         const failureReason = failed && result && typeof result === 'object' && 'reason' in result
           ? String(result.reason) : undefined;
