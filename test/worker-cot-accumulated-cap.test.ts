@@ -611,4 +611,37 @@ describe('worker CoT accumulated cap', () => {
     expect(update.entries).toEqual([call, head, completion, ellipsis]);
     expect(publicReplyCardTools(update.entries, true)[0]).toMatchObject({ id: call.id, completed: true, result: '' });
   });
+
+  it('does not charge hidden thinking entries against the cap when cotShowThinking is false', () => {
+    const w = worker(true);
+    w.lastInitConfig = { cliId: 'antigravity', cotShowThinking: false };
+    const turn = { turnId: 'om_hidden_thinking' };
+    // Hidden thinking exceeds the cap many times over, but must not consume display budget
+    // while still reporting model_output activity.
+    w.observeCotEntries([{ kind: 'thinking', text: 't'.repeat(CAP * 5) }], turn);
+    expect(w.thinkingTotalChars).toBe(0);
+    expect(w.thinkingCapNoted).toBe(false);
+    expect(w.thinkingEntries).toEqual([]);
+    expect(w.send).toHaveBeenCalledWith({ type: 'turn_progress', ...turn, stage: 'model_output' });
+
+    const call: CotEntry = { kind: 'tool_call', id: 'c1', name: 'Bash', args: '12345' };
+    const note: CotEntry = { kind: 'text', text: 'visible progress' };
+    w.observeCotEntries([call, note], turn);
+    expect(w.thinkingEntries).toEqual([call, note]);
+    expect(w.thinkingCapNoted).toBe(false);
+
+    // Once visible entries hit the cap, the terminal ellipsis is emitted as visible text
+    // and late tool_result completion still pairs cleanly before the ellipsis.
+    w.observeCotEntries([{ kind: 'text', text: 'v'.repeat(CAP + 20) }], turn);
+    expect(w.thinkingCapNoted).toBe(true);
+    expect(w.thinkingEntries.at(-1)).toEqual({ kind: 'text', text: '…' });
+
+    w.observeCotEntries([{ kind: 'tool_result', id: 'c1', result: 'done' }], turn);
+    w.flushThinkingUpdate();
+    const update = w.send.mock.lastCall![0];
+    expect(update.entries.slice(-2)).toEqual([
+      { kind: 'tool_result', id: 'c1', result: '' },
+      { kind: 'text', text: '…' },
+    ]);
+  });
 });
