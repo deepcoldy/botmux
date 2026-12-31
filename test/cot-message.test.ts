@@ -2521,6 +2521,24 @@ describe('AG-UI event ordering and tool call parent binding', () => {
     }
   });
 
+  it('renders dedicated subagent and swarm labels and task icons', async () => {
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([
+      { kind: 'tool_call', id: 'sub1', name: 'invoke_subagent', args: JSON.stringify({ Role: '财务视觉质检', TypeName: 'research' }), subject: '财务视觉质检 (research)' },
+      { kind: 'tool_result', id: 'sub1', result: 'ok' },
+      { kind: 'tool_call', id: 'sw1', name: 'swarm', args: JSON.stringify({ action: 'add', name: 'billing-auditor' }), subject: 'add billing-auditor' },
+      { kind: 'tool_result', id: 'sw1', result: 'ok' },
+    ]));
+    await flush();
+    const starts = pushedEvents().filter(e => e.type === 'TOOL_CALL_START');
+    const subStart = starts.find(e => e.content.toolCallId === 'sub1')!.content;
+    const swStart = starts.find(e => e.content.toolCallId === 'sw1')!.content;
+    expect(subStart.icon).toBe('task');
+    expect(subStart.title).toBe('子代理 · 财务视觉质检 (research)');
+    expect(swStart.icon).toBe('task');
+    expect(swStart.title).toBe('Swarm 协作 · add billing-auditor');
+  });
+
   it('skips CoT creation for non-Lark virtual chatIds such as schedule-private:*', async () => {
     const ds = makeDs({ chatId: 'schedule-private:52c23661' });
     expect(handleCotThinkingUpdate(ds, upd([think('scheduled step')]))).toBe(false);

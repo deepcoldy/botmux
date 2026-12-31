@@ -3818,6 +3818,8 @@ export const messages: Record<string, string> = {
   'cot.tool.read': 'Read file',
   'cot.tool.search': 'Search',
   'cot.tool.task': 'Manage tasks',
+  'cot.tool.subagent': 'Subagent',
+  'cot.tool.swarm': 'Swarm',
   'cot.tool.default': 'Call {name}',
   'cot.compact.tools': 'tools',
   'cot.compact.test': 'Tests',
