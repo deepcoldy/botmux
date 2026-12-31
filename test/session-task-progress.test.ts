@@ -1,13 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { SuperAgentStore, superAgentDbPath } from "../src/core/superagent/store.js";
+import { chatAppLink, threadAppLink } from "../src/im/lark/lark-hosts.js";
 import { __resetTodoStateCacheForTest, parseOpenTodos } from "../src/services/todo-state.js";
 import { __resetTranscriptResolverCacheForTest } from "../src/services/transcript-resolver.js";
 import { seedPersistedSessionRows } from "./helpers/session-store-disk.js";
 import {
   __resetTaskProgressCacheForTest,
+  collectSuperAgentTicketProgress,
   isTaskProgressSettled,
+  MAX_DISPLAY_SUPERAGENT_TICKETS,
+  MAX_RECENT_DONE_SUPERAGENT_TICKETS,
   parseNativeSubagents,
   readSessionTaskProgress,
   resolveTaskProgressConfig,
@@ -1602,5 +1607,396 @@ describe("Codex spawn_agent refusal settlement (#4987)", () => {
     expect(children).toHaveLength(2);
     expect(children.find(child => child.id === cid1)).toMatchObject({ state: "failed" });
     expect(children.find(child => child.id === threadId)).toMatchObject({ state: "running" });
+  });
+});
+
+describe("SuperAgent ticket progress aggregation", () => {
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "botmux-sa-progress-"));
+    __resetTaskProgressCacheForTest();
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("returns empty without creating superagent.sqlite when DB is absent or SuperAgent is disabled", () => {
+    const dbPath = superAgentDbPath(tempDir);
+    expect(existsSync(dbPath)).toBe(false);
+
+    const items = collectSuperAgentTicketProgress({
+      routerAppId: "cli_router_1",
+      sessionId: "sess_router_1",
+      chatId: "oc_home_1",
+      superAgentConfig: { enabled: true, routerHomeChatId: "oc_home_1" },
+      dataDir: tempDir,
+    });
+    expect(items).toEqual([]);
+    expect(existsSync(dbPath)).toBe(false);
+
+    const store = new SuperAgentStore(dbPath);
+    try {
+      store.createTicket({
+        routerAppId: "cli_router_1",
+        title: "Build dashboard",
+        status: "running",
+        originChatId: "oc_home_1",
+        workerAppId: "cli_worker_1",
+        workerChatId: "oc_worker_chat",
+        workerThreadRoot: "om_w_root_1",
+        workerThreadId: "omt_w_thread_1",
+      });
+    } finally {
+      store.close();
+    }
+
+    const disabledItems = collectSuperAgentTicketProgress({
+      routerAppId: "cli_router_1",
+      sessionId: "sess_router_1",
+      chatId: "oc_home_1",
+      superAgentConfig: { enabled: false },
+      dataDir: tempDir,
+    });
+    expect(disabledItems).toEqual([]);
+  });
+
+  it("collects active and recent done tickets in unified mode, maps states, formats #T-N titles, and builds jump links", () => {
+    const store = new SuperAgentStore(superAgentDbPath(tempDir));
+    try {
+      store.upsertRouterState("cli_router_1", { homeChatId: "oc_home_1" }, 1000);
+      store.createTicket({
+        routerAppId: "cli_router_1",
+        title: "Investigate cache miss",
+        status: "running",
+        originChatId: "oc_home_1",
+        workerAppId: "cli_worker_a",
+        workerChatId: "oc_home_1",
+        workerThreadRoot: "om_w_1",
+        workerThreadId: "omt_w_1",
+        workerSessionId: "sess_w_1",
+        now: 2000,
+      });
+      store.createTicket({
+        routerAppId: "cli_router_1",
+        title: "#T-2 Wait for schema review",
+        status: "waiting",
+        originChatId: "oc_other_origin",
+        workerAppId: "cli_worker_b",
+        workerChatId: "oc_dedicated_group",
+        now: 3000,
+      });
+      store.createTicket({
+        routerAppId: "cli_router_1",
+        title: "Queued follow-up task",
+        status: "open",
+        originChatId: "oc_home_1",
+        workerAppId: "cli_worker_a",
+        workerChatId: "oc_home_1",
+        workerThreadRoot: "om_w_3",
+        now: 2500,
+      });
+      store.createTicket({
+        routerAppId: "cli_router_1",
+        title: "Completed migration",
+        status: "done",
+        originChatId: "oc_home_1",
+        workerAppId: "cli_worker_a",
+        workerChatId: "oc_home_1",
+        workerThreadRoot: "om_w_4",
+        workerThreadId: "omt_w_4",
+        now: 4000,
+      });
+      store.createTicket({
+        routerAppId: "cli_router_1",
+        title: "Archived old ticket",
+        status: "closed",
+        originChatId: "oc_home_1",
+        now: 5000,
+      });
+    } finally {
+      store.close();
+    }
+
+    // Backfill workerThreadId from session store for T-3 (which has workerThreadRoot om_w_3 but no workerThreadId in SQLite).
+    seedPersistedSessionRows(tempDir, "cli_worker_a", [
+      {
+        sessionId: "sess_w_3",
+        larkAppId: "cli_worker_a",
+        chatId: "oc_home_1",
+        rootMessageId: "om_w_3",
+        larkThreadId: "omt_w_3_from_session",
+        status: "active",
+      },
+    ]);
+
+    const items = collectSuperAgentTicketProgress({
+      routerAppId: "cli_router_1",
+      sessionId: "sess_router_1",
+      chatId: "oc_home_1",
+      superAgentConfig: { enabled: true, routerSessionMode: "unified", routerHomeChatId: "oc_home_1" },
+      dataDir: tempDir,
+      botDisplayName: appId => (appId === "cli_worker_a" ? "Worker Alpha" : appId === "cli_worker_b" ? "Worker Beta" : appId),
+      brand: "feishu",
+    });
+
+    // Active tickets come first (ordered by last_routed_at DESC), followed by recent done; closed is excluded.
+    expect(items.map(i => i.id)).toEqual(["T-2", "T-3", "T-1", "T-4"]);
+    expect(items[0]).toEqual({
+      kind: "superagent",
+      id: "T-2",
+      title: "#T-2 Wait for schema review", // not double-prefixed
+      assignee: "Worker Beta",
+      state: "waiting",
+      url: chatAppLink("oc_dedicated_group", "feishu"),
+    });
+    expect(items[1]).toEqual({
+      kind: "superagent",
+      id: "T-3",
+      title: "#T-3 Queued follow-up task",
+      assignee: "Worker Alpha",
+      state: "dispatched",
+      url: threadAppLink("oc_home_1", "omt_w_3_from_session", "feishu"),
+    });
+    expect(items[2]).toEqual({
+      kind: "superagent",
+      id: "T-1",
+      title: "#T-1 Investigate cache miss",
+      assignee: "Worker Alpha",
+      state: "running",
+      url: threadAppLink("oc_home_1", "omt_w_1", "feishu"),
+    });
+    expect(items[3]).toEqual({
+      kind: "superagent",
+      id: "T-4",
+      title: "#T-4 Completed migration",
+      assignee: "Worker Alpha",
+      state: "done",
+      url: threadAppLink("oc_home_1", "omt_w_4", "feishu"),
+    });
+
+    // Non-home chat or worker subthread must not show the router's ticket list.
+    expect(collectSuperAgentTicketProgress({
+      routerAppId: "cli_router_1",
+      sessionId: "sess_other_group",
+      chatId: "oc_unrelated_group",
+      superAgentConfig: { enabled: true, routerSessionMode: "unified", routerHomeChatId: "oc_home_1" },
+      dataDir: tempDir,
+    })).toEqual([]);
+
+    expect(collectSuperAgentTicketProgress({
+      routerAppId: "cli_router_1",
+      sessionId: "sess_w_1",
+      chatId: "oc_home_1",
+      rootMessageId: "om_w_1",
+      superAgentConfig: { enabled: true, routerSessionMode: "unified", routerHomeChatId: "oc_home_1" },
+      dataDir: tempDir,
+    })).toEqual([]);
+  });
+
+  it("scopes tickets by originChatId and originRootMessageId in per_chat mode", () => {
+    const store = new SuperAgentStore(superAgentDbPath(tempDir));
+    try {
+      store.createTicket({
+        routerAppId: "cli_router_1",
+        title: "Chat A root 1 task",
+        status: "running",
+        originChatId: "oc_chat_a",
+        originRootMessageId: "om_origin_1",
+        now: 1000,
+      });
+      store.createTicket({
+        routerAppId: "cli_router_1",
+        title: "Chat A root 2 task",
+        status: "running",
+        originChatId: "oc_chat_a",
+        originRootMessageId: "om_origin_2",
+        now: 2000,
+      });
+      store.createTicket({
+        routerAppId: "cli_router_1",
+        title: "Chat B task",
+        status: "running",
+        originChatId: "oc_chat_b",
+        now: 3000,
+      });
+    } finally {
+      store.close();
+    }
+
+    const cfg = { enabled: true, routerSessionMode: "per_chat" as const, globalChatIds: ["oc_chat_a", "oc_chat_b"] };
+    const chatARoot1 = collectSuperAgentTicketProgress({
+      routerAppId: "cli_router_1",
+      sessionId: "sess_a_1",
+      chatId: "oc_chat_a",
+      rootMessageId: "om_origin_1",
+      superAgentConfig: cfg,
+      dataDir: tempDir,
+    });
+    expect(chatARoot1.map(i => i.id)).toEqual(["T-1"]);
+
+    const chatB = collectSuperAgentTicketProgress({
+      routerAppId: "cli_router_1",
+      sessionId: "sess_b",
+      chatId: "oc_chat_b",
+      superAgentConfig: cfg,
+      dataDir: tempDir,
+    });
+    expect(chatB.map(i => i.id)).toEqual(["T-3"]);
+  });
+
+  it("caps active and recent done tickets cleanly and prioritizes active over done", () => {
+    const store = new SuperAgentStore(superAgentDbPath(tempDir));
+    try {
+      store.upsertRouterState("cli_router_1", { homeChatId: "oc_home_1" }, 1000);
+      for (let i = 1; i <= 5; i++) {
+        store.createTicket({
+          routerAppId: "cli_router_1",
+          title: `Done ticket ${i}`,
+          status: "done",
+          originChatId: "oc_home_1",
+          now: 1000 + i * 100,
+        });
+      }
+      for (let i = 1; i <= 2; i++) {
+        store.createTicket({
+          routerAppId: "cli_router_1",
+          title: `Active ticket ${i}`,
+          status: "running",
+          originChatId: "oc_home_1",
+          now: 2000 + i * 100,
+        });
+      }
+    } finally {
+      store.close();
+    }
+
+    // 2 active + at most MAX_RECENT_DONE_SUPERAGENT_TICKETS (3) done = 5 items.
+    const mixed = collectSuperAgentTicketProgress({
+      routerAppId: "cli_router_1",
+      sessionId: "sess_router_1",
+      chatId: "oc_home_1",
+      superAgentConfig: { enabled: true, routerHomeChatId: "oc_home_1" },
+      dataDir: tempDir,
+    });
+    expect(mixed).toHaveLength(2 + MAX_RECENT_DONE_SUPERAGENT_TICKETS);
+    expect(mixed.slice(0, 2).every(i => i.state === "running")).toBe(true);
+    expect(mixed.slice(2).every(i => i.state === "done")).toBe(true);
+
+    // Add 8 more active tickets: total must be capped at MAX_DISPLAY_SUPERAGENT_TICKETS (8), all active.
+    const store2 = new SuperAgentStore(superAgentDbPath(tempDir));
+    try {
+      for (let i = 3; i <= 10; i++) {
+        store2.createTicket({
+          routerAppId: "cli_router_1",
+          title: `Active ticket ${i}`,
+          status: "running",
+          originChatId: "oc_home_1",
+          now: 3000 + i * 100,
+        });
+      }
+    } finally {
+      store2.close();
+    }
+
+    const saturated = collectSuperAgentTicketProgress({
+      routerAppId: "cli_router_1",
+      sessionId: "sess_router_1",
+      chatId: "oc_home_1",
+      superAgentConfig: { enabled: true, routerHomeChatId: "oc_home_1" },
+      dataDir: tempDir,
+    });
+    expect(saturated).toHaveLength(MAX_DISPLAY_SUPERAGENT_TICKETS);
+    expect(saturated.every(i => i.state === "running")).toBe(true);
+  });
+
+  it("coexists with dispatched subtopics in readSessionTaskProgress and deduplicates overlapping threads", () => {
+    // Seed 1 dispatched subtopic pointing to om_shared_root / omt_shared_thread
+    writeFileSync(join(tempDir, "orchestrate-dispatch.json"), JSON.stringify({
+      om_shared_root: {
+        orchSessionId: "sess_router_1",
+        orchChatId: "oc_home_1",
+        targetChatId: "oc_home_1",
+        targetAppIds: ["cli_worker_1"],
+        title: "Dispatched shared topic",
+        createdAt: 1000,
+      },
+      om_dispatch_only: {
+        orchSessionId: "sess_router_1",
+        orchChatId: "oc_home_1",
+        targetChatId: "oc_home_1",
+        targetAppIds: ["cli_worker_1"],
+        title: "Dispatched exclusive topic",
+        createdAt: 1100,
+      },
+    }));
+    seedPersistedSessionRows(tempDir, "cli_worker_1", [
+      {
+        sessionId: "sess_disp_shared",
+        larkAppId: "cli_worker_1",
+        chatId: "oc_home_1",
+        rootMessageId: "om_shared_root",
+        larkThreadId: "omt_shared_thread",
+        status: "active",
+      },
+      {
+        sessionId: "sess_disp_only",
+        larkAppId: "cli_worker_1",
+        chatId: "oc_home_1",
+        rootMessageId: "om_dispatch_only",
+        larkThreadId: "omt_dispatch_only",
+        status: "active",
+      },
+    ]);
+
+    const store = new SuperAgentStore(superAgentDbPath(tempDir));
+    try {
+      store.upsertRouterState("cli_router_1", { homeChatId: "oc_home_1" }, 1000);
+      // Duplicate thread root as om_shared_root -> should be deduplicated
+      store.createTicket({
+        routerAppId: "cli_router_1",
+        title: "Overlapping ticket",
+        status: "running",
+        originChatId: "oc_home_1",
+        workerAppId: "cli_worker_1",
+        workerChatId: "oc_home_1",
+        workerThreadRoot: "om_shared_root",
+        workerThreadId: "omt_shared_thread",
+        now: 2000,
+      });
+      // Distinct SuperAgent ticket -> should be included alongside dispatch subtopics
+      store.createTicket({
+        routerAppId: "cli_router_1",
+        title: "Dedicated SuperAgent ticket",
+        status: "running",
+        originChatId: "oc_home_1",
+        workerAppId: "cli_worker_2",
+        workerChatId: "oc_home_1",
+        workerThreadRoot: "om_sa_unique",
+        workerThreadId: "omt_sa_unique",
+        now: 3000,
+      });
+    } finally {
+      store.close();
+    }
+
+    const snapshot = readSessionTaskProgress({
+      sessionId: "sess_router_1",
+      cliId: "claude",
+      larkAppId: "cli_router_1",
+      chatId: "oc_home_1",
+      superAgentConfig: { enabled: true, routerHomeChatId: "oc_home_1" },
+      dataDir: tempDir,
+      localAppIds: new Set(["cli_router_1", "cli_worker_1", "cli_worker_2"]),
+      brand: "feishu",
+    });
+
+    expect(shouldRenderTaskProgress(snapshot)).toBe(true);
+    expect(snapshot.children.map(c => ({ kind: c.kind, id: c.id }))).toEqual([
+      { kind: "subtopic", id: "om_shared_root" },
+      { kind: "subtopic", id: "om_dispatch_only" },
+      { kind: "superagent", id: "T-2" },
+    ]);
   });
 });

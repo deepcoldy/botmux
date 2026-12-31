@@ -252,6 +252,8 @@ export async function publishReplyCardAsk(
       const taskProgress = readRenderableSessionTaskProgress({
         larkAppId: ask.larkAppId,
         sessionId: record.sessionId,
+        chatId: sess?.chatId ?? ask.chatId,
+        rootMessageId: sess?.rootMessageId,
         cliId,
         planSinceMs: replyCardPlanStart(cliId, record, hidden),
         turnStartedAtMs: replyCardTurnStartedAtMs(record),

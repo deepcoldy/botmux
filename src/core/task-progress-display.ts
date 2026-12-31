@@ -148,6 +148,8 @@ export function currentTurnStartedAtMs(ds: DaemonSession): number | undefined {
 export function readRenderableSessionTaskProgress(opts: {
   larkAppId: string | undefined;
   sessionId: string;
+  chatId?: string;
+  rootMessageId?: string;
   cliId: CliId | string | undefined;
   cliSessionId?: string;
   cwd?: string;
@@ -160,6 +162,14 @@ export function readRenderableSessionTaskProgress(opts: {
 }): SessionTaskProgressSnapshot | undefined {
   const resolved = resolveBotTaskProgressConfig(opts.larkAppId);
   if (!resolved.enabled) return undefined;
+  const superAgentConfig = (() => {
+    if (!opts.larkAppId) return undefined;
+    try {
+      return getBot(opts.larkAppId).config.superAgent;
+    } catch {
+      return undefined;
+    }
+  })();
   const dataDir = opts.dataDir ?? config.session.dataDir;
   let localAppIds: Set<string>;
   try {
@@ -175,6 +185,9 @@ export function readRenderableSessionTaskProgress(opts: {
     cliSessionId: opts.cliSessionId,
     cwd: opts.cwd,
     larkAppId: opts.larkAppId,
+    chatId: opts.chatId,
+    rootMessageId: opts.rootMessageId,
+    superAgentConfig,
     dataDir,
     localAppIds,
     botDisplayName: appId => lookupCrossProcessBotDisplayName(appId, dataDir),
