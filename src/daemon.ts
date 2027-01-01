@@ -1840,6 +1840,7 @@ function startAdminUnionsPublisher(larkAppId: string): void {
 let vcMeetingTerminalReconciler: VcMeetingTerminalReconciler | undefined;
 import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canTalk, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, ensureBotMenuEventSubscribed, ensureReactionCreatedEventSubscribed, ensureBotOpenId, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
 import { handleBotMenuClick, selectPrivateChatMenuTarget, type BotMenuClickEvent, type BotMenuExecutionInput, type BotMenuPrivateChat, type BotMenuRuntime } from './im/lark/bot-menu.js';
+import { privateChatMenuBtwSessionSupported } from './core/private-chat-menu.js';
 import { buildReactionRoutingContext, buildReactionSyntheticMessage, handleReactionCreated, selectReactionSessionTarget, type ReactionActiveSessionCandidate, type ReactionCreatedEvent, type ReactionEventRuntime } from './im/lark/reaction-event.js';
 import { ingressGapApplicationContext } from './im/lark/ingress-gap-recovery.js';
 import { commitDocCommentPollCursor, docCommentThreadAnchor, getDocSubscription, isDocNativeWatchSubscription, isPollingDocTriggerMode, listAllDocSubscriptions, normalizeDocNativeWatchSubscription, putDocSubscription, recordDocWatchActivity, removeDocSubscription, settleDocCommentWsDelivery, type DocSubscription } from './services/doc-subs-store.js';
@@ -10580,6 +10581,14 @@ async function handlePrivateChatMenuClick(
       evaluateTalk(larkAppId, chatId, openId, undefined, unionId, 'p2p').allowed,
     resolvePrivateChat: openId => resolvePrivateChatMenuTarget(larkAppId, openId),
     effectiveCliId: chat => privateChatMenuEffectiveCliId(larkAppId, chat),
+    btwSessionSupported: chat => {
+      const ds = findActivePrivateChatSession(larkAppId, chat);
+      if (!ds) return true;
+      return privateChatMenuBtwSessionSupported(ds, {
+        antigravityTransport: guardRoutingTransport(getBot(larkAppId).config, ds),
+        privateReply: privateReplyEnabled(ds.session),
+      });
+    },
     cliDisplayName: cliId => getCliDisplayName((cliId ?? 'claude-code') as CliId),
     canRunCommand: (command, openId, unionId, chat) =>
       humanCanRunDaemonCommand(larkAppId, chat?.chatId ?? '', openId, unionId, command, 'p2p'),

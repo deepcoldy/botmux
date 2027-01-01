@@ -12,6 +12,9 @@
  * those limits at the type/test boundary.
  */
 import { commandSpec, type CommandSpec } from './command-schema.js';
+import { isSilentMessageListenerSession } from './message-listener-silence.js';
+import { isRemoteBackendId } from './remote-cli-ids.js';
+import type { DaemonSession } from './types.js';
 
 export const PRIVATE_CHAT_MENU_EVENT_KEY_PREFIX = 'botmux.menu.v1.';
 export const PRIVATE_CHAT_MENU_MAX_GROUPS = 5;
@@ -48,7 +51,8 @@ export interface PrivateChatMenuCommand {
    * names only the daemon handler's CLI. For `/btw` the daemon handler is
    * Codex App only, while Claude Code, Codex and Antigravity reach their own
    * native side-question flow through passthrough. Replaces the schema CLI
-   * gate for this menu click when present.
+   * gate for this menu click when present. `/btw` additionally requires the
+   * active session to pass `privateChatMenuBtwSessionSupported`.
    */
   readonly supportedCliIds?: readonly string[];
 }
@@ -168,4 +172,50 @@ const MENU_INDEX: ReadonlyMap<string, ResolvedPrivateChatMenuCommand> = (() => {
 /** Resolve a Feishu `application.bot.menu_v6` event key to its menu command. */
 export function resolvePrivateChatMenuCommand(eventKey: string): ResolvedPrivateChatMenuCommand | undefined {
   return MENU_INDEX.get(eventKey.trim());
+}
+
+export interface PrivateChatMenuBtwSessionContext {
+  /** Resolved from the active session's frozen env, with the bot env fallback. */
+  readonly antigravityTransport: 'terminal' | 'acp';
+  readonly privateReply: boolean;
+}
+
+/**
+ * Additional `/btw` menu gate for persistent session capabilities. The static
+ * `supportedCliIds` list answers whether a CLI has a side-question flow; this
+ * predicate answers whether the ACTIVE session's launch/transport/backend can
+ * actually deliver it. Transient states (busy worker, missing native id while
+ * starting, restart/transfer) deliberately stay out of this gate and retain the
+ * execution path's more specific unavailable/busy response.
+ *
+ * Local adopted Claude/Codex panes retain their existing raw-passthrough path.
+ * Codex App and Antigravity have explicit adopted-session refusals, while every
+ * remote backend lacks the local side-question input surface.
+ */
+export function privateChatMenuBtwSessionSupported(
+  ds: DaemonSession,
+  context: PrivateChatMenuBtwSessionContext,
+): boolean {
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
+  const backendType = ds.initConfig?.backendType ?? ds.session.backendType;
+  if (backendType !== undefined && isRemoteBackendId(backendType)) return false;
+
+  const adopted = !!(ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode);
+  switch (cliId) {
+    case 'codex-app':
+      return !adopted
+        && !ds.session.principalLane
+        && !context.privateReply
+        && !isSilentMessageListenerSession(ds.session);
+    case 'codex':
+      return ds.initConfig?.codexRpcInput !== true;
+    case 'antigravity':
+      return context.antigravityTransport === 'terminal'
+        && !adopted
+        && ds.initConfig?.sandbox !== 'scratch'
+        && !ds.session.principalLane
+        && !context.privateReply;
+    default:
+      return true;
+  }
 }
