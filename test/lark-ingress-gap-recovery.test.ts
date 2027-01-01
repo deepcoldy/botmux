@@ -2068,6 +2068,34 @@ describe('断线、重试、关闭与在途补收交叠', () => {
     expect(turnIds(bot)).toEqual(['om_gap_read_only', 'om_gap_missed']);
   });
 
+  it('Bot 持有话题里的分身补收仍受 30 分钟限制，普通线程路由不受影响', async () => {
+    const owner = 'ou_gap_owner_old_owned';
+    const chatId = 'oc_gap_old_owned';
+    const bot = newBot({ extraHandlers: {
+      isSessionOwner: (anchor: string) => anchor === 'om_gap_old_root',
+    } });
+    mergeGlobalConfig({ personalSubstitute: {
+      enabled: true, targetBotAppId: bot.appId, transport: 'platform', targets: [{ openId: owner }],
+      enableGroup: true, triggerPrefixes: ['/ai'],
+    } });
+    cleanups.push(() => mergeGlobalConfig({ personalSubstitute: null }));
+    await online(bot);
+    net.chats.set(bot.appId, [{ chatId }]);
+    disconnect(bot, T0 + 30_000);
+    const topic = { rootId: 'om_gap_old_root', threadId: 'omt_gap_old' };
+    net.history.set(chatId, [
+      row({ id: 'om_gap_old_top', chatId, at: T0 + 20 * MIN, mentions: [owner], text: '/ai 顶层旧问题' }),
+      row({ id: 'om_gap_old_topic', chatId, at: T0 + 20 * MIN + 1_000, mentions: [owner], text: '/ai 话题旧问题', topic }),
+      row({ id: 'om_gap_combined_old', chatId, at: T0 + 20 * MIN + 2_000, mentions: [bot.openId, owner], text: '/ai 双提及旧问题', topic }),
+      row({ id: 'om_gap_old_direct', chatId, at: T0 + 20 * MIN + 3_000, mentions: [bot.openId], text: '普通 @Bot 续聊', topic }),
+      row({ id: 'om_gap_recent_anchor', chatId, at: T0 + 50 * MIN, mentions: [owner], text: '/ai 近期对照' }),
+    ]);
+    await reconnect(bot, T0 + HOUR);
+    await vi.waitFor(() => expect(turnIds(bot)).toContain('om_gap_recent_anchor'));
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_gap_old_direct', 'om_gap_recent_anchor']);
+  });
+
   it.each(['auto', 'platform'] as const)('Bot 在群时，%s 分身补收不会被原生轮询的让路规则丢掉', async inboundTransport => {
     const owner = `ou_gap_owner_${inboundTransport}`;
     const chatId = `oc_gap_twin_${inboundTransport}`;

@@ -337,6 +337,8 @@ export function classifyIngressGapMessages(input: {
   messageForControlCommand?: (event: any) => any;
   /** 群里没 @ 本 bot 的真人消息，可能触发 AI 分身时返回 true。同样只决定交不交回原入口。 */
   mayTriggerSubstitute?: (event: any) => boolean;
+  /** 消息是超过分身补收时限的有效候选；直接 @ 本 bot 的普通路由不走这个时限。 */
+  isExpiredSubstitute?: (event: any) => boolean;
 }): IngressGapVerdict[] {
   const repliedBy = new Map<string, string>();
   for (const event of input.events) {
@@ -361,7 +363,13 @@ export function classifyIngressGapMessages(input: {
       && input.mayDispatchBotMessage?.(event) === true;
     if (botSender && !botCandidate) return verdict('bot-sender');
     if ((message.message_type ?? message.msg_type) === 'system') return verdict('system');
-    if (message.chat_type !== 'p2p' && !messageMentionsBot(message, input.larkAppId, input.botOpenId)
+    const mentionedThisBot = messageMentionsBot(message, input.larkAppId, input.botOpenId);
+    // Any expired personal-substitute candidate stays capped, including an
+    // intentional @Bot+@owner hand-off. Bot-only input has no such candidate.
+    if (message.chat_type !== 'p2p' && input.isExpiredSubstitute?.(event)) {
+      return verdict('not-mentioned');
+    }
+    if (message.chat_type !== 'p2p' && !mentionedThisBot
         && !botCandidate && !input.mayContinueWithoutMention?.(message) && !input.mayTriggerSubstitute?.(event)) {
       return verdict('not-mentioned');
     }

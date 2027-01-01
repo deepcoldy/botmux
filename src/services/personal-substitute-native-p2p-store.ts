@@ -40,6 +40,9 @@ export type NativeP2pThread = {
   /** Omitted only for a successful send awaiting a conclusive root lookup. */
   threadId?: string;
   lastActivityMs: number;
+  /** Newly discovered work starts unread; only a complete topic read clears it.
+   * Legacy rows without the flag are dormant and may be recycled normally. */
+  unread?: boolean;
   settled: string[];
   pending?: string;
 };
@@ -127,21 +130,31 @@ function normalizeThread(raw: unknown): NativeP2pThread {
       || !validId(t.rootMessageId) || !/^om_[\w-]+$/.test(t.rootMessageId)
       || (t.threadId !== undefined && (!isNativeTopicId(t.threadId) || !validId(t.threadId)))
       || !validTimestamp(t.lastActivityMs) || !Array.isArray(t.settled) || !t.settled.every(validId)
-      || (t.pending !== undefined && !validId(t.pending))) throw new Error('invalid_native_p2p_thread');
+      || (t.pending !== undefined && !validId(t.pending))
+      || (t.unread !== undefined && typeof t.unread !== 'boolean')) throw new Error('invalid_native_p2p_thread');
   return {
     chatId: t.chatId, rootMessageId: t.rootMessageId, threadId: t.threadId,
-    lastActivityMs: t.lastActivityMs, settled: t.settled.slice(-MAX_THREAD_SETTLED_IDS), pending: t.pending,
+    lastActivityMs: t.lastActivityMs, unread: t.unread === true,
+    settled: t.settled.slice(-MAX_THREAD_SETTLED_IDS), pending: t.pending,
   };
+}
+
+function hasUnreadWork(thread: NativeP2pThread): boolean {
+  return thread.pending !== undefined || thread.unread === true;
 }
 
 function pruneThreads(owner: OwnerCursor, now: number): void {
   if (!owner.threads) return;
   const recent = owner.threads.filter(t => t.lastActivityMs >= now - THREAD_TTL_MS);
-  // Preserve round-robin order independently of LRU retention. Prefer work
-  // interrupted before settlement, but never exceed the per-owner bound.
-  const keep = new Set([...recent].sort((a, b) =>
-    Number(!!b.pending) - Number(!!a.pending) || b.lastActivityMs - a.lastActivityMs)
-    .slice(0, MAX_TRACKED_THREADS_PER_OWNER));
+  const unread = recent.filter(hasUnreadWork);
+  const dormant = recent.filter(t => !hasUnreadWork(t))
+    .sort((a, b) => b.lastActivityMs - a.lastActivityMs);
+  // Never evict discovered-but-unread work to make room for another discovery.
+  // trackThread refuses new work at the bound; dormant rows fill remaining slots.
+  const keep = new Set([
+    ...unread,
+    ...dormant.slice(0, Math.max(0, MAX_TRACKED_THREADS_PER_OWNER - unread.length)),
+  ]);
   owner.threads = recent.filter(t => keep.has(t));
 }
 
@@ -497,7 +510,7 @@ export class PersonalSubstituteNativeP2pStore {
    * an existing epoch, never restore a disabled one or change a root binding. */
   trackThread(appId: string, ownerId: string, epoch: number,
     seed: Omit<NativeP2pThread, 'settled' | 'pending'>, now: number): boolean {
-    const next = normalizeThread({ ...seed, settled: [] });
+    const next = normalizeThread({ ...seed, settled: [], unread: seed.unread ?? true });
     return this.mutate(store => {
       const owner = store.bots[appId]?.[ownerId];
       if (!owner || owner.epoch !== epoch) return false;
@@ -508,10 +521,12 @@ export class PersonalSubstituteNativeP2pStore {
         if (existing.chatId !== next.chatId
             || (existing.threadId && next.threadId && existing.threadId !== next.threadId)) return false;
         existing.threadId ??= next.threadId;
+        if (seed.unread === true) existing.unread = true;
         existing.lastActivityMs = Math.max(existing.lastActivityMs, next.lastActivityMs);
       } else {
-        // Give a new topic its first read immediately. Stable pruning also
-        // favors it over equally recent idle topics when the queue is full.
+        // A full unread set must drain before another discovery can claim a slot.
+        if (threads.filter(hasUnreadWork).length >= MAX_TRACKED_THREADS_PER_OWNER) return false;
+        // Give a new topic its first read immediately. Dormant rows may be recycled.
         next.lastActivityMs = Math.max(next.lastActivityMs, now);
         threads.unshift(next);
       }
@@ -556,6 +571,7 @@ export class PersonalSubstituteNativeP2pStore {
       const current = owner.threads[index]!;
       if (current.threadId !== thread.threadId) return false;
       if (action === 'rotate') {
+        current.unread = thread.unread === true;
         owner.threads.push(...owner.threads.splice(index, 1));
       } else if (action === 'discard') {
         if (!current.threadId) owner.threads.splice(index, 1);

@@ -3195,7 +3195,7 @@ describe('native DM thread discovery', () => {
 
   it.each([10, 64])('reads a newly opened topic ahead of %i idle topics, then rotates it', async count => {
     const store = setup();
-    for (let i = 0; i <= count; i++) store.trackThread(...ids, 0, seed(i, NOW), NOW);
+    for (let i = 0; i <= count; i++) store.trackThread(...ids, 0, { ...seed(i, NOW), unread: i === count }, NOW);
     const reads: string[] = [];
     const deliver = vi.fn();
     await round(store, async path => {
@@ -3211,6 +3211,31 @@ describe('native DM thread discovery', () => {
     const after = store.trackedThreads(...ids).map(({ thread }) => thread.threadId);
     expect(after).toHaveLength(Math.min(count + 1, 64));
     expect(after.slice(-reads.length)).toEqual(reads);
+  });
+
+  it('defers new registrations at 64 unread topics and frees capacity only after successful reads', async () => {
+    const store = setup();
+    for (let i = 0; i < 64; i++) expect(store.trackThread(...ids, 0, seed(i), NOW)).toBe(true);
+    expect(store.trackThread(...ids, 0, seed(64), NOW)).toBe(false);
+    expect(store.trackedThreads(...ids)).toHaveLength(64);
+    expect(store.trackedThreads(...ids).some(({ thread }) => thread.threadId === 'omt_0')).toBe(true);
+
+    const reads: string[] = [];
+    await round(store, async path => {
+      const url = new URL(path);
+      if (url.pathname.endsWith('/chats')) return ok([directChat]);
+      const id = url.searchParams.get('container_id')!;
+      if (id.startsWith('omt_')) reads.push(id);
+      return ok([]);
+    }, vi.fn());
+    expect(reads).toHaveLength(4);
+    expect(store.trackThread(...ids, 0, seed(64), NOW)).toBe(true);
+    const retained = new Set(store.trackedThreads(...ids).map(({ thread }) => thread.threadId));
+    expect(retained.size).toBe(64);
+    expect(retained).toContain('omt_64');
+    for (let i = 0; i < 64; i++) {
+      if (!reads.includes(`omt_${i}`)) expect(retained).toContain(`omt_${i}`);
+    }
   });
 
   it('resumes at the throttled topic before the rest of the queue', async () => {
@@ -3354,7 +3379,10 @@ describe('native DM thread discovery', () => {
     expect(threads()).toHaveLength(64);
     expect(threads().map(t => t.threadId)).toContain('omt_1');
     expect(threads().map(t => t.threadId)).not.toContain('omt_0');
-    store.trackThread(...ids, 0, seed(0, NOW + 200), NOW);
+    // Drain four existing topics before re-registering the archived id; a full
+    // unread set deliberately refuses new registrations instead of evicting work.
+    await round(store, get, deliver, patch);
+    expect(store.trackThread(...ids, 0, seed(0, NOW + 200), NOW)).toBe(true);
     for (let i = 0; i < 64 && !threads().find(t => t.threadId === 'omt_0')?.settled.length; i++) await round(store, get, deliver, patch);
     expect(threads().find(t => t.threadId === 'omt_0')!.settled).toContain('om_child_0');
     expect(deliver).toHaveBeenCalledTimes(2);

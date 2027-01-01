@@ -1272,7 +1272,11 @@ export class PersonalSubstituteNativeP2pPoller {
         const read = await this.readThread(active, auth, chat, thread, baselineAtMs, signal, quoteDetailBudget);
         if (read > 0) this.lookback.noteRead(thread.chatId);
         activity += read;
-        if (!signal.aborted) this.chatRetries.delete(key);
+        if (!signal.aborted) {
+          // Only a complete successful read makes this topic recyclable as dormant.
+          thread.unread = false;
+          this.chatRetries.delete(key);
+        }
       } catch (error) {
         if (signal.aborted) throw error;
         if (!thread.threadId && error instanceof NativeP2pChatFailure) {
@@ -1356,7 +1360,7 @@ export class PersonalSubstituteNativeP2pPoller {
         const lastActivityMs = Math.max(0, ...replies.map(reply => reply.createdAtMs));
         const unseen = replies.some(reply => !this.persistedOutcome(chatId, reply.messageId))
           && this.store.trackThread(appId, ownerId, active.epoch, {
-            chatId, rootMessageId, threadId, lastActivityMs,
+            chatId, rootMessageId, threadId, lastActivityMs, unread: true,
           }, startedAtMs);
         if (unseen) found += 1;
         this.lookback.noteProbed(probe, {
