@@ -159,6 +159,33 @@ describe('CoT restart after same-topic interruption or multi-file send', () => {
     expect(createdCotIds().length).toBe(7);
   });
 
+  it('keeps the per-turn rotation cap across cot segment rollovers and worker generations', async () => {
+    const ds = makeDs();
+    const entries: any[] = [{ kind: 'text', text: 'step 0' }];
+    handleCotThinkingUpdate(ds, { type: 'thinking_update', turnId: 'om_turn_seg', entries: [...entries], cotSegment: 0 });
+    await flush();
+
+    for (let i = 1; i <= 6; i++) {
+      expect(rotateCotMessageForInterruption(ds, { turnId: 'om_turn_seg', reason: 'same_topic_message' })).toBe(true);
+      await flush();
+      entries.push({ kind: 'text', text: `step ${i}` });
+      handleCotThinkingUpdate(ds, {
+        type: 'thinking_update', turnId: 'om_turn_seg', entries: [...entries], cotSegment: 0,
+      });
+      await flush();
+    }
+    expect(rotateCotMessageForInterruption(ds, { turnId: 'om_turn_seg' })).toBe(false);
+
+    // #6926 rollover gives the same logical turn a new `#s1` full key; the
+    // per-turn budget must not reset.
+    entries.push({ kind: 'text', text: 'segment one' });
+    handleCotThinkingUpdate(ds, {
+      type: 'thinking_update', turnId: 'om_turn_seg', entries: [...entries], cotSegment: 1,
+    });
+    await flush();
+    expect(rotateCotMessageForInterruption(ds, { turnId: 'om_turn_seg' })).toBe(false);
+  });
+
   it('clears pending rotation cleanly when a turn is superseded', async () => {
     const ds = makeDs();
     handleCotThinkingUpdate(ds, {

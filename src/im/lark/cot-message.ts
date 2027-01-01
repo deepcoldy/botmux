@@ -361,14 +361,18 @@ export function rotateCotMessageForInterruption(
   if (opts?.turnId && state.turnId !== opts.turnId) return false;
   if (state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return false;
 
+  // The cap is per logical turn, not per rollover segment / worker generation:
+  // #6926 appends `#g`/`#s` suffixes to turnKey, and counting the full key would
+  // grant a fresh six rotations after every segment rollover or replacement.
+  const countKey = parseTurnKey(state.turnKey)?.turnBaseKey ?? state.turnKey;
   let counts = cotRotationCounts.get(ds);
-  const used = counts?.get(state.turnKey) ?? 0;
+  const used = counts?.get(countKey) ?? 0;
   if (used >= MAX_COT_INTERRUPT_ROTATIONS_PER_TURN) return false;
   if (!counts) {
     counts = new Map();
     cotRotationCounts.set(ds, counts);
   }
-  counts.set(state.turnKey, used + 1);
+  counts.set(countKey, used + 1);
   while (counts.size > RECENT_COT_STATES_MAX) {
     const oldest = counts.keys().next().value;
     if (oldest === undefined) break;
