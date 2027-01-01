@@ -1482,7 +1482,7 @@ export class PersonalSubstituteInboundPoller {
         while (activeBatch.messages.length > 0) {
           if (stale()) break;
           const message = activeBatch.messages[0]!;
-          if (this.handled.has(message.providerMessageId)) { activeBatch.messages.shift(); continue; }
+          if (this.handled.has(message.eventId)) { activeBatch.messages.shift(); continue; }
           const { pluginId, self, effectivePolicy, hasSelfChat } = activeBatch;
           try {
             await boundedDelivery(() => this.options.deliver(message, { pluginId, self, effectivePolicy, hasSelfChat }),
@@ -1506,7 +1506,7 @@ export class PersonalSubstituteInboundPoller {
               throw error;
             }
           }
-          this.handled.add(message.providerMessageId);
+          this.handled.add(message.eventId);
           activeBatch.messages.shift();
         }
         // If a config epoch switch interrupted delivery mid-batch, never deliver
