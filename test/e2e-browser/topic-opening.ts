@@ -47,12 +47,24 @@ export async function openTopicWithNativeFallback(
     // stale-list error.
     scenarioSignal()?.throwIfAborted();
     if (!isRecoverableTopicOpenError(listError)) throw listError;
+    // openThreadForMessage may leave the 话题 filter selected. Its empty
+    // state removes the main-conversation root that native hover needs, so
+    // first restore 消息 when that entry exists. A full-width topic without
+    // the entry keeps its current view and remains best-effort. The restore
+    // itself must not become a new failure condition for the native opener:
+    // a missing entry returns false and a transient click/wait error is only
+    // warned. The abort check after the restore covers both its resolve and
+    // reject paths, so a cancelled stage never starts native UI work.
     try {
-      // openThreadForMessage may leave the 话题 filter selected. Its empty
-      // state removes the main-conversation root that native hover needs, so
-      // first restore 消息 when that entry exists. A full-width topic without
-      // the entry keeps its current view and remains best-effort.
       await clickChatFilter(page, MESSAGES_FILTER);
+    } catch (filterError) {
+      const reason = filterError instanceof Error
+        ? filterError.message.split('\n')[0]
+        : String(filterError);
+      console.warn(`[e2e] Restoring the 消息 filter before native topic open failed: ${reason}`);
+    }
+    scenarioSignal()?.throwIfAborted();
+    try {
       await openNative();
       return 'native';
     } catch (nativeError) {
