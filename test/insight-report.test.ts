@@ -710,37 +710,6 @@ describe('SafeInsightReport', () => {
     });
   });
 
-  it('keeps the newest projection messages when tail is requested instead of the oldest page', () => {
-    const from = Date.parse('2026-06-17T00:00:00Z');
-    const path = join(dir, 'claude-long-turn.jsonl');
-    const lines: string[] = [
-      JSON.stringify({ type: 'user', timestamp: new Date(from).toISOString(), message: { role: 'user', content: 'investigate' } }),
-    ];
-    for (let i = 0; i < 150; i++) {
-      lines.push(JSON.stringify({
-        type: 'assistant', timestamp: new Date(from + (i * 2 + 1) * 1000).toISOString(),
-        message: { role: 'assistant', content: [{ type: 'tool_use', id: `t${i}`, name: 'Bash', input: { command: `echo step-${i}` } }] },
-      }));
-      lines.push(JSON.stringify({
-        type: 'user', timestamp: new Date(from + (i * 2 + 2) * 1000).toISOString(),
-        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `t${i}`, content: i === 149 ? 'FINAL_CONCLUSION_MARKER' : `ok-${i}` }] },
-      }));
-    }
-    writeFileSync(path, lines.join('\n') + '\n', 'utf-8');
-    resolvedPath = path;
-    const q = { cliId: 'claude-code', sessionId: 'long-turn', cwd: '/tmp/project' };
-    const activityWindow = { from, to: from + 3600_000, contextTurns: 0 };
-    const all = buildSafeInsightConversation(q, { returnAll: true, activityWindow });
-    expect(all.messages.length).toBeGreaterThan(100);
-    const head = buildSafeInsightConversation(q, { limit: 10, activityWindow });
-    expect(head.messages.map(message => message.id)).toEqual(all.messages.slice(0, 10).map(message => message.id));
-    expect(head.hasMore).toBe(true);
-    const tail = buildSafeInsightConversation(q, { limit: 10, tail: true, activityWindow });
-    expect(tail.messages.map(message => message.id)).toEqual(all.messages.slice(-10).map(message => message.id));
-    expect(tail.hasMore).toBe(true);
-    expect(tail.messages.map(message => message.event?.evidence?.output?.text ?? '').join('\n')).toContain('FINAL_CONCLUSION_MARKER');
-  });
-
   it('keeps each turn prompt, errors and tail events when turnAware sampling exceeds the limit', () => {
     const from = Date.parse('2026-06-17T00:00:00Z');
     const path = join(dir, 'claude-signal-turn.jsonl');
@@ -762,7 +731,6 @@ describe('SafeInsightReport', () => {
     resolvedPath = path;
     const q = { cliId: 'claude-code', sessionId: 'signal-turn', cwd: '/tmp/project' };
     const activityWindow = { from, to: from + 3600_000, contextTurns: 0 };
-    const tail = buildSafeInsightConversation(q, { limit: 50, tail: true, activityWindow });
     const sampled = buildSafeInsightConversation(q, { limit: 50, turnAware: true, activityWindow });
     const sampledText = JSON.stringify(sampled.messages);
     expect(sampled.messages.length).toBeLessThanOrEqual(50);
@@ -771,8 +739,6 @@ describe('SafeInsightReport', () => {
     expect(sampledText).toContain('PROMPT_MARKER');
     expect(sampledText).toContain('EARLY_FAILURE_MARKER');
     expect(sampledText).toContain('FINAL_CONCLUSION_MARKER');
-    // Tail-only sampling would drop the early failure that turnAware preserves.
-    expect(JSON.stringify(tail.messages)).not.toContain('EARLY_FAILURE_MARKER');
   });
 
   it('keeps every turn prompt, narration and first failure when many turns exceed the turnAware limit', () => {

@@ -67,8 +67,6 @@ export interface BuildInsightTurnPromptOptions {
   turnIndexes?: number[];
   /** Select actual turn activity and optionally include preceding context for this interval. */
   activityWindow?: { from: number; to: number; contextTurns: number };
-  /** Keep the most recent `limit` messages instead of the oldest page. */
-  tail?: boolean;
   /** Pick a bounded, signal-first subset: per-turn prompt/errors/tail events. */
   turnAware?: boolean;
 }
@@ -1220,11 +1218,9 @@ export function buildSafeInsightConversation(
   }
   const messages = opts.returnAll ? all.slice(offset)
     : opts.turnAware ? selectTurnAwareMessages(all.slice(offset), limit)
-    : opts.tail ? all.slice(Math.max(0, all.length - limit))
     : all.slice(offset, offset + limit);
   const nextOffset = offset + messages.length;
-  const hasMore = !opts.returnAll && (opts.turnAware ? offset + messages.length < all.length
-    : opts.tail ? messages.length < all.length : nextOffset < all.length);
+  const hasMore = !opts.returnAll && (opts.turnAware ? offset + messages.length < all.length : nextOffset < all.length);
   return {
     sessionId: q.sessionId,
     cliId: q.cliId ?? 'unknown',
@@ -1232,7 +1228,7 @@ export function buildSafeInsightConversation(
     offset,
     limit: opts.returnAll ? messages.length : limit,
     total: all.length,
-    ...(hasMore && !opts.turnAware && !opts.tail ? { nextOffset } : {}),
+    ...(hasMore && !opts.turnAware ? { nextOffset } : {}),
     hasMore,
     messages,
     ...(resolved.parsed.partial ? { partial: true as const } : {}),

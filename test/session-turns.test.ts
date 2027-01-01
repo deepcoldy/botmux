@@ -491,11 +491,11 @@ describe('structured session turns', () => {
     recordSessionTurnInput({ dataDir, sessionId, turnId: 'turn-recent', input: 'investigate', cliId: 'claude-code', at: 1000 });
     recordSessionTurnReplies(dataDir, sessionId, 'turn-recent', [
       { messageId: 'om_main', responseKind: 'final', at: 2000, text: 'Root cause: config mismatch' },
-      { messageId: 'om_attach_1', responseKind: 'final', at: 3000 },
-      { messageId: 'om_attach_2', responseKind: 'final', at: 4000 },
-      { messageId: 'om_attach_3', responseKind: 'final', at: 5000 },
-      { messageId: 'om_attach_4', responseKind: 'final', at: 6000 },
-      { messageId: 'om_attach_5', responseKind: 'final', at: 7000 },
+      // More textless finals than the default read limit (10): the SQL text
+      // predicate must keep the text reply reachable despite newer attachments.
+      ...Array.from({ length: 11 }, (_, index) => ({
+        messageId: `om_attach_${index + 1}`, responseKind: 'final' as const, at: 3000 + index * 400,
+      })),
     ]);
     const recent = readRecentSessionTurnReplies(dataDir, sessionId, 1500, 7500);
     expect(recent).toEqual([
