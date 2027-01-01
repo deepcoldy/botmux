@@ -58,6 +58,7 @@ let detail: object[];
 let children: object[];
 let requests: URL[];
 let turns: RoutingContext[];
+let inboundEvents: unknown[];
 let errors: unknown[];
 let sessions: Set<string>;
 let previousDir: string | undefined;
@@ -89,6 +90,7 @@ beforeEach(() => {
   children = [];
   requests = [];
   turns = [];
+  inboundEvents = [];
   errors = [];
   sessions = new Set();
 });
@@ -104,6 +106,7 @@ async function tick({ chatId = chat, peerId = peer, messages = chats, reply = se
   const readMode = () => runtime.resolveEffectiveSubstituteMode(app);
   async function route(_data: unknown, ctx: RoutingContext) {
     turns.push(ctx);
+    inboundEvents.push(_data);
     const rejection = await prepare(ctx.larkAppId, ctx.chatId, ctx.substituteTrigger!,
       { cliId: 'codex-app', model: 'fixture' }, ctx.personalBridgeInbound);
     if (rejection) throw new Error(rejection);
@@ -292,6 +295,40 @@ it('isolates two topics and the timeline even when the DM setting changes', asyn
   ]);
 });
 
+it('restores root context when the topic privilege lane changes', async () => {
+  peer = 'ou_guest';
+  const root = {
+    ...message('om_root', 'root context', peer),
+    thread_id: 'omt_topic', thread_message_position: '-1',
+  };
+  chats = [root];
+  detail = [root];
+  children = [child('om_first', 1, 'ask first', peer)];
+  await tick();
+  expect(turns).toHaveLength(1);
+  expect(turns[0]).toMatchObject({
+    messageId: 'om_first', runtimeRoutingAnchor: 'om_root::personal-substitute:read-only',
+  });
+  expect(inboundEvents[0]).toMatchObject({
+    __personalSubstituteQuotedMessageId: 'om_root',
+    __personalSubstituteQuotedMessage: { messageId: 'om_root', text: 'root context' },
+  });
+
+  // Each tick is a fresh reader; the policy edit additionally creates a new lane.
+  fixture.settings.effectiveGuestToolPolicy = 'guarded';
+  chats = [];
+  children = [child('om_second', 2, 'ask second', peer)];
+  await tick();
+  expect(turns).toHaveLength(2);
+  expect(turns[1]).toMatchObject({
+    messageId: 'om_second', runtimeRoutingAnchor: 'om_root::personal-substitute:guarded',
+  });
+  expect(inboundEvents[1]).toMatchObject({
+    __personalSubstituteQuotedMessageId: 'om_root',
+    __personalSubstituteQuotedMessage: { messageId: 'om_root', text: 'root context' },
+  });
+});
+
 it.each([true, false])('resolves a missing thread id once without resending (valid root %s)', async valid => {
   fixture.post.mockResolvedValueOnce({ status: 200, json: { code: 0, data: { message_id: 'om_accepted' } } });
   detail = [{ chat_id: valid ? chat : 'oc_wrong', message_id: 'om_root', thread_id: 'omt_topic' }];
@@ -300,7 +337,11 @@ it.each([true, false])('resolves a missing thread id once without resending (val
   children = [child('om_child', 1)];
   await tick();
   await tick();
-  expect(requests.filter(url => url.pathname.endsWith('/messages/om_root'))).toHaveLength(1);
+  const rootReads = requests.filter(url => url.pathname.endsWith('/messages/om_root'));
+  // Resolving a missing thread id and reading root context for the first child are
+  // separate operations; the former still happens once and neither resends the root.
+  expect(rootReads.filter(url => !url.searchParams.has('with_sender_name'))).toHaveLength(1);
+  expect(rootReads.filter(url => url.searchParams.get('with_sender_name') === 'true')).toHaveLength(valid ? 1 : 0);
   expect(fixture.post).toHaveBeenCalledTimes(valid ? 2 : 1);
   expect(turns.map(t => t.messageId)).toEqual(valid ? ['om_root', 'om_child'] : ['om_root']);
 });

@@ -434,6 +434,9 @@ export class PersonalSubstituteNativeP2pPoller {
   private configKey?: string;
   private generation = 0;
   private active?: ActiveNativeP2pConfig;
+  /** Root context is reusable only within one readable configuration generation.
+   * A policy/lane change creates another active object; a restart is conservative too. */
+  private readonly rootContextAdmissions = new WeakMap<ActiveNativeP2pConfig, Map<string, string>>();
   private readonly lookback = new NativeGroupThreadLookback();
   private readonly credential = new CredentialBackoff();
   private reportedScopeProblem?: string;
@@ -772,9 +775,12 @@ export class PersonalSubstituteNativeP2pPoller {
   ): Promise<ImUserBridgeQuotedMessageContext | undefined> {
     if (!nativeP2pQuoteCandidate(active, chat, converted, () =>
       isPersonalSubstituteOwnerMessage(this.options.larkAppId, chat.chatId, converted.messageId))) return undefined;
-    // The first question in a topic is usually about the message it hangs under,
-    // which the answering session has never seen and cannot read by itself.
-    if (thread && ![thread.rootMessageId, ...thread.settled].some(id => this.persistedAdmission(chat.chatId, id))) {
+    // Root admission in another config generation may belong to another DM scope
+    // or privilege-lane Session. Reuse context only from an admitted reply that
+    // carried it for this exact active generation; restart remains conservative.
+    const contextAdmission = thread
+      ? this.rootContextAdmissions.get(active)?.get(thread.rootMessageId) : undefined;
+    if (thread && (!contextAdmission || !this.persistedAdmission(chat.chatId, contextAdmission))) {
       converted.message.nativeQuotedMessageId ??= thread.rootMessageId;
     }
     const parentMessageId = converted.message.nativeQuotedMessageId;
@@ -918,6 +924,7 @@ export class PersonalSubstituteNativeP2pPoller {
     const appId = this.options.larkAppId;
     const owner = active.owner;
     const { messageId, createdAtMs } = converted;
+    let rootContextDelivered = false;
     if (!this.persistedOutcome(chatId, messageId)) {
       if (thread) {
         thread.pending = messageId;
@@ -943,6 +950,8 @@ export class PersonalSubstituteNativeP2pPoller {
             ownerOutboundEcho: converted.ownerOutboundEcho,
             ...(converted.message.hasAttachments ? { unsupported: true as const } : {}),
           }), undefined, this.options.deliveryTimeoutMs);
+          rootContextDelivered = !!thread
+            && converted.message.quotedMessage?.messageId === thread.rootMessageId;
           this.options.onIntakeState?.({ state: 'working' });
         }
       } catch (error) {
@@ -958,6 +967,13 @@ export class PersonalSubstituteNativeP2pPoller {
       // Always commit the exact durable outcome before advancing a JSON cursor.
       this.recordSettlement(chatId, messageId);
       if (signal.aborted) return;
+    }
+    // Fetching a summary during rediscovery, or admitting only its bare ID after
+    // a detail failure, does not prove this Session received the root body.
+    if (thread && rootContextDelivered && this.persistedAdmission(chatId, messageId)) {
+      const admitted = this.rootContextAdmissions.get(active) ?? new Map<string, string>();
+      admitted.set(thread.rootMessageId, messageId);
+      this.rootContextAdmissions.set(active, admitted);
     }
     if (thread) {
       delete thread.pending;

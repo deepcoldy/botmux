@@ -41,6 +41,7 @@ import { registerBot } from '../src/bot-registry.js';
 import { nativeP2pAdmissionWrite } from '../src/core/personal-substitute-native-p2p-admission.js';
 import { notePersonalSubstituteOwnerMessage } from '../src/services/personal-substitute-state-store.js';
 import { buildNativeP2pQuoteHint } from '../src/im/lark/quote-hint.js';
+import { planPersonalReplyForAdmission } from '../src/core/personal-substitute-reply-plan.js';
 
 const NOW = Date.parse('2026-12-20T08:00:00.000Z');
 const BOT = {
@@ -3639,6 +3640,7 @@ describe('native DM topics on older messages', () => {
     /** Questions a session took on. */
     const admitted = new Set<string>();
     const broken = new Set<string>();
+    const missingDetail = new Set<string>();
     /** How long a topic takes to load, and what happens meanwhile. */
     const slow: { topicMs: number; meanwhile?: () => void } = { topicMs: 0 };
     const read = new Set<string>();
@@ -3673,6 +3675,7 @@ describe('native DM topics on older messages', () => {
       if (!id) {
         const messageId = url.pathname.split('/').at(-1)!;
         requests.push(messageId);
+        if (missingDetail.has(messageId)) return { status: 404, json: { code: 230002, msg: 'missing', data: {} } };
         return ok([...chats.values()].flatMap(chat => chat.rows).filter(row => row.message_id === messageId));
       }
       const newestFirst = url.searchParams.get('sort_type') === 'ByCreateTimeDesc';
@@ -3692,10 +3695,13 @@ describe('native DM topics on older messages', () => {
       return ok(newestFirst ? rows.toReversed().slice(0, 50) : rows.slice(0, 50));
     };
     const store = new PersonalSubstituteNativeP2pStore(directory());
-    const poller = () => new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, async message => {
+    const poller = (mode: Record<string, unknown> | (() => Record<string, unknown>) = {}) => new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, async message => {
       delivered.push(message);
       deliveredAt.set(message.openMessageId!, clock.now);
+      // A completed real delivery has durably admitted the exact triggered turn.
+      if (/^\/ai\s/u.test(message.text.trimStart())) admitted.add(message.openMessageId!);
     }, {
+      readMode: () => nativeMode(typeof mode === 'function' ? mode() : mode),
       minIntervalMs: 1_000, maxIntervalMs: 15_000, now: () => clock.now,
       hasPersistedAdmission: (_chatId: string, messageId: string) => admitted.has(messageId),
       sleep: async (ms: number) => {
@@ -3717,7 +3723,7 @@ describe('native DM topics on older messages', () => {
       return all;
     }, []);
     return {
-      clock, denied, throttled, broken, admitted, slow, read, requests, rounds, delivered, deliveredAt, store, poller, pass, say, reply, answered,
+      clock, denied, throttled, broken, missingDetail, admitted, slow, read, requests, rounds, delivered, deliveredAt, store, poller, pass, say, reply, answered,
     };
   }
 
@@ -3969,5 +3975,95 @@ describe('native DM topics on older messages', () => {
       rootMessageId: 'om_root', parentMessageId: 'om_detail', threadId: 'omt_om_root',
       quotedMessage: { messageId: 'om_detail' },
     });
+  });
+
+  it('still supplies root context when its ordinary DM admission belonged to another session anchor', async () => {
+    const world = lark(['oc_direct']);
+    const poller = world.poller();
+    await world.pass(poller, MINUTE);
+    world.say('oc_direct', 'om_root', '/ai original question');
+    await world.pass(poller, MINUTE);
+    const config = nativeMode().personalSubstitute!;
+    expect(planPersonalReplyForAdmission(config, {
+      chatId: 'oc_direct', messageId: 'om_root', chatType: 'p2p', chatMode: 'direct',
+    }, { nativeP2p: true })).toMatchObject({ scope: 'chat', anchor: 'oc_direct' });
+    expect(planPersonalReplyForAdmission(config, {
+      chatId: 'oc_direct', messageId: 'om_ask', chatType: 'p2p', chatMode: 'direct',
+      rootMessageId: 'om_root', parentMessageId: 'om_root', threadId: 'omt_om_root',
+    }, { nativeP2p: true })).toMatchObject({ scope: 'thread', anchor: 'om_root' });
+    // The old top-level turn was admitted in the chat-scoped Session, not this new topic.
+    world.admitted.add('om_root');
+    world.say('oc_direct', 'om_newer', 'newer');
+    await world.pass(poller, MINUTE);
+    world.reply('oc_direct', 'om_root', 'om_ask', '/ai what happened next');
+    await world.pass(poller, 5 * MINUTE);
+    expect(world.delivered.find(message => message.openMessageId === 'om_ask')).toMatchObject({
+      nativeQuotedMessageId: 'om_root',
+      quotedMessage: { messageId: 'om_root', text: '/ai original question' },
+    });
+  });
+
+  it('reattaches root once after an in-place policy change, then reuses it in the new generation', async () => {
+    const world = lark(['oc_direct']);
+    let mode: Record<string, unknown> = {};
+    const poller = world.poller(() => mode);
+    await world.pass(poller, MINUTE);
+    world.say('oc_direct', 'om_root', 'root context');
+    await world.pass(poller, MINUTE);
+    world.reply('oc_direct', 'om_root', 'om_ask', '/ai first');
+    await world.pass(poller, 5 * MINUTE);
+    expect(world.delivered.find(message => message.openMessageId === 'om_ask')?.quotedMessage)
+      .toMatchObject({ messageId: 'om_root', text: 'root context' });
+
+    mode = { effectiveGuestToolPolicy: 'guarded' };
+    world.reply('oc_direct', 'om_root', 'om_ask_guarded', '/ai guarded');
+    await world.pass(poller, 5 * MINUTE);
+    expect(world.delivered.find(message => message.openMessageId === 'om_ask_guarded')?.quotedMessage)
+      .toMatchObject({ messageId: 'om_root', text: 'root context' });
+
+    world.reply('oc_direct', 'om_root', 'om_ask_guarded_again', '/ai guarded again');
+    await world.pass(poller, 5 * MINUTE);
+    expect(world.delivered.find(message => message.openMessageId === 'om_ask_guarded_again')?.quotedMessage)
+      .toBeUndefined();
+  });
+
+  it('does not record a successfully read root as delivered for a skipped durable outcome', async () => {
+    const world = lark(['oc_direct']);
+    const poller = world.poller();
+    await world.pass(poller, MINUTE);
+    world.say('oc_direct', 'om_root', 'root context');
+    await world.pass(poller, MINUTE);
+    world.admitted.add('om_ask_preexisting');
+    world.reply('oc_direct', 'om_root', 'om_ask_preexisting', '/ai preexisting');
+    world.reply('oc_direct', 'om_root', 'om_ask_after_existing', '/ai after existing');
+    await world.pass(poller, 5 * MINUTE);
+    expect(world.delivered.some(message => message.openMessageId === 'om_ask_preexisting')).toBe(false);
+    expect(world.delivered.find(message => message.openMessageId === 'om_ask_after_existing')?.quotedMessage)
+      .toMatchObject({ messageId: 'om_root', text: 'root context' });
+  });
+
+  it('recovers root context on a same-generation follow-up after a bare-ID detail failure', async () => {
+    const world = lark(['oc_direct']);
+    const poller = world.poller();
+    await world.pass(poller, MINUTE);
+    world.say('oc_direct', 'om_root', 'root context');
+    await world.pass(poller, MINUTE);
+    world.missingDetail.add('om_root');
+    world.reply('oc_direct', 'om_root', 'om_ask_after_existing', '/ai after existing');
+    await world.pass(poller, 5 * MINUTE);
+    const failed = world.delivered.find(message => message.openMessageId === 'om_ask_after_existing');
+    expect(failed).toMatchObject({ nativeQuotedMessageId: 'om_root' });
+    expect(failed?.quotedMessage).toBeUndefined();
+
+    world.missingDetail.delete('om_root');
+    world.reply('oc_direct', 'om_root', 'om_ask_after_failure', '/ai after failure');
+    await world.pass(poller, 5 * MINUTE);
+    expect(world.delivered.find(message => message.openMessageId === 'om_ask_after_failure')?.quotedMessage)
+      .toMatchObject({ messageId: 'om_root', text: 'root context' });
+
+    world.reply('oc_direct', 'om_root', 'om_ask_after_success', '/ai after success');
+    await world.pass(poller, 5 * MINUTE);
+    expect(world.delivered.find(message => message.openMessageId === 'om_ask_after_success')?.quotedMessage)
+      .toBeUndefined();
   });
 });

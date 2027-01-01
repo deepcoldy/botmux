@@ -11103,6 +11103,8 @@ export function createLarkEventDispatcherRuntime(
       const chatId = message.chat_id;
       const chatType = (message.chat_type === 'p2p' ? 'p2p' : 'group') as 'group' | 'p2p';
       const messageId = message.message_id;
+      const botGroupHistoryRecovery = chatType === 'group'
+        && data.__durableRecovery?.source === 'lark-history';
       if (isPersonalReplyEcho(larkAppId, message, sender)) return;
       // Active Bot threads can resume before normal substitute classification.
       // Reserve plugin questions before thread continuation or any WS lease.
@@ -11118,7 +11120,11 @@ export function createLarkEventDispatcherRuntime(
           const mentionedQuestion = owner && resolveSubstituteMention(mode, message)?.observedMention?.openId === owner
             && (!requiresPersonalSubstitutePrefix(personal, 'group')
               || matchPersonalSubstitutePrefix(personalGateText(message), effectivePersonalSubstituteSceneTriggerPrefixes(personal, 'group'))?.text);
-          if ((ownerQuestion || mentionedQuestion) && !messageMentionsBot(message, larkAppId, getBot(larkAppId).botOpenId)) return;
+          // History recovery has no later plugin/native replay: this Bot is in the
+          // scanned group, so the native poller excludes it. Continue to Bot WS
+          // admission and let the shared lease arbitrate any in-flight native copy.
+          if (!botGroupHistoryRecovery && (ownerQuestion || mentionedQuestion)
+              && !messageMentionsBot(message, larkAppId, getBot(larkAppId).botOpenId)) return;
         }
       }
       // Late first-time redelivery guard: only queried on demand after admission
@@ -12922,9 +12928,11 @@ export function createLarkEventDispatcherRuntime(
         substituteTrigger = undefined;
         personalOrdinaryRouteNeedsDedup = !unified;
       }
-      // Yield before the shared lease. Holding a WS claim even briefly can
-      // stall the bridge batch behind this group message, including later DMs.
-      if (substituteTrigger?.personalSubstitute && (unified || personal?.inboundTransport === 'platform')) return;
+      // Yield live traffic before the shared lease. Bot-group history recovery must
+      // instead reach the Bot WS admission/shared lease: native polling excludes
+      // Bot-present groups, so there is no second reader after an early return.
+      if (!botGroupHistoryRecovery && substituteTrigger?.personalSubstitute
+          && (unified || personal?.inboundTransport === 'platform')) return;
       if (substituteTrigger?.personalSubstitute === true && substituteTrigger.personalEvidence) {
         const evidence = substituteTrigger.personalEvidence;
         const claim = personalSubstituteMessageDedup(larkAppId).claimWithLease({

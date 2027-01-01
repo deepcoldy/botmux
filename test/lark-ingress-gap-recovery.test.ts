@@ -2068,6 +2068,27 @@ describe('断线、重试、关闭与在途补收交叠', () => {
     expect(turnIds(bot)).toEqual(['om_gap_read_only', 'om_gap_missed']);
   });
 
+  it.each(['auto', 'platform'] as const)('Bot 在群时，%s 分身补收不会被原生轮询的让路规则丢掉', async inboundTransport => {
+    const owner = `ou_gap_owner_${inboundTransport}`;
+    const chatId = `oc_gap_twin_${inboundTransport}`;
+    const messageId = `om_gap_twin_${inboundTransport}`;
+    const bot = newBot();
+    mergeGlobalConfig({ personalSubstitute: {
+      enabled: true, targetBotAppId: bot.appId, transport: 'platform', targets: [{ openId: owner }],
+      enableGroup: true, triggerPrefixes: ['/ai'], inboundTransport,
+    } });
+    cleanups.push(() => mergeGlobalConfig({ personalSubstitute: null }));
+    await online(bot);
+    net.chats.set(bot.appId, [{ chatId }]);
+    disconnect(bot, T0 + 30_000);
+    net.history.set(chatId, [
+      row({ id: messageId, chatId, at: T0 + 5 * MIN, mentions: [owner], text: '/ai 断线时问的' }),
+    ]);
+    await reconnect(bot, T0 + 10 * MIN);
+    await vi.waitFor(() => expect(turnIds(bot)).toEqual([messageId]));
+    expect(bot.turns[0]!.ctx.substituteTrigger?.personalSubstitute).toBe(true);
+  });
+
   it('断线期间 @机主 问 AI 分身的消息也补收，只补 30 分钟内的，断线前答过的不重复', async () => {
     const owner = 'ou_gap_owner';
     const chatId = 'oc_gap_twin_group';
