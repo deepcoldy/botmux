@@ -30,8 +30,10 @@ import { shellQuote } from '../../core/cli-launch-mode.js';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { detectClaudeModels } from './claude-model-catalog.js';
 import { resolveCommand } from './registry.js';
-import { claudeCompactionHookCommand, claudeStopFailureHookCommand, hookCommandFor, sessionReadyHookCommand, statuslineHookCommand, userPromptHookCommand } from '../hook-command.js';
+import { claudeCompactionHookCommand, claudeStopFailureHookCommand, guestGuardHookCommand, hookCommandFor, sessionReadyHookCommand, statuslineHookCommand, userPromptHookCommand } from '../hook-command.js';
+import { GUEST_GUARD_HOOK_TIMEOUT_SECONDS } from '../../services/guest-guard-command.js';
 import { buildAuditedClaudeHooks } from '../hook-installer.js';
+import { GUEST_GUARD_SWITCHES_OFF } from '../guest-guard-hooks.js';
 import type { CliAdapter, CliId, CliModelDetectionOptions, PtyHandle, SubmitRecheckResult, WriteInputContext } from './types.js';
 import { createClaudeQueuedSubmitProbe } from '../../services/claude-queued-submit.js';
 import {
@@ -1506,7 +1508,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       return discoverClaudeFamilySessions(variant.dataDir, limit, exclude);
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, claudeAdvisor, disableCliBypass, cliVersion, skillPluginDir, skillSystemPrompt, wikiSystemPrompt, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, claudeStateJsonPath, replyDelivery, solo, substituteReadOnly, readOnlyTools, leadOnly, promptInjection, promptCacheTtl, claudeCodeIsolation, mcpGatewayActive }) {
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, claudeAdvisor, disableCliBypass, cliVersion, skillPluginDir, skillSystemPrompt, wikiSystemPrompt, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, claudeStateJsonPath, replyDelivery, solo, substituteReadOnly, guestGuard, readOnlyTools, leadOnly, promptInjection, promptCacheTtl, claudeCodeIsolation, mcpGatewayActive }) {
       const args: string[] = [];
       if (resume) {
         const target = resumeSessionId ?? sessionId;
@@ -1574,6 +1576,16 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
           claudeStopFailureHookCommand(), claudeCompactionHookCommand(),
         ));
       }
+      if (guestGuard) {
+        // The user's own `disableAllHooks` would switch the guard off with the rest.
+        inlineSettings.disableAllHooks = false;
+        inlineSettings.hooks = {
+          PreToolUse: [{ matcher: '*', hooks: [{
+            type: 'command', command: guestGuardHookCommand('pre-tool-use', 'session'),
+            timeout: GUEST_GUARD_HOOK_TIMEOUT_SECONDS, onFailure: 'block',
+          }] }],
+        };
+      }
       if (!disableCliBypass) {
         inlineSettings.skipDangerousModePermissionPrompt = true;
         inlineSettings.permissions = { defaultMode: 'bypassPermissions' };
@@ -1586,6 +1598,8 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       const { [CLAUDE_NATIVE_WAKE_MARKER]: _inheritedWakeMarker, ...claudeSettingsEnv } = settingsEnv ?? {};
       const hasSettingsEnv = substituteReadOnly !== true && Object.keys(claudeSettingsEnv).length > 0;
       if (hasSettingsEnv) inlineSettings.env = claudeSettingsEnv;
+      // Any settings file may carry these switches in `env`; only this source outranks them.
+      if (guestGuard) inlineSettings.env = { ...(hasSettingsEnv ? claudeSettingsEnv : {}), ...GUEST_GUARD_SWITCHES_OFF };
       // statusLine（仅 claude-code）：Claude 把 context_window / rate_limits 等 JSON 喂给
       // 这条命令的 stdin，`botmux statusline` 落盘到 `<DATA_DIR>/statusline/<sid>/`，
       // 卡片用量段据此渲染 `ctx 23% · 5h 18% · 7d 5%`。它**必须**走进程级 --settings 而
@@ -1618,13 +1632,15 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
             mkdirSync(dirname(settingsFilePath), { recursive: true });
             writeFileSync(settingsFilePath, JSON.stringify(inlineSettings), { mode: 0o600 });
             args.push('--settings', settingsFilePath);
-          } catch {
+          } catch (error) {
+            if (guestGuard) throw error;
             // 写不进去则放弃 --settings：env 仍经 pane injectEnv 走进程环境（旧行为），
             // 绝不把密钥 fallback 进 argv。
           }
         } else if (!hasSettingsEnv) {
           args.push('--settings', JSON.stringify(inlineSettings));
         }
+        else if (guestGuard) throw new Error('Claude settings file is unavailable; refusing to start without the guest guard');
         // hasSettingsEnv 但 worker 没给 settingsFilePath：不内联（防密钥进 argv），
         // env 仍经进程 env 传递，与旧行为一致。
       }

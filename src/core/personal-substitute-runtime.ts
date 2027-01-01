@@ -1,4 +1,4 @@
-import { matchesPersonalPeer } from './personal-substitute-reply-plan.js';
+import { matchesPersonalOwnerColleaguePeer, matchesPersonalPeer } from './personal-substitute-reply-plan.js';
 import { getBot, type BotConfig, type SubstituteModeConfig, type SubstituteTarget } from '../bot-registry.js';
 import { applyGuestToolPolicyToPersonalSubstitute } from './guest-tool-policy.js';
 import { readGlobalConfig } from '../global-config.js';
@@ -345,12 +345,17 @@ export function isUnprefixedMentionlessCandidate(
 export function personalSubstituteTrustAdmission(
   config: PersonalSubstituteGlobalConfig,
   trust: { external: boolean },
-  options: { ownerSender: boolean; scene?: 'p2p' | 'group' },
+  options: { ownerSender: boolean; scene?: 'p2p' | 'group'; colleagueAudience?: boolean },
 ): { allow: false } | { allow: true; readOnly: boolean } {
   if (config.allowExternal !== true && trust.external !== false) return { allow: false };
   return {
     allow: true,
-    readOnly: trust.external || (!options.ownerSender && config.readOnlyTools !== false),
+    // An owner-authored request in a colleague DM is still owner-authenticated,
+    // but its answer is visible to that colleague. Audience, not sender alone,
+    // therefore pins the turn to the read-only lane even when guests are
+    // otherwise unrestricted.
+    readOnly: options.colleagueAudience === true
+      || trust.external || (!options.ownerSender && config.readOnlyTools !== false),
   };
 }
 
@@ -395,6 +400,25 @@ export interface PersonalSubstituteGateResult {
   promptText?: string;
   customPrompt?: string;
   explicitPrefix: boolean;
+}
+
+/** Host-only native evidence for an owner deliberately invoking the substitute
+ * in an internal colleague DM. Generic bridge wire cannot construct this shape:
+ * its p2pPeer parser requires the sender to be the peer. Requiring the owner's
+ * app-scoped open_id here also keeps alias-only/isSelf-only guesses closed. */
+export function isPersonalSubstituteNativeOwnerColleagueDm(
+  mode: EffectivePersonalSubstituteMode,
+  input: Pick<PersonalSubstituteGateInput, 'chatType' | 'chatId' | 'sender' | 'bridge'>,
+): boolean {
+  const { sender, bridge } = input;
+  const peer = bridge?.p2pPeer;
+  const ownerOpenId = boundOwner(mode.targets);
+  return input.chatType === 'p2p' && bridge?.nativeP2p === true && bridge.chatMode === 'direct'
+    && bridge.external === false && !bridge.ownerSelfChat
+    && sender.senderType === 'user' && sender.isSelf === true
+    && !!ownerOpenId && sender.openId === ownerOpenId
+    && personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, sender)
+    && matchesPersonalOwnerColleaguePeer(peer, input.chatId, sender.openId, ownerOpenId);
 }
 
 function denied(
@@ -527,12 +551,20 @@ export function evaluatePersonalSubstituteGate(
       }
     } else if (!input.targetMentioned || !input.bridge.leadingMention) return denied('mention_required');
   }
-  // Native group polling never has a synchronized plugin route, so the
-  // all-internal-group evidence block below does not run for it. A forwarded
-  // or merged message must not be executed as an authored request on this leg
-  // either; the poller maps upper_message_id to bridge.forwarded.
-  if (input.chatType === 'group' && input.bridge?.nativeGroup && input.bridge.forwarded) {
+  // Every bridge group must be an authored, directly executable text request.
+  // Prefix-proof generation excludes forwarded and attachment-bearing input;
+  // reject both here for native and generic groups alike instead of starting a
+  // model turn whose answer cannot pass the final owner-send proof boundary.
+  if (input.chatType === 'group' && input.bridge && (input.bridge.forwarded || input.hasAttachments)) {
     return denied('chat_not_allowed');
+  }
+  // Only Bot WebSocket intake proves that the target Bot is in the group. Native
+  // polling and generic plugin bridges cannot make that proof, so their group
+  // turns always need a currently valid prefix with a non-empty prompt. Neither
+  // groupRequirePrefix=false nor trustedSenderOpenIds can relax this boundary;
+  // an explicitly empty prefix list therefore fails closed.
+  if (input.chatType === 'group' && input.bridge && !configuredPrefix?.text) {
+    return denied('prefix_required');
   }
   // Native P2P observes ordinary owner/colleague conversations. Only an
   // authenticated plugin question can be exempt from the explicit prefix.
@@ -542,13 +574,15 @@ export function evaluatePersonalSubstituteGate(
   // A user/union-only owner may recover open_id only from the canonical owner
   // target that matches every supplied sender ID and the provider-verified peer.
   // Never copy peer.openId directly: guests and contradictory aliases stay closed.
-  const nativePeerSenderOpenId = nativeDirectP2p
+  const nativeOwnerColleagueDm = isPersonalSubstituteNativeOwnerColleagueDm(mode, input);
+  const nativePeerSenderOpenId = nativeOwnerColleagueDm ? senderOpenId : nativeDirectP2p
     ? resolveNativePersonalSubstituteSenderOpenId(mode.targets, sender, peer?.peerOpenId) : senderOpenId;
   if (nativeDirectP2p && (input.bridge?.external !== false || input.bridge.forwarded
       || input.bridge.leadingMention || input.hasAttachments || sender.senderType !== 'user'
-      || sender.isSelf !== !!selfChat || chatIds.some(id => id !== input.chatId)
-      || (selfChat && (selfChat.chatId !== input.chatId || selfChat.peerOpenId !== nativePeerSenderOpenId))
-      || !matchesPersonalPeer(peer, input.chatId, nativePeerSenderOpenId, boundOwner(mode.targets), !!selfChat))) {
+      || chatIds.some(id => id !== input.chatId)
+      || (!nativeOwnerColleagueDm && (sender.isSelf !== !!selfChat
+        || (selfChat && (selfChat.chatId !== input.chatId || selfChat.peerOpenId !== nativePeerSenderOpenId))
+        || !matchesPersonalPeer(peer, input.chatId, nativePeerSenderOpenId, boundOwner(mode.targets), !!selfChat))))) {
     return denied('sender_ignored');
   }
   if (input.chatType === 'group' && input.bridge && (usesAllInternalGroups(config) || bare)) {
@@ -568,15 +602,19 @@ export function evaluatePersonalSubstituteGate(
     // Frozen prefixed evidence reaches the daemon consistency check below.
     // Initial native bare copies lack that evidence and still yield to a plugin.
     if (!bare && !configuredPrefix?.text && input.bridge?.prefixedRequest !== true) return denied('prefix_required');
-    if (!input.targetMentioned && (!ownerPrefix || input.bridge.leadingMention)) return denied('mention_required');
+    // requireMention alone decides whether a group without the Bot needs the
+    // mention, in every inbound mode; the shared check below applies it. Opening
+    // with somebody else's mention still addresses that person, not the target.
+    if (!input.targetMentioned && (input.bridge.leadingMention
+        || (!ownerPrefix && input.bridge.nativeGroup !== true))) return denied('mention_required');
   }
   const prefix = configuredPrefix;
   const explicitPrefix = !!prefix;
   const directOwnerQuestion = ownerPrefix && input.bridge?.external === false
     && (input.bridge.chatMode === 'group' || input.bridge.chatMode === 'topic')
     && !input.bridge.forwarded && !input.bridge.leadingMention
-    // Native REST group intake has no synchronized plugin owner-prefix proof;
-    // its explicit prefix path still requires a verified target mention.
+    // Native REST group intake has no synchronized plugin owner-prefix proof,
+    // so the owner follows requireMention there like everybody else.
     && input.bridge.nativeGroup !== true;
   const nativeOwnerGroup = input.chatType === 'group' && input.bridge?.nativeGroup === true
     && isPersonalSubstituteNativeOwnerSender(mode, sender);

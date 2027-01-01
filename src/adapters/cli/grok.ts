@@ -13,23 +13,28 @@ import { delay, scaleMs } from '../../utils/timing.js';
 import {
   grokHome,
   grokHooksDir,
-  grokModelsCachePath,
+  grokModelsCachePaths,
   grokPromptHistoryPath,
   grokSkillsDir,
   grokUnifiedLogPath,
 } from '../../services/grok-paths.js';
 import {
   discoverGrokSessions,
-  drainGrokUpdates,
+  drainGrokTranscript,
   findGrokSessionByPid,
   findGrokUpdatesBySessionId,
   grokFileSize,
   grokSessionDirExists,
   grokSessionExists,
+  grokSessionIdFromPath,
   matchGrokPromptAppend,
   matchGrokPromptEnqueue,
 } from '../../services/grok-transcript.js';
 import { ensureGrokFolderTrust } from '../../services/grok-folder-trust.js';
+import {
+  baselineGrokUnifiedTranscript,
+  isGrokUnifiedTranscriptPath,
+} from '../../services/grok-unified-transcript.js';
 import { checkCliAvailabilityAsync } from '../../setup/cli-availability.js';
 import { builtinSkillBlockForInjectsSessionContext } from '../../skills/injection-mode.js';
 import { whiteboardEnabled } from '../../services/whiteboard-store.js';
@@ -38,10 +43,10 @@ import { whiteboardEnabled } from '../../services/whiteboard-store.js';
  * Adapter for xAI Grok Build TUI (`grok`).
  *
  *  Binary: `grok` (install: curl -fsSL https://x.ai/cli/install.sh | bash).
- *  State:  `$GROK_HOME` (default `~/.grok`) — auth, sessions/<encoded-cwd>/
- *          <uuid>/, skills, hooks, session_search.sqlite. All paths below go
- *          through grok-paths helpers so a custom GROK_HOME stays consistent
- *          between the spawned CLI and the worker's watchers.
+ *  State:  `$GROK_HOME` (default `~/.grok`) — auth, legacy sessions/<cwd>/<uuid>/,
+ *          unified agent-host/sessions/<uuid>/, skills, hooks and SQLite stores.
+ *          All paths below go through grok-paths helpers so a custom GROK_HOME
+ *          stays consistent between the CLI and the worker's watchers.
  *
  *  ## Session model (verified on grok 0.2.93)
  *  - botmux `sessionId` is already a UUID (`randomUUID()`), valid for
@@ -53,9 +58,9 @@ import { whiteboardEnabled } from '../../services/whiteboard-store.js';
  *    worker's tier-2 resume→fresh fallback would crash-loop on the same
  *    UUID). Grok then mints its own id; writeInput's submit verify
  *    recaptures it as cliSessionId.
- *  - Resume: `--resume <cliSessionId|sessionId>`; preflight via
- *    `checkResumeTargetExists` against `summary.json`. A positional initial
- *    prompt IS honored on resume spawns (verified), so no
+ *  - Resume: `--resume <cliSessionId|sessionId>`; preflight accepts both the
+ *    legacy summary.json and unified meta.json + session.sqlite. A positional
+ *    initial prompt IS honored on resume spawns (verified), so no
  *    `initialPromptArgsIgnoredOnResume`.
  *
  *  ## Type-ahead
@@ -92,10 +97,10 @@ import { whiteboardEnabled } from '../../services/whiteboard-store.js';
  *  hazard bracketed paste already removed.
  *
  *  ## Status / bridge
- *  Bridge source of truth: per-session `updates.jsonl`
- *  (`user_message_chunk` / `agent_message_chunk` + `turn_completed`),
- *  drained via `drainGrokUpdates`. Submit VERIFY uses the bucket-level
- *  `prompt_history.jsonl`: an idle-composer submit appends at submit time
+ *  Bridge source of truth: legacy per-session `updates.jsonl`, or unified
+ *  `session.sqlite` turn projections + model-context DAG. Both distill to
+ *  user / assistant_final with authoritative terminal outcomes. Submit VERIFY
+ *  still uses the bucket-level `prompt_history.jsonl`: an idle-composer submit appends at submit time
  *  (0.5–1s on 1.0.5). A mid-turn submit parks in grok's own queue and
  *  appends — like its `user_message_chunk` — only at DEQUEUE, the instant
  *  the previous turn completes, which no poll window can wait out. Its
@@ -153,16 +158,30 @@ import { whiteboardEnabled } from '../../services/whiteboard-store.js';
  *  lookup key; a collision-fallback spawn (grok mints its own id) is recovered through
  *  writeInput's prompt_history verify. */
 export const grokBridgeSpec: StructuredBridgeSpec = {
-  drain: (path, offset) => drainGrokUpdates(path, offset, { includePublicActivity: true }),
+  drain: (path, offset, ctx) => drainGrokTranscript(path, offset, {
+    includePublicActivity: true,
+    adoptMode: ctx.adoptMode,
+    state: ctx.state,
+  }),
+  stateCommit: 'drain',
+  // SQLite byte size is not a transcript cursor. The worker uses this only for
+  // unified paths; legacy keeps its existing JSONL tail/restart behavior.
+  baselineExisting: path => isGrokUnifiedTranscriptPath(path)
+    ? baselineGrokUnifiedTranscript(path)
+    : undefined,
   locate: {
     bySessionId: (sessionId, cwd) => findGrokUpdatesBySessionId(sessionId, cwd),
     byPid: pid => {
       const probed = findGrokSessionByPid(pid);
       return probed && existsSync(probed.updatesPath) ? probed.updatesPath : undefined;
     },
+    byPidInWorkspace: (pid, cwd) => {
+      const probed = findGrokSessionByPid(pid, cwd);
+      return probed && existsSync(probed.updatesPath) ? probed.updatesPath : undefined;
+    },
   },
   spawn: { sessionId: 'cli-or-adapter', baseline: 'resume-aware' },
-  adopt: { attach: 'split-live' },
+  adopt: { attach: 'split-live', pidProbedSessionId: grokSessionIdFromPath },
 };
 
 export function createGrokAdapter(pathOverride?: string): CliAdapter {
@@ -171,13 +190,17 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
   const rawBin = pathOverride ?? 'grok';
   let cachedBin: string | undefined;
   const detectModelCapabilities: NonNullable<CliAdapter['detectModelCapabilities']> = async options => {
-    const cachePath = grokModelsCachePath(options?.env);
-    if (cachePath === undefined) return null;
+    const cachePaths = grokModelsCachePaths(options?.env);
+    if (cachePaths.length === 0) return null;
     const availability = await checkCliAvailabilityAsync({ cliId: 'grok', cliPathOverride: rawBin }, {
       env: options?.env ?? process.env,
     });
     if (availability.status !== 'available') return null;
-    return readGrokModelCapabilities(cachePath);
+    for (const cachePath of cachePaths) {
+      const capabilities = await readGrokModelCapabilities(cachePath);
+      if (capabilities) return capabilities;
+    }
+    return null;
   };
   return {
     id: 'grok',
@@ -233,8 +256,12 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
       replyDelivery,
       solo,
       readIsolation,
+      guestGuard,
     }) {
       const args: string[] = [];
+      // With `[cli] use_leader = true` the tools run in a process another session
+      // started, where the guest guard hook takes itself for an ordinary session's.
+      if (guestGuard) args.push('--no-leader');
       if (!disableCliBypass) {
         // Claude: --dangerously-skip-permissions. Grok: --always-approve (YOLO).
         args.push('--always-approve');
@@ -419,7 +446,7 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
       const probe = (): { found: boolean; cliSessionId?: string; ownershipProven?: boolean } => {
         const base = existsSync(historyPath) ? baseByte : 0;
         const preferSessionId = pty.cliPid
-          ? findGrokSessionByPid(pty.cliPid)?.sessionId
+          ? findGrokSessionByPid(pty.cliPid, cwd)?.sessionId
           : undefined;
         const hit = matchGrokPromptAppend(historyPath, base, content, { preferSessionId });
         return hit.found && preferSessionId && hit.cliSessionId === preferSessionId
@@ -435,7 +462,7 @@ export function createGrokAdapter(pathOverride?: string): CliAdapter {
           pid,
           sinceMs: writeStartedAtMs,
         })) return { found: false };
-        const sessionId = findGrokSessionByPid(pid)?.sessionId;
+        const sessionId = findGrokSessionByPid(pid, cwd)?.sessionId;
         // The unified-log line is bound to this exact PID even when session
         // discovery has not exposed the lazily-created transcript yet.
         return sessionId

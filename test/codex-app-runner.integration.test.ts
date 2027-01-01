@@ -899,6 +899,44 @@ it('rejects an app-server that silently ignores isolation before sending input',
   }
 });
 
+describe('guest guard', () => {
+  const startGuarded = async (env: Record<string, string>) => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-guest-guard-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.180.0', 'success', control.bootstrap.path, { extraArgs: ['--guest-guard'], env });
+    return {
+      harness, control, requests: () => readRequests(logPath),
+      stop: async () => { await stopChild(harness.child); await control.close(); rmSync(dir, { recursive: true, force: true }); },
+    };
+  };
+
+  it('starts a thread that trusts the guard hook', async () => {
+    const run = await startGuarded({});
+    try {
+      await waitFor(run.harness, () => run.harness.stdout.includes('Codex App connected.'));
+      run.harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput('hello')}\r`);
+      await waitFor(run.harness, () => run.control.finals.length > 0);
+      expect(run.requests().find(r => r.method === 'thread/start')?.params.config).toMatchObject({
+        'hooks.state': { 'guard-key': { enabled: true, trusted_hash: 'guard-hash' } },
+      });
+    } finally { await run.stop(); }
+  });
+
+  it('starts no thread when the app-server did not load the hook', async () => {
+    const run = await startGuarded({ FAKE_IGNORE_HOOKS: '1' });
+    try {
+      expect(await new Promise(resolve => run.harness.child.once('exit', resolve))).toBeGreaterThan(0);
+      expect(run.requests().map(r => r.method)).toContain('hooks/list');
+      expect(run.requests().map(r => r.method)).not.toContain('thread/start');
+    } finally { await run.stop(); }
+  });
+});
+
 it('native persistent fork only submits to the new child', async () => {
   const { requests } = await exerciseRunner({ version: '0.177.4', behavior: 'persistent-fork' });
   expect(requests.filter(r => r.method === 'thread/fork').map(r => r.params.threadId)).toEqual(['parent']);
@@ -3707,12 +3745,19 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       scope.codexAppGenerationCommits = [{ generation: control.bootstrap.identity.generation,
         committedThrough: control.committedThrough }];
       scope.codexAppRecoveredDispatches = [head];
+      scope.lastInitConfig.codexAppRecoveredDispatches = [head];
+      const binding: any[] = [];
+      scope.send = (msg: any) => { if (msg.type === 'codex_app_progress_binding') binding.push(msg); };
+      scope.codexAppTurnDispatchQueue.findByTurnId = (id: string) => id === head.turnId ? { ...head, recovered: true } : undefined;
       scope.codexAppTurnDispatchQueue.recoveredPrefix = () => [head];
       await control.restartEndpoint();
       await waitForNative(() => !!scope.restored);
       expect(scope.restored).toMatchObject({ turnId: 'om_warm_recovery',
         trustedCaller: { requestLarkAppId: 'cli_test', requestUserOpenId: 'ou_original', senderType: 'user' } });
       expect(control.states.at(-1)).toMatchObject({ busy: true, activeReplyTurnId: 'om_warm_recovery' });
+      expect(binding.at(-1)).toMatchObject({ turnId: head.turnId, dispatchId: head.dispatchId,
+        startedAtMs: expect.any(Number) });
+      expect(readRequests(logPath).filter(request => request.method === 'turn/start')).toHaveLength(4);
       scope.codexAppTurnDispatchQueue.recoveredPrefix = () => [];
       writeFileSync(finishGate, 'ready');
       await waitForNative(() => control.finals.length === 4);
@@ -5698,6 +5743,31 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
 }, { timeout: 120_000, retry: 2 });
 
 describeBatched('Codex App native stop', 2, it => {
+  const startDeferredCotProbe = async (kind: 'reasoning' | 'commentary', lateBatch = false) => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-interrupt-cot-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    control.turnInterrupt = true;
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', 'operator-interrupt', control.bootstrap.path, {
+      env: { FAKE_INTERRUPT_COT_KIND: kind, ...(lateBatch ? { FAKE_INTERRUPT_COT_LATE: 'batch' } : {}) },
+    });
+    const start = (id: string) => harness.child.stdin.write(`${CONTROL_PREFIX}${encodeRunnerInput(id, undefined, id)}\r`);
+    const target = (id: string) => control.markers.find(m => m.kind === 'interrupt_target' && m.payload.replyTurnId === id)?.payload;
+    const cotEntries = () => control.markers.filter(m => m.kind === 'thinking').flatMap(m =>
+      m.payload.entries.map((entry: { kind: string; text?: string }) => ({ turnId: m.payload.turnId, ...entry })));
+    const close = async () => {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    };
+    await waitFor(harness, () => harness.stdout.includes('Codex App connected.'));
+    return { harness, control, start, target, cotEntries, close };
+  };
+
   it.each(['operator-interrupt', 'operator-interrupt-reject', 'operator-interrupt-timeout'])('handles %s without closing the thread', async behavior => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-interrupt-'));
     const fakeCodex = join(dir, 'fake-codex');
@@ -5756,6 +5826,49 @@ describeBatched('Codex App native stop', 2, it => {
     }
   });
 
+  it.each(['reasoning', 'commentary'] as const)('flushes deferred public %s before the interrupted final and isolates the next turn', async kind => {
+    const p = await startDeferredCotProbe(kind);
+    const entryKind = kind === 'reasoning' ? 'thinking' : 'text';
+    try {
+      p.start('om_first');
+      await waitFor(p.harness, () => !!p.target('om_first'));
+      const firstEpoch = p.target('om_first')!.turnEpoch;
+      expect(p.cotEntries()).toEqual([]);
+
+      p.start('om_queued');
+      p.control.interrupt('stop-first', firstEpoch);
+      await waitFor(p.harness, () => p.control.finals.length === 1 && !!p.target('om_queued'));
+      expect(p.cotEntries()).toEqual([{ turnId: 'om_first', kind: entryKind, text: 'Working!' }]);
+      const firstThinking = p.control.markers.findIndex(m => m.kind === 'thinking');
+      const firstFinal = p.control.markers.findIndex(m => m.kind === 'final-start');
+      expect(firstThinking).toBeGreaterThanOrEqual(0);
+      expect(firstThinking).toBeLessThan(firstFinal);
+
+      p.control.interrupt('stop-second', p.target('om_queued')!.turnEpoch);
+      await waitFor(p.harness, () => p.control.finals.length === 2);
+      expect(p.cotEntries()).toEqual([
+        { turnId: 'om_first', kind: entryKind, text: 'Working!' },
+        { turnId: 'om_queued', kind: entryKind, text: 'Next?' },
+      ]);
+    } finally {
+      await p.close();
+    }
+  });
+
+  it.each(['reasoning', 'commentary'] as const)('does not duplicate deferred %s when item completion follows the terminal in the same batch', async kind => {
+    const p = await startDeferredCotProbe(kind, true);
+    const entryKind = kind === 'reasoning' ? 'thinking' : 'text';
+    try {
+      p.start('om_late');
+      await waitFor(p.harness, () => !!p.target('om_late'));
+      p.control.interrupt('stop-late', p.target('om_late')!.turnEpoch);
+      await waitFor(p.harness, () => p.control.finals.length === 1);
+      expect(p.cotEntries()).toEqual([{ turnId: 'om_late', kind: entryKind, text: 'Working!' }]);
+    } finally {
+      await p.close();
+    }
+  });
+
   it('cancels every member of a steered group and keeps input sent while stopping for the next turn', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-interrupt-steer-'));
     const fakeCodex = join(dir, 'fake-codex');
@@ -5765,7 +5878,9 @@ describeBatched('Codex App native stop', 2, it => {
     const control = new ControlCollector(dir);
     control.turnInterrupt = true;
     await control.listen();
-    const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', 'operator-interrupt-steer', control.bootstrap.path);
+    const harness = startRunner(fakeCodex, dir, logPath, '0.162.1', 'operator-interrupt-steer', control.bootstrap.path, {
+      env: { FAKE_INTERRUPT_COT_KIND: 'reasoning' },
+    });
     const send = (id: string) => harness.child.stdin.write(
       `${CONTROL_PREFIX}${encodeRunnerInput(id, { text: id }, id, true)}\r`);
     const target = (id: string) => control.markers.find(m => m.kind === 'interrupt_target' && m.payload.replyTurnId === id)?.payload;
@@ -5792,6 +5907,9 @@ describeBatched('Codex App native stop', 2, it => {
         expect.objectContaining({ turnId: 'om_follow', content: '', errorCode: 'cancelled' }),
       ]);
       expect(control.finals[1]).not.toHaveProperty('disposition');
+      expect(control.markers.filter(m => m.kind === 'thinking').flatMap(m =>
+        m.payload.entries.map((entry: { kind: string; text?: string }) => ({ turnId: m.payload.turnId, ...entry }))))
+        .toEqual([{ turnId: 'om_follow', kind: 'thinking', text: 'Working!' }]);
       expect(harness.child.exitCode).toBeNull();
     } finally {
       await stopChild(harness.child);

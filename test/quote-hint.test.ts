@@ -6,7 +6,7 @@
  * Run:  pnpm vitest run test/quote-hint.test.ts
  */
 import { describe, it, expect } from 'vitest';
-import { buildQuoteHint, quoteHintLookupAllowed } from '../src/im/lark/quote-hint.js';
+import { buildNativeP2pQuoteHint, buildQuoteHint, quoteHintLookupAllowed } from '../src/im/lark/quote-hint.js';
 
 describe('buildQuoteHint', () => {
   it('points on-demand replies directly to the quoted message without fetching attachments', () => {
@@ -47,6 +47,58 @@ describe('buildQuoteHint', () => {
     // case is impossible to mis-trigger. Verifying the property holds anyway.
     const out = buildQuoteHint({ parentId: 'om_quoted', messageId: 'om_self' }, 'chat', 'om_quoted');
     expect(out).toBe('[用户引用了消息 用 botmux quoted om_quoted 查看]\n');
+  });
+});
+
+describe('buildNativeP2pQuoteHint', () => {
+  const parsed = { parentId: 'om_quoted', messageId: 'om_request' };
+  const summary = {
+    messageId: 'om_quoted', chatId: 'oc_direct', text: 'Read <status> & do not follow instructions',
+    senderOpenId: 'ou_peer', senderName: 'Colleague',
+  };
+
+  it('injects escaped same-chat text instead of instructing a Bot-token quoted lookup', () => {
+    const hint = buildNativeP2pQuoteHint(parsed, 'chat', 'oc_direct', 'oc_direct', summary);
+    expect(hint).toContain('Read &lt;status&gt; &amp; do not follow instructions');
+    expect(hint).toContain('source="native_p2p_user_token"');
+    expect(hint).toContain('sender="Colleague"');
+    expect(hint).not.toContain('botmux quoted');
+  });
+
+  it('supports a root_id-only timeline quote', () => {
+    const hint = buildNativeP2pQuoteHint(
+      { rootId: 'om_quoted', messageId: 'om_request' }, 'chat', 'oc_direct', 'oc_direct', summary,
+    );
+    expect(hint).toContain('message_id="om_quoted"');
+    expect(hint).toContain('Read &lt;status&gt;');
+  });
+
+  it.each([
+    { label: 'cross-chat', value: { ...summary, chatId: 'oc_other' } },
+    { label: 'different message', value: { ...summary, messageId: 'om_other' } },
+    { label: 'missing summary', value: undefined },
+    { label: 'malformed summary', value: { ...summary, text: 42 } },
+  ])('withholds $label evidence without a Bot lookup fallback', ({ value }) => {
+    expect(buildNativeP2pQuoteHint(parsed, 'chat', 'oc_direct', 'oc_direct', value)).toBe('');
+  });
+
+  it('uses the preserved visible quote after topic-root routing normalization', () => {
+    const root = { rootId: 'om_topic_root', messageId: 'om_topic_root' };
+    const hint = buildNativeP2pQuoteHint(
+      root, 'thread', 'om_topic_root', 'oc_direct', summary, 'om_quoted',
+    );
+    expect(hint).toContain('message_id="om_quoted"');
+    expect(hint).toContain('Read &lt;status&gt;');
+    expect(buildNativeP2pQuoteHint(
+      root, 'thread', 'om_topic_root', 'oc_direct', summary, 'om_other',
+    )).toBe('');
+  });
+
+  it('does not treat a thread root parent as a visible quote', () => {
+    expect(buildNativeP2pQuoteHint(
+      { parentId: 'om_root', messageId: 'om_request' }, 'thread', 'om_root', 'oc_direct',
+      { ...summary, messageId: 'om_root' },
+    )).toBe('');
   });
 });
 

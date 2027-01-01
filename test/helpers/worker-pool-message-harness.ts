@@ -1,8 +1,10 @@
-import ts from 'typescript';
+import type ts from 'typescript';
 import { scheduledSessionRun, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { clearWebhookToolCredential, forgetWebhookGitPreDispatchProcesses } from '../../src/core/webhook-tool-credential.js';
-import { getWorkerPoolSourceFile, loadWorkerPoolFunction } from './worker-pool-function-harness.js';
+import { loadWorkerPoolFunction, workerPoolSlice } from './worker-pool-function-harness.js';
+import { typescript } from './source-slices.js';
+import { checkOutboundText } from '../../src/core/outbound-check.js';
 import { readHistoricalSink, interruptSupersededTurnReplyCard } from '../../src/core/turn-reply-card.js';
 import { isSupersededByNewerInputFailure } from '../../src/services/turn-failure-notice.js';
 import {
@@ -104,6 +106,11 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
     scope.getBotBrand = resolveHarnessBotBrand();
   }
   if (!('deliverAntigravityBackgroundCarriers' in scope)) scope.deliverAntigravityBackgroundCarriers = loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
+  if (!('checkOutboundText' in scope)) scope.checkOutboundText = checkOutboundText;
+  // Background progress now reserves its worker-message epoch even without a
+  // hook. Execute the real ordering helpers with this fixture's isolated maps.
+  if (!('beginProgressDelivery' in scope)) scope.beginProgressDelivery = loadWorkerPoolFunction('beginProgressDelivery', scope);
+  if (!('progressDeliveryIsCurrent' in scope)) scope.progressDeliveryIsCurrent = loadWorkerPoolFunction('progressDeliveryIsCurrent', scope);
   if (!('settleScheduledSessionRun' in scope)) scope.settleScheduledSessionRun = settleScheduledSessionRun;
   // The sliced branches run under a raw `with (scope)`: module-level imports in
   // worker-pool.ts are not in scope, so every free binding the branch references
@@ -385,17 +392,19 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('terminalSubstituteOwnerSendFailure' in scope)) {
     scope.terminalSubstituteOwnerSendFailure = () => false;
   }
-  const pool = getWorkerPoolSourceFile();
-  const clauses: string[] = [];
-  function visit(node: ts.Node) {
-    if (ts.isCaseClause(node) && ts.isStringLiteral(node.expression) && names.includes(node.expression.text)) clauses.push(node.getText(pool));
-    ts.forEachChild(node, visit);
-  }
-  visit(pool);
-  if (clauses.length !== names.length) throw new Error('pool IPC handler missing');
-  const code = ts.transpileModule(`${asynchronous ? 'async ' : ''}function handle(msg: any) { switch (msg.type) { ${clauses.join('\n')} } }`, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-  }).outputText;
+  const code = workerPoolSlice(`messages:${JSON.stringify([asynchronous, names])}`, pool => {
+    const ts = typescript();
+    const clauses: string[] = [];
+    function visit(node: ts.Node) {
+      if (ts.isCaseClause(node) && ts.isStringLiteral(node.expression) && names.includes(node.expression.text)) clauses.push(node.getText(pool));
+      ts.forEachChild(node, visit);
+    }
+    visit(pool);
+    if (clauses.length !== names.length) throw new Error('pool IPC handler missing');
+    return ts.transpileModule(`${asynchronous ? 'async ' : ''}function handle(msg: any) { switch (msg.type) { ${clauses.join('\n')} } }`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+    }).outputText;
+  });
   // The generated wrapper is deterministic for a given clause set; reuse the
   // compiled factory across calls while still invoking it per scope so the
   // returned handler closes over that call's fixture scope.

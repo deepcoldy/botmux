@@ -82,7 +82,7 @@ describe('personalSubstitute config', () => {
       dmScope: 'all_internal_human',
       excludeChatIds: [],
       triggerPrefixes: [],
-      groupRequirePrefix: false,
+      groupRequirePrefix: true,
       dmRequirePrefix: false,
       allowChatIds: [],
     });
@@ -92,7 +92,7 @@ describe('personalSubstitute config', () => {
       dmScope: 'disabled',
       excludeChatIds: [],
       triggerPrefixes: [],
-      groupRequirePrefix: false,
+      groupRequirePrefix: true,
       dmRequirePrefix: false,
       allowChatIds: [],
     });
@@ -180,6 +180,27 @@ describe('personalSubstitute config', () => {
       targetBotAppId: 'cli_target',
     }, { strict: true });
     expect(omitted?.triggerPrefixes).toBeUndefined();
+  });
+
+  it('does not reject external bridge groups when DMs are disabled', () => {
+    // Bridge groups now always require a prefix. With DMs disabled there is no
+    // unprefixed plugin subscription left for allowExternal to widen.
+    expect(normalizePersonalSubstituteConfig({
+      enabled: false,
+      transport: 'platform',
+      inboundTransport: 'plugin',
+      enableGroup: true,
+      enableDm: false,
+      allowExternal: true,
+      groupTriggerPrefixes: [],
+      groupRequirePrefix: false,
+    }, { strict: true })).toMatchObject({
+      enableGroup: true,
+      enableDm: false,
+      allowExternal: true,
+      groupTriggerPrefixes: [],
+      groupRequirePrefix: false,
+    });
   });
 
   it('bounds custom prompts and rejects hidden controls while allowing multiline text', () => {

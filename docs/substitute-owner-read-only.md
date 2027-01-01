@@ -4,7 +4,7 @@
 
 > 新配置请优先使用 Dashboard「全局设置 → AI 分身」的机器级唯一 Bot 入口，它提供跨 Bot 互斥、触发/值守/静默与自定义提示词。详见[个人替身配置](./personal-substitute.md)。下列 per-bot `replyAsOwner` 继续用于兼容尚未迁移的旧配置。若只需团队公共 Bot 或平台不支持 `send_as_user`，请使用单 Bot「Bot 配置 → 群内代答（以 Bot 身份）」，它不需要本人身份发送权限。
 
-需要严格禁止写入时，请在目标 Bot 的「Bot 配置 → 权限与安全 → 访客工具权限」选择「只读工具」。访客工具权限只有「关闭（不限制）」与「只读工具」两档。旧全局 `readOnlyTools` / `tieredAccessEnabled` 仅在 Bot 的 `guestToolPolicy` 缺失时兼容生效；旧 `tieredAccessEnabled: true` 会 fail-closed 归一化为只读，旧键在下次保存全局配置时移除。显式 Bot 策略优先于旧字段。下文的硬只读边界仅适用于只读模式。
+需要严格禁止写入时，请在目标 Bot 的「Bot 配置 → 权限与安全 → 访客工具权限」选择「只读工具」。访客工具权限还有「关闭（不限制）」与「按需审批」两档，见[访客工具权限](./guest-tool-policy.md)。旧全局 `readOnlyTools` / `tieredAccessEnabled` 仅在 Bot 的 `guestToolPolicy` 缺失时兼容生效；旧 `tieredAccessEnabled: true` 会 fail-closed 归一化为只读，旧键在下次保存全局配置时移除。显式 Bot 策略优先于旧字段。下文的硬只读边界仅适用于只读模式。
 
 ## 配置
 
@@ -43,7 +43,7 @@
 - `WebSearch` / `WebFetch`；
 - 经宿主机凭据路径与 symlink 检查后的 `Read` / `Grep` / `Glob`。
 
-禁止：文件写工具、`Bash` / shell、写执行和未批准的 MCP。普通 Codex CLI 的执行面无法可靠禁用，因此仍拒绝只读替身。
+禁止：文件写工具、`Bash` / shell、写执行和未批准的 MCP。普通 Codex CLI 的执行面无法整体禁用，因此仍拒绝只读替身，请改用「按需审批」。
 
 **Codex App** 使用原生 `isolatedDynamicTools` 临时线程（已验证 Codex 0.180.0）。开启 AI 分身时须保留只读选项。该模式只根据提供的对话和附件作答，不加载内置工具、MCP、浏览器或项目指令，上面的只读工具清单仅适用于 Claude Code。每个普通群新问题独立开话题，重启后新建临时线程，不恢复历史。若 app-server 未明确确认隔离、临时线程和只读无网络沙箱，启动会失败，不会回退到普通会话。
 

@@ -14,6 +14,7 @@ import { resolveVcMeetingImTurnOrigin } from '../services/vc-meeting-send-policy
 import { dutyStreamingCardSuppressed } from '../utils/duty-turn.js';
 import { logger } from '../utils/logger.js';
 import { isSilentMessageListenerSession } from './message-listener-silence.js';
+import { personalSubstituteOwnerDmRequired } from './personal-substitute-owner-dm-card.js';
 import {
   DEFAULT_NATIVE_P2P_DONE_REACTION_EMOJI,
 } from './personal-substitute-config.js';
@@ -33,7 +34,7 @@ export function streamingCardDisabledFor(ds: DaemonSession, turnId?: string): bo
   if (dutyStreamingCardSuppressed(ds, turnId)) return true;
   if (isSilentMessageListenerSession(ds.session)) return true;
   if (privateReplyEnabled(ds.session, turnId ?? ds.currentTurnId)) return true;
-  if (isPersonalSubstituteTurn(ds, turnId)) return true;
+  if (personalSubstituteOwnerDmRequired(ds, turnId)) return true;
   if (ds.streamingCardForced) return false;
   try {
     const cfg = getBot(ds.larkAppId).config;
@@ -42,8 +43,9 @@ export function streamingCardDisabledFor(ds: DaemonSession, turnId?: string): bo
       // Substitute (avatar-style) turns hide the streaming card per-turn: the
       // shared chat-scope session serves substitute AND direct @bot turns, so a
       // session-level latch would permanently kill cards for normal turns too.
+      // Bot-WS personal group turns follow ordinary group card policy instead.
       // Callers with a turnId (turn reactions) get an exact per-turn answer.
-      || isSubstituteTurn(ds, turnId);
+      || (isSubstituteTurn(ds, turnId) && !isPersonalSubstituteTurn(ds, turnId));
   } catch { return false; }
 }
 

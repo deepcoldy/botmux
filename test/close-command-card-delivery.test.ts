@@ -368,6 +368,38 @@ describe('/close card delivery through the real session lifecycle', () => {
     expect(f.reply).not.toHaveBeenCalled();
   });
 
+  it('patches the exact owner-DM card in place on background close despite privateCard', async () => {
+    const f = fixture({ streamCardId: 'om_owner_dm', privateCard: true });
+    f.ds.session.ownerDmStreamCard = {
+      messageId: 'om_owner_dm', turnId: 'om_turn', ownerOpenId: 'ou_owner', nonce: 'owner-dm-nonce',
+    };
+    const result = await workerPool.closeSession(f.ds.session.sessionId, {
+      explicitClose: true, userClosed: true, awaitWorkerExit: false,
+    });
+    expect(result.ok).toBe(true);
+    await vi.waitFor(() => expect(f.patch).toHaveBeenCalledExactlyOnceWith(
+      'app-close-command',
+      'om_owner_dm',
+      expect.stringContaining('会话已关闭'),
+      expect.objectContaining({ beforeWrite: expect.any(Function) }),
+    ));
+    expect(sessionStore.getSession(f.ds.session.sessionId)?.status).toBe('closed');
+  });
+
+  it.each([
+    { name: 'an ordinary group card', ownerDmPublication: undefined },
+    { name: 'an owner-DM publication for another message', ownerDmPublication: { messageId: 'om_other_dm', turnId: 'om_turn', ownerOpenId: 'ou_owner' } },
+  ])('still skips the background close PATCH for $name under privateCard', async ({ ownerDmPublication }) => {
+    const f = fixture({ streamCardId: 'om_live', privateCard: true });
+    if (ownerDmPublication) f.ds.session.ownerDmStreamCard = ownerDmPublication as any;
+    const result = await workerPool.closeSession(f.ds.session.sessionId, {
+      explicitClose: true, userClosed: true, awaitWorkerExit: false,
+    });
+    expect(result.ok).toBe(true);
+    expect(sessionStore.getSession(f.ds.session.sessionId)?.status).toBe('closed');
+    expect(f.patch).not.toHaveBeenCalled();
+  });
+
   it('keeps the chat-scope operator confirmation alongside the live-card patch', async () => {
     const f = fixture({ streamCardId: 'om_live', scope: 'chat' });
     await f.close();

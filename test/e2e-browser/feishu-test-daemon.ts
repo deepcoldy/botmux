@@ -7,12 +7,14 @@ import {
   type OnlineDaemonInfo,
 } from '../../src/utils/daemon-discovery.js';
 import type { ChatModeBot } from './chat-mode-scenarios.js';
-import { botDisplayNames } from './helpers.js';
+import { botDisplayNames, messageTag } from './helpers.js';
 
 export interface FeishuTestDaemonDeps {
   daemons(): OnlineDaemonInfo[];
   configs(): BotConfig[];
   fetch(port: number, path: string, init: RequestInit): Promise<Response>;
+  /** Injectable retry delay for deterministic tests. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 const defaultDeps: FeishuTestDaemonDeps = {
@@ -83,6 +85,116 @@ async function daemonJson(
     throw new Error(`${bot} daemon ${init.method ?? 'GET'} ${path} failed: HTTP ${response.status} ${body?.error ?? body?.reason ?? ''}`.trim());
   }
   return body;
+}
+
+/**
+ * `/api/sessions` rows carry the runtime/stream status, not the persisted
+ * `Session.status`: a logically active session reports `working`/`idle`/…
+ * while its worker is resident and `dormant` when suspended or pre-created
+ * without a worker (the placeholder `/status` creates after `/close`). Only
+ * `closed` is terminal, matching the dashboard's own active-row predicate.
+ */
+function isActiveSessionRow(row: any): boolean {
+  return typeof row?.status === 'string' && row.status !== 'closed';
+}
+
+/**
+ * Retry window for the initial tag→session resolution. `startTopic` already
+ * waited for the probe's own reply, so the row exists; this only absorbs a
+ * transient daemon 503 (e.g. durable-list primary unavailable) or list
+ * propagation before `/status` is typed. The `/status` wait keeps its own
+ * 60s budget and reopen path.
+ */
+const HISTORY_RESOLVE_ATTEMPTS = 20;
+const HISTORY_RESOLVE_INTERVAL_MS = 1_000;
+const ROOT_MESSAGE_ID_RE = /^om_[A-Za-z0-9_-]+$/;
+
+function fallbackToDom(reason: string): undefined {
+  // Daemon history is an enhancement, never a new hard requirement: the
+  // suite also runs against externally hosted bots with no local daemon
+  // (BOTMUX_START_DAEMON unset / has_bots=false) and the DOM reader remains
+  // the original evidence path.
+  console.warn(`[e2e] authenticated thread history unavailable (${reason}); using DOM status evidence`);
+  return undefined;
+}
+
+/**
+ * Authenticated, daemon-persisted evidence for a probe's current thread.
+ * The initial unique tag resolves one active session and freezes its root id;
+ * later reads follow only the active replacement with that same root (the
+ * placeholder created by /status after /close), never another topic or a closed
+ * historical session. No browser layout, focus or UUID-newness heuristic is
+ * involved in proving which command/reply pair belongs to the probe.
+ *
+ * Returns `undefined` when no unique local daemon is discoverable or initial
+ * resolution exhausts its bounded retries; the caller then uses the DOM reader.
+ */
+export async function threadHistoryReader(
+  bot: ChatModeBot,
+  rootMessage: string,
+  deps: FeishuTestDaemonDeps = defaultDeps,
+): Promise<(() => Promise<string>) | undefined> {
+  try {
+    oneDaemon(bot, deps);
+  } catch (error) {
+    return fallbackToDom(
+      `${(error as Error).message}; no uniquely matching local ${bot} daemon`,
+    );
+  }
+
+  const tag = messageTag(rootMessage);
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const listSessions = async (): Promise<any[]> => {
+    const body = await daemonJson(bot, '/api/sessions', {}, deps);
+    return Array.isArray(body.sessions) ? body.sessions : [];
+  };
+  const taggedActive = (rows: any[]): any[] => rows
+    .filter((row) =>
+      [row.previewUserFullText, row.previewUserText, row.previewTaskTitle]
+        .some((value) => typeof value === 'string' && value.includes(tag)))
+    .filter(isActiveSessionRow);
+
+  let rootMessageId: string | undefined;
+  let lastReason = 'no active session matched the probe tag';
+  for (let attempt = 1; attempt <= HISTORY_RESOLVE_ATTEMPTS; attempt++) {
+    try {
+      const active = taggedActive(await listSessions());
+      if (active.length === 1) {
+        const candidate = active[0].rootMessageId;
+        if (typeof candidate === 'string' && ROOT_MESSAGE_ID_RE.test(candidate)) {
+          rootMessageId = candidate;
+          break;
+        }
+        lastReason = 'matched session has no valid root message identity';
+      } else {
+        lastReason = `ambiguous ownership (${active.length} active matches)`;
+      }
+    } catch (error) {
+      lastReason = error instanceof Error ? error.message : String(error);
+    }
+    if (attempt < HISTORY_RESOLVE_ATTEMPTS) await sleep(HISTORY_RESOLVE_INTERVAL_MS);
+  }
+  if (!rootMessageId) return fallbackToDom(`initial resolution failed: ${lastReason}`);
+
+  return async () => {
+    const rooted = (await listSessions()).filter((row) => row.rootMessageId === rootMessageId);
+    const current = rooted.filter(isActiveSessionRow);
+    if (current.length !== 1) return '';
+    const sessionId = current[0].sessionId;
+    if (typeof sessionId !== 'string' || !sessionId) return '';
+    const body = await daemonJson(
+      bot,
+      `/api/sessions/${encodeURIComponent(sessionId)}/history?limit=50&preload=1`,
+      {},
+      deps,
+    );
+    const messages: any[] = Array.isArray(body.messages) ? body.messages : [];
+    const texts = messages
+      .filter((message) => !message.deleted && typeof message.content === 'string')
+      .map((message) => message.content.replace(/\r\n?/g, '\n').trim())
+      .filter((content) => content.length > 0);
+    return texts.length > 0 ? `${texts.join('\n')}\n` : '';
+  };
 }
 
 export async function readDmModeViaDaemon(

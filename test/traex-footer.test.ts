@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import { createTraexAdapter, TRAEX_SPINNER_LABELS, traexQueuedTypeAheadVisible } from '../src/adapters/cli/traex.js';
+import { createTraexAdapter, TRAEX_SPINNER_LABELS, traexQueuedTypeAheadVisible, traexScreenShowsNoPendingInput } from '../src/adapters/cli/traex.js';
 import {
+  TRAEX_EMPTY_COMPOSER_HINTS,
   traexActiveEmptyComposerReady,
   traexViewportFooterBusy,
   traexRestoredComposerReady,
   traexCurrentActivityRows,
   traexComposerHoldsInput,
+  traexSessionRenameSurface,
+  traexModelPickerPage,
 } from '../src/adapters/cli/traex-footer.js';
+import { parseCapturedScreenRows } from '../src/utils/captured-screen-rows.js';
 
 const adapter = createTraexAdapter('/bin/traex');
 /** The worker's real entry point: full authoritative viewport via getter. */
@@ -380,5 +384,254 @@ describe('TraeX 0.223.0 Context unused meter', () => {
     // exclusive to a real composer glyph/rule evidence.
     expect(adapter.staticBusyClearPattern!.test('Context 100% unused')).toBe(false);
     expect(adapter.staticBusyClearPattern!.test('Context 100% left')).toBe(false);
+  });
+});
+
+// Resuming an old session can paint the restored composer before context usage
+// returns: the cell renders the native "Context pending" label (exact lowercase
+// wording verified in the 0.225.0 binary) instead of a percentage or dash. An
+// unrecognized cell made MODEL_CONTEXT_ROW fail; the draft scanner then swallowed
+// the rule and the status row into a fake draft and held every queued message
+// behind the "dialog or unsubmitted draft" guard until the footer refreshed.
+const PENDING_BAR = '  tape-model · Context pending · /tmp/w';
+const PENDING_BARE_HINT = '  ? for shortcuts';
+const PENDING_RENAME_COMMAND = '/rename pending footer';
+
+function pendingViewport(options: {
+  composer?: string;
+  contextRow?: string;
+  hintRow?: string;
+  above?: string[];
+} = {}): string {
+  const composer = options.composer ?? '❯ Explain this codebase';
+  const contextRow = options.contextRow ?? PENDING_BAR;
+  const hintRow = options.hintRow ?? PENDING_BARE_HINT;
+  const above = options.above ?? [
+    ...BANNER,
+    '  Worked for 6s • 5:20 AM',
+  ];
+  return [...above, RULE, composer, RULE, contextRow, hintRow].join('\n');
+}
+
+function pendingNativePlaceholderEvidence(screen: string) {
+  const rows = screen.split('\n');
+  const y = rows.findIndex(row => /^[›❯](?:[ \t]|$)/.test(row));
+  const prompt = rows[y]!;
+  const hint = prompt.slice(1).trim();
+  const styled = screen.replace(prompt, `❯ \x1b[2m${hint}\x1b[0m`);
+  return { cursor: { x: 2, y }, cells: parseCapturedScreenRows(styled) };
+}
+
+describe('TraeX Context pending after session restore', () => {
+  it.each([
+    ['bare hint row', PENDING_BARE_HINT],
+    ['full access hint row', FOOTER_HINT],
+  ])('recognizes the empty restored composer with a %s and never calls it a draft', (_name, hintRow) => {
+    const screen = pendingViewport({ hintRow });
+    expect(traexRestoredComposerReady(screen)).toBe(true);
+    expect(traexRestoredComposerReady(screen, { requireThreadReady: true })).toBe(true);
+    expect(traexScreenShowsNoPendingInput(screen)).toBe(true);
+    expect(traexSessionRenameSurface(screen, PENDING_RENAME_COMMAND, pendingNativePlaceholderEvidence(screen))).toBe('settled');
+    expect(traexComposerHoldsInput(screen, 'please continue')).toBe(false);
+  });
+
+  it('fails closed when a non-empty pending hint has no positive placeholder evidence', () => {
+    const screen = pendingViewport();
+    const cursor = { x: 2, y: screen.split('\n').findIndex(row => row.startsWith('❯')) };
+    expect(traexSessionRenameSurface(screen, PENDING_RENAME_COMMAND)).toBe('blocked');
+    expect(traexSessionRenameSurface(screen, PENDING_RENAME_COMMAND, { cursor })).toBe('blocked');
+  });
+
+  it.each([...TRAEX_EMPTY_COMPOSER_HINTS].filter(Boolean))(
+    'keeps a real draft identical to the native hint blocked: %s',
+    hint => {
+      const screen = pendingViewport({ composer: `❯ ${hint}` });
+      const cursor = {
+        x: 2 + hint.length,
+        y: screen.split('\n').findIndex(row => row === `❯ ${hint}`),
+      };
+      expect(traexSessionRenameSurface(screen, PENDING_RENAME_COMMAND, { cursor })).toBe('blocked');
+    },
+  );
+
+  it('uses SGR evidence for a hint-shaped draft when no cursor is available', () => {
+    const hint = 'Explain this codebase';
+    const prompt = `❯ ${hint}`;
+    const screen = pendingViewport({ composer: prompt });
+    const dim = screen.replace(prompt, `❯ \x1b[2m${hint}\x1b[0m`);
+    const inverseCursor = screen.replace(prompt, `❯ \x1b[7mE\x1b[27m\x1b[2m${hint.slice(1)}\x1b[0m`);
+    expect(traexSessionRenameSurface(screen, PENDING_RENAME_COMMAND, {
+      cells: parseCapturedScreenRows(dim),
+    })).toBe('settled');
+    expect(traexSessionRenameSurface(screen, PENDING_RENAME_COMMAND, {
+      cells: parseCapturedScreenRows(inverseCursor),
+    })).toBe('settled');
+    expect(traexSessionRenameSurface(screen, PENDING_RENAME_COMMAND, {
+      cells: parseCapturedScreenRows(screen),
+    })).toBe('blocked');
+    expect(traexSessionRenameSurface(screen, PENDING_RENAME_COMMAND, {
+      cells: parseCapturedScreenRows(dim.replace(hint, `${hint.slice(0, 7)}\x1b[0m${hint.slice(7)}`)),
+    })).toBe('blocked');
+  });
+
+  it('requires positive proof only for pending, preserving the percentage-footer fallback', () => {
+    const hint = 'Explain this codebase';
+    const prompt = `❯ ${hint}`;
+    const pending = pendingViewport({ composer: prompt });
+    const cursor = { x: 2, y: pending.split('\n').findIndex(row => row === prompt) };
+    expect(traexSessionRenameSurface(pending, PENDING_RENAME_COMMAND, {
+      cursor, cells: parseCapturedScreenRows(pending),
+    })).toBe('blocked');
+    const percentage = pending.replace('Context pending', 'Context 99% left');
+    expect(traexSessionRenameSurface(percentage, PENDING_RENAME_COMMAND, {
+      cursor, cells: parseCapturedScreenRows(percentage),
+    })).toBe('settled');
+  });
+
+  it('admits type-ahead on a working turn whose footer still shows pending', () => {
+    const viewport = [
+      '◆ Working… (2s • esc to interrupt)', RULE,
+      '❯ Explain this codebase', RULE,
+      PENDING_BAR, FOOTER_HINT,
+    ].join('\n');
+    // The active-empty-composer admission intentionally allows type-ahead while
+    // a turn runs; the strict ready/no-pending gates still see the busy row.
+    expect(traexActiveEmptyComposerReady(viewport)).toBe(true);
+    expect(traexRestoredComposerReady(viewport)).toBe(false);
+    expect(traexScreenShowsNoPendingInput(viewport)).toBe(false);
+  });
+
+  it('still blocks a real draft when the footer shows pending', () => {
+    const screen = pendingViewport({ composer: '❯ fix the pending parser' });
+    expect(traexRestoredComposerReady(screen)).toBe(false);
+    expect(traexScreenShowsNoPendingInput(screen)).toBe(false);
+    expect(traexActiveEmptyComposerReady(screen)).toBe(false);
+    expect(traexComposerHoldsInput(screen, 'fix the pending parser')).toBe(true);
+    expect(traexSessionRenameSurface(screen, PENDING_RENAME_COMMAND)).toBe('blocked');
+  });
+
+  it('keeps a typed rename command unsubmitted with a pending footer', () => {
+    const screen = pendingViewport({ composer: `❯ ${PENDING_RENAME_COMMAND}` });
+    expect(traexRestoredComposerReady(screen)).toBe(false);
+    expect(traexSessionRenameSurface(screen, PENDING_RENAME_COMMAND)).toBe('unsubmitted');
+  });
+
+  it('keeps a collapsed paste chip blocked and measurable by its length', () => {
+    const screen = pendingViewport({ composer: '❯ [Pasted Content 120 chars]' });
+    expect(traexRestoredComposerReady(screen)).toBe(false);
+    expect(traexScreenShowsNoPendingInput(screen)).toBe(false);
+    expect(traexSessionRenameSurface(screen, PENDING_RENAME_COMMAND)).toBe('blocked');
+    expect(traexComposerHoldsInput(screen, 'a'.repeat(120))).toBe(true);
+    expect(traexComposerHoldsInput(screen, 'a'.repeat(119))).toBe(false);
+  });
+
+  it('keeps the rename confirm dialog owned despite pending text on screen', () => {
+    const dialog = [
+      '  Rename thread',
+      '  Context pending',
+      'enter submit | esc back',
+    ].join('\n');
+    expect(traexSessionRenameSurface(dialog, PENDING_RENAME_COMMAND)).toBe('blocked');
+    expect(traexScreenShowsNoPendingInput(dialog)).toBe(false);
+  });
+
+  it('keeps the model picker owned despite a pending context cell in its body', () => {
+    const picker = [
+      RULE,
+      '  Select Model and Effort',
+      '❯ 1. tape-model high',
+      '  2. tape-model standard',
+      '  Context pending',
+      'enter confirm | esc go back',
+    ].join('\n');
+    expect(traexSessionRenameSurface(picker, PENDING_RENAME_COMMAND)).toBe('blocked');
+    expect(traexModelPickerPage(picker)).toBe('Select Model and Effort');
+  });
+
+  it('does not release the composer while a login surface is present', () => {
+    const screen = pendingViewport({
+      above: ['Sign in to TraeCode CLI', ...BANNER, 'Good morning, engineer'],
+    });
+    expect(traexRestoredComposerReady(screen, { requireThreadReady: true })).toBe(false);
+    expect(traexScreenShowsNoPendingInput(screen)).toBe(false);
+  });
+
+  it.each([
+    ['model cell loading', '  loading · Context pending · /tmp/w'],
+    ['model: loading banner row', PENDING_BAR],
+    ['directory: loading row', PENDING_BAR],
+  ])('keeps %s unready', (name, contextRow) => {
+    const above = name === 'model cell loading'
+      ? ['Good morning, engineer']
+      : [`${name.startsWith('model') ? 'model' : 'directory'}: loading`];
+    const screen = pendingViewport({ contextRow, above });
+    expect(traexRestoredComposerReady(screen), name).toBe(false);
+    expect(traexRestoredComposerReady(screen, { requireThreadReady: true }), name).toBe(false);
+    expect(traexScreenShowsNoPendingInput(screen), name).toBe(false);
+  });
+
+  it('keeps Resuming session and interrupt activity unready', () => {
+    for (const activity of [
+      'Resuming session…',
+      '◆ Working… (2s • esc to interrupt)',
+    ]) {
+      const screen = pendingViewport({ above: [activity] });
+      expect(traexRestoredComposerReady(screen, { requireThreadReady: true }), activity).toBe(false);
+      expect(traexScreenShowsNoPendingInput(screen), activity).toBe(false);
+    }
+  });
+
+  it('does not accept a pending cell quoted in transcript above a provisional footer', () => {
+    const quoted = [
+      '◆ The restored status row reads:',
+      '  tape-model · Context pending · /tmp/w',
+      RULE,
+      '❯ Explain this codebase',
+      RULE,
+      PENDING_BARE_HINT,
+    ].join('\n');
+    expect(traexRestoredComposerReady(quoted, { requireThreadReady: true })).toBe(false);
+    expect(traexScreenShowsNoPendingInput(quoted)).toBe(false);
+  });
+
+  it('does not treat pending text inside a draft as the footer cell', () => {
+    const screen = pendingViewport({ composer: '❯ what does Context pending mean?' });
+    expect(traexRestoredComposerReady(screen)).toBe(false);
+    expect(traexComposerHoldsInput(screen, 'what does Context pending mean?')).toBe(true);
+  });
+
+  it.each([
+    ['glued suffix', '  tape-model · Context pendingx · /tmp/w'],
+    ['capitalized label', '  tape-model · Context Pending · /tmp/w'],
+    ['missing cell separator', '  tape-model · Context pending extra'],
+  ])('rejects the malformed pending cell (%s)', (_name, contextRow) => {
+    expect(traexRestoredComposerReady(pendingViewport({ contextRow })), contextRow).toBe(false);
+  });
+
+  it('keeps pending out of the unanchored byte-stream ready arms and clear pattern', () => {
+    expect(adapter.readyPattern!.test('Context pending')).toBe(false);
+    expect(adapter.readyPatternStrong!.test('Context pending')).toBe(false);
+    expect(adapter.staticBusyClearPattern!.test('Context pending')).toBe(false);
+  });
+
+  it('keeps the legacy queued next-turn row numeric-only', () => {
+    expect(traexQueuedTypeAheadVisible('⠋ Any second now…\nQueued for next turn\nContext pending')).toBe(false);
+    expect(traexQueuedTypeAheadVisible('⠋ Any second now…\nQueued for next turn\n  tape-model · Context pending')).toBe(false);
+  });
+
+  it('recognizes pending in the verified send-after-tool-call panel geometry', () => {
+    const screen = [
+      '◆ Working… (3s • esc to interrupt)',
+      'Send after tool call · esc to interrupt and send · ↑ to edit',
+      '❯ queued user text',
+      '  continuation line',
+      '',
+      RULE,
+      '❯ Explain this codebase',
+      RULE,
+      PENDING_BAR,
+      FOOTER_HINT,
+    ].join('\n');
+    expect(traexCurrentActivityRows(screen)).toEqual(['◆ Working… (3s • esc to interrupt)']);
   });
 });

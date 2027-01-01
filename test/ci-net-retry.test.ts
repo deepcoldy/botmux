@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -317,5 +317,47 @@ describe('workflow 安装步骤都带网络重试（#3193）', () => {
     const action = code('.github/actions/setup-bun/action.yml').join('\n');
     expect(action).not.toMatch(USES_UPSTREAM);
     expect(action).toMatch(/ci-net-retry\.mjs" npm pack "@oven\/\$pkg@\$BUN_VERSION"/);
+  });
+});
+
+// 源码结构护栏(K4) + 真实 shell 行为：Kimi 安装只在 workflow 中运行，
+// 本地用假 curl 驱动同一管道，验证退出码被保留为可识别的网络故障并重试恢复。
+describe('Kimi installer network recovery', () => {
+  it('retries the workflow pipeline after a transient curl stream failure', async () => {
+    const workflow = parse(readFileSync(join(ROOT, '.github/workflows/midscene-e2e.yml'), 'utf8')) as any;
+    const steps = Object.values(workflow.jobs).flatMap((job: any) => job.steps ?? []) as any[];
+    const step = steps.find((candidate) => candidate.run?.includes('code.kimi.com/kimi-code/install.sh'));
+    const line = String(step?.run ?? '').split('\n').map((part) => part.trim())
+      .find((part) => part.includes('code.kimi.com/kimi-code/install.sh'));
+    const prefix = 'node scripts/ci-net-retry.mjs bash -c ';
+    expect(line?.startsWith(prefix)).toBe(true);
+    const quoted = line!.slice(prefix.length).trim();
+    expect(quoted.startsWith("'") && quoted.endsWith("'")).toBe(true);
+    // The workflow uses one single-quoted shell argument; no embedded quote is
+    // needed by this script. Keep the parser narrow and fail on another shape.
+    const script = quoted.slice(1, -1);
+
+    const dir = mkdtempSync(join(tmpdir(), 'kimi-install-retry-'));
+    const attempts = join(dir, 'attempts');
+    const curl = join(dir, 'curl');
+    writeFileSync(curl, `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(attempts)}, 'x');
+if (fs.readFileSync(${JSON.stringify(attempts)}, 'utf8').length === 1) process.exit(92);
+`);
+    chmodSync(curl, 0o755);
+    const originalPath = process.env.PATH;
+    process.env.PATH = `${dir}:${originalPath ?? ''}`;
+    try {
+      const code = await runWithRetry('bash', ['-c', script], {
+        sleep: async () => {},
+        log: () => {},
+      });
+      expect(code).toBe(0);
+      expect(readFileSync(attempts, 'utf8')).toBe('xx');
+    } finally {
+      process.env.PATH = originalPath;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

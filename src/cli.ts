@@ -232,6 +232,12 @@ import {
   type SetupCommand,
 } from './setup/setup-args.js';
 import { buildLocalBotRecord, findInvalidFleetCredentials, isLocalBotId, reallocateLocalBotId } from './setup/local-bot.js';
+import {
+  formatLarkSetupFailureFeedback,
+  isDeterministicBotCapabilityFailure,
+  sanitizeLarkSetupText,
+  sanitizeLarkStructuredDetail,
+} from './setup/lark-setup-feedback.js';
 import { offersWecomSetupSource, offersDingtalkSetupSource, type SetupSourceEntry } from './setup/platform-entry.js';
 import type { WecomSetupMode } from './cli/wecom/setup-wizard.js';
 import {
@@ -525,6 +531,7 @@ import { botsInfoObjectEntries, isBotsInfoRouteEntry, normalizeBotsInfoRouteEntr
 import { getDefaultLocale, isLocale, localeForBot, setDefaultLocale, SUPPORTED_LOCALES, t, type Locale } from './i18n/index.js';
 import { inNativeGatewaySession } from './core/native-gateway-session.js';
 import { sanitizeLocalAddressText, sanitizeLocalAddressNode } from './im/lark/local-address-policy.js';
+import { withoutReplySecrets } from './core/guest-guard/secret-redaction.js';
 import { localAddressContextForBot } from './im/lark/local-address-context.js';
 import {
   crossPrincipalAsKeyword,
@@ -1375,7 +1382,7 @@ async function finishRegisteredAppSetup(
 async function pickExistingAppCredentials(
   rl: ReturnType<typeof createInterface>,
 ): Promise<
-  | { ok: true; appId: string; appSecret: string; brand: Brand }
+  | { ok: true; appId: string; appSecret: string; brand: Brand; manual?: boolean }
   | { ok: false; reason: 'back' | 'failed' }
 > {
   const {
@@ -1500,7 +1507,7 @@ async function pickExistingAppCredentials(
       console.log(`⚠️  自动读取 AppSecret 失败: ${err?.message ?? String(err)}`);
       const manual = (await ask(rl, `请手动粘贴 ${app.clientId} 的 AppSecret（留空返回上一步）: `)).trim();
       if (!manual) return { ok: false, reason: 'back' };
-      return { ok: true, appId: app.clientId, appSecret: manual, brand: 'feishu' };
+      return { ok: true, appId: app.clientId, appSecret: manual, brand: 'feishu', manual: true };
     }
   }
 }
@@ -1566,6 +1573,8 @@ export async function obtainCredentials(
       registeredWithAddons?: boolean;
       /** 这个应用是本次 setup 现场创建出来的（而不是「选择已有」/「手动输入」的存量应用）。 */
       appJustCreated?: boolean;
+      /** 手动输入已有应用的 AppID/Secret。 */
+      manual?: boolean;
       /** 1.0.0 建应用阶段因触发审批而暂缓的权限，供 1.0.1 跳过、合并提示并落盘。 */
       approvalDeferredScopes?: import('./setup/approval-scope-resolver.js').DeferredApprovalScope[];
       approvalDisabledRefreshToken?: boolean;
@@ -1772,7 +1781,7 @@ export async function obtainCredentials(
       console.log(`\n${t('setup.credentials.empty_abort')}`);
       return { ok: false, reason: 'cancelled' };
     }
-    return { ok: true, appId, appSecret, brand };
+    return { ok: true, appId, appSecret, brand, manual: true };
   }
 }
 
@@ -1828,6 +1837,57 @@ function isWecomSetupHandoff(value: unknown): value is WecomSetupHandoff {
   return typeof value === 'object' && value !== null && WECOM_SETUP_HANDOFF in value;
 }
 
+function formatSetupCheckFailureMessage(
+  failure: Partial<import('./setup/verify-permissions.js').CredentialValidationFailure> & { error: string; message?: string },
+  brand: Brand,
+  secrets: readonly (string | undefined)[] = [],
+  locale: 'zh' | 'en' = getDefaultLocale() === 'en' ? 'en' : 'zh',
+): string {
+  const kind = failure.error;
+  const knownKind = kind === 'invalid_credentials'
+    || kind === 'bot_feature_disabled'
+    || kind === 'platform_policy'
+    || kind === 'api_refused'
+    || kind === 'network'
+    || kind === 'unknown';
+  if (knownKind && (
+    kind === 'network'
+    || failure.apiCode !== undefined
+    || failure.networkSubtype !== undefined
+    || failure.httpStatus !== undefined
+    || failure.detail !== undefined
+    || failure.nonJsonResponse === true
+    || !failure.message?.trim()
+  )) {
+    return formatLarkSetupFailureFeedback({
+      kind,
+      brand,
+      apiCode: failure.apiCode,
+      detail: kind === 'network'
+        ? undefined
+        : sanitizeLarkStructuredDetail(failure.detail, {
+            apiCode: failure.apiCode,
+            httpStatus: failure.httpStatus,
+          }),
+      networkSubtype: failure.networkSubtype,
+      httpStatus: failure.httpStatus,
+      posixCode: failure.posixCode,
+      budgetMs: failure.budgetMs,
+      nonJsonResponse: failure.nonJsonResponse,
+    }, locale);
+  }
+  const sanitized = failure.message ? sanitizeLarkSetupText(failure.message, secrets) : '';
+  return sanitized || formatLarkSetupFailureFeedback({ kind: knownKind ? kind : 'unknown', brand }, locale);
+}
+
+function setupCheckFailureI18nKey(error: string): 'setup.credentials.invalid' | 'setup.credentials.connect_failed' {
+  return error === 'invalid_credentials' ? 'setup.credentials.invalid' : 'setup.credentials.connect_failed';
+}
+
+function scriptedSetupCheckFailurePrefix(error: string): string {
+  return error === 'invalid_credentials' ? '凭证校验失败' : '接入检查未通过';
+}
+
 /**
  * 收集一个机器人完整配置 (凭证 + CLI/工作目录/allowedUsers).
  *
@@ -1846,12 +1906,37 @@ async function promptBotConfig(
   // 凭证立刻验证. 通不过不写 bots.json. 本地机器人没有飞书凭证，不走这条。
   if (!localBot) {
   console.log(`\n${t('setup.credentials.validating')}`);
-  const { validateCredentials } = await import('./setup/verify-permissions.js');
+  const { validateCredentials, probeManualBotCapability } = await import('./setup/verify-permissions.js');
   const v = await validateCredentials(creds.appId, creds.appSecret, creds.brand);
   if (!v.ok) {
-    console.log(`\n${t('setup.credentials.invalid', { error: v.error, message: v.message })}`);
+    const message = formatSetupCheckFailureMessage(v, creds.brand, [creds.appSecret]);
+    console.log(`\n${t(setupCheckFailureI18nKey(v.error), { error: v.error, message })}`);
     console.log(t('setup.credentials.retry_hint'));
     return null;
+  }
+  if (
+    creds.manual === true
+    && 'tenantAccessToken' in v
+    && typeof v.tenantAccessToken === 'string'
+    && v.tenantAccessToken
+  ) {
+    const { parseSetupOpenPlatformAutoFlag } = await import('./setup/open-platform-automation.js');
+    const willSkipAuto = creds.brand === 'lark' || !parseSetupOpenPlatformAutoFlag(process.argv.slice(3));
+    if (willSkipAuto) {
+      const botProbe = await probeManualBotCapability(creds.appId, creds.appSecret, creds.brand, {
+        tenantAccessToken: v.tenantAccessToken,
+      });
+      if (!botProbe.ok) {
+        const message = formatSetupCheckFailureMessage(botProbe, creds.brand, [creds.appSecret, v.tenantAccessToken]);
+        if (isDeterministicBotCapabilityFailure(botProbe.error)) {
+          console.log(`\n${t(setupCheckFailureI18nKey(botProbe.error), { error: botProbe.error, message })}`);
+          console.log(t('setup.credentials.retry_hint'));
+          return null;
+        }
+        console.log(`\n⚠️ 无法确认机器人能力，仍继续写入配置：${message}`);
+        console.log('   若应用尚未启用机器人能力，请在开发者后台开启并发布版本。');
+      }
+    }
   }
   console.log(`${t('setup.credentials.valid')}\n`);
   }
@@ -2987,7 +3072,8 @@ export async function cmdSetupScripted(
     }
 
     // 凭证校验与 TUI 同口径：换不到 tenant_access_token 一律不写盘。
-    const { validateCredentials } = await import('./setup/verify-permissions.js');
+    const { validateCredentials, probeManualBotCapability } = await import('./setup/verify-permissions.js');
+    let botCapabilityWarning: string | undefined;
     const v = await validateCredentials(bot.larkAppId, bot.larkAppSecret, botBrand(bot), {
       openApiBaseUrl: bot.openApiBaseUrl,
       clientAssertion: bot.clientAssertion,
@@ -2997,12 +3083,52 @@ export async function cmdSetupScripted(
       const continueCommand = createdAppId
         ? setupAddContinuationCommand(createdAppId, botBrand(bot), undefined, extraScopesFile)
         : undefined;
+      const reason = formatSetupCheckFailureMessage(v, botBrand(bot), [bot.larkAppSecret], 'zh');
       failSetupScripted(
         cmd.json,
-        `凭证校验失败 (${v.error}): ${v.message}${createdAppId ? `；应用 ${createdAppId} 已创建，未重复创建。请运行 ${continueCommand} 继续。` : ''}`,
-        createdAppId ? { partial: true, appId: createdAppId, ...(createdAppName ? { appName: createdAppName } : {}), ...extraScopesJson, continueCommand } : {},
+        `${scriptedSetupCheckFailurePrefix(v.error)} (${v.error}): ${reason}${createdAppId ? `；应用 ${createdAppId} 已创建，未重复创建。请运行 ${continueCommand} 继续。` : ''}`,
+        {
+          errorCode: v.error,
+          ...(v.apiCode !== undefined ? { apiCode: v.apiCode } : {}),
+          ...(createdAppId ? { partial: true, appId: createdAppId, ...(createdAppName ? { appName: createdAppName } : {}), ...extraScopesJson, continueCommand } : {}),
+        },
       );
       return;
+    }
+    if (
+      !cmd.createApp
+      && !cmd.openPlatformAuto
+      && !bot.clientAssertion
+      && bot.larkTransport?.mode !== 'hosted'
+      && 'tenantAccessToken' in v
+      && typeof v.tenantAccessToken === 'string'
+      && v.tenantAccessToken
+    ) {
+      const botProbe = await probeManualBotCapability(bot.larkAppId, bot.larkAppSecret, botBrand(bot), {
+        tenantAccessToken: v.tenantAccessToken,
+        openApiBaseUrl: bot.openApiBaseUrl,
+      });
+      if (!botProbe.ok) {
+        const reason = formatSetupCheckFailureMessage(
+          botProbe,
+          botBrand(bot),
+          [bot.larkAppSecret, v.tenantAccessToken],
+          'zh',
+        );
+        if (isDeterministicBotCapabilityFailure(botProbe.error)) {
+          failSetupScripted(
+            cmd.json,
+            `${scriptedSetupCheckFailurePrefix(botProbe.error)} (${botProbe.error}): ${reason}`,
+            {
+              errorCode: botProbe.error,
+              ...(botProbe.apiCode !== undefined ? { apiCode: botProbe.apiCode } : {}),
+            },
+          );
+          return;
+        }
+        botCapabilityWarning = reason;
+        console.warn(`⚠️ 无法确认机器人能力，仍继续写入配置：${reason}`);
+      }
     }
 
     // Scripted add historically accepted any syntactically valid ou_ and wrote
@@ -3167,6 +3293,7 @@ export async function cmdSetupScripted(
         envMigrated: migratedEnv || undefined,
         openPlatform: setupOpenPlatformOutcomeJson(openPlatform),
         ...extraScopesJson,
+        ...(botCapabilityWarning ? { warnings: [botCapabilityWarning] } : {}),
         live,
         next,
       }, null, 2));
@@ -3259,17 +3386,53 @@ export async function cmdSetupScripted(
       failSetupScripted(cmd.json, `AppID ${edited.larkAppId} 已被另一个机器人使用，配置未修改。`);
       return;
     }
+    let botCapabilityWarning: string | undefined;
     const assertionChanged = JSON.stringify(edited.clientAssertion ?? null) !== JSON.stringify(original.clientAssertion ?? null);
     if ((appIdChanged || edited.larkAppSecret !== original.larkAppSecret || assertionChanged) && edited.apiOnly !== true) {
-      const { validateCredentials } = await import('./setup/verify-permissions.js');
+      const { validateCredentials, probeManualBotCapability } = await import('./setup/verify-permissions.js');
       const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited), {
         openApiBaseUrl: edited.openApiBaseUrl,
         clientAssertion: edited.clientAssertion,
         larkTransport: edited.larkTransport,
       });
       if (!v.ok) {
-        failSetupScripted(cmd.json, `凭证校验失败 (${v.error}): ${v.message}。配置未修改。`);
+        const reason = formatSetupCheckFailureMessage(v, botBrand(edited), [edited.larkAppSecret], 'zh');
+        failSetupScripted(
+          cmd.json,
+          `${scriptedSetupCheckFailurePrefix(v.error)} (${v.error}): ${reason} 配置未修改。`,
+          { errorCode: v.error, ...(v.apiCode !== undefined ? { apiCode: v.apiCode } : {}) },
+        );
         return;
+      }
+      if (
+        !edited.clientAssertion
+        && edited.larkTransport?.mode !== 'hosted'
+        && 'tenantAccessToken' in v
+        && typeof v.tenantAccessToken === 'string'
+        && v.tenantAccessToken
+      ) {
+        const botProbe = await probeManualBotCapability(edited.larkAppId, edited.larkAppSecret, botBrand(edited), {
+          tenantAccessToken: v.tenantAccessToken,
+          openApiBaseUrl: edited.openApiBaseUrl,
+        });
+        if (!botProbe.ok) {
+          const reason = formatSetupCheckFailureMessage(
+            botProbe,
+            botBrand(edited),
+            [edited.larkAppSecret, v.tenantAccessToken],
+            'zh',
+          );
+          if (isDeterministicBotCapabilityFailure(botProbe.error)) {
+            failSetupScripted(
+              cmd.json,
+              `${scriptedSetupCheckFailurePrefix(botProbe.error)} (${botProbe.error}): ${reason} 配置未修改。`,
+              { errorCode: botProbe.error, ...(botProbe.apiCode !== undefined ? { apiCode: botProbe.apiCode } : {}) },
+            );
+            return;
+          }
+          botCapabilityWarning = reason;
+          console.warn(`⚠️ 无法确认机器人能力，仍继续保存配置：${reason}`);
+        }
       }
     }
 
@@ -3287,6 +3450,7 @@ export async function cmdSetupScripted(
         bot: botJsonView(edited, index),
         changed,
         modelCleared: modelCleared || undefined,
+        ...(botCapabilityWarning ? { warnings: [botCapabilityWarning] } : {}),
         backup: BOTS_JSON_FILE + '.bak',
         next: 'botmux restart',
       }, null, 2));
@@ -3538,7 +3702,7 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
         const assertionChanged = JSON.stringify(edited.clientAssertion ?? null) !== JSON.stringify(original.clientAssertion ?? null);
         if ((appIdChanged || appSecretChanged || assertionChanged) && edited.apiOnly !== true) {
           console.log(`\n${t('setup.credentials.validating')}`);
-          const { validateCredentials } = await import('./setup/verify-permissions.js');
+          const { validateCredentials, probeManualBotCapability } = await import('./setup/verify-permissions.js');
           const v = await validateCredentials(edited.larkAppId, edited.larkAppSecret, botBrand(edited), {
             openApiBaseUrl: edited.openApiBaseUrl,
             clientAssertion: edited.clientAssertion,
@@ -3546,9 +3710,40 @@ export async function cmdSetup(options: SetupWizardOptions = {}): Promise<void> 
           });
           if (!v.ok) {
             rl.close();
-            console.log(`\n${t('setup.credentials.invalid', { error: v.error, message: v.message })}`);
+            const message = formatSetupCheckFailureMessage(v, botBrand(edited), [edited.larkAppSecret]);
+            console.log(`\n${t(setupCheckFailureI18nKey(v.error), { error: v.error, message })}`);
             console.log(t('setup.edit.retry_hint'));
             return;
+          }
+          if (
+            !edited.clientAssertion
+            && edited.larkTransport?.mode !== 'hosted'
+            && 'tenantAccessToken' in v
+            && typeof v.tenantAccessToken === 'string'
+            && v.tenantAccessToken
+          ) {
+            const { parseSetupOpenPlatformAutoFlag } = await import('./setup/open-platform-automation.js');
+            const willSkipAuto = !appIdChanged || botBrand(edited) === 'lark' || !parseSetupOpenPlatformAutoFlag(process.argv.slice(3));
+            if (willSkipAuto) {
+              const botProbe = await probeManualBotCapability(edited.larkAppId, edited.larkAppSecret, botBrand(edited), {
+                tenantAccessToken: v.tenantAccessToken,
+                openApiBaseUrl: edited.openApiBaseUrl,
+              });
+              if (!botProbe.ok) {
+                const message = formatSetupCheckFailureMessage(
+                  botProbe,
+                  botBrand(edited),
+                  [edited.larkAppSecret, v.tenantAccessToken],
+                );
+                if (isDeterministicBotCapabilityFailure(botProbe.error)) {
+                  rl.close();
+                  console.log(`\n${t(setupCheckFailureI18nKey(botProbe.error), { error: botProbe.error, message })}`);
+                  console.log(t('setup.edit.retry_hint'));
+                  return;
+                }
+                console.log(`\n⚠️ 无法确认机器人能力，仍继续保存配置：${message}`);
+              }
+            }
           }
           console.log(`${t('setup.credentials.valid')}\n`);
         }
@@ -8461,7 +8656,7 @@ async function requestReplyCardCorrection(
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'rotate' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'steward' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'reply-card-answered' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'rotate' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'steward' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'reply-card-answered' | 'cot-rotate' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -10845,6 +11040,9 @@ ${SEND_HELP_BODY}
           [--limit N] [--hits N] [--since 时间] [--until 时间] [--bot name|appId] [--format json|text]
                                        按正文或归属标签检索；--tag 默认按层级前缀匹配，可不带关键词
                                        短语加双引号，例如：botmux topic search '"claude code"'
+  topic recent [--limit N] [--since 时间] [--until 时间] [--exclude-scheduled]
+               [--all-chats] [--include-p2p] [--format json|text]
+                                       按本机最近的收发消息列话题；群会话默认只查当前群，私聊默认隐藏
   topic show <anchor|messageId|threadId> [--limit N] [--format json|text]
   topic status                       查看话题索引状态
   topic reindex [--rebuild]           同步或重建话题索引
@@ -10891,8 +11089,8 @@ ${ASK_HELP_BODY}
                                        普通群项目控制面与置顶进度卡（详见 \`botmux project --help\`）
   board guide|list|show|add|set|history|attach|pending [...]
                                        决策看板（仅管家 bot 的会话；详见 \`botmux board --help\`）
-  steward send-as-owner|sessions|session-messages [...]
-                                       管家 owner 代发与本机/跨机会话只读（详见 \`botmux steward --help\`）
+  steward send-as-owner|sessions|session-messages|snapshot|digest [...]
+                                       管家 owner 代发、会话只读与 0-Token 任务快照（详见 \`botmux steward --help\`）
 
 新建飞书群:
   create-group --bot <name> [--bot ...] [--name "群名"] [--chat-mode group|topic]
@@ -13672,6 +13870,7 @@ import {
   resolveCostDisplay,
   DEFAULT_COST_DISPLAY,
   resolveBotPricingOverrides,
+  resolveEffectiveGuestToolPolicy,
   parseBotPricingEnv,
   resolveReplyFooterPreferences,
 } from './bot-registry.js';
@@ -14430,6 +14629,7 @@ function riffModeSession(opts: { evenWithLocalSessions?: boolean } = {}): { sess
     // so offline card rendering does not silently fall back to the default rate.
     pricing: parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING),
     hideLocalAddresses: process.env.BOTMUX_HIDE_LOCAL_ADDRESSES === '1' || undefined,
+    guestToolPolicy: resolveEffectiveGuestToolPolicy(appId),
     adaptiveReplies: process.env[ADAPTIVE_REPLIES_ENV] === '1' || undefined,
   } as unknown as import('./bot-registry.js').BotConfig;
 
@@ -16736,8 +16936,8 @@ async function cmdSend(
   // ledger/hash. The Lark client checks only card link fields, not prose.
   try {
     const localContext = localAddressContextForBot(s.larkAppId, s.workingDir);
-    content = sanitizeLocalAddressText(content, localContext);
-    if (preparedText !== undefined) preparedText = sanitizeLocalAddressText(preparedText, localContext);
+    content = withoutReplySecrets(s.larkAppId, sanitizeLocalAddressText(content, localContext));
+    if (preparedText !== undefined) preparedText = withoutReplySecrets(s.larkAppId, sanitizeLocalAddressText(preparedText, localContext));
     if (customCard) customCard = sanitizeLocalAddressNode(customCard, localContext);
     if (completionProposalVisible) completionProposalVisible = sanitizeLocalAddressNode(completionProposalVisible, localContext);
   } catch (error) {
@@ -20331,6 +20531,8 @@ async function cmdSend(
               const taskProgress = readRenderableSessionTaskProgress({
                 larkAppId: appId,
                 sessionId: sid,
+                chatId: s.chatId,
+                rootMessageId: s.rootMessageId,
                 cliId,
                 planSinceMs: replyCardPlanStart(cliId, record, hidden),
                 turnStartedAtMs: replyCardTurnStartedAtMs(record),
@@ -20854,6 +21056,24 @@ async function cmdSend(
         && (!scheduleRemoveSelfTaskId || scheduleSelfCleanup?.removed === true)
         && liveMarkerCtx?.markerPid) {
         advanceAfterPrimaryFinal(false);
+      }
+    }
+    // Mid-turn non-final send or multi-file distribution into the session's
+    // own chat/topic: notify the daemon once AFTER all attachments have landed
+    // so the active CoT bubble closes cleanly above the files and lazily
+    // restarts below them if the agent keeps working. Strictly best-effort.
+    // Deferred schedule runs keep their local deferred-topic sidecar with no
+    // daemon round-trip (and their turns are silent CoT turns), so they must
+    // not emit this call.
+    if (effectiveResponseKind !== 'final' && !replyingToFollowedThread
+      && targetChatId === s.chatId && !s.deferredScheduleRun) {
+      const cotRotatePort = resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
+      if (cotRotatePort) {
+        const cotRotateReason = (files.length + videoAttachments.length) > 0 ? 'multi_file_send' : 'mid_turn_send';
+        await postSessionCliIpc(cotRotatePort, sid, 'cot-rotate', {
+          ...(markerTurnId ? { expectedTurnId: markerTurnId } : {}),
+          reason: cotRotateReason,
+        }, AbortSignal.timeout(1_000)).catch(() => { /* cosmetic only */ });
       }
     }
     for (const u of uncertainAttachments) {
@@ -29764,6 +29984,12 @@ switch (command) {
     await runMcpGateway();
     break;
   }
+  case 'guest-guard': {
+    // Hidden: pre-tool hook of guarded guest sessions (normally entered through standalone-entry).
+    const { runGuestGuardCommand } = await import('./services/guest-guard-command.js');
+    await runGuestGuardCommand(process.argv.slice(3));
+    break;
+  }
   case 'hook': {
     // `botmux hook <cliId>` — hook 客户端，stdin 读 payload，stdout 写 directive
     const cliId = process.argv[3] ?? '';
@@ -30074,8 +30300,25 @@ switch (command) {
   case 'preset':   await cmdPreset(process.argv[3] ?? '', process.argv.slice(4)); break;
   case 'history':  await cmdHistory(process.argv.slice(3)); break;
   case 'topic': {
-    const { topicSearchCommand } = await import('./cli/topic-search.js');
+    const { topicSearchCommand, resolveChatNameWithBots } = await import('./cli/topic-search.js');
+    let chatNameClient: Promise<string[]> | undefined;
     process.exitCode = await topicSearchCommand(process.argv.slice(3), undefined, {
+      resolveChatName: async chatId => {
+        // Names are optional: a session without Feishu transport still gets the list.
+        if (turnTransportRefusalDetail('topic recent')) return null;
+        chatNameClient ??= (async () => {
+          const registry = await import('./bot-registry.js');
+          try { for (const config of registry.loadBotConfigs()) if (!config.apiOnly) registry.registerBot(config); }
+          catch { await registerSelfFromCredFile(); }
+          return registry.getAllBots().map(bot => bot.config.larkAppId);
+        })();
+        const { getChatName } = await import('./im/lark/client.js');
+        const appIds = await chatNameClient;
+        const currentAppId = process.env.BOTMUX_LARK_APP_ID;
+        const ordered = currentAppId && appIds.includes(currentAppId)
+          ? [currentAppId, ...appIds.filter(id => id !== currentAppId)] : appIds;
+        return resolveChatNameWithBots(chatId, ordered, (appId, target) => getChatName(appId, target, { timeoutMs: 5_000 }));
+      },
       beforeThreadRootLookup: async () => {
         // Only omt_ resolution needs Lark. Local index operations stay available
         // in no-transport sessions and never pay for credential registration.

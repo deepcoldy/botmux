@@ -2,6 +2,10 @@ import { z } from 'zod';
 import { openReadonlySource } from './readonly-sqlite.js';
 import type { SourceStatus } from './sources.js';
 
+/** group-context writer schema versions this readonly reader can query.
+ * v6 only adds an index; update this list when the writer bumps SCHEMA_VERSION. */
+export const GROUP_CONTEXT_READABLE_VERSIONS = [1, 2, 3, 4, 5, 6] as const;
+
 const groupRowSchema = z.object({
   seq: z.number().int(), chat_id: z.string(), message_id: z.string(), revision: z.number().int(),
   root_id: z.string().nullable(), thread_id: z.string().nullable(),
@@ -57,7 +61,7 @@ export function readGroupContextPage(path: string, sessionAnchors: SessionAnchor
   if (options.pendingSeqs && options.pendingSeqs.length > 2000) throw new Error('group_pending_page_too_large');
   const afterSeq = options.afterSeq ?? 0;
   const empty = { changes: [], cursorSeq: afterSeq, hasMore: false, chats: [], malformedLines: 0 };
-  const source = openReadonlySource(path, [1, 2, 3, 4, 5], ['messages', 'chat_meta']);
+  const source = openReadonlySource(path, GROUP_CONTEXT_READABLE_VERSIONS, ['messages', 'chat_meta']);
   if (source.status !== 'ready') return { ...empty, status: source.status };
   const { db, version } = source;
   try {
@@ -99,7 +103,7 @@ export function readGroupContextExistingIds(path: string, chatId: string, messag
   status: SourceStatus; messageIds: Set<string>;
 } {
   if (messageIds.length > 2000) throw new Error('group_existence_page_too_large');
-  const source = openReadonlySource(path, [1,2,3,4,5], ['messages','chat_meta']);
+  const source = openReadonlySource(path, GROUP_CONTEXT_READABLE_VERSIONS, ['messages','chat_meta']);
   if (source.status !== 'ready') return { status: source.status, messageIds: new Set() };
   try {
     const rows = messageIds.length ? source.db.prepare(`SELECT DISTINCT message_id FROM messages WHERE chat_id=?

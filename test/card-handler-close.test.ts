@@ -90,6 +90,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   cachedStreamingCardStatus: vi.fn(() => 'idle'),
   cachedStreamCardLabel: vi.fn(() => undefined),
   streamingCardPresentationImageKey: vi.fn(() => undefined),
+  displayableStreamingCardImageKey: vi.fn(() => undefined),
   writableTerminalLinkFor: vi.fn(() => undefined),
   workerHasInitialized: vi.fn(() => true),
   sessionSupportsWebTerminal: vi.fn(() => true),
@@ -99,6 +100,9 @@ vi.mock('../src/core/worker-pool.js', () => ({
   deliverWriteLinkCard: vi.fn(),
   deliverEphemeralOrReply: (...args: any[]) => deliverEphemeralOrReplyMock(...(args as [])),
   CARD_POSTING_SENTINEL: '__posting__',
+  // The real lifecycle fence is exercised through the dashboard IPC integration;
+  // this harness isolates the card caller's handling of a valid preserved result.
+  canCommitStreamingCardPublication: vi.fn(() => true),
   requestSessionRestart: (...args: any[]) => requestSessionRestartMock(...(args as [])),
   isSessionTransferring: vi.fn(() => false),
   getDaemonStreamingCardUsageSnapshot: vi.fn(() => undefined),
@@ -109,6 +113,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   codexAppStopCardTarget: vi.fn(() => undefined),
   sendWorkerSessionInput: vi.fn(),
   dshRuntimeForSession: vi.fn(() => undefined),
+  resumeProbeEnvForSession: vi.fn(() => undefined),
 }));
 
 vi.mock('../src/core/session-manager.js', () => ({
@@ -127,7 +132,7 @@ vi.mock('../src/core/terminal-url.js', async importOriginal => ({
 }));
 vi.mock('../src/core/dashboard-url.js', async importOriginal => ({
   ...await importOriginal(),
-  buildPlatformDashboardLoginUrl: vi.fn((next: string) => `https://platform.example/open?next=${encodeURIComponent(next)}`),
+  buildPlatformDashboardLoginUrl: vi.fn((next: string) => `https://platform.example/open/machine-1?next=${encodeURIComponent(next)}`),
 }));
 
 vi.mock('../src/im/lark/event-dispatcher.js', () => ({
@@ -175,6 +180,7 @@ vi.mock('../src/core/legacy-tmates-delivery.js', () => ({
 
 import { handleCardAction } from '../src/im/lark/card-handler.js';
 import {
+  deleteMessage,
   replyMessage,
   sendEphemeralCard,
   sendMessage,
@@ -182,7 +188,7 @@ import {
   updateMessage,
 } from '../src/im/lark/client.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
-import { sendWorkerSessionInput } from '../src/core/worker-pool.js';
+import { readableTerminalUrlFor, sendWorkerSessionInput } from '../src/core/worker-pool.js';
 import { canOperate, canTalk } from '../src/im/lark/event-dispatcher.js';
 import { getBot } from '../src/bot-registry.js';
 import { createSessionRotation } from '../src/core/session-rotate.js';
@@ -300,7 +306,7 @@ function returnedCloseButton(result: any): any {
 function expectZeroExtraMessages(deps: any) {
   expect(deliverEphemeralOrReplyMock).not.toHaveBeenCalled();
   expect(deps.sessionReply).not.toHaveBeenCalled();
-  for (const mock of [replyMessage, sendEphemeralCard, sendMessage, sendUserMessage, updateMessage]) {
+  for (const mock of [deleteMessage, replyMessage, sendEphemeralCard, sendMessage, sendUserMessage, updateMessage]) {
     expect(vi.mocked(mock)).not.toHaveBeenCalled();
   }
 }
@@ -319,7 +325,7 @@ beforeEach(() => {
   vi.mocked(sendWorkerSessionInput).mockClear();
   closeSessionMock.mockClear();
   deliverEphemeralOrReplyMock.mockClear();
-  for (const mock of [replyMessage, sendEphemeralCard, sendMessage, sendUserMessage, updateMessage]) {
+  for (const mock of [deleteMessage, replyMessage, sendEphemeralCard, sendMessage, sendUserMessage, updateMessage]) {
     vi.mocked(mock).mockClear();
   }
   buildStreamingCardJsonMock.mockReset();
@@ -705,6 +711,34 @@ describe('close card action', () => {
     expect(deps.sessionReply).toHaveBeenCalledExactlyOnceWith(ROOT, `⚠️ ${legacyTMatesResidualClause()}`, undefined, LARK_APP_ID);
   });
 
+  it('acknowledges a successful resume while an owner-DM identity conflict preserves the card', async () => {
+    const { resumeSession } = await import('../src/core/session-manager.js');
+    const ds = makeDs({
+      streamCardNonce: 'runtime-conflict-nonce',
+      sessionOverrides: {
+        ownerDmStreamCard: {
+          messageId: 'om_stream_card', turnId: 'om_owner_turn', ownerOpenId: OWNER, nonce: 'persisted-proof-nonce',
+        },
+      },
+    });
+    vi.mocked(resumeSession).mockResolvedValueOnce({ ok: true, ds });
+    const deps = depsWith(ds);
+
+    const ack = await handleCardAction(actionData('resume', ADMIN), deps, LARK_APP_ID);
+    expect(ack).toBeUndefined();
+    await vi.waitFor(() => expect(deliverEphemeralOrReplyMock).toHaveBeenCalledTimes(1));
+
+    expect(ds.session.status).toBe('active');
+    expect(deliverEphemeralOrReplyMock).toHaveBeenCalledWith(
+      ds, ADMIN, expect.any(String), 'text', expect.any(Function),
+    );
+    // The only visible write is the text recovery notice: no public interactive
+    // successor, PATCH, or withdrawal of the preserved private predecessor.
+    expect(deps.sessionReply).not.toHaveBeenCalled();
+    expect(updateMessage).not.toHaveBeenCalled();
+    expect(deleteMessage).not.toHaveBeenCalled();
+  });
+
   it('keeps restart operator-only for the session owner', async () => {
     const ds = makeDs();
     const result = await handleCardAction(actionData('restart', OWNER), depsWith(ds), LARK_APP_ID);
@@ -828,6 +862,10 @@ describe('personal substitute owner-DM streaming card actions', () => {
               personal: true,
               personalOwner: { openId: OWNER, unionId: 'on_owner_user' },
               ownerDmCard: { chatType: 'group', chatName: 'Example Group', senderName: 'Example Sender' },
+              personalBridge: {
+                providerChatId: 'oc_native_owner_source',
+                source: { chatType: 'group', messageId: turnId, nativeGroup: true },
+              },
             },
           },
         },
@@ -871,8 +909,112 @@ describe('personal substitute owner-DM streaming card actions', () => {
       context: { open_message_id: ds.streamCardId },
     };
     mutate?.(ds, data);
-    return { ds, result: handleCardAction(data, depsWith(ds), LARK_APP_ID) };
+    return { ds, card, result: handleCardAction(data, depsWith(ds), LARK_APP_ID) };
   }
+
+  function collectButtons(node: unknown, out: any[] = []): any[] {
+    if (!node || typeof node !== 'object') return out;
+    if ((node as any).tag === 'button') out.push(node);
+    for (const value of Object.values(node as Record<string, unknown>)) {
+      if (Array.isArray(value)) value.forEach(child => collectButtons(child, out));
+      else if (value && typeof value === 'object') collectButtons(value, out);
+    }
+    return out;
+  }
+
+  function bindOpeningOwnerPublication(ds: DaemonSession): void {
+    ds.currentTurnId = undefined;
+    ds.streamCardDisplayTarget = undefined;
+    ds.session.ownerDmStreamCard = {
+      messageId: ds.streamCardId!, turnId, ownerOpenId: OWNER, nonce,
+    };
+  }
+
+  it('authorizes close and a more-panel action on the opening card without currentTurnId', async () => {
+    const closed = clickOwnerCard('close', OWNER, bindOpeningOwnerPublication);
+    await closed.result;
+    expect(closeSessionMock).toHaveBeenCalledTimes(1);
+
+    const more = clickOwnerCard('toggle_display', OWNER, bindOpeningOwnerPublication);
+    const result = await more.result;
+    expect(result?.toast?.type).not.toBe('warning');
+    expect(more.ds.displayMode).toBe('screenshot');
+  });
+
+  it('issues the opening card legacy terminal callback through exact published-turn SSO', async () => {
+    const allowed = clickOwnerCard('get_write_link', OWNER, ds => {
+      bindOpeningOwnerPublication(ds);
+      ds.workerPort = 9123;
+      ds.workerToken = 'fixture-write-token';
+    });
+    const result = await allowed.result;
+    expect(result.toast.type).toBe('success');
+    const cardJson = vi.mocked(sendUserMessage).mock.calls[0][2];
+    const terminalCard = JSON.parse(cardJson);
+    const href = terminalCard.elements.find((element: any) => element.tag === 'action').actions[0].url;
+    expect(new URL(href).searchParams.get('next')).toBe(`/s/${SID}?twinTurn=${turnId}`);
+    expect(cardJson).not.toContain('fixture-write-token');
+    expect(cardJson).not.toContain('viewToken');
+  });
+
+  it.each([
+    {
+      name: 'non-owner', clicker: ADMIN,
+      mutate: (ds: DaemonSession, _data: any) => bindOpeningOwnerPublication(ds),
+    },
+    {
+      name: 'tampered nonce', clicker: OWNER,
+      mutate: (ds: DaemonSession, data: any) => {
+        bindOpeningOwnerPublication(ds);
+        data.action.value.card_nonce = 'tampered-nonce';
+      },
+    },
+    {
+      name: 'conflicted nonce with display-turn hint', clicker: OWNER,
+      mutate: (ds: DaemonSession, data: any) => {
+        bindOpeningOwnerPublication(ds);
+        ds.streamCardDisplayTarget = {
+          messageId: ds.streamCardId!, publication: 1, mode: 'follow-live', turnId,
+        };
+        ds.streamCardNonce = 'runtime-conflict-nonce';
+        data.action.value.card_nonce = ds.streamCardNonce;
+      },
+    },
+    {
+      name: 'conflicted nonce with current-turn hint', clicker: OWNER,
+      mutate: (ds: DaemonSession, data: any) => {
+        bindOpeningOwnerPublication(ds);
+        ds.currentTurnId = turnId;
+        ds.streamCardNonce = 'runtime-conflict-nonce';
+        data.action.value.card_nonce = ds.streamCardNonce;
+      },
+    },
+    {
+      name: 'replaced card', clicker: OWNER,
+      mutate: (ds: DaemonSession, data: any) => {
+        bindOpeningOwnerPublication(ds);
+        ds.streamCardId = 'om_second_turn_card';
+        ds.streamCardNonce = 'second-nonce';
+        data.action.value.card_nonce = 'second-nonce';
+        // Keep the current publication's exact turn policy and nonce valid.
+        // Only the callback message id still names the replaced predecessor.
+        ds.session.ownerDmStreamCard = {
+          messageId: 'om_second_turn_card', turnId, ownerOpenId: OWNER, nonce: 'second-nonce',
+        };
+      },
+    },
+    {
+      name: 'stale publication proof', clicker: OWNER,
+      mutate: (ds: DaemonSession, _data: any) => {
+        bindOpeningOwnerPublication(ds);
+        ds.session.ownerDmStreamCard!.messageId = 'om_withdrawn_opening_card';
+      },
+    },
+  ])('rejects an opening-card callback with $name', async ({ clicker, mutate }) => {
+    const denied = clickOwnerCard('close', clicker, mutate);
+    expect((await denied.result).toast.type).toBe('warning');
+    expect(closeSessionMock).not.toHaveBeenCalled();
+  });
 
   it('rejects an ordinary operator who is not the personal owner, then routes close for the owner', async () => {
     const denied = clickOwnerCard('close', ADMIN);
@@ -940,6 +1082,27 @@ describe('personal substitute owner-DM streaming card actions', () => {
     expect(allowedToggle.ds.keysPanelOpen).toBe(true);
   });
 
+  it('keeps the direct terminal URL button when the display panel re-renders', async () => {
+    const { result } = clickOwnerCard('toggle_display', OWNER);
+    const rebuilt = await result;
+    // scheduleCardPatch is a stub that declines the queue, so the handler
+    // returns the rebuilt card JSON directly.
+    const card = (rebuilt as any)?.card ?? rebuilt;
+    const buttons = collectButtons(card);
+    const terminalButtons = buttons.filter(button => button.multi_url);
+    expect(terminalButtons).toHaveLength(1);
+    const href = terminalButtons[0].multi_url.url;
+    const next = new URL(href).searchParams.get('next') ?? href;
+    expect(next).toContain(`twinTurn=${turnId}`);
+    expect(href).not.toContain('viewToken');
+    expect(href).not.toContain('token=');
+    expect(terminalButtons[0].value).toBeUndefined();
+    // The primary row must not fall back to the get_write_link callback; the
+    // explicit callback survives only in the more-actions panel.
+    expect(buttons.filter(button => button.value?.action === 'get_write_link')).toHaveLength(1);
+    expect(buttons[0].multi_url?.url).toBeTruthy();
+  });
+
   it('delivers write-terminal links only through the owner DM', async () => {
     const allowed = clickOwnerCard('get_write_link', OWNER, ds => {
       ds.workerPort = 9123;
@@ -966,6 +1129,21 @@ describe('personal substitute owner-DM streaming card actions', () => {
       personalSubstitute: { enabled: true, targetBotAppId: LARK_APP_ID, targets: [{ openId: ADMIN }] },
     };
     await expect(beforeWrite()).rejects.toThrow('authorization changed');
+  });
+
+  it('does not issue an SSO link from a historical card without a recovery route', async () => {
+    vi.mocked(readableTerminalUrlFor).mockReturnValueOnce('');
+    const allowed = clickOwnerCard('get_write_link', OWNER, ds => {
+      ds.workerPort = 9123;
+      ds.workerToken = 'fixture-write-token';
+    });
+    const result = await allowed.result;
+    expect(result).toBeUndefined();
+    expect(sendUserMessage).toHaveBeenCalledTimes(1);
+    const cardJson = vi.mocked(sendUserMessage).mock.calls[0][2];
+    expect(cardJson).not.toContain('twinTurn');
+    expect(cardJson).not.toContain('multi_url');
+    expect(cardJson).not.toContain('fixture-write-token');
   });
 
   it('keeps exported terminal text in the owner DM instead of the source chat', async () => {

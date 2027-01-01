@@ -1,6 +1,7 @@
 import {
   NATIVE_WAKE_ATTEMPT_WINDOW_MS,
   NATIVE_WAKE_CLAIM_RETRY_MS,
+  NATIVE_WAKE_PEER_CLAIM_MS,
   NATIVE_WAKE_SYNC_WAIT_MS,
 } from '../services/claude-native-wake.js';
 import { INTERNAL_TASK_BLOCK_ROUTE, handleInternalTaskBlock, type InternalTaskBlockCommand } from '../services/internal-task-blocked-runtime.js';
@@ -286,6 +287,7 @@ import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
 import { envSandboxMode, resolveSandboxMode, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { normalizeReadOnlyToolOptions } from './read-only-tool-options.js';
 import { normalizeGuestToolPolicy } from './guest-tool-policy.js';
+import { guestGuardSupport } from './guest-guard/support.js';
 import { resolveLocalSandboxMode, localSandboxApplies } from '../adapters/backend/sandbox.js';
 import { backendSandboxCompatibilityError } from '../adapters/backend/session-backend-selector.js';
 import { doubaoTransportForEntry, zeroPromptBackendChangeError } from '../services/bot-config-invariants.js';
@@ -407,6 +409,7 @@ import { defaultReplyDeliveryFor, effectiveReplyDelivery, openCodeTranscriptEnvi
 import { resolveFeedbackTeamId, traceFeedbackPolicyForDelivery, type FeedbackPolicyLayer } from '../services/feedback-policy-resolver.js';
 import { isResolvableReviewerEntry, validateReviewerEntries, type FeedbackReviewerWarnings } from '../services/feedback-policy.js';
 import { prepareReplyCardNativeThinking, repaintAnsweredReplyCard, replyCardDispatchAttempt } from './turn-reply-card.js';
+import { rotateCotMessageForInterruption } from '../im/lark/cot-message.js';
 import { recordRelayedTurnDelivery, RELAYED_TURN_DELIVERY_MAX_BYTES, RELAYED_TURN_DELIVERY_ROUTE } from './relayed-turn-delivery.js';
 import {
   createTurnReplyQuotaTracker,
@@ -1994,7 +1997,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // 该会话的 rotating per-turn
   // capability 并绑定到 URL 里的 sessionId（同 /api/asks 姿势）——capability 只
   // 证明「我是这个会话当前这一轮的 CLI」，选不了别的会话。
-  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|rotate|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|steward|superagent|task-routing|project-dispatch-policy|continuation|self-continue|dispatch-handoff|oncall-trace|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|reply-card-answered|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|auth-check|native-gateway-send)$/.test(pathname)) return true;
+  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|rotate|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|steward|superagent|task-routing|project-dispatch-policy|continuation|self-continue|guest-approval|dispatch-handoff|oncall-trace|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|reply-card-answered|cot-rotate|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|auth-check|native-gateway-send)$/.test(pathname)) return true;
   // UserPromptSubmit hook 的 envelope claim：沙箱内 hook 读不到 host secret，
   // 走 body 里的 per-turn capability；handler 内 sessionCliIpcAuth 绑定到 URL 的
   // sessionId + 按 managedTurnOrigin.turnId 权威取（同 /close 姿势）。
@@ -3922,6 +3925,23 @@ ipcRoute('POST', '/api/sessions/:sessionId/reply-card-answered', async (req, res
   }
 });
 
+/** Mid-turn non-final send / multi-file distribution finished posting below
+ *  the active CoT bubble: rotate it so subsequent thinking/tool calls lazily
+ *  restart in a fresh CoT bubble below the dispatched files. Cosmetic only. */
+ipcRoute('POST', '/api/sessions/:sessionId/cot-rotate', async (req, res, params) => {
+  const body = await readJsonBody<Record<string, unknown>>(req).catch(() => undefined);
+  const ds = findActiveBySessionId(params.sessionId);
+  const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
+  if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
+  if (!ds || ds.session.status === 'closed' || ds.larkAppId !== cachedLarkAppId) {
+    return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
+  }
+  const turnId = typeof body?.expectedTurnId === 'string' && body.expectedTurnId ? body.expectedTurnId : undefined;
+  const reason = body?.reason === 'multi_file_send' ? 'multi_file_send' : 'mid_turn_send';
+  const rotated = rotateCotMessageForInterruption(ds, { ...(turnId ? { turnId } : {}), reason });
+  return jsonRes(res, 200, { ok: true, rotated });
+});
+
 ipcRoute('POST', '/api/sessions/:sessionId/oncall-trace', async (req, res, params) => {
   res.setHeader('cache-control', 'no-store');
   const body = await readJsonBody<Record<string, unknown>>(req, 48 * 1024).catch(() => undefined);
@@ -4927,7 +4947,10 @@ interface NativeWakeAttempt extends NativeWakeAttemptIdentity {
 const nativeWakeAttempts = new Map<string, NativeWakeAttempt>();
 /** First ownerless admission epoch for a requestId, including a proof that was
  * interrupted by pending publication/revoke before any attempt was created. */
-const nativeWakeOwnerlessAdmissionEpochs = new Map<string, { epoch: number; startedAt: number }>();
+const nativeWakeOwnerlessAdmissionEpochs = new Map<string, {
+  epoch: number; startedAt: number;
+  session: DaemonSession; worker: DaemonSession['worker']; generation: DaemonSession['workerGeneration'];
+}>();
 /** Per worker: the wake still waiting for its acknowledgement, in send order. */
 const nativeWakeWorkerTails = new WeakMap<NonNullable<DaemonSession['worker']>, Promise<void>>();
 
@@ -5008,6 +5031,13 @@ function startNativeWakeAttempt(
     // after admission. Settle stale locally without touching the worker.
     if (ownerlessNativeWakeSendBlocked(attempt)) {
       const outcome: NativeWakeSubmitOutcome = { state: 'settled', disposition: 'stale' };
+      attempt.outcome = outcome;
+      return Promise.resolve(outcome);
+    }
+    if (attempt.ownerlessAdmission && hasManagedTurnOriginPending(attempt.session)) {
+      // No send took place. A retry may re-enter the queue only after fresh
+      // proof of the original worker, generation, epoch and payload.
+      const outcome: NativeWakeSubmitOutcome = { state: 'unconfirmed' };
       attempt.outcome = outcome;
       return Promise.resolve(outcome);
     }
@@ -5122,15 +5152,17 @@ async function ownerlessNativeWakeProven(
   if (remainingMs <= 0) return { state: 'unconfirmed' };
   if (managedTurnEpochValue(ds) !== admissionEpoch) return { state: 'owner_changed' };
   if (hasManagedTurnOriginPending(ds)) return { state: 'unconfirmed' };
-  const waitMs = Math.min(remainingMs, NATIVE_WAKE_SYNC_WAIT_MS);
+  // A retry uses a new socket and may queue another full scan. Keep the
+  // original request open when the hook reserved a peer scan; older clients
+  // still receive their short retryable response.
+  const waitMs = remainingMs > NATIVE_WAKE_CLAIM_RETRY_MS
+    ? remainingMs : Math.min(remainingMs, NATIVE_WAKE_SYNC_WAIT_MS);
   let peerResolveDetail: string | undefined;
   let proofRefusal: string | undefined;
   let window: ReturnType<typeof setTimeout> | undefined;
   try {
     const peer = await Promise.race([
-      // Keep the shared scan's own budget: coalesced current-actor requests must
-      // not inherit this hook's shorter deadline. This outer wait is one
-      // synchronous admission window inside the hook's absolute retry deadline.
+      // Never change the shared scan budget for coalesced current-actor requests.
       resolveLoopbackPeerProcesses({
         remoteAddress: req.socket.remoteAddress,
         remotePort: req.socket.remotePort,
@@ -5239,6 +5271,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   const at = Date.now();
   const requestDs = findNativeWakeSession(params.sessionId);
   const requestTurnEpoch = managedTurnEpochValue(requestDs);
+  const requestWorker = requestDs?.worker ?? null;
+  const requestGeneration = requestDs?.workerGeneration;
   const body = await readJsonBody<{
     fingerprint?: unknown;
     prefix?: unknown;
@@ -5267,10 +5301,23 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   // fall through to the ordinary claim/pop path and consume an IM envelope.
   const nativeWakeRequested = Object.prototype.hasOwnProperty.call(body, 'nativeWakeTaskIds');
   const wakeTasks = nativeWakeRequested ? nativeWakeTaskIds(body.nativeWakeTaskIds) : undefined;
+  const needsPeerProof = nativeWakeRequested && !isTrustedHostIpcRequest(req)
+    && !!ds && !ds.session.vcMeetingReceiver && !ds.managedTurnOrigin?.turnId;
+  const validWakeId = typeof body.nativeWakeRequestId === 'string' && /^[a-f0-9]{32}$/.test(body.nativeWakeRequestId);
+  // The hook freezes its absolute deadline from the credential snapshot taken
+  // before the retry loop (an empty/turnless relay), while each retry re-reads
+  // the capability. A live turn can therefore appear between the first 403 and
+  // the authenticated retry. Budget the WIRE deadline by trust class, not by the
+  // turn state at arrival: an untrusted sandbox/relay wake may carry the long
+  // peer-scan allowance even when a turn is live now. The live attempt's actual
+  // worker/ACK budget is still capped at NATIVE_WAKE_CLAIM_RETRY_MS at send.
+  // Trusted-host HMAC requests keep the short bound.
+  const claimBudgetMs = nativeWakeRequested && !isTrustedHostIpcRequest(req) && validWakeId
+    ? NATIVE_WAKE_PEER_CLAIM_MS : NATIVE_WAKE_CLAIM_RETRY_MS;
   const hasNativeWakeDeadlineAt = Object.prototype.hasOwnProperty.call(body, 'nativeWakeDeadlineAt');
   const clientDeadlineAt = typeof body.nativeWakeDeadlineAt === 'number'
     && Number.isSafeInteger(body.nativeWakeDeadlineAt)
-    && body.nativeWakeDeadlineAt <= at + NATIVE_WAKE_CLAIM_RETRY_MS
+    && body.nativeWakeDeadlineAt <= at + claimBudgetMs
     ? body.nativeWakeDeadlineAt : undefined;
   const fingerprint = typeof body?.fingerprint === 'string' ? body.fingerprint : '';
   const fingerprintValid = /^[a-f0-9]{64}$/.test(fingerprint);
@@ -5287,8 +5334,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     || (hasNativeWakeDeadlineAt && clientDeadlineAt === undefined)
     || !prefix?.startsWith('<task-notification>') || ds?.session.cliId !== 'claude-code');
   // Do not spend a host-wide process scan on malformed unauthenticated input.
-  const ownerlessCandidate = nativeWakeRequested && !invalidNativeWake && fingerprintValid
-    && !isTrustedHostIpcRequest(req) && !!ds && !ds.session.vcMeetingReceiver && !ds.managedTurnOrigin?.turnId;
+  const ownerlessCandidate = needsPeerProof && !invalidNativeWake && fingerprintValid;
   // Unknown fields are ignored by old workers. Without an explicit fence
   // capability, fail before send rather than reopening the original authority bug.
   if (ownerlessCandidate && (ds !== requestDs || ds.localProcessAttestation?.nativeWakeOwnerlessFence !== true)) {
@@ -5296,11 +5342,20 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   }
   pruneNativeWakeAttempts(Date.now());
   let ownerlessAdmissionEpoch = requestTurnEpoch;
-  if (ownerlessCandidate && typeof body.nativeWakeRequestId === 'string' && /^[a-f0-9]{32}$/.test(body.nativeWakeRequestId)) {
+  if (nativeWakeRequested && validWakeId) {
     const key = `${params.sessionId}:${body.nativeWakeRequestId}`;
     const first = nativeWakeOwnerlessAdmissionEpochs.get(key);
-    if (first) ownerlessAdmissionEpoch = first.epoch;
-    else nativeWakeOwnerlessAdmissionEpochs.set(key, { epoch: requestTurnEpoch, startedAt: Date.now() });
+    if (first) {
+      if (first.session !== ds || first.worker !== requestWorker || first.generation !== requestGeneration) {
+        return blockedNativeWake('native_wake_worker_unavailable');
+      }
+      if (!ownerlessCandidate) return blockedNativeWake('native_wake_owner_changed');
+      ownerlessAdmissionEpoch = first.epoch;
+    } else if (ownerlessCandidate && ds) {
+      nativeWakeOwnerlessAdmissionEpochs.set(key, {
+        epoch: requestTurnEpoch, startedAt: Date.now(), session: ds, worker: requestWorker, generation: requestGeneration,
+      });
+    }
   }
   const ownerlessProof = ownerlessCandidate && ds
     ? await ownerlessNativeWakeProven(req, ds, params.sessionId, clientDeadlineAt ?? at + NATIVE_WAKE_SYNC_WAIT_MS, ownerlessAdmissionEpoch)
@@ -5312,6 +5367,10 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     return blockedNativeWake('native_wake_owner_changed');
   }
   const ownerlessAdmission = ownerlessProof?.state === 'proven' ? ownerlessProof : null;
+  if (ownerlessAdmission && (ownerlessAdmission.worker !== requestWorker
+    || ownerlessAdmission.generation !== requestGeneration || req.socket.destroyed)) {
+    return blockedNativeWake('native_wake_worker_unavailable');
+  }
   if (!ownerlessAdmission) {
     const auth = sessionCliIpcAuth(req, ds, params.sessionId, body, { allowReceiver: true });
     if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
@@ -5367,7 +5426,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     if (!attempt && ownerlessAdmission && hasManagedTurnOriginPending(ds)) {
       return blockedNativeWake('native_wake_worker_unconfirmed');
     }
-    if (!attempt) {
+    // Only a queue-head refusal *before* send stores an unconfirmed outcome.
+    // A timed-out HTTP waiter alone must never cause a duplicate worker send.
+    if (!attempt || (ownerlessAdmission && attempt.outcome?.state === 'unconfirmed')) {
       attempt = startNativeWakeAttempt({
         session: ds,
         worker: w,
@@ -5379,7 +5440,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
         ...payloadIdentity,
         // A legacy hook has no retry after its first 503. All of its work
         // expires after that response window instead of running after exit 2.
-        deadlineAt: clientDeadlineAt ?? at + NATIVE_WAKE_SYNC_WAIT_MS,
+        deadlineAt: attempt?.deadlineAt
+          ?? Math.min(clientDeadlineAt ?? at + NATIVE_WAKE_SYNC_WAIT_MS, Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS),
       }, {
         type: 'prompt_submitted', at, fingerprint, ...(prefix ? { prefix } : {}),
         nativeWake: {
@@ -5401,8 +5463,12 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     if (attempt.ownerlessAdmission && hasManagedTurnOriginPending(attempt.session)) {
       return blockedNativeWake('native_wake_worker_unconfirmed');
     }
+    // Keep the already-proven socket for the ACK as well: a second 15s
+    // process scan would outlive the hook after a slow first pass.
+    const waitForAckMs = ownerlessAdmission && clientDeadlineAt && clientDeadlineAt > at + NATIVE_WAKE_CLAIM_RETRY_MS
+      ? NATIVE_WAKE_CLAIM_RETRY_MS : NATIVE_WAKE_SYNC_WAIT_MS;
     const outcome = await awaitNativeWakeOutcome(
-      attempt, Math.max(0, Math.min(NATIVE_WAKE_SYNC_WAIT_MS, attempt.deadlineAt - Date.now())));
+      attempt, Math.max(0, Math.min(waitForAckMs, attempt.deadlineAt - Date.now())));
     const attemptDs = attempt.session;
     const currentWorker = (): boolean => isCurrentNativeWakeWorker(attempt);
     // A turn can begin during the worker wait. Check the attempt, not the HTTP
@@ -12210,6 +12276,9 @@ ipcRoute('POST', '/api/sessions/spawn', requireBoundBot(async (req, res) => {
     postBanner,
     ownerOpenId: parsed.value.ownerOpenId,
     ownerUnionId: parsed.value.ownerUnionId,
+    ...(parsed.value.actor === 'owner' ? { caller: {
+      requestLarkAppId: cachedLarkAppId, requestUserOpenId: getStrictOwnerOpenId(cachedLarkAppId), senderType: 'user',
+    } } : {}),
   });
   if (!r.ok) {
     cleanupMaterializedDashboardImages(cachedLarkAppId, attachments);
@@ -12945,6 +13014,10 @@ function productionStewardHostService(): StewardHostService {
     readDaemonOwner: readStewardDaemonOwnerIdentity,
     queryDaemonAck: queryStewardDaemonMessageAck,
     platformCredentialsUrl: () => platformCredentialsUrl({ binding: readStewardPlatformBinding() }),
+    board: {
+      snapshot: query => decisionBoardService?.snapshotForSteward(query),
+      prState: ref => decisionBoardService?.prStateForSteward(ref) ?? Promise.resolve(undefined),
+    },
     platform: {
       sessions: filter => readPlatformOwnerSessions(filter, { binding: readStewardPlatformBinding() }),
       messages: input => readPlatformOwnerSessionMessages(input, { binding: readStewardPlatformBinding() }),
@@ -14307,7 +14380,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/resume', async (req, res, params) => 
       staleCardId,
       (cardJson, uuid) => replyMessage(ds.larkAppId, rootMessageId, cardJson, 'interactive', true, uuid),
     ).then(async (result) => {
-      if (result.status === 'committed') await postResumeNotice();
+      // Resume has already committed the session lifecycle. A preserved private
+      // card still owes the ordinary recovery notice; only a real supersede stays silent.
+      if (result.status === 'committed' || result.status === 'preserved') await postResumeNotice();
     }).catch(async (err) => {
       logger.warn(`[resume] failed to reconcile original streaming card: ${ipcErrorText(err)}`);
       await postResumeNotice();
@@ -18476,6 +18551,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     sandbox: sandboxStore.getBotSandbox(cachedLarkAppId),
     sandboxMode: sandboxStore.getBotSandboxMode(cachedLarkAppId),
     guestToolPolicy: sandboxStore.getBotGuestToolPolicy(cachedLarkAppId),
+    guestGuard: guestGuardSupport(getBot(cachedLarkAppId).config),
     readOnlyTools: sandboxStore.getBotReadOnlyTools(cachedLarkAppId),
     // Machine-wide BOTMUX_SANDBOX force the worker applies over this bot's own
     // selection (null = none). Lets the page say why "关闭" is not what runs.
@@ -18864,6 +18940,8 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyFooterEffortSource?: unknown;
     replyFooterUsage?: unknown;
     replyFooterTokens?: unknown;
+    replyFooterQuotaRemaining?: unknown;
+    replyFooterQuotaReset?: unknown;
     replyFooterCost?: unknown;
     replyFooterTemplate?: unknown;
     replyFooterRecipients?: unknown;
@@ -22635,7 +22713,7 @@ ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
 }));
 
 // Unified per-Bot visitor tool policy. Body:
-//   { mode: 'off'|'readonly', readOnlyTools?, confirmAccessExpansion? }
+//   { mode: 'off'|'guarded'|'readonly', readOnlyTools?, confirmAccessExpansion? }
 // The retired "tiered" value is rejected on writes; persisted old values are
 // normalized to read-only by the bots.json reader instead.
 ipcRoute('PUT', '/api/bot-guest-tool-policy', requireBoundBot(async (req, res) => {

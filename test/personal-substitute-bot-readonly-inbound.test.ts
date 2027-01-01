@@ -18,15 +18,16 @@ import {
   botReadOnlyTurnDecision,
   freezeBotReadOnlySessionPolicy,
 } from '../src/core/bot-read-only-admission.js';
-import { resolveRoutingBotReadOnly, substituteRoutingReadOnly } from '../src/core/bot-read-only-routing.js';
+import { resolveRoutingBotReadOnly, substituteRoutingReadOnly, substituteTurnRestricted } from '../src/core/bot-read-only-routing.js';
 import {
   substituteReadOnlySessionAdmission,
   substituteReadOnlySupportReason,
 } from '../src/core/substitute-mode-policy.js';
 import { resolveBotCodexRpcInput } from '../src/services/codex-rpc-input-policy.js';
+import { guestGuardSupport } from '../src/core/guest-guard/support.js';
 import {
   legacyPersonalSubstituteOwnerOnlyForScene,
-  personalSubstituteSessionLaneForReadOnly,
+  personalSubstituteSessionLaneForTurn,
 } from '../src/core/personal-substitute-session-lane.js';
 import { createSubstituteChatTrustResolver } from '../src/services/substitute-chat-trust.js';
 import * as sessionStore from '../src/services/session-store.js';
@@ -205,7 +206,9 @@ function loadAdmissionGate(options: {
   const scope: Record<string, unknown> = {
     botReadOnlyTurnDecision,
     botReadOnlySessionLaneMatches,
+    substituteTurnRestricted,
     substituteReadOnlySupportReason,
+    guestGuardSupport,
     substituteReadOnlySessionAdmission,
     resolveBotCodexRpcInput,
     resolveSubstituteChatTrust: trustResolver,
@@ -213,11 +216,12 @@ function loadAdmissionGate(options: {
     isPersonalSubstituteOwnerSender,
     personalSubstituteTrustAdmission,
     legacyPersonalSubstituteOwnerOnlyForScene,
-    personalSubstituteSessionLaneForReadOnly,
+    personalSubstituteSessionLaneForTurn,
     getBot,
     getStrictOwnerOpenId,
     config: { codexRpcInputDefault: false },
   };
+  scope.restrictedLaneUnsupportedReason = loadDaemonFunction('restrictedLaneUnsupportedReason', scope);
   scope.resolveDaemonBotReadOnly = loadDaemonFunction('resolveDaemonBotReadOnly', scope);
   const validate = loadDaemonFunction('validateBotReadOnlyAdmission', scope);
   const validateBare = loadDaemonFunction('validateBarePersonalSubstituteAdmission', scope);

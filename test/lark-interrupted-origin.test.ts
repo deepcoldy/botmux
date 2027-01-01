@@ -21,6 +21,7 @@ import {
   initWorkerPool,
   setActiveSessionsRegistry,
   forkWorker,
+  latestUnsettledAcceptedInput,
   sendWorkerInput,
   resumeTurnNotices,
   __testOnly_resetTurnTerminalReportingClis,
@@ -95,7 +96,12 @@ let cotRequests: Array<{
   method: string;
   url: string;
   params?: Record<string, unknown>;
-  data?: { events?: Array<{ event_type: string; content: string }>; status?: string };
+  data?: {
+    cot_id?: string;
+    message_id?: string;
+    events?: Array<{ event_type: string; content: string }>;
+    status?: string;
+  };
 }>;
 let patchedCards: Array<{ messageId: string; content: string }>;
 
@@ -134,6 +140,18 @@ async function waitForCardPhase(ds: DaemonSession, turnId: string, phase: ReplyC
 async function waitForStartupReply(turnId: string) {
   await vi.waitFor(() => {
     expect(postedReplies.some(r => r.turnId === turnId && r.msgType === 'interactive'), turnId).toBe(true);
+  }, { timeout: 3_000, interval: 20 });
+}
+
+// A follow-up can have its own bubble. Match the terminal request to the
+// bubble that actually published RUN_STARTED for the interrupted turn.
+async function waitForCotStart(turnId: string) {
+  return vi.waitFor(() => {
+    const start = cotRequests.find(req => req.data?.events?.some(
+      ev => ev.event_type === 'RUN_STARTED' && JSON.parse(ev.content).runId === turnId,
+    ))?.data;
+    if (!start?.cot_id || !start.message_id) throw new Error(`Missing RUN_STARTED bubble for ${turnId}`);
+    return { cotId: start.cot_id, messageId: start.message_id };
   }, { timeout: 3_000, interval: 20 });
 }
 
@@ -516,7 +534,8 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       turnId: 'om_codex_a',
       entries: [{ kind: 'tool_call', id: 'tc1', name: 'read', args: '{}' }],
     }, 'unified');
-    await drainAsync();
+    await waitForStartupReply('om_codex_a');
+    const bubble = await waitForCotStart('om_codex_a');
     postedReplies = [];
 
     // Real CodexBridgeQueue drops Topic A when a local terminal turn interrupts it.
@@ -541,20 +560,21 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       ...(emittedSuperseded[0].meta?.successorTurnId ? { successorTurnId: emittedSuperseded[0].meta.successorTurnId } : {}),
       ...(emittedSuperseded[0].meta?.successorIsLocal ? { successorIsLocal: true } : {}),
     } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
-    await drainAsync();
+    await waitForCardPhase(ds, 'om_codex_a', 'ambiguous');
 
     // CoT MUST NOT emit RUN_FINISHED status=done; it must complete with reason=error.
+    await vi.waitFor(() => {
+      const completions = cotRequests.filter(req => req.url === `/open-apis/im/v1/message_cot/complete/${bubble.cotId}`);
+      expect(completions, `error completion for ${bubble.cotId}`).toMatchObject([{
+        method: 'POST', params: { message_id: bubble.messageId, reason: 'error' },
+      }]);
+    }, { timeout: 3_000, interval: 20 });
     const runFinishedEvents = cotRequests
       .flatMap(req => req.data?.events ?? [])
       .filter(ev => ev.event_type === 'RUN_FINISHED');
     expect(runFinishedEvents).toHaveLength(0);
-    expect(cotRequests.some(req => String(req.url).includes('/complete/') && req.params?.reason === 'error')).toBe(true);
 
     // Reply card for Topic A must settle as ambiguous at Topic A's origin.
-    const store = new TurnReplyCardStore(dataDir);
-    const rec = store.read(replyCardKey(ds, 'om_codex_a'));
-    expect(rec?.phase).toBe('ambiguous');
-    expect(rec?.messageId).toBeDefined();
     const postsAfterThinking = postedReplies.filter(r => r.turnId === 'om_codex_a');
     expect(postsAfterThinking).toHaveLength(1);
     expect(postsAfterThinking[0]?.target).toEqual({ mode: 'thread', rootMessageId: 'om_root_a' });
@@ -565,6 +585,7 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       turnId: 'om_codex_a',
       reason: 'bridge_head_of_line_dropped',
     } satisfies Extract<WorkerToDaemon, { type: 'turn_input_superseded' }>);
+    // The duplicate drop has no distinct terminal phase to wait for.
     await drainAsync();
 
     expect(postedReplies.filter(r => r.turnId === 'om_codex_a')).toHaveLength(1);
@@ -583,14 +604,17 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       turnId: 'om_codex_a1',
       entries: [{ kind: 'tool_call', id: 'tc1', name: 'read', args: '{}' }],
     }, 'unified');
-    await drainAsync();
+    await waitForStartupReply('om_codex_a1');
+    const bubble = await waitForCotStart('om_codex_a1');
+    postedReplies = [];
 
     freezeTopicTurn(ds, 'om_codex_a2', 'om_root_a', 'ou_user_a');
     expect(sendWorkerInput(ds, 'same topic follow-up', 'om_codex_a2')).toBe(true);
     worker.emit('message', { type: 'turn_input_received', turnId: 'om_codex_a2' });
     worker.emit('message', { type: 'turn_input_committed', turnId: 'om_codex_a2' });
-    await drainAsync();
-    postedReplies = [];
+    await vi.waitFor(() => {
+      expect(latestUnsettledAcceptedInput(ds)?.turnId).toBe('om_codex_a2');
+    }, { timeout: 3_000, interval: 20 });
 
     worker.emit('message', {
       type: 'thinking_superseded',
@@ -598,12 +622,16 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       turnId: 'om_codex_a1',
       successorTurnId: 'om_codex_a2',
     } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
-    await drainAsync();
+    await waitForCardPhase(ds, 'om_codex_a1', 'superseded');
 
-    const runFinishedEvents = cotRequests
-      .flatMap(req => req.data?.events ?? [])
-      .filter(ev => ev.event_type === 'RUN_FINISHED');
-    expect(runFinishedEvents.length).toBeGreaterThan(0);
+    await vi.waitFor(() => {
+      const finishes = cotRequests
+        .filter(req => req.data?.cot_id === bubble.cotId && req.data.message_id === bubble.messageId)
+        .flatMap(req => req.data?.events ?? [])
+        .filter(ev => ev.event_type === 'RUN_FINISHED')
+        .map(ev => JSON.parse(ev.content));
+      expect(finishes).toEqual([expect.objectContaining({ runId: 'om_codex_a1', status: 'done' })]);
+    }, { timeout: 3_000, interval: 20 });
     expect(postedReplies.filter(r => r.turnId === 'om_codex_a1')).toHaveLength(0);
   });
 

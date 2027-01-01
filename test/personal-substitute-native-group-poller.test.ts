@@ -102,7 +102,6 @@ function optionsFor(
     bot: () => BOT,
     store,
     membership,
-    managedChatIds: () => new Set<string>(),
     deliver,
     get,
     checkScopes: () => ({ state: 'ready' as const, grantedScopes: GROUP_SCOPES, missingScopes: [] }),
@@ -145,7 +144,7 @@ function persistedThreadIds(store: PersonalSubstituteNativeP2pStore, chatId: str
 }
 
 describe('native group adaptive polling', () => {
-  it('uses one Top-20 page, excludes Bot and managed chats, and routes only user senders through admission', async () => {
+  it('uses one Top-20 page, excludes Bot chats, and routes only user senders through admission', async () => {
     const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
     const membership = new PersonalSubstituteNativeGroupMembership({
       larkAppId: APP,
@@ -167,7 +166,6 @@ describe('native group adaptive polling', () => {
             { chat_id: 'oc_group', chat_mode: 'group', external: false },
             { chat_id: 'oc_topic', chat_mode: 'topic', external: false },
             { chat_id: 'oc_bot', chat_mode: 'group', external: false },
-            { chat_id: 'oc_managed', chat_mode: 'group', external: false },
             { chat_id: 'oc_direct', chat_mode: 'p2p', external: false },
           ],
           has_more: true,
@@ -188,15 +186,11 @@ describe('native group adaptive polling', () => {
     });
     const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, async message => {
       delivered.push(message);
-    }, {
-      membership,
-      managedChatIds: () => new Set(['oc_managed']),
-    }));
+    }, { membership }));
     poller.start();
     try {
       await eventually(() => expect(delivered.map(message => message.openMessageId)).toEqual(['om_owner', 'om_guest']));
       expect(messageChats).not.toContain('oc_bot');
-      expect(messageChats).not.toContain('oc_managed');
       expect(messageChats).not.toContain('oc_direct');
       expect(persistedChatIds(store)).toEqual(['oc_group', 'oc_topic']);
       expect(discoveryTokens.every(token => token === null)).toBe(true);
@@ -384,13 +378,12 @@ describe('native group adaptive polling', () => {
     expect(get).toHaveBeenCalled();
   });
 
-  it.each(['bot', 'managed'] as const)('stops the next delivery when %s exclusion appears mid-chat', async kind => {
+  it('stops the next delivery when the Bot joins mid-chat', async () => {
     const store = new PersonalSubstituteNativeP2pStore(directory(), 'group');
     const membership = new PersonalSubstituteNativeGroupMembership({
       larkAppId: APP, get: async () => ({ code: 0, data: { items: [], has_more: false } }),
       now: () => NOW, log: { warn: vi.fn() },
     });
-    const managed = new Set<string>();
     const delivered: string[] = [];
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
@@ -409,11 +402,10 @@ describe('native group adaptive polling', () => {
     const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, async message => {
       delivered.push(message.openMessageId!);
       if (delivered.length === 1) { firstStarted(); await gate; }
-    }, { membership, managedChatIds: () => managed }));
+    }, { membership }));
     poller.start();
     await started;
-    if (kind === 'bot') membership.noteBotAdded('oc_group');
-    else managed.add('oc_group');
+    membership.noteBotAdded('oc_group');
     release();
     await new Promise(resolve => setTimeout(resolve, 30));
     await poller.stop();
@@ -767,14 +759,32 @@ describe('native group REST mention identity and owner self-trigger', () => {
     }
   });
 
-  it('admits a colleague prefixless @owner question when prefixes are optional', async () => {
+  it.each([
+    { label: 'relaxed prefix preference', patch: { groupRequirePrefix: false } },
+    { label: 'trusted sender', patch: { groupRequirePrefix: false, trustedSenderOpenIds: ['ou_guest'] } },
+    { label: 'explicitly empty group prefixes', patch: { groupTriggerPrefixes: [] } },
+  ])('settles a prefixless @owner question without executing: $label', async ({ patch }) => {
     const { store, handled, poller } = await startWith([
       restMessage('om_rest_bare', '@_user_1 hello', { mentions: [REST_OWNER_MENTION] }),
+    ], patch);
+    try {
+      await settled(store, ['om_rest_bare']);
+      expect(handled).toHaveLength(0);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('does not open another turn for a bare follow-up after a valid prefixed opening', async () => {
+    const { store, handled, poller } = await startWith([
+      restMessage('om_rest_opening', '@_user_1 /bot first question', { mentions: [REST_OWNER_MENTION] }),
+      restMessage('om_rest_bare_followup', '@_user_1 bare follow-up', { mentions: [REST_OWNER_MENTION] }),
     ], { groupRequirePrefix: false });
     try {
-      await eventually(() => expect(handled).toHaveLength(1));
-      expect(handled[0].substituteTrigger.promptText).toBe('hello');
-      await settled(store, ['om_rest_bare']);
+      await settled(store, ['om_rest_opening', 'om_rest_bare_followup']);
+      expect(handled).toHaveLength(1);
+      expect(handled[0].messageId).toBe('om_rest_opening');
+      expect(handled[0].substituteTrigger.promptText).toBe('first question');
     } finally {
       await poller.stop();
     }
@@ -1161,6 +1171,21 @@ describe('native group REST mention identity and owner self-trigger', () => {
     }
   });
 
+  it('admits a prefix-only native message when requireMention is false', async () => {
+    const { store, handled, poller } = await startWith([
+      restMessage('om_prefix_only', '/bot hello', { mentions: [] }),
+    ], { requireMention: false });
+    try {
+      await eventually(() => expect(handled).toHaveLength(1));
+      expect(handled[0].substituteTrigger.promptText).toBe('hello');
+      expect(handled[0].substituteTrigger.personalEvidence.targetMentioned).toBe(false);
+      expect(handled[0].substituteTrigger.personalEvidence.bridge.prefixedRequest).toBe(true);
+      await settled(store, ['om_prefix_only']);
+    } finally {
+      await poller.stop();
+    }
+  });
+
   it('does not admit conflicting snake/camel mention identity aliases', async () => {
     const { store, handled, poller } = await startWith([
       restMessage('om_snake_camel_conflict', '@_user_1 /bot hi', {
@@ -1302,6 +1327,30 @@ describe('native group reply anchors', () => {
     expect(ctx.substituteTrigger.personalEvidence.bridge.replyPlan.target).toEqual({
       mode: 'thread', rootMessageId: 'om_topic',
     });
+  });
+
+  it.each(['group', 'topic'] as const)('answers a %s question beside an open ordinary session without joining it', async chatMode => {
+    // The Bot left the group, but sessions it opened there are still active.
+    const ordinary = new Set(['oc_group', 'om_group', 'om_topic_root']);
+    const handleNewTopic = vi.fn(async (_data: unknown, ctx: any) => { ctx.ingressAdmission.admitted = true; });
+    const handleThreadReply = vi.fn();
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: APP,
+      resolveMode: () => nativeMode(),
+      ownsSession: anchor => ordinary.has(anchor),
+      handleNewTopic,
+      handleThreadReply,
+      admissionDeps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
+        now: () => NOW,
+      },
+    });
+    await deliver(inbound(chatMode), { nativeGroup: true, self: OWNER, ownerOutboundEcho: false });
+    expect(handleThreadReply).not.toHaveBeenCalled();
+    expect(handleNewTopic).toHaveBeenCalledOnce();
+    const ctx = handleNewTopic.mock.calls[0]![1];
+    expect(ordinary).toContain(ctx.anchor);
+    expect(ordinary).not.toContain(ctx.runtimeRoutingAnchor);
   });
 
   it('pre-scopes a native replyMode=thread opening before Lark returns omt_', async () => {
@@ -1618,7 +1667,10 @@ describe('native group active thread polling', () => {
       return { status: 200, json: { code: 0, data: { items: [], has_more: false } } };
     });
     const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(store, get, async () => {}, {
-      managedChatIds: () => new Set(['oc_group']),
+      membership: new PersonalSubstituteNativeGroupMembership({
+        larkAppId: APP, get: async () => ({ code: 0, data: { items: [{ chat_id: 'oc_group' }], has_more: false } }),
+        now: () => NOW, log: { warn: vi.fn() },
+      }),
       activeThreadHints: () => [{
         chatId: 'oc_group', rootMessageId: 'om_root', activeAtMs: NOW + 1,
         chatMode: 'group' as const, isExternal: false,

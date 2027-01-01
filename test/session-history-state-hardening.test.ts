@@ -772,6 +772,11 @@ describe('session history state security hardening', () => {
             ],
             om_already: [{ emojiType: 'INJECTED', count: 1 }],
           },
+          reactionsCompleteByMessageId: {
+            om_valid_1: false,
+            om_valid_2: true,
+            om_already: true,
+          },
         }));
       });
       await flush();
@@ -782,6 +787,7 @@ describe('session history state security hardening', () => {
       expect(api.historyState?.messages.find(m => m.messageId === 'om_valid_2')?.reactions).toEqual([
         { emojiType: 'OK', count: 2, operators: [{ id: 'ou_1', type: 'user' }] },
       ]);
+      expect(api.historyState?.messages.find(m => m.messageId === 'om_valid_2')?.reactionsComplete).toBe(true);
       expect(api.historyState?.messages.find(m => m.messageId === 'om_already')?.reactions).toEqual([]);
     });
 

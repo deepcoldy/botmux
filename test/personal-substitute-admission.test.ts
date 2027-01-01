@@ -1,10 +1,12 @@
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import ts from 'typescript';
 import {
   composeEffectiveSubstituteMode,
   evaluatePersonalSubstituteGate,
+  isPersonalSubstituteNativeOwnerColleagueDm,
   isPersonalSubstituteOwnerSender,
   personalSubstituteOwnerIdentityConflict,
   personalSubstituteOwnerIdentityMatchesAnyTarget,
@@ -14,7 +16,8 @@ import {
   type EffectiveSubstituteMode,
 } from '../src/core/personal-substitute-runtime.js';
 import type { SubstituteTrigger } from '../src/types.js';
-import { personalFinalFormat, planPersonalReplyForAdmission, samePersonalTarget } from '../src/core/personal-substitute-reply-plan.js';
+import { planPersonalReplyForAdmission, samePersonalTarget } from '../src/core/personal-substitute-reply-plan.js';
+import { sendSubstituteOwnerFinal } from '../src/core/substitute-owner-reply.js';
 import {
   personalSubstituteNativeGroupActive,
   personalSubstituteNativeP2pActive,
@@ -25,14 +28,18 @@ import {
 } from '../src/core/personal-substitute-config.js';
 import {
   legacyPersonalSubstituteOwnerOnlyForScene,
-  personalSubstituteSessionLaneForReadOnly,
+  personalSubstituteSessionLaneForTurn,
 } from '../src/core/personal-substitute-session-lane.js';
 import { personalSubstituteInboundRoute } from '../src/core/personal-substitute-inbound-source.js';
+import { isNativeTopicId } from '../src/core/native-topic-id.js';
 import {
   createPersonalSubstituteInboundDelivery,
   PersonalSubstituteMessageDedupLedger,
 } from '../src/core/personal-substitute-inbound.js';
 import { freezePersonalSubstituteOwnerDmCardContext } from '../src/core/personal-substitute-owner-dm-card.js';
+import { PersonalSubstituteNativeGroupPoller } from '../src/core/personal-substitute-native-group-poller.js';
+import { PersonalSubstituteNativeP2pStore } from '../src/services/personal-substitute-native-p2p-store.js';
+import { GROUP_MSG_GET_AS_USER_OAUTH_SCOPES } from '../src/utils/lark-scope-catalog.js';
 
 const NOW = Date.parse('2026-12-20T08:00:00.000Z');
 
@@ -89,12 +96,14 @@ async function admit(
     personalSubstituteOwnerIdentityConflict,
   personalSubstituteOwnerIdentityMatchesAnyTarget,
     personalSubstituteInboundRoute,
+    isNativeTopicId,
     resolveNativePersonalSubstituteSenderOpenId,
     personalSubstituteNativeGroupActive,
     personalSubstituteNativeP2pActive,
     personalSubstituteNativeP2pOwner,
     personalSubstituteNativeP2pOwnerTransport,
     isPersonalSubstituteOwnerSender,
+    isPersonalSubstituteNativeOwnerColleagueDm,
     evaluatePersonalSubstituteGate: gate,
     isPersonalSubstituteOwnerMessage: () => false,
     isSubstituteEnabledForChat: () => true,
@@ -102,9 +111,8 @@ async function admit(
     resolveSubstituteChatTrust: options.trust ?? (async () => ({ external: false })),
     personalSubstituteTrustAdmission,
     legacyPersonalSubstituteOwnerOnlyForScene,
-    personalSubstituteSessionLaneForReadOnly,
-    substituteReadOnlySupportReason: () => undefined,
-    resolveBotCodexRpcInput: () => false,
+    personalSubstituteSessionLaneForTurn,
+    restrictedLaneUnsupportedReason: () => undefined,
     freezePersonalSubstituteOwnerDmCardContext,
     config: { codexRpcInputDefault: false },
   };
@@ -409,7 +417,7 @@ describe('personal substitute admission source freeze', () => {
     }
   });
 
-  it('freezes an authorized bare topic reply only while its live scene and plugin evidence still match', async () => {
+  it('rejects a frozen bare bridge-group reply even while its plugin evidence still matches', async () => {
     const settings: Partial<PersonalSubstituteGlobalConfig> = { transport: 'platform', inboundTransport: 'plugin',
       readOnlyTools: true, groupTriggerPrefixes: [] };
     const current = mode(true, settings);
@@ -427,12 +435,9 @@ describe('personal substitute admission source freeze', () => {
     const changed = await admit(structuredClone(trigger), () => ++reads === 1 ? current
       : mode(true, { ...settings, groupTriggerPrefixes: ['query'] }), opts);
     expect(changed.rejection).toBe('personal_gate_prefix_required');
-    const accepted = await admit(trigger, current, opts);
-    expect(accepted.rejection).toBeUndefined();
-    expect(accepted.trigger.ownerPolicy?.personalBridge?.source).toMatchObject({
-      unprefixedRequest: true, reactionPluginId: 'reader', replyTarget: target,
-    });
-    expect(personalFinalFormat(accepted.trigger.ownerPolicy)).toBe('card');
+    const rejected = await admit(trigger, current, opts);
+    expect(rejected.rejection).toBe('personal_gate_prefix_required');
+    expect(rejected.trigger.replyAsOwner).not.toBe(true);
   });
 
   it.each([
@@ -453,8 +458,9 @@ describe('personal substitute admission source freeze', () => {
     const tightened = mode(true, { ...settings, groupTriggerPrefixes: ['query'] });
     const result = await admit(structuredClone(trigger), tightened, opts);
     expect(result.rejection).toBe('personal_gate_prefix_required');
-    // The same frozen evidence is accepted while the scene still allows bare asks.
-    expect((await admit(trigger, current, opts)).rejection).toBeUndefined();
+    // Trusted senders cannot reopen the same frozen bare group evidence while
+    // the scene still has an empty prefix list either.
+    expect((await admit(trigger, current, opts)).rejection).toBe('personal_gate_prefix_required');
   });
 
   it('uses bridge trust without a Bot chat lookup and freezes provider/open aliases', async () => {
@@ -520,6 +526,154 @@ describe('personal substitute admission source freeze', () => {
     expect(result.rejection).toBe('personal_owner_identity_required');
     expect(result.gate).not.toHaveBeenCalled();
     expect(result.trigger.replyAsOwner).not.toBe(true);
+  });
+
+  it('revalidates a pre-upgrade plugin group through daemon and final delivery without admitting bare input', async () => {
+    const current = mode(true, {
+      transport: 'plugin', inboundTransport: 'plugin', requireMention: false,
+      groupRequirePrefix: false, triggerPrefixes: ['/bot'],
+    });
+    let captured!: SubstituteTrigger;
+    const delivery = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_a', resolveMode: () => current, ownsSession: () => false,
+      handleThreadReply: vi.fn(),
+      handleNewTopic: async (_data, ctx) => {
+        captured = ctx.substituteTrigger!;
+        ctx.ingressAdmission!.admitted = true;
+      },
+      admissionDeps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(), now: () => NOW,
+        isKnownOwnerEcho: () => false, isDirectBotMention: () => false,
+      },
+    });
+    await delivery({
+      eventId: 'legacy-plugin-group', providerMessageId: 'om_legacy_plugin', openMessageId: 'om_legacy_plugin',
+      chatId: 'oc_chat', providerChatId: 'oc_chat', openChatId: 'oc_chat',
+      chatType: 'group', chatMode: 'group', isExternal: false,
+      sender: { openId: 'ou_colleague', senderType: 'user', isSelf: false },
+      mentions: [], text: '/bot answer', hasAttachments: false, createdAtMs: NOW,
+    }, { pluginId: 'reader' });
+    expect(captured.personalEvidence?.bridge?.prefixedRequest).toBe(true);
+
+    // This is the exact persisted shape produced before plugin groups started
+    // freezing proof: authenticated gateText and replyPlan remain available.
+    delete captured.personalEvidence!.bridge!.prefixedRequest;
+    delete captured.personalEvidence!.bridge!.reactionPluginId;
+    const preUpgrade = structuredClone(captured);
+    const accepted = await admit(captured, current, { personalBridgeInbound: true });
+    expect(accepted.rejection).toBeUndefined();
+    expect(accepted.trigger.personalEvidence?.bridge?.prefixedRequest).toBe(true);
+    const source = accepted.trigger.ownerPolicy?.personalBridge?.source;
+    expect(source).toMatchObject({ prefixedRequest: true, internal: true, senderOpenId: 'ou_colleague' });
+
+    const send = vi.fn(async () => ({
+      ok: true as const, status: 200, pluginId: 'reader',
+      result: { ok: true as const, platform: 'lark' as const, messageId: 'om_legacy_answer' },
+    }));
+    const gateway = {
+      send: async (...args: any[]) => {
+        await args[2]?.beforeSend?.(new AbortController().signal);
+        return send(...args);
+      },
+    };
+    await expect(sendSubstituteOwnerFinal({
+      bot: {
+        larkAppId: 'cli_a', larkAppSecret: 'unused', plugins: ['reader'],
+        substituteMode: { replyAsOwner: true, targets: current!.targets },
+      },
+      global: { plugins: [], personalSubstitute: current!.personalSubstitute },
+      sessionId: 'session_legacy_plugin', chatId: 'oc_chat', target: source!.replyTarget!,
+      text: 'answer', clientRequestId: 'legacy-plugin-request', ownerPolicy: accepted.trigger.ownerPolicy,
+      gateway: gateway as any,
+    })).resolves.toEqual({ messageId: 'om_legacy_answer', pluginId: 'reader' });
+    expect(send).toHaveBeenCalledOnce();
+
+    // The historical default transport is plugin too; it gets the same bounded
+    // daemon revalidation rather than being mistaken for a platform turn.
+    const defaultTransport = structuredClone(preUpgrade);
+    const defaultAccepted = await admit(defaultTransport, mode(true, {
+      transport: undefined, inboundTransport: 'plugin', requireMention: false,
+      groupRequirePrefix: false, triggerPrefixes: ['/bot'],
+    }), { personalBridgeInbound: true });
+    expect(defaultAccepted.rejection).toBeUndefined();
+    expect(defaultAccepted.trigger.ownerPolicy?.personalBridge?.source?.prefixedRequest).toBe(true);
+
+    for (const patch of [
+      { gateText: 'bare question' },
+      { gateText: '/bot answer', hasAttachments: true },
+      { gateText: '/bot answer', bridge: { ...preUpgrade.personalEvidence!.bridge!, forwarded: true } },
+    ]) {
+      const rejected = structuredClone(preUpgrade);
+      Object.assign(rejected.personalEvidence!, patch);
+      const result = await admit(rejected, current, { personalBridgeInbound: true });
+      expect(result.rejection).toBe('personal_gate_' + (patch.gateText === 'bare question' ? 'prefix_required' : 'chat_not_allowed'));
+      expect(result.trigger.personalEvidence?.bridge?.prefixedRequest).toBeUndefined();
+    }
+  });
+
+  it('recovers a pre-upgrade external platform bridge group through daemon and final grant/POST', async () => {
+    const owner = { openId: 'ou_owner_a', unionId: 'on_owner_a' };
+    const current = composeEffectiveSubstituteMode('cli_a', {
+      enabled: true, targets: [owner], replyAsOwner: true, readOnlyTools: false,
+    }, {
+      enabled: true, targetBotAppId: 'cli_a', targets: [owner], readOnlyTools: false,
+      transport: 'platform', inboundTransport: 'plugin', allowExternal: true,
+      requireMention: false, groupRequirePrefix: false, triggerPrefixes: ['/bot'],
+    });
+    let captured!: SubstituteTrigger;
+    const delivery = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_a', resolveMode: () => current, ownsSession: () => false,
+      handleThreadReply: vi.fn(),
+      handleNewTopic: async (_data, ctx) => {
+        captured = ctx.substituteTrigger!;
+        ctx.ingressAdmission!.admitted = true;
+      },
+      admissionDeps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(), now: () => NOW,
+        isKnownOwnerEcho: () => false, isDirectBotMention: () => false,
+      },
+    });
+    await delivery({
+      eventId: 'legacy-external-platform', providerMessageId: 'om_legacy_external', openMessageId: 'om_legacy_external',
+      chatId: 'oc_external', providerChatId: 'oc_external', openChatId: 'oc_external',
+      chatType: 'group', chatMode: 'group', isExternal: true,
+      sender: { openId: 'ou_colleague', senderType: 'user', isSelf: false },
+      mentions: [], text: '/bot answer', hasAttachments: false, createdAtMs: NOW,
+    }, { pluginId: 'reader' });
+    expect(captured.personalEvidence?.bridge).toMatchObject({ prefixedRequest: true, externalPrefixedRequest: true });
+
+    // Old generic external platform groups had neither internal nor nativeGroup
+    // proof, even though their authenticated prefix and reply plan were valid.
+    delete captured.personalEvidence!.bridge!.prefixedRequest;
+    delete captured.personalEvidence!.bridge!.externalPrefixedRequest;
+    delete captured.personalEvidence!.bridge!.reactionPluginId;
+    const accepted = await admit(captured, current, { chatId: 'oc_external', personalBridgeInbound: true });
+    expect(accepted.rejection).toBeUndefined();
+    const source = accepted.trigger.ownerPolicy?.personalBridge?.source;
+    expect(source).toMatchObject({
+      external: true, prefixedRequest: true, externalPrefixedRequest: true, senderOpenId: 'ou_colleague',
+    });
+
+    const requestGrant = vi.fn(async () => ({ ok: true as const, value: {
+      tool: 'lark-cli' as const, unionId: owner.unionId, expiresAt: Date.now() + 60_000,
+      variables: { LARKSUITE_CLI_APP_ID: 'cli_platform', LARKSUITE_CLI_USER_ACCESS_TOKEN: 'fixture' },
+      grantedScopes: ['im:message.send_as_user'],
+    } }));
+    const post = vi.fn(async () => ({
+      status: 200, json: { code: 0, data: { message_id: 'om_legacy_external_answer' } },
+    }));
+    await expect(sendSubstituteOwnerFinal({
+      bot: {
+        larkAppId: 'cli_a', larkAppSecret: 'unused', plugins: ['reader'],
+        substituteMode: { replyAsOwner: true, targets: current!.targets },
+      },
+      global: { plugins: [], personalSubstitute: current!.personalSubstitute },
+      sessionId: 'session_legacy_external', chatId: 'oc_external', target: source!.replyTarget!,
+      text: 'answer', clientRequestId: 'legacy-external-request', ownerPolicy: accepted.trigger.ownerPolicy,
+      platform: { requestGrant, post },
+    })).resolves.toEqual({ messageId: 'om_legacy_external_answer' });
+    expect(requestGrant).toHaveBeenCalledOnce();
+    expect(post).toHaveBeenCalledOnce();
   });
 });
 
@@ -703,6 +857,46 @@ describe('native group owner self-trigger revalidation', () => {
     expect(triggers).toHaveLength(1);
   });
 
+  it('keeps an owner-authored colleague DM read-only during daemon revalidation even when guests are unrestricted', async () => {
+    const trigger = personalTrigger(owner);
+    trigger.sessionLane = 'read-only';
+    trigger.ownerPolicy = { personal: true, transport: 'platform' };
+    trigger.personalEvidence = {
+      ...trigger.personalEvidence!,
+      chatType: 'p2p',
+      targetMentioned: false,
+      gateText: '/bot answer',
+      bridge: {
+        nativeP2p: true,
+        chatMode: 'direct',
+        external: false,
+        providerChatId: 'oc_dm',
+        openChatId: 'oc_dm',
+        chatId: 'oc_dm',
+        prefixedRequest: true,
+        p2pPeer: {
+          chatId: 'oc_dm', peerOpenId: 'ou_colleague', isOwnerSelfChat: false, isExternal: false,
+        },
+      },
+    };
+    const current = mode(true, {
+      ...settings,
+      enableDm: true,
+      readOnlyTools: false,
+      effectiveGuestToolPolicy: 'off',
+      dmRequirePrefix: false,
+    });
+    const result = await admit(trigger, current, { chatId: 'oc_dm', ...bridgeInbound });
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.readOnly).toMatchObject({ external: false });
+    expect(result.trigger.sessionLane).toBe('read-only');
+
+    const wrongLane = structuredClone(trigger);
+    wrongLane.sessionLane = 'unrestricted';
+    const drift = await admit(wrongLane, current, { chatId: 'oc_dm', ...bridgeInbound });
+    expect(drift.rejection).toBe('personal_policy_changed');
+  });
+
   it('rejects a contradictory native P2P identity even when guests have full tools', async () => {
     const current = mode(true, {
       ...settings,
@@ -785,9 +979,62 @@ describe('native group owner self-trigger revalidation', () => {
     expect(result.rejection).toBe('personal_gate_sender_ignored');
   });
 
-  it('keeps colleague native-group turns accepted without an owner prefix flag', async () => {
-    const result = await admit(nativeGroupTrigger(colleague), mode(true, settings), bridgeInbound);
-    expect(result.rejection).toBeUndefined();
+  it('requires frozen prefix proof for colleague native-group turns too', async () => {
+    const accepted = await admit(
+      nativeGroupTrigger(colleague, { prefixedRequest: true }),
+      mode(true, settings),
+      bridgeInbound,
+    );
+    expect(accepted.rejection).toBeUndefined();
+
+    const bare = await admit(
+      nativeGroupTrigger(colleague),
+      mode(true, { ...settings, groupRequirePrefix: false }),
+      bridgeInbound,
+    );
+    expect(bare.rejection).toBe('personal_native_group_changed');
+  });
+
+  it('keeps requireMention=false prefix-only native openings and thread follow-ups valid', async () => {
+    const current = mode(true, { ...settings, requireMention: false, inboundTransport: undefined });
+    const triggers: SubstituteTrigger[] = [];
+    const capture = vi.fn(async (_data: unknown, ctx: any) => {
+      ctx.ingressAdmission.admitted = true;
+      triggers.push(ctx.substituteTrigger);
+    });
+    const delivery = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_a', resolveMode: () => current,
+      ownsSession: anchor => anchor === 'om_root',
+      handleNewTopic: capture, handleThreadReply: capture,
+      admissionDeps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(), now: () => NOW,
+        isKnownOwnerEcho: () => false, isDirectBotMention: () => false,
+      },
+    });
+    const base = {
+      chatId: 'oc_chat', providerChatId: 'oc_chat', openChatId: 'oc_chat',
+      chatType: 'group' as const, chatMode: 'group' as const, isExternal: false,
+      sender: colleague, mentions: [], hasAttachments: false, createdAtMs: NOW,
+    };
+    await delivery({
+      ...base, eventId: 'prefix-only-open', providerMessageId: 'om_prefix_only_open',
+      openMessageId: 'om_prefix_only_open', text: '/bot answer',
+    }, { nativeGroup: true, self: { openId: 'ou_owner_a' } });
+    await delivery({
+      ...base, eventId: 'prefix-only-followup', providerMessageId: 'om_prefix_only_followup',
+      openMessageId: 'om_prefix_only_followup', chatMode: 'topic', threadId: 'omt_topic',
+      rootMessageId: 'om_root', parentMessageId: 'om_parent', text: '/bot follow up', createdAtMs: NOW + 1,
+    }, { nativeGroup: true, self: { openId: 'ou_owner_a' } });
+
+    expect(triggers).toHaveLength(2);
+    for (const trigger of triggers) {
+      // Prefix evidence and mention evidence are independent: the live gate
+      // already enforced requireMention before this frozen turn was constructed.
+      expect(trigger.personalEvidence?.targetMentioned).toBe(false);
+      expect(trigger.personalEvidence?.bridge?.prefixedRequest).toBe(true);
+      const result = await admit(trigger, current, bridgeInbound);
+      expect(result.rejection).toBeUndefined();
+    }
   });
 
   it('covers a secondary owner alias when prefix policy drifts', async () => {
@@ -808,7 +1055,7 @@ describe('native group owner self-trigger revalidation', () => {
       }),
       bridgeInbound,
     );
-    expect(result.rejection).toBe('personal_policy_changed');
+    expect(result.rejection).toBe('personal_gate_prefix_required');
   });
 
   it('accepts explicitly allowed external native-group prefix evidence read-only', async () => {
@@ -864,5 +1111,168 @@ describe('native group owner self-trigger revalidation', () => {
       bridgeInbound,
     );
     expect(forwarded.rejection).toBe('personal_gate_chat_not_allowed');
+  });
+});
+
+describe('requireMention in a group without the Bot, from polling to the final send', () => {
+  const owner = { openId: 'ou_owner_a', unionId: 'on_owner_a', name: 'Owner' };
+  const ownerMention = [{ id: owner.openId, id_type: 'open_id', key: '@_user_1', name: owner.name }];
+  const colleagueMention = [{ id: 'ou_other', id_type: 'open_id', key: '@_user_1', name: 'Other' }];
+  type Case = {
+    requireMention: boolean;
+    inboundTransport?: 'auto';
+    sender: string;
+    text: string;
+    mentions?: unknown[];
+    external?: boolean;
+    allowExternal?: boolean;
+  };
+
+  function modeFor({ requireMention, inboundTransport, allowExternal }: Case) {
+    return composeEffectiveSubstituteMode('cli_a', undefined, {
+      enabled: true, targetBotAppId: 'cli_a', targets: [owner], transport: 'platform',
+      enableGroup: true, triggerPrefixes: ['/bot'], requireMention, allowExternal: allowExternal === true,
+      ...(inboundTransport ? { inboundTransport } : {}),
+    })!;
+  }
+
+  /** Everything real except Lark itself: poller, admission, the daemon's own
+   * re-check and the last authority check before the answer is posted. */
+  async function ask(input: Case, options: { pluginCopyFirst?: true } = {}) {
+    const current = modeFor(input);
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-native-mention-'));
+    const store = new PersonalSubstituteNativeP2pStore(dir, 'group');
+    const triggers: SubstituteTrigger[] = [];
+    const handle = async (_data: unknown, ctx: any) => {
+      triggers.push(ctx.substituteTrigger);
+      ctx.ingressAdmission.admitted = true;
+    };
+    const delivery = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_a', resolveMode: () => current, ownsSession: () => false,
+      handleNewTopic: handle, handleThreadReply: handle,
+      admissionDeps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(), now: () => NOW, isKnownOwnerEcho: () => false,
+      },
+    });
+    const settled = new Set<string>();
+    const item = {
+      message_id: 'om_question', chat_id: 'oc_chat', msg_type: 'text', create_time: String(NOW + 1),
+      sender: { id: input.sender, id_type: 'open_id', sender_type: 'user' },
+      body: { content: JSON.stringify({ text: input.text }) }, mentions: input.mentions ?? [],
+    };
+    const scopes = ['im:chat:read', ...GROUP_MSG_GET_AS_USER_OAUTH_SCOPES, 'im:message.reactions:write_only'];
+    const poller = new PersonalSubstituteNativeGroupPoller({
+      larkAppId: 'cli_a', readMode: () => current, store,
+      bot: () => ({ larkAppId: 'cli_a', larkAppSecret: 'fixture-secret', brand: 'feishu' }),
+      membership: { snapshot: async () => new Set<string>() } as any,
+      deliver: async (message, context) => {
+        // The plugin reads as the same person and may see the message first.
+        if (options.pluginCopyFirst) await delivery(message, { pluginId: 'reader' });
+        await delivery(message, context as any);
+      },
+      get: (async (urlText: string) => ({ status: 200, json: { code: 0, data: {
+        items: new URL(urlText).pathname.endsWith('/chats')
+          ? [{ chat_id: 'oc_chat', chat_mode: 'group', external: input.external === true }] : [item],
+        has_more: false,
+      } } })) as any,
+      checkScopes: () => ({ state: 'ready', grantedScopes: scopes, missingScopes: [] }),
+      resolveToken: async () => ({ accessToken: 'fixture-user-token', scopes }) as any,
+      probeCapabilities: async () => ({
+        bound: true, endpointDeployed: true, sendAsUserSupported: true, larkUserScopesStatus: 'known',
+        userAuthorizedSendAsUser: true, readGroupAsUserSupported: true, readP2pAsUserSupported: true,
+      }) as any,
+      hasPersistedAdmission: () => false,
+      hasPersistedSettlement: (_chat, message) => settled.has(message),
+      recordPersistedSettlement: (_chat, message) => { settled.add(message); },
+      now: () => NOW, minIntervalMs: 10, maxIntervalMs: 20,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    });
+    poller.start();
+    try {
+      await vi.waitFor(() => expect(settled.has('om_question')).toBe(true), { timeout: 4_000, interval: 5 });
+    } finally {
+      await poller.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+    if (triggers.length === 0) return { admitted: false as const };
+    expect(triggers).toHaveLength(1);
+    const daemon = await admit(triggers[0]!, current, { personalBridgeInbound: true });
+    expect(daemon.rejection).toBeUndefined();
+    const source = daemon.trigger.ownerPolicy!.personalBridge!.source!;
+    const post = vi.fn(async () => ({ status: 200, json: { code: 0, data: { message_id: 'om_answer' } } }));
+    const receipt = await sendSubstituteOwnerFinal({
+      bot: {
+        larkAppId: 'cli_a', larkAppSecret: 'unused',
+        substituteMode: { replyAsOwner: true, targets: current.targets },
+      },
+      global: { plugins: [], personalSubstitute: current.personalSubstitute },
+      sessionId: 'session_mention', chatId: 'oc_chat', target: source.replyTarget!,
+      text: 'answer', clientRequestId: `mention-${JSON.stringify(input)}`, ownerPolicy: daemon.trigger.ownerPolicy,
+      // A worker effect owns the receipt, so cases do not share a delivery journal.
+      effectHooks: { beforeProviderEffect() {}, providerRequestStarted() {}, providerRequestNotDelivered() {} },
+      platform: {
+        requestGrant: async () => ({ ok: true as const, value: {
+          tool: 'lark-cli' as const, unionId: owner.unionId, expiresAt: Date.now() + 60_000,
+          variables: { LARKSUITE_CLI_APP_ID: 'cli_platform', LARKSUITE_CLI_USER_ACCESS_TOKEN: 'fixture' },
+          grantedScopes: ['im:message.send_as_user'],
+        } }),
+        post,
+      },
+    });
+    expect(post).toHaveBeenCalledOnce();
+    return { admitted: true as const, prompt: triggers[0]!.promptText, receipt, trigger: daemon.trigger };
+  }
+
+  const people = [{ who: 'the owner', sender: owner.openId }, { who: 'a colleague', sender: 'ou_colleague' }];
+  const transports = [{ inbound: 'the default inbound' }, { inbound: 'auto inbound', inboundTransport: 'auto' as const }];
+  const matrix = transports.flatMap(transport => people.map(person => ({ ...transport, ...person })));
+
+  it.each(matrix)('answers $who without the mention when it is off ($inbound)', async ({ sender, inboundTransport }) => {
+    await expect(ask({ requireMention: false, sender, inboundTransport, text: '/bot hello' }))
+      .resolves.toMatchObject({ admitted: true, prompt: 'hello', receipt: { messageId: 'om_answer' } });
+  });
+
+  it.each(matrix)('ignores $who without the mention when it is on ($inbound)', async ({ sender, inboundTransport }) => {
+    await expect(ask({ requireMention: true, sender, inboundTransport, text: '/bot hello' }))
+      .resolves.toEqual({ admitted: false });
+  });
+
+  it.each(matrix.flatMap(entry => [true, false].map(requireMention => ({ ...entry, requireMention }))))(
+    'answers $who with the mention when requireMention=$requireMention ($inbound)',
+    async ({ sender, inboundTransport, requireMention }) => {
+      await expect(ask({
+        requireMention, sender, inboundTransport, text: '@_user_1 /bot hello', mentions: ownerMention,
+      })).resolves.toMatchObject({ admitted: true, prompt: 'hello', receipt: { messageId: 'om_answer' } });
+    },
+  );
+
+  it.each(matrix)('still requires the prefix from $who when the mention is off ($inbound)', async ({ sender, inboundTransport }) => {
+    await expect(ask({ requireMention: false, sender, inboundTransport, text: 'hello' }))
+      .resolves.toEqual({ admitted: false });
+    await expect(ask({ requireMention: false, sender, inboundTransport, text: '@_user_1 hello', mentions: ownerMention }))
+      .resolves.toEqual({ admitted: false });
+  });
+
+  it('answers a mentionless question that the plugin saw and declined first', async () => {
+    await expect(ask({ requireMention: false, inboundTransport: 'auto', sender: 'ou_colleague', text: '/bot hello' },
+      { pluginCopyFirst: true })).resolves.toMatchObject({ admitted: true, prompt: 'hello' });
+    await expect(ask({ requireMention: true, inboundTransport: 'auto', sender: 'ou_colleague', text: '/bot hello' },
+      { pluginCopyFirst: true })).resolves.toEqual({ admitted: false });
+  });
+
+  it('leaves a question that opens with somebody else\'s mention to that person', async () => {
+    await expect(ask({
+      requireMention: false, inboundTransport: 'auto', sender: 'ou_colleague',
+      text: '@_user_1 /bot hello', mentions: colleagueMention,
+    })).resolves.toEqual({ admitted: false });
+  });
+
+  it('keeps external and guest limits when the mention is off', async () => {
+    const question = { requireMention: false, sender: 'ou_colleague', text: '/bot hello', external: true };
+    await expect(ask(question)).resolves.toEqual({ admitted: false });
+    const allowed = await ask({ ...question, allowExternal: true });
+    expect(allowed).toMatchObject({ admitted: true, prompt: 'hello' });
+    expect(allowed.trigger!.readOnly).toMatchObject({ external: true });
+    expect(allowed.trigger!.sessionLane).not.toBe('unrestricted');
   });
 });

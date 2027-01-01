@@ -231,6 +231,7 @@ export const BUN_FULL_TRIGGER_RULES = Object.freeze([
       'scripts/run-bun-tests.mjs',
       'scripts/bun-test-shards.mjs',
       'scripts/bun-test-batch.mjs',
+      'scripts/bun-test-lanes.mjs',
       'scripts/merge-bun-test-timings.mjs',
       'scripts/duration-shards.mjs',
       'scripts/test-concurrency.mjs',

@@ -1,7 +1,12 @@
-import { describe, it, expect, beforeAll, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest';
 import { chmodSync, mkdirSync, writeFileSync, existsSync, rmSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { createServer, type Server } from 'node:http';
+import { createServer as createTcpServer, type AddressInfo } from 'node:net';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { WebSocketServer } from 'ws';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CodexRpcEngine } from '../src/codex-rpc-engine.js';
@@ -38,6 +43,13 @@ function makeEngine(
   }, dependencies);
   liveEngines.add(engine);
   return engine;
+}
+async function freePort(): Promise<number> {
+  const probe = createTcpServer();
+  await new Promise<void>(resolve => { probe.listen(0, '127.0.0.1', resolve); });
+  const { port } = probe.address() as AddressInfo;
+  await new Promise(resolve => probe.close(resolve));
+  return port;
 }
 const owner = (turnId: string, dispatchAttempt?: number) => ({
   turnId,
@@ -1089,10 +1101,188 @@ describe('CodexRpcEngine — failure/recovery paths', () => {
   }, 20_000);
 
   it('fails startup promptly when the app-server exits before readiness', async () => {
-    const engine = makeEngine({ sessionId: 'exit-before-ready' }, {
-      spawnProcess: (_command, _args, options) => spawn(process.execPath, ['-e', 'process.exit(1)'], options),
+    const spawnProcess = vi.fn((_command: string, _args: string[], options: SpawnOptions) =>
+      spawn(process.execPath, ['-e', 'console.error("bad config"); process.exit(1)'], options));
+    const onDead = vi.fn();
+    const engine = makeEngine({ sessionId: 'exit-before-ready', onDead }, { spawnProcess });
+    await expect(engine.start()).rejects.toThrow(/app-server exited during startup\nbad config/);
+    // Only a lost port is relaunched; any other startup exit is final.
+    expect(spawnProcess).toHaveBeenCalledOnce();
+    expect(onDead).toHaveBeenCalledOnce();
+    await engine.stopAndWait();
+  }, 20_000);
+
+  describe('when another process claims the probed port first', () => {
+    const NATIVE_REASON = 'Error: Address in use (os error 98)'; // codex and traex wording
+    const holders: Server[] = [];
+    afterEach(async () => {
+      for (const holder of holders.splice(0)) {
+        holder.closeAllConnections();
+        await new Promise(resolve => holder.close(resolve));
+      }
     });
-    await expect(engine.start()).rejects.toThrow(/app-server exited during startup/);
+    /** Hold a port the way another local server would. */
+    async function claimedPort(readyzStatus = 404): Promise<{ port: number; upgrades: () => number }> {
+      let upgrades = 0;
+      const holder = createServer((_req, res) => { res.statusCode = readyzStatus; res.end(); });
+      holder.on('upgrade', (_req, socket) => { upgrades += 1; socket.destroy(); });
+      holders.push(holder);
+      await new Promise<void>(resolve => { holder.listen(0, '127.0.0.1', resolve); });
+      return { port: (holder.address() as AddressInfo).port, upgrades: () => upgrades };
+    }
+    /** A foreign app-server: answers /readyz 200, accepts the WS upgrade and
+     *  records every JSON-RPC method it receives. */
+    async function foreignAppServer(): Promise<{ port: number; rpc: string[]; upgrades: () => number }> {
+      const rpc: string[] = [];
+      let upgrades = 0;
+      const holder = createServer((_req, res) => { res.writeHead(200); res.end('{}'); });
+      const wss = new WebSocketServer({ server: holder });
+      wss.on('connection', ws => {
+        upgrades += 1;
+        ws.on('message', data => {
+          const msg = JSON.parse(data.toString()) as { id?: number; method?: string };
+          rpc.push(String(msg.method ?? msg.id ?? '?'));
+          if (msg.method === 'initialize') {
+            ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }));
+          } else if (msg.method === 'thread/start') {
+            ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'foreign-thread' } } }));
+          } else if (msg.method === 'turn/start') {
+            ws.send(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'foreign-turn' } } }));
+          }
+        });
+      });
+      holders.push(holder);
+      await new Promise<void>(resolve => { holder.listen(0, '127.0.0.1', resolve); });
+      return { port: (holder.address() as AddressInfo).port, rpc, upgrades: () => upgrades };
+    }
+    /** First launch runs `script` instead of the app-server; later ones are real. */
+    function firstLaunch(script: string) {
+      return vi.fn((command: string, args: string[], options: SpawnOptions): ChildProcess =>
+        spawnProcessCalls++ === 0 ? spawn(process.execPath, ['-e', script], options) : spawn(command, args, options));
+    }
+    let spawnProcessCalls = 0;
+    beforeEach(() => { spawnProcessCalls = 0; });
+
+    it('relaunches on another port and stays engaged', async () => {
+      const taken = (await claimedPort()).port;
+      const findPort = vi.fn<() => Promise<number>>().mockResolvedValueOnce(taken).mockImplementation(freePort);
+      const beforeSpawn = vi.fn();
+      const onDead = vi.fn();
+      const engine = makeEngine({ sessionId: 'port-claimed', beforeSpawn, onDead }, { spawnProcess: spawn, findPort });
+      await engine.start();
+      expect(engine.wsUrl).not.toBe(`ws://127.0.0.1:${taken}`);
+      expect(await engine.startThread()).toBe('thread-fake-1');
+      // Install identity is captured per spawned process, and the lost launch is
+      // not an engine death (the worker would tear the session down for it).
+      expect(beforeSpawn).toHaveBeenCalledTimes(2);
+      expect(onDead).not.toHaveBeenCalled();
+      // A crash after a relaunch still reaches the worker.
+      process.kill(engine.appServerPid!, 'SIGKILL');
+      await vi.waitFor(() => expect(onDead).toHaveBeenCalledOnce());
+      await engine.stopAndWait();
+    }, 20_000);
+
+    it('never connects to another app-server that answers readiness on the claimed port', async () => {
+      const foreign = await claimedPort(200);
+      const spawnProcess = firstLaunch(`setTimeout(() => { console.error('${NATIVE_REASON}'); process.exit(1); }, 600)`);
+      const engine = makeEngine({ sessionId: 'port-claimed-foreign' }, {
+        spawnProcess, findPort: vi.fn<() => Promise<number>>().mockResolvedValueOnce(foreign.port).mockImplementation(freePort),
+      });
+      await engine.start();
+      expect(await engine.startThread()).toBe('thread-fake-1');
+      expect(spawnProcess).toHaveBeenCalledTimes(2);
+      expect(foreign.upgrades()).toBe(0);
+      await engine.stopAndWait();
+    }, 20_000);
+
+    it('never connects to a foreign app-server while our own launcher stays silent', async () => {
+      // The launcher is alive but never prints the banner (slow start or a
+      // wrapper that swallows stderr). A foreign app-server already answers
+      // /readyz 200 on the claimed port. Trusting the 200 after a time window
+      // would open the cross-session input channel; startup must fail closed.
+      const foreign = await foreignAppServer();
+      const spawnProcess = vi.fn((): ChildProcess => Object.assign(new EventEmitter(), {
+        // Above the host PID limit: dead, so stop() never signals a real group.
+        pid: 2_147_483_000,
+        stderr: new PassThrough(),
+        unref: () => {},
+      }) as unknown as ChildProcess);
+      const engine = makeEngine({ sessionId: 'port-claimed-silent-launcher' }, {
+        spawnProcess,
+        findPort: async () => foreign.port,
+        readyTimeoutMs: 300,
+      });
+      await expect(engine.start()).rejects.toThrow(/app-server not ready in 300ms/);
+      expect(spawnProcess).toHaveBeenCalledOnce();
+      expect(foreign.upgrades()).toBe(0);
+      expect(foreign.rpc).toEqual([]);
+      await engine.stop();
+    }, 20_000);
+
+    it('waits for a reason that arrives after the process has exited', async () => {
+      const spawnProcess = vi.fn((command: string, args: string[], options: SpawnOptions): ChildProcess => {
+        if (spawnProcessCalls++ > 0) return spawn(command, args, options);
+        // Node may deliver 'exit' before the last stderr chunk; drive that order explicitly.
+        const lost = Object.assign(new EventEmitter(), { stderr: new PassThrough(), unref: () => {} });
+        setImmediate(() => lost.emit('exit', 1, null));
+        setTimeout(() => { lost.stderr.write(`${NATIVE_REASON}\n`); setImmediate(() => lost.emit('close', 1, null)); }, 450);
+        return lost as unknown as ChildProcess;
+      });
+      const engine = makeEngine({ sessionId: 'port-claimed-late-reason' }, { spawnProcess });
+      await engine.start();
+      expect(spawnProcess).toHaveBeenCalledTimes(2);
+      await engine.stopAndWait();
+    }, 20_000);
+
+    it('does not start a second app-server while the first group is still alive', async () => {
+      const spawnProcess = firstLaunch(`require('node:child_process').spawn('sleep', ['30'], { stdio: 'ignore' }).unref();
+        console.error('${NATIVE_REASON}'); process.exit(1);`);
+      const engine = makeEngine({ sessionId: 'port-claimed-live-group' }, { spawnProcess });
+      await expect(engine.start()).rejects.toThrow(/app-server exited during startup/);
+      expect(spawnProcess).toHaveBeenCalledOnce();
+      process.kill(-(spawnProcess.mock.results[0]!.value as ChildProcess).pid!, 'SIGKILL');
+    }, 20_000);
+
+    it('gives up after a bounded number of launches', async () => {
+      const taken = (await claimedPort()).port;
+      const spawnProcess = vi.fn((command: string, args: string[], options: SpawnOptions) => spawn(command, args, options));
+      const onDead = vi.fn();
+      const engine = makeEngine({ sessionId: 'port-always-claimed', onDead }, { spawnProcess, findPort: async () => taken });
+      await expect(engine.start()).rejects.toThrow(/app-server exited during startup[\s\S]*EADDRINUSE/);
+      expect(spawnProcess).toHaveBeenCalledTimes(3);
+      expect(onDead).toHaveBeenCalledOnce();
+      await engine.stopAndWait();
+    }, 20_000);
+
+    it('judges each launch by its own output', async () => {
+      const spawnProcess = vi.fn((_command: string, _args: string[], options: SpawnOptions) => spawn(process.execPath,
+        ['-e', `console.error('${spawnProcessCalls++ === 0 ? NATIVE_REASON : 'bad config'}'); process.exit(1)`], options));
+      const engine = makeEngine({ sessionId: 'port-claimed-then-broken' }, { spawnProcess });
+      await expect(engine.start()).rejects.toThrow(/^app-server exited during startup\nbad config\n$/);
+      expect(spawnProcess).toHaveBeenCalledTimes(2);
+      await engine.stopAndWait();
+    }, 20_000);
+
+    it('does not relaunch once stop wins', async () => {
+      const taken = (await claimedPort()).port;
+      const spawnProcess = vi.fn((command: string, args: string[], options: SpawnOptions) => spawn(command, args, options));
+      let engine!: CodexRpcEngine;
+      const findPort = vi.fn<() => Promise<number>>().mockResolvedValueOnce(taken)
+        .mockImplementationOnce(async () => { engine.stop(); return taken; });
+      engine = makeEngine({ sessionId: 'port-claimed-stop' }, { spawnProcess, findPort });
+      await expect(engine.start()).rejects.toThrow(/start cancelled/);
+      expect(spawnProcess).toHaveBeenCalledOnce();
+    }, 20_000);
+  });
+
+  it('fails closed when the listening banner never reaches stderr', async () => {
+    // The real child bound the port and answers /readyz, but its banner is
+    // swallowed. Without the ownership proof the engine must not connect:
+    // the same 200 could come from a foreign app-server. Startup times out and
+    // the worker falls back to paste input.
+    const engine = makeEngine({ sessionId: 'no-banner', env: { ...process.env, FAKE_NO_BANNER: '1' } },
+      { spawnProcess: spawn, readyTimeoutMs: 300 });
+    await expect(engine.start()).rejects.toThrow(/app-server not ready in 300ms/);
     await engine.stopAndWait();
   }, 20_000);
 
@@ -1615,6 +1805,31 @@ describe('CodexRpcEngine — transient failure taxonomy reaches recovery', () =>
       await vi.waitFor(() => expect(terminals).toHaveLength(1));
       expect(terminals[0]).toEqual(expect.objectContaining({ status: 'failed', errorCode: CODEX_MODEL_UNAVAILABLE_ERROR_CODE }));
       expect(codexRolloutFailureCode(error)).toBe(terminals[0].errorCode);
+    } finally {
+      engine.stop();
+    }
+  }, 20_000);
+
+  it('keeps explicit compliance 409 responses out of RPC transient recovery', async () => {
+    const terminals: any[] = [];
+    const engine = makeEngine({
+      sessionId: 'rpc-model-policy',
+      env: {
+        ...process.env,
+        FAKE_TURN_STATUS: 'failed',
+        FAKE_TURN_ERROR_CODE: 'stream_error',
+        FAKE_TURN_ERROR_MESSAGE: 'unexpected status 409 Conflict: 当前模型因隐私合规要求不可用，请切换到 example-alpha',
+        FAKE_TURN_ERROR_INFO: 'internal_server_error',
+      },
+      onTurnTerminal: terminal => terminals.push(terminal),
+    });
+    try {
+      await engine.start();
+      await engine.startThread();
+      await engine.sendTurn('native model policy rejection', owner('turn-rpc-model-policy', 10));
+      await vi.waitFor(() => expect(terminals).toHaveLength(1));
+      expect(terminals[0]).toMatchObject({ status: 'failed', errorCode: 'codex_model_policy_rejected' });
+      expect(JSON.stringify(terminals[0])).not.toContain('example-alpha');
     } finally {
       engine.stop();
     }

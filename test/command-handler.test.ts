@@ -614,6 +614,8 @@ vi.mock('../src/core/session-manager.js', () => ({
     const sessionId = 'sess-task';
     activeSessions.set(`${args.chatId}::${args.larkAppId}`, {
       session: { sessionId, queued: true, status: 'active' },
+      chatId: args.chatId,
+      larkAppId: args.larkAppId,
       worker: null,
       pendingRepo: false,
       initialStartPending: false,
@@ -9228,7 +9230,7 @@ describe('handleCommand', () => {
       expect(closeWorkerPoolSession).toHaveBeenCalledWith('sess-001');
       expect(sessionStore.createSession).toHaveBeenCalledWith(
         CHAT_ID, ROOT_ID, 'project-b (dev)', 'group', undefined,
-        { source: 'ordinary-feishu' },
+        { source: 'ordinary-feishu', replaces: expect.objectContaining({ sessionId: 'sess-001' }) },
       );
       expect(ds.session.sessionId).toBe('new-session-123');
       expect(ds.hasHistory).toBe(false);
@@ -9300,7 +9302,7 @@ describe('handleCommand', () => {
 
       expect(sessionStore.createSession).toHaveBeenCalledWith(
         CHAT_ID, originalRoot, 'project-a (main)', 'group', 'chat',
-        { source: 'ordinary-feishu' },
+        { source: 'ordinary-feishu', replaces: expect.objectContaining({ sessionId: 'sess-001' }) },
       );
       expect(ds.session.scope).toBe('chat');
       expect(ds.session.rootMessageId).toBe(originalRoot);
@@ -9808,7 +9810,7 @@ describe('handleCommand', () => {
       expect(ds.workingDir).toBe('/home/testuser/payments');
       expect(sessionStore.createSession).toHaveBeenCalledWith(
         CHAT_ID, ROOT_ID, 'payments (main)', 'group', undefined,
-        { source: 'ordinary-feishu' },
+        { source: 'ordinary-feishu', replaces: expect.objectContaining({ sessionId: 'sess-001' }) },
       );
       expect(forkWorker).toHaveBeenCalledWith(ds, '', false);
       // the pending repo-selection card must be withdrawn after resolving

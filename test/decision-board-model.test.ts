@@ -44,14 +44,14 @@ describe('private entry guide compatibility', () => {
     { enabled: true, dispatchChatId: 'oc_x', workerBot: 'cli_x', guideText: 'custom {{派活群}} {{接活bot}} {{owner}}' },
     { enabled: true, dispatchChatId: 'oc_x', workerBot: 'cli_x', guideText: 'custom {{派活群}} {{接活bot}} {{owner}}', guideMode: 'replace' as const },
   ];
-  // SHA-256 snapshots of the composed guide. Cases 0–2 embed the built-in preset,
-  // so their hashes move with intentional native create-group dispatch guidance;
-  // case 3 is guideMode=replace with custom text and stays byte-identical.
+  // SHA-256 pins for composed-guide compatibility. Cases 0–2 embed the built-in
+  // preset and move with intentional create-group dispatch and generic snapshot/
+  // custom-patrol guidance; case 3 is guideMode=replace and stays byte-identical.
   const hashes = {
-    zh: ['ab555c6f852d33048ff47b5efa9c1eb25192c9d8fa579d50c353a8a4579b1c17', 'cc0fafbc0f8efaebac2ca40e4bda4e0738c82cdcdfb7a6715ce51f7c9d513e91', '5e267dfff6f5a1365df27a0e24ee3d529150c7ef4423c72f759b3b2ab32d57a2', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
-    en: ['06bc215edb0aa8332d32c7b158fe782bdbc05cee0a44d5906323a12231cc8b10', 'd4a71791e85b1e0888befac642de5abd145292e32ce08074733ac7ff3bb9f3e4', 'bfa6c68cdcc0e53541c72b6908df6515c244b7bf556f75b680f0564bac2e76a8', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
+    zh: ['a099c97181f0e2bfd31354816c48dd71b0ec227fc8e1d131777e4c87e8a65ed2', '665d3195aa74059d682be6a0aa0c22cfeb7f9039103ef1dedd044b0a9e8e3a02', '1d8c2b52a6665473dc1d35afc5b99839dd31173f0bf4fee2292ba3250f71e4f3', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
+    en: ['83cc23890394edb78d7e4dc00536347d3af186dba0688c7ce8adb718829054e3', '68c51d209aeee7cdda9eb1a3bd4cc71841195e5ec46e071b3c18618e9ee2379d', '5f6292864570c2e3fabca4640b7570c359a99044b28392adffebfd43dfc208ed', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
   };
-  it.each(['zh', 'en'] as const)('keeps inactive and custom %s guides byte-identical to master', locale => {
+  it.each(['zh', 'en'] as const)('pins composed %s guide compatibility cases', locale => {
     for (const [i, cfg] of cases.entries()) {
       expect(createHash('sha256').update(composeStewardGuide(cfg, locale, 'ou_owner')).digest('hex')).toBe(hashes[locale][i]);
     }
@@ -94,6 +94,28 @@ describe('private entry guide compatibility', () => {
     for (const text of ['Triage:', 'dispatch → mention the owner']) expect(hint).toContain(text);
     expect(hint).not.toContain('botmux schedule list');
     expect(hint).not.toContain('create missing patrol');
+  });
+});
+
+describe('generic scheduled patrol guide', () => {
+  it.each(['zh', 'en'] as const)('%s separates the native snapshot from owner-defined scheduled rules', locale => {
+    const guide = stewardGuidePreset(locale);
+    const start = guide.indexOf(locale === 'zh' ? '## 定时巡检' : '## Scheduled patrol');
+    const end = guide.indexOf(locale === 'zh' ? '## 推进标准' : '## Standard', start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const section = guide.slice(start, end);
+    expect(section).toContain('botmux steward snapshot --json');
+    expect(section).toContain('botmux schedule list');
+    expect(section).toContain('botmux schedule add');
+    expect(section).toContain('--silent');
+    expect(section).toContain('--include-pr');
+    expect(section).toContain(locale === 'zh' ? '不同主题或频率可以建多条独立规则' : 'Independent rules with different topics or cadences can coexist');
+    expect(section).toContain(locale === 'zh' ? '无增量保持静默' : 'send nothing when there is no increment');
+    expect(section).toContain(locale === 'zh' ? '文档、调研、数据分析、运营反馈' : 'Documents, research, data analysis, operations feedback');
+    expect(section).not.toContain('gh pr list --author');
+    expect(section).not.toContain('git config user.name');
+    expect(section).not.toContain(locale === 'zh' ? '最近 7 天' : 'last 7 days');
   });
 });
 

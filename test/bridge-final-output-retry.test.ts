@@ -824,7 +824,17 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const updatedAt = new Date().toISOString();
     ds.session.replyTargets = {
       direct: { updatedAt },
-      twin: { updatedAt, substituteOwnerDelivery: true, substituteOwnerPolicy: { personal: true } },
+      twin: {
+        updatedAt,
+        substituteOwnerDelivery: true,
+        substituteOwnerPolicy: {
+          personal: true,
+          personalBridge: {
+            providerChatId: ds.chatId,
+            source: { chatType: 'group', messageId: 'twin', nativeGroup: true },
+          },
+        },
+      },
     };
     ds.currentTurnId = 'direct';
     for (const hidden of [streamingStatusCardSuppressed, streamingCardDisabledFor]) {

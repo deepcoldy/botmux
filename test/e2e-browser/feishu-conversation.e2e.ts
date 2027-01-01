@@ -23,7 +23,6 @@ import {
   sendMessage,
   typeThreadReply,
   openChat,
-  openThreadForMessage,
   openNativeTopicForMessage,
   waitForReplyLine,
   reopenTopic,
@@ -34,6 +33,8 @@ import {
   topicReplyFocus,
 } from './helpers.js';
 import { openFeishuSession, releaseFeishuSession } from './feishu-session.js';
+import { threadHistoryReader } from './feishu-test-daemon.js';
+import { openTopicWithNativeFallback } from './topic-opening.js';
 
 interface BrowserSession {
   browser: Browser;
@@ -61,21 +62,10 @@ export async function openTopicForConversation(
   msg: string,
   ops: { openFromList?: () => Promise<void>; openNative?: () => Promise<void> } = {},
 ): Promise<void> {
-  const openFromList = ops.openFromList
-    ?? (() => openThreadForMessage(agent, { timeoutMs: 120_000, msgHint: msg, page }));
+  // Conversation already supports a narrow native panel. Keep that production
+  // default explicit; the route returned by the shared opener is Codex-only.
   const openNative = ops.openNative ?? (() => openNativeTopicForMessage(agent, page, msg));
-  try {
-    await openFromList();
-  } catch (listError) {
-    try {
-      await openNative();
-    } catch (nativeError) {
-      throw new AggregateError(
-        [listError, nativeError],
-        `Could not open topic ${messageTag(msg)} from the list or its root message`,
-      );
-    }
-  }
+  await openTopicWithNativeFallback(agent, page, msg, { ...ops, openNative });
 }
 
 /**
@@ -422,6 +412,9 @@ async function readStatusTopicText(page: Page, rootMessage: string): Promise<str
  * `refocus` restores the same topic composer used to send the command after a
  * rerender, new-message click or reopen; without it a lost-focus tie stays
  * fail closed rather than falling back to a background panel.
+ * An optional authenticated `readEvidence` bypasses browser virtualization
+ * entirely while preserving the same latest-command, exact-UUID and seen rules.
+ * Transient history reads fail closed and keep the bounded wait alive.
  */
 export async function waitForNewStatusSession(
   page: Page,
@@ -430,6 +423,7 @@ export async function waitForNewStatusSession(
   reopen?: () => Promise<void>,
   rootMessage?: string,
   refocus?: () => Promise<void>,
+  readEvidence?: () => Promise<string>,
 ): Promise<string> {
   const nudge = async () => {
     await scrollConversation(page);
@@ -445,7 +439,9 @@ export async function waitForNewStatusSession(
   } : reopen;
   const match = await awaitCommandReply(
     {
-      read: () => rootMessage ? readStatusTopicText(page, rootMessage) : page.locator('body').innerText(),
+      read: () => readEvidence
+        ? readEvidence().catch(() => '')
+        : rootMessage ? readStatusTopicText(page, rootMessage) : page.locator('body').innerText(),
       nudge,
       reopen: reopenAndRefocus,
       isPageClosed: () => page.isClosed(),
@@ -535,10 +531,11 @@ export function registerMidsceneSuites(): void {
       await startTopic(live, first);
       const reopen = reopenTopic(agent, page, first);
       const refocus = topicReplyFocus(page, agent);
+      const readHistory = await threadHistoryReader('Claude', first);
 
       const seen = await visibleStatusSessions(page);
       await typeThreadReply(agent, page, '/status');
-      const liveSession = await waitForNewStatusSession(page, seen, 60_000, reopen, first, refocus);
+      const liveSession = await waitForNewStatusSession(page, seen, 60_000, reopen, first, refocus, readHistory);
       // An idle CLI may be suspended between turns, so a live session reports
       // either state; what /close must change is the session id.
       await expectStatusLine(page, liveSession, ['运行中', '等待中']);
@@ -556,7 +553,7 @@ export function registerMidsceneSuites(): void {
       // started a CLI: a different id, and 「等待中」 instead of 「运行中」.
       await typeThreadReply(agent, page, '/status');
       // A new id alone proves the closed session no longer owns the topic.
-      const placeholder = await waitForNewStatusSession(page, seen, 60_000, reopen, first, refocus);
+      const placeholder = await waitForNewStatusSession(page, seen, 60_000, reopen, first, refocus, readHistory);
       await expectStatusLine(page, placeholder, ['等待中']);
 
       // Close the placeholder too so the topic leaves no session behind.

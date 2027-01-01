@@ -154,6 +154,20 @@ describe('external durable coordination provider', () => {
     await store.close();
   });
 
+  it('accepts optional inbox partition metadata while remaining legacy-compatible', () => {
+    expect(() => validateDurableCoordinationProviderResult('readInboxOrderingKey', {
+      orderingKey: null,
+    })).not.toThrow();
+    expect(() => validateDurableCoordinationProviderResult('readInboxOrderingKey', {
+      orderingKey: null,
+      partitionKey: 'lark-message-routing:cli_app:oc_chat',
+    })).not.toThrow();
+    expect(() => validateDurableCoordinationProviderResult('readInboxOrderingKey', {
+      orderingKey: null,
+      partitionKey: 7,
+    })).toThrow(/invalid readInboxOrderingKey result/);
+  });
+
   it.each([
     ['readStoreTime', -1],
     ['enqueueControlOperation', { kind: 'applied' }],

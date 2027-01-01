@@ -78,7 +78,7 @@ describe('group-context read-only source', () => {
     upsertGroupContextMessage(app, message());
     _resetGroupContextStoreForTest();
     const db = openDatabaseSyncOrThrow(path());
-    try { db.exec('PRAGMA user_version=6'); } finally { db.close(); }
+    try { db.exec('PRAGMA user_version=99'); } finally { db.close(); }
     expect(readGroupContextPage(path(), anchors).status).toBe('schema_unknown');
     const corrupt = join(dataDir, 'corrupt.sqlite');
     writeFileSync(corrupt, 'not sqlite');

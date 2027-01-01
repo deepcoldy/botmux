@@ -189,7 +189,12 @@ describe('「选择已有应用」遇到飞书 Web 登录态失效', () => {
 
     const creds = await obtainCredentials(fakeRl(['pasted-secret']));
 
-    expect(creds).toMatchObject({ ok: true, appId: 'cli_existing', appSecret: 'pasted-secret' });
+    expect(creds).toMatchObject({
+      ok: true,
+      appId: 'cli_existing',
+      appSecret: 'pasted-secret',
+      manual: true,
+    });
   });
 
   it('TTY：选完应用读 AppSecret 才报登出 → 重扫后整条重来（列表会随账号变，不能只补这一笔）', async () => {

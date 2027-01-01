@@ -8,6 +8,7 @@
 //   FAKE_TERMINAL_BEFORE_RESPONSE=1 → broadcast terminal before turn/start ack
 //   FAKE_ERROR_AFTER_STARTED=1 → emit turn/started, reject the response, then complete
 //   FAKE_DUPLICATE_TERMINAL=1 → broadcast turn/completed twice
+//   FAKE_NO_BANNER=1     → listen without announcing the address on stderr
 //   FAKE_READYZ_PENDING=N → first N /readyz requests return 404 and WS upgrades
 //                           are rejected 404 until /readyz returns 200
 //   FAKE_READYZ_DELAY_MS=N → delay the /readyz response so a caller can stop
@@ -397,4 +398,7 @@ wss.on('connection', (ws) => {
     }
   });
 });
-httpServer.listen(port, '127.0.0.1');
+httpServer.listen(port, '127.0.0.1', () => {
+  // Same stderr banner as codex/traex: the engine only trusts a port its own child announced.
+  if (process.env.FAKE_NO_BANNER !== '1') console.error(`codex app-server (WebSockets)\n  listening on: ws://127.0.0.1:${port}`);
+});

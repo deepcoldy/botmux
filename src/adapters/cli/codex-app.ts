@@ -1,3 +1,5 @@
+import { join } from 'node:path';
+import { codexHome } from '../../services/codex-paths.js';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { resolveCommandEntry } from './registry.js';
 import { capabilitySlugs, type DebugModelCapabilities } from './model-catalog-json.js';
@@ -35,6 +37,12 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
   };
   return {
     id: 'codex-app',
+    // Use the same lazy config path as the standard Codex adapter.
+    // Worker and gateway own transport and turn identity.
+    mcpGateway: {
+      get configPath(): string { return join(codexHome(), 'config.toml'); },
+      format: 'codex-toml',
+    },
     emitsStructuredRateLimit: true,
     // Whole ~/.codex kept REAL (see codex.ts): under the deny-by-default file
     // sandbox a path not in authPaths doesn't exist, so codex can't open its
@@ -55,7 +63,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
       return [(cachedCodexBin ??= resolveCommandEntry(rawCodexBin))];
     },
 
-    buildArgs({ sessionId, substituteReadOnly, resume, resumeSessionId, forkSession, quietResume, workingDir, botName, groupJoinPrompt, groupJoinTitleBootstrap, botOpenId, larkAppId, locale, model, codexAppResumePin, codexAppResumePinGateDrop, reasoningEffort, allowCodexReasoningCatalog, serviceTier, codexBrowser, disableCliBypass }) {
+    buildArgs({ sessionId, substituteReadOnly, guestGuard, resume, resumeSessionId, forkSession, quietResume, workingDir, botName, groupJoinPrompt, groupJoinTitleBootstrap, botOpenId, larkAppId, locale, model, codexAppResumePin, codexAppResumePinGateDrop, reasoningEffort, allowCodexReasoningCatalog, serviceTier, codexBrowser, disableCliBypass }) {
       const args = [
         runnerArgv0('codex-app-runner', resolveRunnerPath('codex-app-runner.js', { testOverrideEnv: 'BOTMUX_TEST_CODEX_APP_RUNNER_PATH' })),
         '--session-id', sessionId,
@@ -79,6 +87,7 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
       }
       if (quietResume) args.push('--strict-resume');
       if (disableCliBypass) args.push('--disable-cli-bypass');
+      if (guestGuard) args.push('--guest-guard');
       pushOpt(args, '--cwd', workingDir);
       // The runner renders these into the app's <identity> (runnerIdentityArgs).
       args.push(...runnerIdentityArgs(botName, botOpenId, larkAppId));
@@ -107,6 +116,8 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
       // thread's persisted effort and must not probe at all.
       if (allowCodexReasoningCatalog === false) args.push('--codex-reasoning-catalog', 'off');
       pushOpt(args, '--service-tier', serviceTier);
+      // The browser runs in this runner, where the tool hook never sees it.
+      if (guestGuard) return args;
       pushOpt(args, '--browser-family', codexBrowser?.family);
       pushOpt(args, '--browser-plugin-root', codexBrowser?.pluginRoot);
       if (codexBrowser?.extensions?.length) pushOpt(args, '--browser-extensions', JSON.stringify(codexBrowser.extensions));

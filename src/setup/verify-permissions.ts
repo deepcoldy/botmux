@@ -24,6 +24,16 @@ import {
   createLarkRequestExecutor,
   type LarkRequestTransportOptions,
 } from '../im/lark/hosted/request-executor.js';
+import {
+  classifyLarkApiFailureBody,
+  classifyLarkNetworkError,
+  formatLarkSetupFailureFeedback,
+  isGatewayOrProxyHttpStatus,
+  isNetworkLikeError,
+  sanitizeHostedProxyErrorCode,
+  type LarkCredentialFailureKind,
+  type LarkNetworkFailureSubtype,
+} from './lark-setup-feedback.js';
 import { LARK_UNSUPPORTED_IMPORT_SCOPES, scopeImportFileNameForBrand } from '../utils/lark-scope-catalog.js';
 import { DOC_COMMENT_OAUTH_SCOPES } from '../utils/user-token.js';
 
@@ -306,19 +316,80 @@ export function buildAppHomeDeepLink(appId: string, brand: Brand = 'feishu'): st
 
 // ─── Credential validation ─────────────────────────────────────────────────
 
+export interface CredentialValidationFailure {
+  ok: false;
+  error: LarkCredentialFailureKind;
+  message: string;
+  apiCode?: number;
+  detail?: string;
+  networkSubtype?: LarkNetworkFailureSubtype;
+  httpStatus?: number;
+  posixCode?: string;
+  budgetMs?: number;
+  nonJsonResponse?: boolean;
+}
+
 export type CredentialValidation =
   | { ok: true; tenantAccessToken: string; tokenExpiresIn: number }
   | { ok: true; credentialKind: 'hosted' }
-  | { ok: false; error: 'invalid_credentials' | 'network' | 'unknown'; message: string };
+  | CredentialValidationFailure;
+
+export type ManualBotCapabilityProbeResult =
+  | { ok: true }
+  | CredentialValidationFailure;
+
+function toValidationFailure(
+  classified: ReturnType<typeof classifyLarkApiFailureBody>,
+): CredentialValidationFailure {
+  return {
+    ok: false,
+    error: classified.kind,
+    message: classified.message,
+    ...(classified.apiCode !== undefined ? { apiCode: classified.apiCode } : {}),
+    ...(classified.detail ? { detail: classified.detail } : {}),
+    ...(classified.networkSubtype ? { networkSubtype: classified.networkSubtype } : {}),
+    ...(classified.httpStatus !== undefined ? { httpStatus: classified.httpStatus } : {}),
+    ...(classified.posixCode ? { posixCode: classified.posixCode } : {}),
+    ...(classified.nonJsonResponse ? { nonJsonResponse: true } : {}),
+  };
+}
+
+function networkFailureResult(
+  err: unknown,
+  brand: Brand,
+  opts: { isAbort?: boolean; httpStatus?: number; budgetMs?: number },
+): CredentialValidationFailure {
+  const net = classifyLarkNetworkError(err, opts);
+  const budgetMs = net.subtype === 'timeout' && opts.budgetMs && net.httpStatus !== 408
+    ? opts.budgetMs
+    : undefined;
+  return {
+    ok: false,
+    error: 'network',
+    networkSubtype: net.subtype,
+    ...(net.httpStatus !== undefined ? { httpStatus: net.httpStatus } : {}),
+    ...(net.posixCode ? { posixCode: net.posixCode } : {}),
+    ...(budgetMs ? { budgetMs } : {}),
+    ...(net.detail ? { detail: net.detail } : {}),
+    message: formatLarkSetupFailureFeedback({
+      kind: 'network',
+      brand,
+      networkSubtype: net.subtype,
+      httpStatus: net.httpStatus,
+      posixCode: net.posixCode,
+      budgetMs,
+    }, 'zh'),
+  };
+}
 
 /**
  * 用 AppID/Secret 取一次 tenant_access_token, 验证凭证可用.
  *
- * Secret 不进 error.message: 错误信息只来自飞书返回的 msg 字段或 axios 错误类型.
+ * Secret / Token / 代理地址 / 原始响应绝不进错误文案或日志.
  *
- * Codex review #3: 加 AbortController + 总超时. 网络半挂时 `botmux setup` /
- * `botmux start` 不能无限卡住; 超时归类为 network, 这样 setup 走"凭证校验失败
- * 不写盘" 路径, start 走"network 只 WARN 继续"路径.
+ * 加 AbortController + 总超时: 网络半挂时 `botmux setup` / `botmux start`
+ * 不能无限卡住; 超时归类为 network, 这样 setup 走"凭证校验失败不写盘"路径,
+ * start 走"network 只 WARN 继续"路径.
  */
 export async function validateCredentials(
   appId: string,
@@ -345,6 +416,7 @@ export async function validateCredentials(
   }
 
   let body: any;
+  let httpStatus: number | undefined;
   let directToken: string | undefined;
   let tokenExpiresIn = 7200;
   try {
@@ -361,6 +433,7 @@ export async function validateCredentials(
     } else {
       const credential = await executor.readDirectCredential({ signal: ac.signal, timeoutMs: budgetMs });
       body = credential.body;
+      httpStatus = credential.httpStatus;
       directToken = credential.token;
       tokenExpiresIn = credential.tokenExpiresIn;
     }
@@ -369,26 +442,72 @@ export async function validateCredentials(
     const isAbort = err?.name === 'AbortError' || ac.signal.aborted;
     if (hosted) {
       const classified = classifyLarkRequestError(err);
-      const invalid = classified.status === 401 || classified.status === 403;
+      // Preserve baseline hosted preflight security policy: HTTP 401/403 always
+      // means invalid hosted credentials (blocking `botmux start`), even if an
+      // edge error body includes an unknown non-zero code or proxy header.
+      if (classified.status === 401 || classified.status === 403) {
+        return {
+          ok: false,
+          error: 'invalid_credentials',
+          httpStatus: classified.status,
+          detail: `HTTP ${classified.status}`,
+          message: formatLarkSetupFailureFeedback({
+            kind: 'invalid_credentials',
+            brand,
+            httpStatus: classified.status,
+          }, 'zh'),
+        };
+      }
+      if (classified.proxyError) {
+        // The hosted proxy error field can carry a raw proxy host/IP. Preserve
+        // only allowlisted machine codes; never echo arbitrary or single-label host text.
+        const safeProxyError = sanitizeHostedProxyErrorCode(classified.proxyError) ?? 'proxy_error';
+        return {
+          ok: false,
+          error: 'network',
+          networkSubtype: 'proxy',
+          ...(classified.status !== undefined ? { httpStatus: classified.status } : {}),
+          detail: safeProxyError,
+          message: `hosted proxy error: ${safeProxyError}`,
+        };
+      }
+      const hostedBody = err?.response?.data;
+      if (hostedBody && typeof hostedBody === 'object' && typeof hostedBody.code === 'number' && hostedBody.code !== 0) {
+        return toValidationFailure(classifyLarkApiFailureBody(hostedBody, {
+          brand,
+          httpStatus: classified.status,
+          secrets: [appSecret],
+        }));
+      }
+      return networkFailureResult(err, brand, { isAbort, httpStatus: classified.status, budgetMs });
+    }
+    if (!isAbort && err instanceof SyntaxError) {
+      const rawStatus = (err as { httpStatus?: unknown })?.httpStatus;
+      const status = typeof rawStatus === 'number' && Number.isFinite(rawStatus) ? rawStatus : undefined;
+      if (isGatewayOrProxyHttpStatus(status)) {
+        return networkFailureResult(err, brand, { httpStatus: status, budgetMs });
+      }
       return {
         ok: false,
-        error: invalid ? 'invalid_credentials' : 'network',
-        message: classified.proxyError
-          ? `hosted proxy error: ${classified.proxyError}`
-          : isAbort ? `请求超时 (> ${budgetMs}ms)` : `hosted request failed: ${err?.code ?? err?.message ?? 'unknown'}`,
+        error: 'unknown',
+        nonJsonResponse: true,
+        ...(status !== undefined ? { httpStatus: status, detail: `HTTP ${status}` } : {}),
+        message: formatLarkSetupFailureFeedback({
+          kind: 'unknown',
+          brand,
+          httpStatus: status,
+          nonJsonResponse: true,
+        }, 'zh'),
       };
     }
-    // JSON 解析错 (非 abort) 归 unknown, 保留旧行为
-    if (!isAbort && err instanceof SyntaxError) {
-      return { ok: false, error: 'unknown', message: `HTTP ${(err as any)?.httpStatus ?? '?'} 响应非 JSON` };
+    if (opts.clientAssertion && !isAbort && !isNetworkLikeError(err)) {
+      return {
+        ok: false,
+        error: 'unknown',
+        message: formatLarkSetupFailureFeedback({ kind: 'unknown', brand }, 'zh'),
+      };
     }
-    return {
-      ok: false,
-      error: 'network',
-      message: isAbort
-        ? `请求超时 (> ${budgetMs}ms)`
-        : `网络错误: ${err?.code ?? err?.message ?? 'unknown'}`,
-    };
+    return networkFailureResult(err, brand, { isAbort, budgetMs });
   }
   clearTimeout(timer);
 
@@ -396,26 +515,95 @@ export async function validateCredentials(
     return { ok: true, tenantAccessToken: directToken, tokenExpiresIn };
   }
 
-  // 飞书常见错误码:
-  // 10003 / 10012: app_id or app_secret invalid
-  // 10014: 应用未发布
-  // 99991663: app_secret invalid
-  // OAuth client_assertion 鉴权失败: invalid_client / unauthorized_client / 401 / 403
-  if (
-    body?.code === 10003
-    || body?.code === 10012
-    || body?.code === 99991663
-    || (opts.clientAssertion && (
-      body?.code === 401
-      || body?.code === 403
-      || body?.error === 'invalid_client'
-      || body?.error === 'unauthorized_client'
-    ))
-  ) {
-    return { ok: false, error: 'invalid_credentials', message: `凭证无效 (code=${body?.code ?? '?'}): ${body?.msg ?? body?.error_description ?? body?.error ?? ''}` };
+  return toValidationFailure(classifyLarkApiFailureBody(body, {
+    brand,
+    httpStatus,
+    secrets: [appSecret],
+    clientAssertion: Boolean(opts.clientAssertion),
+  }));
+}
+
+/**
+ * Read-only bot capability check (`GET /open-apis/bot/v3/info/`) for manual
+ * direct setup after `tenant_access_token` succeeds. Requires zero additional
+ * permission scopes; distinguishes apps whose Bot feature is not enabled
+ * (`11205` / `230006`) or blocked by platform policy (`21001`) before saving
+ * `bots.json`.
+ */
+export async function probeManualBotCapability(
+  _appId: string,
+  appSecret: string,
+  brand: Brand = 'feishu',
+  opts: {
+    tenantAccessToken: string;
+    budgetMs?: number;
+    signal?: AbortSignal;
+    openApiBaseUrl?: string;
+    fetchFn?: typeof fetch;
+  },
+): Promise<ManualBotCapabilityProbeResult> {
+  const budgetMs = opts.budgetMs ?? 10_000;
+  const fetchFn = opts.fetchFn ?? fetch;
+  const openApi = larkHosts(brand, opts.openApiBaseUrl).openApi;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), budgetMs);
+  if (opts.signal) {
+    if (opts.signal.aborted) ac.abort();
+    else opts.signal.addEventListener('abort', () => ac.abort(), { once: true });
   }
 
-  return { ok: false, error: 'unknown', message: `code=${body?.code ?? '?'} msg=${body?.msg ?? ''}` };
+  const secrets = [appSecret, opts.tenantAccessToken];
+  let response: Response;
+  let body: any;
+  try {
+    response = await fetchFn(`${openApi}/open-apis/bot/v3/info/`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${opts.tenantAccessToken}` },
+      signal: ac.signal,
+      redirect: 'error',
+    });
+    try {
+      body = await response.json();
+    } catch (parseErr) {
+      if (parseErr && typeof parseErr === 'object') {
+        (parseErr as { httpStatus?: number }).httpStatus = response.status;
+      }
+      throw parseErr;
+    }
+  } catch (err: any) {
+    clearTimeout(timer);
+    const isAbort = err?.name === 'AbortError' || ac.signal.aborted;
+    if (!isAbort && err instanceof SyntaxError) {
+      const rawStatus = (err as { httpStatus?: unknown })?.httpStatus;
+      const status = typeof rawStatus === 'number' && Number.isFinite(rawStatus) ? rawStatus : undefined;
+      if (isGatewayOrProxyHttpStatus(status)) {
+        return networkFailureResult(err, brand, { httpStatus: status, budgetMs });
+      }
+      return {
+        ok: false,
+        error: 'unknown',
+        nonJsonResponse: true,
+        ...(status !== undefined ? { httpStatus: status, detail: `HTTP ${status}` } : {}),
+        message: formatLarkSetupFailureFeedback({
+          kind: 'unknown',
+          brand,
+          httpStatus: status,
+          nonJsonResponse: true,
+        }, 'zh'),
+      };
+    }
+    return networkFailureResult(err, brand, { isAbort, budgetMs });
+  }
+  clearTimeout(timer);
+
+  if (body?.code === 0) {
+    return { ok: true };
+  }
+  return toValidationFailure(classifyLarkApiFailureBody(body, {
+    brand,
+    httpStatus: response.status,
+    secrets,
+  }));
 }
 
 /**

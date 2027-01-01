@@ -16,6 +16,12 @@
 /** 应用身份（tenant_access_token）缺少接口所需 scope：Access denied，常见于
  *  admin:app.info:readonly / contact:user.base:readonly / im:chat.* 未开通。 */
 export const LARK_CODE_APP_SCOPE_MISSING = 99991672;
+/** 应用未开启机器人能力（`/open-apis/bot/v3/info/` 返回 `app do not have bot`）。 */
+export const LARK_CODE_BOT_NOT_ENABLED = 11205;
+/** 平台或企业安全策略拒绝当前应用接入（`Access denied due to platform policy.`）。 */
+export const LARK_CODE_PLATFORM_POLICY_DENIED = 21001;
+/** 机器人能力未启用或未发布生效（`Bot ability is not activated.`）。 */
+export const LARK_CODE_BOT_ABILITY_NOT_ACTIVATED = 230006;
 /** 用户身份（user_access_token）缺少 scope（响应里带结构化 missing_scopes）。 */
 export const LARK_CODE_USER_SCOPE_MISSING = 99991679;
 /** 通用 OpenAPI 频控（新网关 = HTTP 429，老网关 = HTTP 400）。 */

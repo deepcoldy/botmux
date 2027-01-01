@@ -291,12 +291,16 @@ function inlinePurposeCarrier(root: any[], marker: string): boolean {
 /** A turn status card has only runtime Markdown rows, so no authored block can
  * carry the marker. Reuse the card's own notation row (usage first, otherwise
  * the last progress/thinking/tools row) instead of appending a marker-only
- * footer, which Lark renders as a blank line. The status row is excluded: its
- * exact text is matched by the legacy projection. */
+ * footer, which Lark renders as a blank line. A card with nothing but its status
+ * row (the answer went out as a separate message) uses that row as the last
+ * resort: a marked card is classified by its marker, so the legacy projection
+ * never has to match this text. */
 function inlineRuntimePurposeCarrier(root: any[], marker: string): boolean {
   const carriers = root.filter(node => node?.tag === 'markdown' && typeof node.content === 'string'
     && /^botmux_turn_(?:usage|progress_\d+|progress_missing_final|stage|thinking|tools)$/.test(node.element_id ?? ''));
-  const node = carriers.find(node => node.element_id === 'botmux_turn_usage') ?? carriers[carriers.length - 1];
+  const node = carriers.find(node => node.element_id === 'botmux_turn_usage') ?? carriers[carriers.length - 1]
+    ?? root.find(node => node?.tag === 'markdown' && typeof node.content === 'string'
+      && node.element_id === 'botmux_turn_status');
   if (!node) return false;
   node.content = appendSeparatedPurposeMarker(node.content, marker);
   return true;
