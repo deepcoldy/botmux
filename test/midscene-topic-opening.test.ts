@@ -7,6 +7,7 @@ vi.mock('./e2e-browser/helpers.js', async (original) => ({
   ...(await original<typeof import('./e2e-browser/helpers.js')>()),
   openThreadForMessage: vi.fn(async () => {}),
   openNativeTopicForMessage: vi.fn(async () => {}),
+  clickChatFilter: vi.fn(async () => true),
 }));
 
 import { openTopicWithNativeFallback } from './e2e-browser/topic-opening.js';
@@ -21,6 +22,7 @@ const recoverableListError = () => new Error(
 beforeEach(() => {
   vi.mocked(helperMocks.openThreadForMessage).mockReset().mockResolvedValue(undefined);
   vi.mocked(helperMocks.openNativeTopicForMessage).mockReset().mockResolvedValue(undefined);
+  vi.mocked(helperMocks.clickChatFilter).mockReset().mockResolvedValue(true);
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -37,6 +39,21 @@ describe('openTopicWithNativeFallback routes and failure boundary', () => {
 
     await expect(openTopicWithNativeFallback({} as any, {} as any, msg)).resolves.toBe('native');
     expect(helperMocks.openNativeTopicForMessage).toHaveBeenCalledOnce();
+  });
+
+  it('restores the messages view before looking for the native root', async () => {
+    vi.mocked(helperMocks.openThreadForMessage).mockRejectedValue(recoverableListError());
+    const events: string[] = [];
+    vi.mocked(helperMocks.clickChatFilter).mockImplementation(async () => {
+      events.push('messages');
+      return true;
+    });
+    vi.mocked(helperMocks.openNativeTopicForMessage).mockImplementation(async () => {
+      events.push('native');
+    });
+
+    await expect(openTopicWithNativeFallback({} as any, {} as any, msg)).resolves.toBe('native');
+    expect(events).toEqual(['messages', 'native']);
   });
 
   it('lets an injected native opener own its panel semantics', async () => {

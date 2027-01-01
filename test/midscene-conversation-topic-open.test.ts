@@ -4,6 +4,7 @@ vi.mock('./e2e-browser/helpers.js', async (original) => ({
   ...(await original<typeof import('./e2e-browser/helpers.js')>()),
   openThreadForMessage: vi.fn(async () => {}),
   openNativeTopicForMessage: vi.fn(async () => {}),
+  clickChatFilter: vi.fn(async () => true),
 }));
 
 import { openTopicForConversation } from './e2e-browser/feishu-conversation.e2e.js';

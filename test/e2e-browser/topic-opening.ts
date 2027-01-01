@@ -1,7 +1,9 @@
 import type { Page } from 'playwright';
 import type { PlaywrightAgent } from '@midscene/web/playwright';
 import {
+  clickChatFilter,
   isClosedTargetError,
+  MESSAGES_FILTER,
   MessengerNavigationError,
   messageTag,
   openNativeTopicForMessage,
@@ -46,6 +48,11 @@ export async function openTopicWithNativeFallback(
     scenarioSignal()?.throwIfAborted();
     if (!isRecoverableTopicOpenError(listError)) throw listError;
     try {
+      // openThreadForMessage may leave the 话题 filter selected. Its empty
+      // state removes the main-conversation root that native hover needs, so
+      // first restore 消息 when that entry exists. A full-width topic without
+      // the entry keeps its current view and remains best-effort.
+      await clickChatFilter(page, MESSAGES_FILTER);
       await openNative();
       return 'native';
     } catch (nativeError) {
