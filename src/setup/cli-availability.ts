@@ -62,17 +62,15 @@ export function hasAgentLaunchConfigChanged(
  *
  * - wrapperCli replaces the adapter binary, so the wrapper's first token is
  *   the real executable (aiden/cjadk/ttadk/custom gateway);
- * - Codex App starts a bundled Node runner which then starts `codex`;
- * - Mir starts a bundled Node runner which then starts `mircli`.
+ * - Codex App starts a bundled Node runner which then starts `codex`.
  *
- * Mira and Riff are API-backed and therefore have no local CLI requirement.
+ * Riff is API-backed and therefore has no local CLI requirement.
  */
 function requiredCommand(input: CliAvailabilityInput, env: NodeJS.ProcessEnv = process.env): string | undefined {
   const wrapperBin = input.wrapperCli ? parseWrapperCli(input.wrapperCli)[0] : undefined;
   if (wrapperBin) return wrapperBin;
 
-  if (input.cliId === 'riff' || input.cliId === 'mira') return undefined;
-  if (input.cliId === 'mir') return input.cliPathOverride?.trim() || env.MIRCLI_BIN?.trim() || 'mircli';
+  if (input.cliId === 'riff') return undefined;
   if (input.cliId === 'linbo') return input.cliPathOverride?.trim() || env.LINBO_BIN?.trim() || 'linbo';
   if (input.cliId === 'arkloop') return input.cliPathOverride?.trim() || env.ARKLOOP_BIN?.trim() || 'arkloop';
   return rawCliExecutable(input.cliId, input.cliPathOverride);

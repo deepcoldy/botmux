@@ -53,6 +53,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { getBot, getBotClient } from '../../bot-registry.js';
 import { boundSubjectForTitle, isCodemodeToolName, pathSubjectFromArgsString, pathSubjectFromInputObject, subjectFromArgsString, type ToolSubject } from '../../services/cot-subject.js';
+import { formatToolDisplayTitle, resolveToolDisplayMeta, type ToolDisplayMeta } from '../../services/cot-tool-display.js';
 import { stripTrailingMemoryCitation, stripTrailingMemoryCitationAndSentinel } from '../../services/bridge-fallback-gate.js';
 import { fallbackTurnId, frozenReplyContextForTurn } from '../../core/reply-target.js';
 import { isSilentScheduledTurn } from '../../core/silent-schedule-turns.js';
@@ -1967,16 +1968,8 @@ function textId(state: CotState, index: number): string {
  *  command line, file path — is appended by {@link toolTitle}). Matches by
  *  lowercase substring so it works across Claude's Bash/Read/Grep and
  *  MCP-style names without a per-CLI table. */
-function toolMeta(name: string): { icon: string; labelKey: string } {
-  const n = name.toLowerCase();
-  if (n.includes('bash') || n.includes('shell') || n.includes('command') || /(^|[^a-z])exec([^a-z]|$)/.test(n)) return { icon: 'bash', labelKey: 'cot.tool.bash' };
-  if (n.includes('write') || n.includes('edit') || n.includes('patch')) return { icon: 'write', labelKey: 'cot.tool.write' };
-  if (n.includes('read') || n.includes('notebook')) return { icon: 'read', labelKey: 'cot.tool.read' };
-  if (n.includes('grep') || n.includes('glob') || n.includes('search') || n.includes('fetch')) return { icon: 'search', labelKey: 'cot.tool.search' };
-  if (n.includes('subagent')) return { icon: 'task', labelKey: 'cot.tool.subagent' };
-  if (n === 'swarm' || n.startsWith('swarm_') || n.endsWith('_swarm')) return { icon: 'task', labelKey: 'cot.tool.swarm' };
-  if (n.includes('task') || n.includes('todo') || n.includes('plan')) return { icon: 'task', labelKey: 'cot.tool.task' };
-  return { icon: 'default', labelKey: 'cot.tool.default' };
+function toolMeta(name: string): ToolDisplayMeta {
+  return resolveToolDisplayMeta(name);
 }
 
 /**
@@ -2008,14 +2001,16 @@ function toolTitleSubject(entry: { args: string; subject?: string }): ToolSubjec
   return boundSubjectForTitle(entry.subject || subjectFromArgsString(entry.args));
 }
 
-/** Category label plus the concrete subject when one can be extracted. */
-function toolTitle(ds: DaemonSession, entry: Extract<CotEntry, { kind: 'tool_call' }>, labelKey: string, subject: string): string {
-  if (entry.compact && entry.name !== 'apply_patch') {
-    if (entry.name === 'shell' && subject) return subject;
-    if (entry.name !== 'shell') return subject ? `${entry.name} ${subject}` : entry.name;
-  }
-  const label = t(labelKey, { name: entry.name }, localeForBot(ds.larkAppId));
-  return subject.length > 0 ? `${label} · ${subject}` : label;
+/** Category label (or simplified MCP `server/tool`) plus the concrete subject when one can be extracted. */
+function toolTitle(ds: DaemonSession, entry: Extract<CotEntry, { kind: 'tool_call' }>, meta: ToolDisplayMeta, subject: string): string {
+  const locale = localeForBot(ds.larkAppId);
+  return formatToolDisplayTitle({
+    name: entry.name,
+    subject,
+    compact: entry.compact,
+    meta,
+    resolveLabel: (labelKey, displayName) => t(labelKey, { name: displayName }, locale),
+  });
 }
 /**
  * Syntax-highlighting language for a tool's output code block.
@@ -2423,7 +2418,7 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
       ev('TOOL_CALL_START', {
         toolCallId: entry.id,
         icon: meta.icon,
-        title: toolTitle(ds, entry, meta.labelKey, subject.display),
+        title: toolTitle(ds, entry, meta, subject.display),
         toolCallName: entry.name,
         ...parentField,
       }, state),

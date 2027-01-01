@@ -3,7 +3,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /**
- * 定位「runner 型适配器」（codex-app / dsh / mira / mir / minimax）随包携带的 `<name>-runner.js`。
+ * 定位「runner 型适配器」（codex-app / dsh / minimax）随包携带的 `<name>-runner.js`。
  *
  * 之前每个适配器各抄一份 `runnerPath()`，只有文件名、测试覆盖 env、末位兜底三处不同。
  * 本文件与各适配器同在 `adapters/cli/` 下（源码态与 `dist/adapters/cli/` 同层），所以
@@ -19,7 +19,7 @@ export interface RunnerPathOptions {
    */
   testOverrideEnv?: string;
   /**
-   * 两个候选都不存在时返回哪一个：默认 `'sibling'`（编译产物同层，沿袭 codex-app / dsh / mira / mir），
+   * 两个候选都不存在时返回哪一个：默认 `'sibling'`（编译产物同层，沿袭 codex-app / dsh），
    * `'dist'` 返回源码树的 `dist/` 路径（minimax 的历史行为）。
    */
   fallback?: 'sibling' | 'dist';

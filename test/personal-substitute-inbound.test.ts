@@ -807,7 +807,7 @@ describe('personal bridge admission without a Bot in chat', () => {
     for (const position of [
       { threadId: 'bad', rootMessageId: 'om_root' }, { threadId: 'omt_topic' },
       { threadId: 'omt_topic', rootMessageId: 'om_trigger' },
-      { threadId: 'omt_topic', rootMessageId: 'om_root', parentMessageId: 'om_other' },
+      { threadId: 'omt_topic', rootMessageId: 'om_root', parentMessageId: 'om_trigger' },
     ]) {
       const input = message({
         chatType: 'p2p', chatMode: 'direct', chatId: 'oc_dm', openChatId: 'oc_dm', providerChatId: 'oc_dm',

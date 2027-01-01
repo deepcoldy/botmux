@@ -33,7 +33,7 @@ describe('save probe input identity', () => {
     expect(agentSaveProbePlan(entry, 'claude-code', { wrapperCli: 'claude-w' }, {}).selection)
       .toMatchObject({ cliId: 'claude-code', wrapperCli: 'claude-w' });
     expect(() => agentSaveProbePlan(entry, 'codex', { wrapperCli: '"unclosed' }, {})).toThrow('invalid_wrapper_cli');
-    expect(() => agentSaveProbePlan(entry, 'mira', { wrapperCli: 'launcher' }, {})).toThrow('wrapper_cli_unsupported');
+    expect(() => agentSaveProbePlan(entry, 'riff', { wrapperCli: 'launcher' }, {})).toThrow('wrapper_cli_unsupported');
     expect(() => agentSaveProbePlan(entry, 'forge-x-traex', { wrapperCli: 'launcher' }, {})).toThrow('wrapper_launch_mode_conflict');
   });
 

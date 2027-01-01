@@ -3842,6 +3842,7 @@ export const messages: Record<string, string> = {
   'cot.tool.task': 'Manage tasks',
   'cot.tool.subagent': 'Subagent',
   'cot.tool.swarm': 'Swarm',
+  'cot.tool.skill': 'Skill',
   'cot.tool.default': 'Call {name}',
   'cot.compact.tools': 'tools',
   'cot.compact.test': 'Tests',

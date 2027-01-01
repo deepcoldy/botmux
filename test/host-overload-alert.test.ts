@@ -397,7 +397,8 @@ describe('formatOverloadAlert', () => {
     const text = formatOverloadAlert(action!, 'mac-mini');
     expect(text).toContain('⚠️ 机器过载告警');
     expect(text).toContain('mac-mini');
-    expect(text).toContain('CPU 负载');
+    expect(text).toContain('系统负载');
+    expect(text).not.toContain('CPU 负载');
     expect(text).toContain('maxLiveWorkers');
   });
 

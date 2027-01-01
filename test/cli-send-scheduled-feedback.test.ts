@@ -11,7 +11,7 @@ import type { Session } from '../src/types.js';
 const fixture = fileURLToPath(new URL('./fixtures/send-reply-card-capture.ts', import.meta.url));
 const turnId = 'schedule:abcdef12:12345678-1234-1234-1234-123456789abc';
 
-function send(options: { owner?: string; previousOwnerOnly?: boolean; marker?: string; audience?: string; args?: string[] } = {}) {
+function send(options: { owner?: string; previousOwnerOnly?: boolean; marker?: string; audience?: string; args?: string[]; body?: string[] } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'schedule-feedback-cli-'));
   const dataDir = join(root, 'data');
   const session = { sessionId: 'sid_schedule', status: 'active', cliId: 'codex',
@@ -29,7 +29,7 @@ function send(options: { owner?: string; previousOwnerOnly?: boolean; marker?: s
       feedback: { enabled: true, audience: options.audience ?? 'requester' },
     }]));
     seedPersistedSessionRows(dataDir, 'cli_test', { [session.sessionId]: session });
-    const result = spawnSyncTsScript(fixture, ['send', 'scheduled notice', '--response-kind', 'final',
+    const result = spawnSyncTsScript(fixture, ['send', ...(options.body ?? ['scheduled notice']), '--response-kind', 'final',
       '--no-mention', ...(options.args ?? [])], {
       cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8', timeout: 30_000,
       env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir,
@@ -63,9 +63,20 @@ describe('real scheduled final send', () => {
     expect(result.settlement.state).toBe('delivered');
   });
 
-  it('records a final send policy rejection on its exact scheduled execution', () => {
+  it('delivers a top-level final without feedback buttons', () => {
     const result = send({ owner: 'ou_requester', args: ['--top-level'] });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.settlement.state).toBe('delivered');
+    expect(JSON.stringify(result.requests)).toContain('scheduled notice');
+    expect(JSON.stringify(result.requests)).not.toContain('botmux_feedback');
+  });
+
+  it('records a final send policy rejection on its exact scheduled execution', () => {
+    // A custom final card may not leave the session's own conversation.
+    const result = send({ owner: 'ou_requester', args: ['--top-level'],
+      body: ['--card-json', JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'x' }] } })] });
     expect(result.status).toBe(2);
+    expect(result.stderr).toContain('自定义 final 卡片仅支持当前会话内回复');
     expect(result.settlement).toMatchObject({ state: 'failed', runId: 'run-1', errorCode: 'schedule_send_rejected' });
     expect(result.requests).toEqual([]);
   });

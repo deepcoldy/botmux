@@ -148,7 +148,7 @@ import { readCanonicalBotActorOwnerBindings } from './core/bot-actor-owner-bindi
 import { botActorOwnerAuditLine, hasConfiguredBotOwnerAttestation, resolveConfiguredBotOwnerActor, sameVerifiedBotActorOwner } from './core/bot-actor-owner-actor.js';
 import { releaseExplicitAskHandoff, hasExplicitAskHandoff, hydrateLegacyExplicitAskCardRoot, invalidateExplicitAsk, setExplicitAskSessionChecker, retireExplicitAsk, explicitAskSnapshot, setAskOwnerResolver, listPendingAsks } from './core/ask-broker.js';
 import { createAskOwnerResolver, hasBotOriginEvidence } from './core/ask-owner-answer.js';
-import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, explicitAskSessionBound } from './core/explicit-ask-continuation.js';
+import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, explicitAskSessionBound, isExplicitAskIdentityConflictError } from './core/explicit-ask-continuation.js';
 import { createManagedAskControl, parseManagedAskControl } from './core/managed-ask-control.js';
 import {
   canSafelyReclaimWorkerForInstallChange,
@@ -245,6 +245,8 @@ import {
   buildOverloadAlertCard,
   buildOverloadRecoveredCard,
   initialOverloadCardState,
+  cardLacksMemoryStall,
+  withMemoryStall,
   INITIAL_OVERLOAD_STATE,
   computeOverloadThresholds,
   isOverloadAlertTarget,
@@ -253,8 +255,10 @@ import {
   type OverloadCardBrowser,
   type OverloadCardState,
 } from './core/host-overload-alert.js';
-import { readOverloadHostReading } from './core/overload-host-reading.js';
-import { registerOverloadNonce } from './im/lark/overload-nonce.js';
+import { createHostCpuSampler, readOverloadHostReading } from './core/overload-host-reading.js';
+import { sampleOverloadProcesses } from './core/overload-processes.js';
+import { latestOverloadCardState, registerOverloadNonce, saveOverloadCardState } from './im/lark/overload-nonce.js';
+import { withOverloadCardWork } from './im/lark/overload-card-sync.js';
 import { cotSweepDisposition, rotateCotMessageForInterruption, settleCotMessageForShutdown, sweepOrphanCotMessages } from './im/lark/cot-message.js';
 import { settleTurnReplyCards, sweepInterruptedReplyCards, sweepSettledReplyCardProcess } from './core/turn-reply-card.js';
 import { resolveBrowserTargets, detectRunningBrowsers } from './core/browser-restart.js';
@@ -536,6 +540,7 @@ import {
   advanceTopicContextHintPendingTurn,
   buildInboundTopicContext,
   isBareSelfMention,
+  isExistingTopicReply,
   isMessageMentioningSelf,
   isTopicContextHintStillPending,
   recordTopicContextHintPending,
@@ -1234,7 +1239,8 @@ import { consumeDispatchLaunchQuotaOnce, consumeQuota, consumeCollabAdmissionOnc
 import { initGrantStateForDaemon } from './services/grant-state-store.js';
 import { closeTopicLeaseStore, initTopicLeaseStoreForDaemon, resolveMentionlessAnswerWithTopicLease } from './services/topic-lease-store.js';
 import { abortCharge, commitCharge, beginCharge } from './services/quota-dedup.js';
-import { cloneSanitizedAttachmentRefusals } from './im/lark/lark-errors.js';
+import { cloneSanitizedAttachmentRefusals, LARK_CODE_MESSAGE_INTERNAL_ERROR } from './im/lark/lark-errors.js';
+import { isRetryableLarkError } from './im/lark/api-gate.js';
 import {
   recoverCodexAppBtwQuotaReservations,
   reserveCodexAppBtwQuota,
@@ -1766,7 +1772,7 @@ import {
   type PersonalSubstituteNativeGroupThreadHint,
 } from './core/personal-substitute-native-group-poller.js';
 import { PersonalSubstituteNativeGroupMembership } from './core/personal-substitute-native-group-membership.js';
-import { nativeSubstituteIngressGapChatIds } from './core/personal-substitute-native-ownership.js';
+import { nativeSubstituteIngressGapHandlers } from './core/personal-substitute-native-ownership.js';
 import { isPersonalSubstituteOwnerMessage } from './services/personal-substitute-state-store.js';
 import { isSubstituteEnabledForChat } from './services/substitute-chat-toggle-store.js';
 import { resolveSubstituteChatTrust } from './services/substitute-chat-trust.js';
@@ -1980,7 +1986,7 @@ import { CODEX_ASYNC_RESTORE_ASK_ORIGIN, deliverCodexAsyncAnswer, codexAsyncAnsw
 import { resolveDocumentAskDelivery } from './core/doc-comment-ask.js';
 import { isHumanOpenId } from './im/lark/client.js';
 import { submitDocumentAskReply } from './core/ask-broker.js';
-import { shouldReturnAskStartupNotReady, isNativeAsyncAskOrigin, NATIVE_STANDALONE_ASK_ORIGIN, pickAskCardShell, type PendingAsk } from './core/ask-types.js';
+import { shouldReturnAskStartupNotReady, isNativeAsyncAskOrigin, NATIVE_STANDALONE_ASK_ORIGIN, pickAskCardShell, type AskResult, type PendingAsk } from './core/ask-types.js';
 import { isHookPermissionAsk } from './core/ask-hook/types.js';
 import { getHookAdapter } from './core/ask-hook/registry.js';
 import { computeCocoPickerKeys } from './core/coco-picker-keys.js';
@@ -16920,6 +16926,7 @@ const explicitAskContinuation = createExplicitAskContinuation({
   retire: retireExplicitAsk,
   canRetire: receipt => explicitAskRetirementBound(receipt, findActiveBySessionId(receipt.input.sessionId)),
   resolveCardRoot: receipt => {
+    if (receipt.input.cardRootMessageId) return receipt.input.cardRootMessageId;
     const ds = findActiveBySessionId(receipt.input.sessionId);
     if (ds?.session.scope !== 'chat' || receipt.input.deliveryTarget || !receipt.origin?.turnId) return undefined;
     const target = frozenReplyContextForTurn(ds, receipt.origin.turnId).target;
@@ -17162,6 +17169,9 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
   if (askRoute?.kind === 'native_gateway' && boundAsk.questions[0]?.diff !== undefined) {
     return jsonRes(res, 400, { ok: false, error: 'diff_native_gateway_unsupported', detail: '--diff requires a Feishu Ask card' });
   }
+  if (boundAsk.intoRootMessageId && (askRoute?.kind === 'native_gateway' || askRoute?.kind === 'ended')) {
+    return jsonRes(res, 400, { ok: false, error: 'into_unsupported', detail: '--into requires a Feishu group chat Ask card' });
+  }
   if (askRoute?.kind === 'unsupported') {
     return jsonRes(res, 400, {
       ok: false,
@@ -17335,20 +17345,33 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     // p2pOpen 的 bot 在私聊里会出现「对方点不动按钮」，留痕便于排查。
     logger.warn(`[ask:${boundAsk.larkAppId}] no active session for ${boundAsk.sessionId.substring(0, 8)}; chatType unknown (p2pOpen answer gate falls back to allowlist)`);
   }
+  if (boundAsk.intoRootMessageId) {
+    if (!askSession || askSession.chatType !== 'group' || askSession.chatId.startsWith('doc:') || documentDelivery || asyncInput) {
+      return jsonRes(res, 400, {
+        ok: false,
+        error: 'into_unsupported',
+        detail: '--into 仅支持在飞书群聊会话中指定本群话题',
+      });
+    }
+  }
   const askInput = {
     ...(askRoute?.kind === 'native_gateway' ? { nativeGatewayOrigin: askRoute.origin } : {}),
     larkAppId: boundAsk.larkAppId,
     chatId: boundAsk.chatId,
     rootMessageId: boundAsk.rootMessageId,
+    // 显式 `--into` 属于调用参数（进入 receipt.input 参与 --request-id 身份冲突检测与重启恢复）；
+    // 不传 `--into` 时仍只放在下方 presentation 中，避免普通 turn 记录淘汰后重连报冲突。
+    ...(boundAsk.intoRootMessageId ? { cardRootMessageId: boundAsk.intoRootMessageId } : {}),
     sessionId: boundAsk.sessionId,
     questions: boundAsk.questions,
     // Async asks outlive their originating reply card; document asks are
     // delivered privately; a native gateway shows its asks itself. A --no-wait
     // ask also parks across the turn boundary: the CLI exits and the agent turn
     // ends immediately, which finalizes the unified reply card and marks its
-    // unanswered inline asks runtimeInvalidated/unclickable. It must therefore
-    // use a standalone card that survives the turn and is settled by the sweep.
-    replyCardTarget: asyncInput || documentDelivery || askRoute?.kind === 'native_gateway' || parsed.noWait === true
+    // unanswered inline asks runtimeInvalidated/unclickable. An explicit --into
+    // ask targets a specific topic and must not be PATCHed into another topic's
+    // or top-level unified reply card. They all use a standalone card.
+    replyCardTarget: asyncInput || documentDelivery || askRoute?.kind === 'native_gateway' || parsed.noWait === true || !!boundAsk.intoRootMessageId
       ? undefined
       : replyCardAskTarget(askSession, boundAsk, body),
     deliveryTarget: documentDelivery,
@@ -17374,12 +17397,81 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     // persist auto-approval. The post-answer fence below still guards delivery.
     ...(permissionAsk ? { permissionOriginIsCurrent: permissionAskIsCurrent } : {}),
   };
+  const managedExplicit = askInput.originKind === 'explicit' && !!askInput.requestId && !!askSession;
+  const explicitInput = { ...askInput, originKind: 'host_explicit', requestId: askInput.requestId! };
+  if (managedExplicit && explicitAskContinuation.hasIdentityConflict?.(explicitInput)) {
+    return jsonRes(res, 409, {
+      ok: false,
+      error: 'identity_conflict',
+      detail: 'explicit ask invocation identity conflict',
+    });
+  }
+  // 显式 `--into` 同群与话题根校验：首次登记或变更参数时必须查飞书确认目标属于本群且为话题根；
+  // 已通过校验并落盘的同身份重连（含已结算结果取回与 acknowledge）直接复用本地回执，避免原消息
+  // 撤回或瞬时网络抖动阻断结果取回。
+  if (boundAsk.intoRootMessageId && body.acknowledge !== true
+      && !(managedExplicit && explicitAskContinuation.hasMatchingReceipt?.(explicitInput))) {
+    let detail: any;
+    try {
+      detail = await getMessageDetail(boundAsk.larkAppId, boundAsk.intoRootMessageId, { userCardContent: false });
+    } catch (error) {
+      const apiCode = (error as { code?: unknown } | null)?.code;
+      const httpStatus = (error as { status?: unknown; response?: { status?: unknown } } | null)?.status
+        ?? (error as { response?: { status?: unknown } } | null)?.response?.status;
+      const retryableLookup = isRetryableLarkError(error)
+        || (typeof apiCode === 'number' && apiCode === LARK_CODE_MESSAGE_INTERNAL_ERROR)
+        || (typeof httpStatus === 'number' && (httpStatus === 429 || httpStatus >= 500));
+      const deterministicClientErr = !retryableLookup
+        && ((typeof apiCode === 'number' && apiCode > 0)
+          || (typeof httpStatus === 'number' && httpStatus >= 400 && httpStatus < 500));
+      return jsonRes(res, deterministicClientErr ? 403 : 503, {
+        ok: false,
+        error: deterministicClientErr ? 'into_lookup_failed' : 'into_lookup_unavailable',
+        detail: error instanceof Error ? error.message : '无法校验 --into 话题所属群',
+      });
+    }
+    // 合并转发等查询可能返回多条子消息；只有目标 message_id 自己的记录能证明
+    // 同群归属与话题根位置。首条子消息的 chat_id 绝不能替目标根作授权依据。
+    const item = Array.isArray(detail?.items)
+      ? detail.items.find((candidate: any) => candidate?.message_id === boundAsk.intoRootMessageId)
+      : detail?.message ?? detail;
+    const targetChatId = typeof item?.chat_id === 'string' ? item.chat_id.trim() : '';
+    if (!targetChatId || targetChatId !== askSession!.chatId) {
+      return jsonRes(res, 403, {
+        ok: false,
+        error: 'into_chat_mismatch',
+        detail: '--into 指定的消息不属于当前会话所在的群，或机器人无法访问该消息',
+      });
+    }
+    const itemRootId = typeof item?.root_id === 'string' ? item.root_id.trim() : '';
+    const itemParentId = typeof item?.parent_id === 'string' ? item.parent_id.trim() : '';
+    const itemThreadId = typeof item?.thread_id === 'string' ? item.thread_id.trim() : '';
+    if (itemRootId && itemRootId !== boundAsk.intoRootMessageId) {
+      return jsonRes(res, 400, {
+        ok: false,
+        error: 'into_not_topic_root',
+        detail: `--into 需要传入话题根消息 ID，而不是话题内子回复（该话题根消息为 ${itemRootId}）`,
+      });
+    }
+    if (isExistingTopicReply({
+      messageId: boundAsk.intoRootMessageId,
+      rootId: itemRootId || undefined,
+      parentId: itemParentId || undefined,
+      threadId: itemThreadId || undefined,
+    })) {
+      return jsonRes(res, 400, {
+        ok: false,
+        error: 'into_not_topic_root',
+        detail: '--into 需要传入话题根消息 ID，而不是话题内子回复；请使用该话题的根消息 ID',
+      });
+    }
+  }
   // chat-scope 的调用身份仍是 root=null；冻结提问话题供发卡与文字隔离使用。
   // 内嵌 ask 也保留该位置，避免回复卡尚无 messageId 时首发到群外层或共用会话时吞掉其它话题的输入。
   // 异步 ask 沿用自身绑定的原生话题，不覆盖其卡片落点。
   const askTurnTarget = askSession?.session.scope === 'chat' && typeof body.originTurnId === 'string'
     ? frozenReplyContextForTurn(askSession, body.originTurnId).target : undefined;
-  const cardRoot = asyncInput || documentDelivery || askTurnTarget?.mode !== 'thread'
+  const cardRoot = boundAsk.intoRootMessageId || asyncInput || documentDelivery || askTurnTarget?.mode !== 'thread'
     ? undefined : { cardRootMessageId: askTurnTarget.rootMessageId };
   // 点名核验查通讯录，结果随重连可能变化，所以和卡片落点一样只作展示、不进调用身份。
   // 文档 ask 私聊发给作者，确认回执不发卡，都不点名。
@@ -17388,6 +17480,14 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
     isPeerBot: openId => isKnownPeerBot(config.session.dataDir, boundAsk.larkAppId, openId),
     isHuman: openId => isHumanOpenId(boundAsk.larkAppId, openId),
   });
+  if (boundAsk.intoRootMessageId
+      && (findActiveBySessionId(boundAsk.sessionId) !== askSession || askSession?.chatId !== boundAsk.chatId)) {
+    return jsonRes(res, 409, {
+      ok: false,
+      error: 'session_changed',
+      detail: '校验 --into 话题期间会话状态发生变化，请重试',
+    });
+  }
   if (asyncInput && !isAsyncAskCurrent()) {
     return jsonRes(res, 409, { ok: false, error: 'async_question_origin_unavailable' });
   }
@@ -17398,8 +17498,6 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
   if (permissionAsk && !permissionAskIsCurrent()) {
     return jsonRes(res, 409, { ok: false, error: 'permission_origin_changed' });
   }
-  const managedExplicit = askInput.originKind === 'explicit' && !!askInput.requestId && !!askSession;
-  const explicitInput = { ...askInput, originKind: 'host_explicit', requestId: askInput.requestId! };
   if (body.acknowledge === true) {
     if (!managedExplicit) return jsonRes(res, 400, { error: 'invalid_acknowledgement' });
     const result = explicitAskContinuation.acknowledge(explicitInput, receipt => {
@@ -17447,6 +17545,13 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
       });
     } catch (error) {
       if (res.destroyed) return;
+      if (isExplicitAskIdentityConflictError(error)) {
+        return jsonRes(res, 409, {
+          ok: false,
+          error: 'identity_conflict',
+          detail: error instanceof Error ? error.message : 'explicit ask invocation identity conflict',
+        });
+      }
       return jsonRes(res, 502, {
         ok: false,
         error: 'ask_registration_failed',
@@ -17454,13 +17559,27 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
       });
     }
   }
-  const result = managedExplicit
-    ? await explicitAskContinuation.wait(explicitInput, askOrigin?.turnId
-      ? { turnId: askOrigin.turnId,
-          dispatchAttempt: askOrigin.dispatchAttempt,
-          workerGeneration: askWorkerGeneration }
-      : undefined, presentation)
-    : await registerAskForResponse({ ...askInput, ...presentation }, res);
+  let result: AskResult;
+  try {
+    result = managedExplicit
+      ? await explicitAskContinuation.wait(explicitInput, askOrigin?.turnId
+        ? { turnId: askOrigin.turnId,
+            dispatchAttempt: askOrigin.dispatchAttempt,
+            workerGeneration: askWorkerGeneration }
+        : undefined, presentation)
+      : await registerAskForResponse({ ...askInput, ...presentation }, res);
+  } catch (error) {
+    if (res.destroyed) return;
+    if ((error as { code?: unknown } | null)?.code === 'identity_conflict'
+      || (error instanceof Error && error.message === 'explicit ask invocation identity conflict')) {
+      return jsonRes(res, 409, {
+        ok: false,
+        error: 'identity_conflict',
+        detail: error instanceof Error ? error.message : 'explicit ask invocation identity conflict',
+      });
+    }
+    throw error;
+  }
   if (res.destroyed) return;
   if (permissionAsk && result.kind === 'answered' && !permissionAskIsCurrent()) {
     return jsonRes(res, 200, { kind: 'invalidated', reason: 'permission origin changed',
@@ -30444,6 +30563,14 @@ function releaseQueuedActivationReservation(ds: DaemonSession, acknowledgedToken
   return runSessionTurn(ds.session.sessionId, () => releaseQueuedActivationReservationNow(ds, acknowledgedToken));
 }
 
+/** Hand the followers buffered behind a cold start without an adapter receipt to
+ * its worker, in arrival order. Returns whether the start must keep its claim:
+ * the first follower is now the head, and only the receipt of a claimed head
+ * hands over the next one. */
+async function handOverColdStartFollowers(ds: DaemonSession): Promise<boolean> {
+  return !(await releaseQueuedActivationReservation(ds)) || ds.session.queuedActivationPending === true;
+}
+
 /** The release itself. Only for a caller already running on the session's turn
  * queue (a follower admission that found the route released); every other
  * caller goes through {@link releaseQueuedActivationReservation}. */
@@ -42753,9 +42880,7 @@ async function handleThreadReplyAdmittedInner(
       // resume decision with lastCliInput for a command that never launched.
       rememberLastCliInput(ds, dormantRaw.commandContent, dormantRaw.commandContent, parsed.messageId);
       sessionStore.updateSession(ds.session);
-      if (ownsInitialStartClaim()) {
-        retainInitialStartClaim = !(await releaseQueuedActivationReservation(ds));
-      }
+      if (ownsInitialStartClaim()) retainInitialStartClaim = await handOverColdStartFollowers(ds);
       return;
     }
 
@@ -43304,7 +43429,7 @@ async function handleThreadReplyAdmittedInner(
         // Ordinary cold reforks have no adapter-submission ACK. The child owns
         // the opening init after forkWorker returns, so hand any concurrently
         // buffered followers to its IPC queue now in exact arrival order.
-        retainInitialStartClaim = !(await releaseQueuedActivationReservation(ds));
+        retainInitialStartClaim = await handOverColdStartFollowers(ds);
       }
     }
   }
@@ -46711,6 +46836,21 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // and adds a host-pressure backstop. Both layers reuse the strict idle
   // selector + suspendWorker; neither introduces a new kill path.
   let overloadAlertCard: { messageId: string; state: OverloadCardState } | undefined;
+  // Patch the alert card that is already out, on top of whatever clicks changed.
+  const patchOverloadAlertCard = async (change: (shown: OverloadCardState) => OverloadCardState): Promise<void> => {
+    if (!overloadAlertCard) return;
+    const { messageId, state } = overloadAlertCard;
+    const nextState = change(latestOverloadCardState(state.nonce) ?? state);
+    overloadAlertCard.state = nextState;
+    saveOverloadCardState(nextState);
+    await withOverloadCardWork({ nonce: state.nonce, larkAppId: cfg.larkAppId, messageId }, async () => {
+      try {
+        await updateMessage(cfg.larkAppId, messageId, buildOverloadAlertCard(nextState));
+      } catch (err) {
+        logger.warn(`[overload] alert card patch failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+  };
   let autoSuspendedInEpisode = 0;
   let hostPressureState = INITIAL_HOST_PRESSURE_STATE;
   let idleSpinTimer: ReturnType<typeof setTimeout> | undefined;
@@ -46798,18 +46938,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           + `total=${autoSuspendedInEpisode} load15=${(loadavg()[2] ?? 0).toFixed(2)} `
           + `hostCpu=${hostCpuPct.toFixed(0)}% strikes=${tick.strikes}`,
         );
-        if (overloadAlertCard) {
-          const nextState: OverloadCardState = {
-            ...overloadAlertCard.state,
-            autoSuspendedN: autoSuspendedInEpisode,
-          };
-          overloadAlertCard.state = nextState;
-          try {
-            await updateMessage(cfg.larkAppId, overloadAlertCard.messageId, buildOverloadAlertCard(nextState));
-          } catch (err) {
-            logger.debug(`[host-pressure] overload card patch skipped: ${err instanceof Error ? err.message : String(err)}`);
-          }
-        }
+        await patchOverloadAlertCard(shown => ({ ...shown, autoSuspendedN: autoSuspendedInEpisode }));
       }
     } catch (err) {
       logger.warn(`[idle-spin] guard tick failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -49019,7 +49148,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       listKnownP2pChats: () => [...new Set(sessionStore.listSessionsStrict()
         .filter(s => s.larkAppId === cfg.larkAppId && s.chatType === 'p2p' && s.chatId?.startsWith('oc_'))
         .map(s => s.chatId))],
-      excludedIngressGapChatIds: () => nativeSubstituteIngressGapChatIds(cfg.larkAppId, sessionStore.listSessionsStrict()),
+      ...nativeSubstituteIngressGapHandlers(cfg.larkAppId, () => sessionStore.listSessionsStrict()),
       ...(externalAuthorizationCoordinator ? {
         authorizeExternalActor: (data: any, ctx: RoutingContext) =>
           externalAuthorizationCoordinator!.gate(data, ctx.runtimeRoutingAnchor ?? ctx.anchor),
@@ -51962,6 +52091,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // BOTMUX_OVERLOAD_ALERT=0 to force the whole feature off regardless of config.
   if (process.env.BOTMUX_OVERLOAD_ALERT !== '0') {
     let overloadState: OverloadState = INITIAL_OVERLOAD_STATE;
+    let sampleHostCpuPct = createHostCpuSampler();
     const overloadTimer = setInterval(() => {
       void (async () => {
       try {
@@ -51969,15 +52099,25 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         // daemon samples. When disabled, or the target is another bot / unset,
         // reset local state so a later re-enable starts clean (no stale edge).
         const alertCfg = readGlobalConfig().hostOverloadAlert ?? {};
-        if (!isOverloadAlertTarget(alertCfg, { larkAppId: cfg.larkAppId, apiOnly: cfg.apiOnly })) { overloadState = INITIAL_OVERLOAD_STATE; return; }
+        if (!isOverloadAlertTarget(alertCfg, { larkAppId: cfg.larkAppId, apiOnly: cfg.apiOnly })) {
+          overloadState = INITIAL_OVERLOAD_STATE;
+          sampleHostCpuPct = createHostCpuSampler();
+          return;
+        }
         // Re-read thresholds each tick so live config edits (enter load/mem)
         // take effect on the next sample without a restart.
         const overloadThresholds = resolveOverloadThresholds();
 
-        const reading = readOverloadHostReading({ includeMemoryPsi: true });
+        const reading = { ...readOverloadHostReading({ includeMemoryPsi: true }), cpuPct: sampleHostCpuPct() };
         const { nextState, action } = evaluateOverload(overloadState, reading, overloadThresholds, Date.now());
         overloadState = nextState;
-        if (!action) return;
+        if (!action) {
+          if (overloadAlertCard && cardLacksMemoryStall(nextState, latestOverloadCardState(overloadAlertCard.state.nonce) ?? overloadAlertCard.state)) {
+            logger.info(`[overload] memory stall confirmed inside the episode: memPsiFullAvg60=${reading.memoryPsi?.fullAvg60}% bot=${cfg.larkAppId}`);
+            await patchOverloadAlertCard(shown => withMemoryStall(shown, reading.memoryPsi));
+          }
+          return;
+        }
 
         // Belt-and-suspenders de-dup: normally only the target daemon reaches
         // here, but a stale duplicate daemon for the same bot could double-fire.
@@ -51989,7 +52129,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         const ownerOpenId = resolvePrimaryOwnerOpenId(cfg.larkAppId);
         const psi = action.metrics.memoryPsi;
         logger.info(
-          `[overload] ${action.kind}: load15=${action.metrics.load15.toFixed(2)} `
+          `[overload] ${action.kind}: load1=${action.metrics.load1?.toFixed(2) ?? '?'} load15=${action.metrics.load15.toFixed(2)} `
+          + `cpu=${action.metrics.cpuPct === undefined ? '?' : `${action.metrics.cpuPct.toFixed(0)}%`} `
           + `perCpu=${action.metrics.loadPerCpu.toFixed(2)} mem=${(action.metrics.memUsedFrac * 100).toFixed(0)}% `
           + (psi ? `memPsiSomeAvg60=${psi.someAvg60}% memPsiFullAvg60=${psi.fullAvg60}% ` : '')
           + `reasons=[${action.reasons.join(',')}] owner=${ownerOpenId ? 'yes' : 'none'} bot=${cfg.larkAppId}`,
@@ -51997,8 +52138,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         if (!ownerOpenId) return; // No resolvable owner to DM; the log above still records the edge.
         // Interactive card. `entered`: register a one-shot nonce, count the
         // machine-wide zombie/idle candidates so the buttons can show「(N)」
-        // before a click, and send the stateful two-button card (clicking one
-        // never removes the other — the handler rebuilds this same card).
+        // before a click, list the heaviest processes, and send the stateful card
+        // (clicking one button never removes the others — the handler rebuilds
+        // this same card).
         // `recovered`: display-only card. On any send failure, fall back to the
         // plain-text alert so the owner still hears about it.
         let cardJson: string;
@@ -52006,9 +52148,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         if (action.kind === 'entered') {
           const nonce = randomUUID();
           registerOverloadNonce(nonce);
-          let counts = { stopped: 0, idle: 0 };
-          try { counts = await countHostOverload(); }
-          catch (err) { logger.warn(`[overload] count failed, showing 0: ${err instanceof Error ? err.message : String(err)}`); }
+          // Both are bounded and run together, so they delay the alert by seconds at most.
+          const [counts, topProcs] = await Promise.all([
+            countHostOverload().catch((err) => {
+              logger.warn(`[overload] count failed, showing unknown: ${err instanceof Error ? err.message : String(err)}`);
+              return { stopped: 0, idle: 0, failedDaemons: 0, totalDaemons: 0 };
+            }),
+            sampleOverloadProcesses(action.reasons),
+          ]);
           // Probe which configured browsers are running + holding memory so the
           // card can offer a per-browser「♻️ 重启」button (the real memory hog on
           // a dev Mac is usually a browser, not botmux sessions). Best-effort:
@@ -52019,10 +52166,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             const running = await detectRunningBrowsers(targets);
             browsers = running.map(b => ({ bundleId: b.bundleId, label: b.label, memMB: b.memMB }));
           } catch (err) { logger.warn(`[overload] browser probe failed, no restart buttons: ${err instanceof Error ? err.message : String(err)}`); }
-          enteredCardState = initialOverloadCardState(action, counts, nonce, browsers);
+          enteredCardState = initialOverloadCardState(action, counts, nonce, browsers, topProcs);
           // The guard may have already reclaimed before this card was built
           // (both timers are 30s and independently phased); keep that count.
           if (autoSuspendedInEpisode > 0) enteredCardState.autoSuspendedN = autoSuspendedInEpisode;
+          saveOverloadCardState(enteredCardState);
           cardJson = buildOverloadAlertCard(enteredCardState);
         } else {
           cardJson = buildOverloadRecoveredCard(action);
@@ -52046,8 +52194,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           }
         })();
       } catch (err) {
-        if (overloadState.memoryPressurePending) {
-          overloadState = { ...overloadState, memoryPressurePending: false, pendingEnterMemFrac: undefined };
+        // Two confirming samples must be consecutive; a failed one breaks the run.
+        if (overloadState.memoryPressurePending || overloadState.memoryStallPending) {
+          overloadState = { ...overloadState, memoryPressurePending: false, pendingEnterMemFrac: undefined, memoryStallPending: false };
         }
         logger.warn(`[overload] sample failed: ${err instanceof Error ? err.message : String(err)}`);
       }

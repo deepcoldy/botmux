@@ -294,6 +294,7 @@ import {
 } from '../src/daemon.js';
 import {
   admitQueuedActivationTail,
+  handleQueuedActivationSubmittedAck,
   hasQueuedActivationAdmissionGate,
   reserveQueuedActivationTailAdmission,
   __testOnly_finishTurnReactions as finishTurnReactions,
@@ -4906,6 +4907,49 @@ describe('/rename production routing — must not pre-create a session (review P
       }
     },
   );
+
+  it.each([
+    { start: 'an ordinary message', text: 'OPENING', session: {} },
+    { start: 'a raw command that wakes a suspended session', text: '/goal OPENING', session: { cliId: 'codex', sessionLifecycle: 'suspended', suspendedColdResume: true } },
+  ])('hands over every follower of a cold start one by one: $start', async ({ text, session }) => {
+    const anchor = 'om_cold_followers_root';
+    const ds = seedThreadSession(anchor, 'cold followers');
+    Object.assign(ds.session, { cliId: 'claude-code', workingDir: '/tmp', ...session });
+    Object.assign(ds, { workingDir: '/tmp', hasHistory: true });
+    const gate = deferred();
+    mocks.downloadResources.mockImplementationOnce(async () => {
+      await gate.promise;
+      return { attachments: [], needLogin: false };
+    });
+    const reply = (turnId: string, content: string) =>
+      handleThreadReply(makeEventData(turnId, content, anchor), makeCtx(anchor, turnId));
+    // Routed before the session was registered, handled after: the later
+    // replies then do not wait for this one to finish.
+    const opening = handleNewTopic(makeEventData('om_cold_opening', text, anchor), makeCtx(anchor, 'om_cold_opening'));
+    await vi.waitFor(() => expect(ds.initialStartPending).toBe(true));
+    const followers = [reply('om_cold_second', 'SECOND'), reply('om_cold_third', 'THIRD')];
+    await vi.waitFor(() => expect(ds.session.queuedActivationTail).toHaveLength(2));
+    gate.resolve();
+    await Promise.all([opening, ...followers]);
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+
+    const send = vi.mocked(ds.worker!.send);
+    const sent = () => send.mock.calls.map(([message]: any[]) => message.turnId);
+    const confirm = () => handleQueuedActivationSubmittedAck({
+      ds, tag: 'test', ownsLifecycleMutation: () => true, updateSession: () => {}, onQueuedActivationSubmitted,
+      msg: { type: 'queued_activation_submitted', sessionId: ds.session.sessionId, activationToken: ds.session.queuedActivationToken! },
+    });
+    expect(sent()).toEqual(['om_cold_second']);
+    // Somebody writes again before the CLI has confirmed the second message.
+    await reply('om_cold_fourth', 'FOURTH');
+    for (const turnId of ['om_cold_third', 'om_cold_fourth']) {
+      await confirm();
+      expect(sent().at(-1)).toBe(turnId);
+    }
+    await confirm();
+    expect(sent()).toEqual(['om_cold_second', 'om_cold_third', 'om_cold_fourth']);
+    expect(ds.initialStartPending).toBe(false);
+  });
 
   it('parks a late follower after ACK→worker-exit and reforks it before the next inbound', async () => {
     const anchor = 'om_ack_exit_late_admission';

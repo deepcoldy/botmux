@@ -6,6 +6,8 @@
 
 `--no-wait` 只支持有同会话 sweep 续跑消费者的普通飞书话题/群/私聊 Ask。它强制使用**独立 Ask 卡片**而不是内嵌到当轮 unified reply 卡：CLI 退出后回合立即结束，内嵌未答 Ask 会被终态标记 `runtimeInvalidated` 并禁止点击，独立卡则不受回合终态影响、作答后经 sweep 续跑。native-gateway 核心 Ask（由网关在原执行内轮询）和文档/`doc:` 私聊 Ask（sweep 明确不自动恢复）会被 daemon 以 `no_wait_native_gateway_unsupported` / `no_wait_document_delivery_unsupported`（400）拒绝，这些模式仍用阻塞式 `botmux ask`。
 
+在群聊会话中（包括群共用会话被后台任务/子会话唤醒、当前轮没有飞书来源话题的场景），可用 `botmux ask buttons --into <om_xxx>` 将独立确认卡发送到本群指定话题：daemon 会校验 `<om_xxx>` 必须属于本会话所在的群且为话题根消息（拒绝跨群、不可见或话题内子回复消息）；卡片强制走独立确认卡（不内嵌到其他位置的回复卡），文字作答也限定在该目标话题内结算；答题人、超时与 `--no-wait` 续跑行为不变。显式 `--into` 属于调用参数并随回执持久化：使用同一 `--request-id` 重连时，保持同一 `--into` 会复用原请求/结果，变更或增删 `--into` 会返回 `identity_conflict`（HTTP 409），daemon 重启恢复时也保留该显式话题根（需 CLI 与 daemon 同步升级）。
+
 省略 `--timeout` 仍默认 300 秒，正数范围为 10–3600 秒。显式 `botmux ask buttons --timeout 0` 表示无截止时间，直到真人回答或宿主正式关闭/撤销。CLI 和 daemon 必须同时支持此能力：不带差异的无期限请求走 `/api/asks/no-deadline-v1`，旧 daemon 明确拒绝，不自动降级。Hook、权限确认和其他宿主 Ask 的有限超时策略不变。
 
 每次调用生成一个 requestId，连接暂时丢失时复用同一身份重连，不重复发卡。Daemon 将显式 Ask 作为自有的持久等待处理，保存原卡片身份和绝对期限。有限 Ask 重启跨过期限时返回超时，不重新开始等待；无期限 Ask 使用可 JSON 序列化的 `timeoutMs: 0`、`deadlineAt: 0`，不设置 deadline timer，恢复及 CLI 重连不会因等待时长失效。超时、失效和传输失败都不代表批准。

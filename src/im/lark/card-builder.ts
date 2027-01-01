@@ -1840,7 +1840,7 @@ export function buildStreamingCard(
   }
   // 「压缩」显示判据必须调谓词，不能手写 cliId 字面量：Builder 与 handler 共用
   // cliSupportsCompactAction——remote CLI（riff/mojo）无本地终端；无 raw passthrough 面
-  // 的 CLI（mira/mir/dsh/ebsd）发 /compact 会被帧协议丢弃或当成普通消息白烧
+  // 的 CLI（dsh/ebsd）发 /compact 会被帧协议丢弃或当成普通消息白烧
   // 一个 turn；MiniMax 经帧协议把 /compact 交给 ACP，同样由该谓词放行，但不开放任意 TUI
   // passthrough。dshRuntime='tui' 的真交互 TUI 照常显示。handler 侧另有同谓词拒绝兜底。
   if (!hidden.has('compact') && (effectiveCliId !== 'codex-app' || status === 'idle') && !isRemoteCliId(cliId) && cliSupportsCompactAction(effectiveCliId, { dshRuntime })) {

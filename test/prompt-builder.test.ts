@@ -1042,7 +1042,7 @@ describe('buildFollowUpContent', () => {
   it('routes Hermes through the shared anti-resend branch when noVisibleOutputHint is ON', () => {
     // Codex-review guard for #653: prove Hermes really lands in the shared
     // noVisibleOutputHint branch (not a special-cased bypass), so the toggle
-    // reaches it just like every other non-Mira CLI.
+    // reaches it just like every other CLI.
     (config as { noVisibleOutputHint?: boolean }).noVisibleOutputHint = true;
     try {
       const content = buildFollowUpContent('hello', SESSION_ID, { cliId: 'hermes' });
@@ -1086,17 +1086,6 @@ describe('buildFollowUpContent', () => {
     });
     expect(content).not.toContain('<session_id>');
     expect(content).toContain('path="/tmp/img.jpg"');
-  });
-
-  it('omits botmux_reminder for Mira follow-ups', () => {
-    const content = buildFollowUpContent('继续', SESSION_ID, {
-      isAdoptMode: false,
-      cliId: 'mira',
-    });
-
-    expect(content).not.toContain('<botmux_reminder>');
-    expect(content).not.toContain('<botmux_formatting>');
-    expect(content).not.toContain('botmux send');
   });
 
   it('injects <sender_note> for cursor follow-ups carrying a sender', () => {
@@ -1216,14 +1205,6 @@ describe('buildReforkCliInput', () => {
     const out = buildReforkCliInput(ds, 'hello', { cliId: 'pi' }).content;
     expect(out).not.toContain('<session_id>');
     expect(out).toContain('<user_message>');
-  });
-
-  it('omits botmux_reminder for Mira re-fork prompts', () => {
-    const ds = makeDs();
-    const out = buildReforkCliInput(ds, 'hello', { cliId: 'mira' }).content;
-    expect(out).toContain('<user_message>');
-    expect(out).not.toContain('<session_id>');
-    expect(out).not.toContain('<botmux_reminder>');
   });
 
   it('places the whiteboard hint after <botmux_reminder> and before <user_message> on re-fork', () => {
@@ -1794,7 +1775,6 @@ describe('replyDelivery=transcript envelope', () => {
     });
     expect(claudeSysTranscript).toContain(emphasis);
     expect(buildBotmuxSystemPromptText({ locale: 'zh', noTransport: true, cliId: 'claude-code' })).not.toContain(emphasis);
-    expect(buildBotmuxSystemPromptText({ locale: 'zh', cliId: 'mira' })).not.toContain(emphasis);
 
     const codexOpenTranscript = buildNewTopicPrompt('开场', 'sid-m3', 'codex', undefined, undefined, undefined, undefined, undefined,
       { name: 'Bot', openId: 'ou_bot' }, 'zh', sender, { larkAppId: 'app_test', chatId: 'oc_1' });

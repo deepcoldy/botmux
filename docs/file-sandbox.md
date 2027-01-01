@@ -539,7 +539,7 @@ fs-policy 模型下 agent 在 **readWrite 白名单区（含 workingDir）直接
 
 **不在表里的 CLI**
 
-- 闭源 / 公司内部（本次不在范围）：Seed、Relay、Aiden、CoCo、TRAE（traex）、MTR、Mira、Mir CLI、Genius、ebsd、Riff、Mojo、Remote Runner。Riff、Remote Runner 和全远端的 Mojo 不在本机执行，本地沙盒不包裹；在本机执行的 Mojo 开沙盒会拒绝启动。
+- 闭源 / 公司内部（本次不在范围）：Seed、Relay、Aiden、CoCo、TRAE（traex）、MTR、Genius、ebsd、Riff、Mojo、Remote Runner。Riff、Remote Runner 和全远端的 Mojo 不在本机执行，本地沙盒不包裹；在本机执行的 Mojo 开沙盒会拒绝启动。
 - Codex App：Linux 文件沙盒下按设计拒绝启动（runner 的控制 socket 与 bootstrap 文件在沙盒里不可见），开了白名单隔离的 bot 请改用 Codex。
 - 本机没能配通假模型、未验证：OpenCode 2（不开沙盒时假模型配置也不生效）、Hermes（本机有宿主侧的命令拦截，不开沙盒也起不来）。
 - 只能用官方账号调模型、未验证模型调用：Cursor、Copilot、Kiro。（Antigravity 2026-11-01 起已用 `modelProvider: "gemini"` + 假模型按上表实测，不再在此列。）

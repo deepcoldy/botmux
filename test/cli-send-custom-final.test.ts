@@ -36,7 +36,8 @@ function captured(stdout: unknown): any[] {
   return String(stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
     .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)));
 }
-function setup(cliId = 'codex', feedback = true, scope = 'thread', chatType = 'group', requesterMismatch = false) {
+function setup(cliId = 'codex', feedback = true, scope = 'thread', chatType = 'group', requesterMismatch = false,
+  row: Record<string, unknown> = {}) {
   const root = mkdtempSync(join(tmpdir(), 'botmux-custom-final-'));
   const dataDir = join(root, 'data');
   mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
@@ -64,6 +65,7 @@ function setup(cliId = 'codex', feedback = true, scope = 'thread', chatType = 'g
         participants: [{ openId: 'ou_requester', isBot: false }] } },
       turnReplyContexts: { [key.turnId]: { replyTargetSenderOpenId: 'ou_requester', replyTargetSenderIsBot: false } },
     }),
+    ...row,
   } });
   const run = (card: unknown = customCard, kind = 'final', args: string[] = [],
     options: { cardFile?: boolean; hostRelay?: boolean; bareDefault?: boolean; standard?: boolean } = {}) => {
@@ -416,4 +418,62 @@ describe('custom schema-2 final uses the canonical reply lifecycle', () => {
       rmSync(root, { recursive: true, force: true });
     }
   }, 40_000);
+});
+
+describe('final answers sent outside the turn\'s own conversation while feedback is on', () => {
+  /** One plain final answer: what reached Lark and what the feedback store kept of it. */
+  async function answer(args: string[], opts: { feedback?: boolean; scope?: string; row?: Record<string, unknown> } = {}) {
+    const { root, dataDir, run } = setup('codex', opts.feedback ?? true, opts.scope ?? 'thread', 'group', false, opts.row);
+    let store: SkillFeedbackStore | undefined;
+    try {
+      const result = run(undefined, 'final', ['the answer', '--no-mention', ...args], { standard: true, bareDefault: true });
+      expect(result.status, String(result.stderr)).toBe(0);
+      expect(String(result.stderr)).not.toContain('indexing failed');
+      const requests = captured(result.stdout);
+      expect(requests).toHaveLength(1);
+      expect(requests[0].body.content).toContain('the answer');
+      store = await SkillFeedbackStore.open(dataDir);
+      const delivery = store.findDeliveryByPlatformMessage('lark', key.larkAppId, 'om_separate_message')!;
+      expect(delivery).toMatchObject({ status: 'delivered', turnId: key.turnId });
+      // The end of the turn still finds the row, with or without the buttons.
+      store.recordTurnTerminal({ botAppId: key.larkAppId, sessionId: key.sessionId, turnId: key.turnId,
+        status: 'completed', completedAt: new Date().toISOString(), durationMs: 1200 });
+      expect(store.listTurnCompletionEvents()).toHaveLength(1);
+      const buttons = requests[0].body.content.includes('feedback_submit');
+      const click = await handleSkillFeedbackCardAction({ context: { open_message_id: 'om_separate_message' },
+        operator: { open_id: 'ou_requester', union_id: 'on_requester' }, action: { value: { action: 'feedback_submit', result: 'conclusive_usable' } },
+      } as any, key.larkAppId, { store, loadBaseCard: async () => JSON.parse(requests[0].body.content) });
+      return { request: requests[0], delivery, buttons, clickable: !!click.card };
+    } finally { store?.close(); rmSync(root, { recursive: true, force: true }); }
+  }
+  const inTopic = (rootMessageId: string) => ({ turnReplyContexts: { [key.turnId]: {
+    replyTargetSenderOpenId: 'ou_requester', replyTargetSenderIsBot: false, target: { mode: 'thread', rootMessageId } } } });
+
+  it.each([
+    { name: '--into another topic', args: ['--into', 'om_elsewhere'] },
+    { name: '--top-level', args: ['--top-level'] },
+    { name: '--chat-id another chat', args: ['--chat-id', 'oc_other'] },
+    { name: '--into another topic of a shared group session', args: ['--into', 'om_elsewhere'], scope: 'chat', row: inTopic('om_topic') },
+    { name: '--into a topic a shared group session has no record of', args: ['--into', 'om_elsewhere'], scope: 'chat' },
+    { name: '--into another topic when nobody is known to have asked', args: ['--into', 'om_elsewhere'],
+      row: { ownerOpenId: undefined, lastCallerOpenId: undefined, replyTargets: {}, turnReplyContexts: {} } },
+  ])('$name: goes out without the buttons, as with feedback off', async ({ args, scope, row }) => {
+    const on = await answer(args, { scope, row });
+    expect(on).toMatchObject({ buttons: false, clickable: false, delivery: { cardMode: 'card' } });
+    expect(on.delivery.policy).toBeUndefined();
+    expect(on.delivery.baseCard).toBeUndefined();
+    const off = await answer(args, { scope, row, feedback: false });
+    expect(on.request).toEqual(off.request);
+  }, 90_000);
+
+  it.each([
+    { name: 'its own topic', root: 'om_root' },
+    { name: 'the topic of this turn in a shared group session', root: 'om_topic', scope: 'chat', row: inTopic('om_topic') },
+  ])('--into $name: keeps the buttons, and they work', async ({ root, scope, row }) => {
+    const into = await answer(['--into', root], { scope, row });
+    expect(into).toMatchObject({ buttons: true, clickable: true, delivery: { cardMode: 'feedback' } });
+    expect(into.delivery.policy).toBeDefined();
+    expect(into.delivery.baseCard).toBeDefined();
+    expect(JSON.stringify(into.request)).toContain(root);
+  }, 60_000);
 });

@@ -139,22 +139,6 @@ describe('CLI_SELECT_OPTIONS / CLI_SELECT_TREE', () => {
     expect(keys.indexOf('opencode2')).toBe(keys.indexOf('opencode') + 1);
   });
 
-  it('cascades Mira into one submenu of Mira App + Mir CLI (no top-level mir)', () => {    const mira = CLI_SELECT_TREE.find((g) => g.key === 'mira');
-    expect(mira?.children?.map((c) => c.key)).toEqual(['mira', 'mir']);
-    expect(mira?.option).toBeUndefined();
-    // mir is no longer a separate top-level entry — it lives under the Mira group.
-    expect(CLI_SELECT_TREE.find((g) => g.key === 'mir')).toBeUndefined();
-    // flat list: both resolvable, mir folded under mira (no duplicate top entry)
-    const keys = CLI_SELECT_OPTIONS.map((o) => o.key);
-    expect(keys).toContain('mira');
-    expect(keys).toContain('mir');
-  });
-
-  it('resolves both Mira variants to their native cliIds (no wrapperCli)', () => {
-    expect(resolveCliSelection('mira')).toEqual({ cliId: 'mira' });
-    expect(resolveCliSelection('mir')).toEqual({ cliId: 'mir' });
-  });
-
   it('cascades CJADK into a submenu of its two × variants', () => {
     const cjadk = CLI_SELECT_TREE.find((g) => g.key === 'cjadk');
     expect(cjadk?.children?.map((c) => c.key)).toEqual(['cjadk-x-claude', 'cjadk-x-codex']);

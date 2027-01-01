@@ -10,7 +10,7 @@
 | 在浏览器里用 botmux 的 Web 终端 | 不行，用 [tmux](/tmux) |
 | 用 `/adopt` 接入已有的终端会话 | 不行，用 tmux / Herdr / Zellij |
 | 开文件沙盒（`sandbox`） | 不行，用 tmux / PTY |
-| 跑 `codex-app`、`mira`、`mir`、`dsh` | 不行，用 tmux / PTY |
+| 跑 `codex-app`、`dsh` | 不行，用 tmux / PTY |
 
 ZMX 需要**显式开启**：botmux 不会帮你安装它，`PATH` 里有 `zmx` 也不会被自动选用。
 
@@ -115,7 +115,7 @@ ZMX 的生命周期和 tmux 很像，但 botmux 从 ZMX 拿到的只是**纯文�
 遇到下面的组合，botmux 会在启动时直接拒绝，并在话题里提示怎么改：
 
 - **`/adopt`**：ZMX 会话不能被扫描或接入。要接入已有的外部会话，用 tmux / Herdr / Zellij。
-- **`codex-app`、`mira`、`mir`、`dsh`**：这些 CLI 靠隐藏的终端控制序列告诉 botmux「这一轮结束了」，纯文本屏幕里这些信号会丢失。请给它们用 tmux / PTY。
+- **`codex-app`、`dsh`**：这些 CLI 靠隐藏的终端控制序列告诉 botmux「这一轮结束了」，纯文本屏幕里这些信号会丢失。请给它们用 tmux / PTY。
 - **文件沙盒**：ZMX 会话里的 CLI 不归 botmux 直接启动，没法套上 botmux 的文件沙盒。只要 `backendType: "zmx"` 和 `sandbox: true`、全局 `BOTMUX_SANDBOX=1` 或旧配置 `readIsolation: true` 同时出现，在所有平台上都会拒绝启动。需要隔离就改用 tmux / PTY；否则关掉对应的沙盒配置。详见 [文件沙盒](/sandbox)。
 - **Antigravity 的零注入模式**：Antigravity 在 ZMX 下不能开 `promptInjection: "none"`，见 [bots.json 配置](/bots-json) 里的「零注入模式」一节。
 

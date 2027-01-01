@@ -29,8 +29,6 @@ import { createAntigravityAcpAdapter } from './antigravity-acp.js';
 import { antigravityTransport } from '../../services/antigravity-transport.js';
 import { createMtrAdapter } from './mtr.js';
 import { createHermesAdapter } from './hermes.js';
-import { createMiraAdapter } from './mira.js';
-import { createMirAdapter } from './mir.js';
 import { createTraexAdapter, traexBridgeSpec } from './traex.js';
 import { createPiAdapter, piBridgeSpec } from './pi.js';
 import { createCopilotAdapter } from './copilot.js';
@@ -85,11 +83,6 @@ const RAW_CLI_EXECUTABLES: Readonly<Record<CliId, string | undefined>> = {
   antigravity: 'agy',
   mtr: 'mtr',
   hermes: 'hermes',
-  // API-backed; no local executable is required.
-  mira: undefined,
-  // The adapter itself launches a bundled Node runner; mircli is its real
-  // second-stage dependency.
-  mir: 'mircli',
   traex: 'traex',
   pi: 'pi',
   copilot: 'copilot',
@@ -109,7 +102,7 @@ const RAW_CLI_EXECUTABLES: Readonly<Record<CliId, string | undefined>> = {
   // toggle, not directly from the CLI dropdown (absent from CLI_ID_CHOICES).
   'dsh-tui': 'dsh-tui',
   // The worker never spawns this (MojoBackend shells out per turn), but the
-  // binary DOES have to exist locally — unlike riff/mira, which are pure HTTP.
+  // binary DOES have to exist locally — unlike riff, which is pure HTTP.
   // Declaring it lets `botmux setup` fail fast on a missing install instead of
   // letting the first IM message die with ENOENT.
   mojo: 'mojo',
@@ -182,8 +175,6 @@ const CLI_SHORT_ALIASES: Readonly<Record<CliId, readonly string[]>> = {
   antigravity: [],
   mtr: [],
   hermes: [],
-  mira: [],
-  mir: [],
   traex: ['traecli', 'trae'],
   pi: [],
   copilot: [],
@@ -428,7 +419,7 @@ export interface CliAdapterOptions {
   readonly inspection?: ExecutableInspectionOptions;
 }
 
-export { createClaudeCodeAdapter, createSeedAdapter, createRelayAdapter, createAidenAdapter, createCocoAdapter, createCodexAdapter, createCodexAppAdapter, createCursorAdapter, createGeniusAdapter, createOpenCodeAdapter, createOpenCode2Adapter, createMiMoCodeAdapter, createAntigravityAdapter, createMtrAdapter, createHermesAdapter, createMiraAdapter, createMirAdapter, createTraexAdapter, createPiAdapter, createCopilotAdapter, createOhMyPiAdapter, createEbsdAdapter, createKimiAdapter, createCodemAdapter, createGrokAdapter, createKiroCliAdapter, createRiffAdapter, createReasonixAdapter, createDshAdapter, createDshWebAdapter, createDshTuiAdapter, createMojoAdapter, createMinimaxAdapter, createRemoteRunnerAdapter, createZcodeAdapter, createDoubaoAdapter, createDoubaoAcpAdapter, createNcaAdapter, createAtomcodeAdapter, createCodebuddyAdapter, createQodercliAdapter, createLinboAdapter };
+export { createClaudeCodeAdapter, createSeedAdapter, createRelayAdapter, createAidenAdapter, createCocoAdapter, createCodexAdapter, createCodexAppAdapter, createCursorAdapter, createGeniusAdapter, createOpenCodeAdapter, createOpenCode2Adapter, createMiMoCodeAdapter, createAntigravityAdapter, createMtrAdapter, createHermesAdapter, createTraexAdapter, createPiAdapter, createCopilotAdapter, createOhMyPiAdapter, createEbsdAdapter, createKimiAdapter, createCodemAdapter, createGrokAdapter, createKiroCliAdapter, createRiffAdapter, createReasonixAdapter, createDshAdapter, createDshWebAdapter, createDshTuiAdapter, createMojoAdapter, createMinimaxAdapter, createRemoteRunnerAdapter, createZcodeAdapter, createDoubaoAdapter, createDoubaoAcpAdapter, createNcaAdapter, createAtomcodeAdapter, createCodebuddyAdapter, createQodercliAdapter, createLinboAdapter };
 
 /** The CLI id a session actually runs with.
  *
@@ -509,8 +500,6 @@ export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: Cl
       ? createAntigravityAcpAdapter(pathOverride) : createAntigravityAdapter(pathOverride);
     case 'mtr': return createMtrAdapter(pathOverride);
     case 'hermes': return createHermesAdapter(pathOverride);
-    case 'mira': return createMiraAdapter(pathOverride);
-    case 'mir': return createMirAdapter(pathOverride);
     case 'traex': return createTraexAdapter(pathOverride);
     case 'pi': return createPiAdapter(pathOverride);
     case 'copilot': return createCopilotAdapter(pathOverride);

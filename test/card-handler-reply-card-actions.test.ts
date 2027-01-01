@@ -1392,7 +1392,7 @@ describe('/models shortcut', () => {
     expect(deliverEphemeralOrReplyMock).not.toHaveBeenCalled();
   });
 
-  it.each(['codex-app', 'minimax', 'mira'])('does not offer a raw model picker for %s', async cliId => {
+  it.each(['codex-app', 'minimax'])('does not offer a raw model picker for %s', async cliId => {
     const reply = vi.fn(async () => 'om_reply');
     await showSessionModelPicker(makeDs({ sessionOverrides: { cliId } as any }), ROOT, OWNER, undefined, reply, 'zh');
     expect(reply).toHaveBeenCalled();

@@ -10843,6 +10843,8 @@ const ASK_HELP_BODY = [
   '  ask control describe|inspect|retire|release --control-file <file>   宿主受管控制，精确绑定原请求/轮/代次',
   '  ask buttons --mention <ou_id>        在卡片里 @ 该成员。仅本应用通讯录查得到的真人有效，',
   '                                       否则只丢掉 @，卡片照发',
+  '  ask buttons --into <om_xxx>          将独立确认卡发送到本群指定话题（仅同群有效，daemon 校验归属）；',
+  '                                       文字作答也限定在该话题内结算，且 --into 纳入 --request-id 调用身份',
   '  ask buttons [--multi] --options "a,b" "<问题>"',
   '                                       把选择题做成按钮卡片抛给飞书；--multi 返回逗号分隔的多个 key',
   '                                       （无 hook 的 CLI 用它把决策引到人；也可省略 buttons 走裸别名）',
@@ -18791,11 +18793,15 @@ async function cmdSend(
   feedbackPolicy = feedbackPolicyForScheduledSend({ policy: feedbackPolicy,
     requesterSubjectId: feedbackRequesterSubjectId,
     authenticatedTurnId: authoritativeOriginTurnCtx?.turnId, session: scheduledOrigin });
-  // Replying back into a followed cross-thread / cross-chat origin topic is a
-  // legitimate final delivery for that turn. Feedback controls belong to the
-  // origin session's chat, so omit them instead of refusing `--response-kind final`.
-  if (feedbackPolicy && effectiveResponseKind === 'final' && replyingToFollowedThread
-    && !asVoice && !sendTopLevel && !vcMeetingManagedSendOrigin) {
+  // A final answer delivered outside this turn's own conversation (a followed
+  // thread, another topic or chat, the group's top level, a voice or managed
+  // meeting message) is still a legitimate final delivery. Feedback controls
+  // belong to the turn's own conversation, so omit them there instead of
+  // refusing the send: turning feedback on must not stop an answer from going
+  // out. An `--into` that names the turn's own topic stays inside it.
+  if (feedbackPolicy && effectiveResponseKind === 'final'
+    && (replyingToFollowedThread || asVoice || sendTopLevel || !!vcMeetingManagedSendOrigin
+      || (sendInto ? !reachesTurnConversation({ mode: 'thread', rootMessageId: sendInto }) : !!overrideChatId))) {
     feedbackPolicy = undefined;
   }
   const feedbackDowngradeHint = (reason?: string) => reason === 'capability_check_failed'
@@ -18854,10 +18860,6 @@ async function cmdSend(
   if (feedbackPolicy && effectiveResponseKind === 'final' && feedbackPolicy.audience === 'requester' && !feedbackRequesterSubjectId) {
     try { scheduledSendAttempt?.fail(new Error('requester identity missing for final feedback')); } catch { /* best-effort */ }
     console.error('botmux send: 无法确认本次提问者身份，不能发送带反馈控件的最终回答');
-    process.exit(2);
-  }
-  if (feedbackPolicy && effectiveResponseKind === 'final' && (asVoice || sendTopLevel || !!overrideChatId || !!sendInto || !!vcMeetingManagedSendOrigin)) {
-    console.error('botmux send: --response-kind final 仅支持当前会话内的最终答案卡片');
     process.exit(2);
   }
   // Ambiguity gate for --mention-back. --mention-back means "@ back the one
@@ -25591,7 +25593,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     process.exit(2);
   }
 
-  const { findMissingAskEnv, parseAskOptions, parseAskQuestionsFile, parseAskTimeoutSeconds, parseAskMention, parseAskRequestId, parseAskAnswererLabel,
+  const { findMissingAskEnv, parseAskOptions, parseAskQuestionsFile, parseAskTimeoutSeconds, parseAskMention, parseAskInto, parseAskRequestId, parseAskAnswererLabel,
     parseAskTitle, parseAskTemplate, parseAskBodyMarkdown, parseAskLayout, parseAskTimeoutDefault, AskArgsError } =
     await import('./core/ask-args.js');
   type AskJsonOutput = import('./core/ask-types.js').AskJsonOutput;
@@ -25630,6 +25632,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
   let questions;
   let timeoutMs;
   let mentionedOpenId;
+  let intoRootMessageId;
   let answererLabel;
   let requestId;
   let title;
@@ -25652,6 +25655,10 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     title = parseAskTitle(shellValue('--title', 'title_invalid'));
     template = parseAskTemplate(shellValue('--template', 'template_invalid'));
     layout = parseAskLayout(shellValue('--layout', 'layout_invalid'));
+    if (rest.filter(arg => arg === '--into' || arg.startsWith('--into=')).length > 1) {
+      throw new AskArgsError('into_invalid', '--into 只能指定一个话题根消息 ID');
+    }
+    intoRootMessageId = parseAskInto(shellValue('--into', 'into_invalid'));
     const bodyFile = shellValue('--body-file', 'body_invalid');
     const timeoutDefaultRaw = shellValue('--timeout-default', 'timeout_default_invalid'); // checked once options/timeout are known
     if (layout === 'row' && (multiSelect || hasQuestionsFile)) {
@@ -25782,6 +25789,8 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     // `botmux ask --mention <open_id>`：daemon 确认对方是本应用通讯录里的真人后，在卡片
     // 问题前注入真实 <at> 让对方收到通知；确认不了就只丢掉 @（at 到 bot 会让整卡 100290）。
     ...(mentionedOpenId ? { mentionedOpenId } : {}),
+    // `botmux ask --into <om_xxx>`：显式把独立确认卡发进本群指定话题（daemon 校验同群归属）。
+    ...(intoRootMessageId ? { intoRootMessageId } : {}),
   };
 
   const protectAskWait = () => {
@@ -28210,8 +28219,6 @@ if (__entrySubcommand) {
   else if (__entrySubcommand === 'arkloop-runner') await import('./arkloop-runner.js');
   else if (__entrySubcommand === 'doubao-runner') await import('./doubao-runner.js');
   else if (__entrySubcommand === 'dsh-runner') await import('./dsh-runner.js');
-  else if (__entrySubcommand === 'mira-runner') await import('./mira-runner.js');
-  else if (__entrySubcommand === 'mir-runner') await import('./mir-runner.js');
   else if (__entrySubcommand === 'lark-tool-runner') {
     await import('./lark-tool-runner.js');
     process.exit(process.exitCode ?? 0);
