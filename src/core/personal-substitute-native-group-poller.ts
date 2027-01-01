@@ -887,7 +887,8 @@ export class PersonalSubstituteNativeGroupPoller {
       // The durable FIFO/opening write owns the turn; only heal the cursor.
       if (!this.persistedOutcome(chat.chatId, messageId)) {
         if (signal.aborted || !this.failingDeliveries.giveUp({
-          messageId, ...(chat.chatName ? { chatName: chat.chatName } : {}),
+          messageId, eventId: message.eventId,
+          ...(chat.chatName ? { chatName: chat.chatName } : {}),
           reason: error instanceof Error ? error.message : String(error),
         }, this.now())) throw new NativeGroupDeliveryFailure();
       }

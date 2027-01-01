@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -34,9 +35,10 @@ function fixture() {
   const sent: Array<{ key: string; content: string }> = [];
   const attempts: string[] = [];
   const state = { now: Date.parse('2026-12-29T08:00:00.000Z'), sendable: true };
-  const create = () => new PersonalSubstituteIntakeWatch({
+  const create = (customNotify?: (content: string, key: string) => Promise<unknown>) => new PersonalSubstituteIntakeWatch({
     larkAppId: 'cli_target', dataDir, locale: () => 'zh', now: () => state.now,
     notify: async (content, key) => {
+      if (customNotify) { await customNotify(content, key); return; }
       attempts.push(key);
       if (!state.sendable) throw new Error('offline');
       sent.push({ key, content });
@@ -53,7 +55,7 @@ function fixture() {
       await watch.check();
     }
   };
-  return { state, sent, attempts, create, pass };
+  return { dataDir, state, sent, attempts, create, pass };
 }
 
 describe('AI Twin intake watch', () => {
@@ -211,6 +213,27 @@ describe('AI Twin intake watch', () => {
     expect(sent).toHaveLength(1);
   });
 
+  it('does not let a persisted future outage timestamp suppress alerts after an in-process clock rollback', async () => {
+    const { state, sent, create, pass } = fixture();
+    const watch = create();
+    state.sendable = false;
+    await pass(watch, 6, { group: DOWN });
+    state.now -= 60 * MINUTE;
+    state.sendable = true;
+    await pass(watch, 6, { group: DOWN });
+    expect(sent).toHaveLength(1);
+  });
+
+  it('does not let a persisted future outage timestamp suppress alerts after a restart', async () => {
+    const { state, sent, create, pass } = fixture();
+    state.sendable = false;
+    await pass(create(), 6, { group: DOWN });
+    state.now -= 60 * MINUTE;
+    state.sendable = true;
+    await pass(create(), 6, { group: DOWN });
+    expect(sent).toHaveLength(1);
+  });
+
   it('sends a notice that did not get through again under the same key', async () => {
     const { state, sent, attempts, create, pass } = fixture();
     const watch = create();
@@ -223,6 +246,141 @@ describe('AI Twin intake watch', () => {
     expect(new Set(attempts)).toEqual(new Set([sent[0].key]));
     await pass(watch, 60, { group: OK });
     expect(sent).toHaveLength(2);
+  });
+
+  it('persists an in-flight outage before restart so recovery can still be reported', async () => {
+    const { state, sent, create, pass } = fixture();
+    const interrupted = create(async () => new Promise<void>(() => {}));
+    interrupted.note('group', DOWN);
+    state.now += 5 * MINUTE;
+    void interrupted.check();
+    interrupted.stop();
+    state.sendable = true;
+    await pass(create(), 6, { group: OK });
+    expect(sent).toHaveLength(1);
+  });
+
+  it('keeps the original notification identity when an in-flight outage retries after restart', async () => {
+    const { state, create } = fixture();
+    const attempts: string[] = [];
+    const interrupted = create(async (_content, key) => {
+      attempts.push(key);
+      return new Promise<void>(() => {});
+    });
+    interrupted.note('group', DOWN);
+    state.now += 5 * MINUTE;
+    void interrupted.check();
+    interrupted.stop();
+    const restarted = create(async (_content, key) => { attempts.push(key); });
+    restarted.note('group', DOWN);
+    await restarted.check();
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]).toBe(attempts[0]);
+  });
+
+  it('persists an outage whose notice never got through so recovery can still be reported after a restart', async () => {
+    const { state, sent, create, pass } = fixture();
+    state.sendable = false;
+    await pass(create(), 6, { group: DOWN });
+    state.sendable = true;
+    await pass(create(), 6, { group: OK });
+    expect(sent).toHaveLength(1);
+    // A second restart must not replay the completed recovery summary.
+    await pass(create(), 6, { group: OK });
+    expect(sent).toHaveLength(1);
+  });
+
+  it('does not acknowledge changed outage content under an earlier idempotency key', async () => {
+    const { state, create } = fixture();
+    const delivered = new Map<string, string>();
+    const attempts: string[] = [];
+    let uncertain = true;
+    const watch = create(async (content, key) => {
+      attempts.push(key);
+      if (delivered.has(key)) return;
+      delivered.set(key, content);
+      if (uncertain) { uncertain = false; throw new Error('response lost after commit'); }
+    });
+    watch.note('plugin', DOWN);
+    state.now += 5 * MINUTE;
+    await watch.check();
+    watch.note('plugin', UNAUTHORIZED);
+    state.now += 5 * MINUTE;
+    await watch.check();
+    expect(delivered.size).toBe(2);
+    expect(new Set(attempts).size).toBe(2);
+    expect(new Set(delivered.values()).size).toBe(2);
+  });
+
+  it('does not resurrect a cleared announcement when a source is disabled during notification', async () => {
+    const { state, sent, attempts, create, pass } = fixture();
+    let releaseFirst: (() => void) | undefined;
+    let first = true;
+    const watch = create(async (content, key) => {
+      attempts.push(key);
+      if (!first) { sent.push({ content, key }); return; }
+      first = false;
+      await new Promise<void>(resolve => {
+        releaseFirst = () => { sent.push({ content, key }); resolve(); };
+      });
+    });
+    watch.note('plugin', DOWN);
+    state.now += 5 * MINUTE;
+    const notifying = watch.check();
+    expect(attempts).toHaveLength(1);
+    watch.note('plugin', { state: 'off' });
+    releaseFirst!();
+    await notifying;
+    state.now += 60 * MINUTE;
+    await watch.check();
+    watch.note('plugin', WORKING);
+    await pass(watch, 5, { plugin: DOWN });
+    expect(sent).toHaveLength(2);
+    expect(new Set(attempts).size).toBe(2);
+  });
+
+  it('does not commit a late failure into a source that was immediately reenabled', async () => {
+    const { state, sent, attempts, create, pass } = fixture();
+    let releaseFirst: (() => void) | undefined;
+    let first = true;
+    const watch = create(async (content, key) => {
+      attempts.push(key);
+      if (!first) { sent.push({ content, key }); return; }
+      first = false;
+      await new Promise<void>((_resolve, reject) => {
+        releaseFirst = () => reject(new Error('offline'));
+      });
+    });
+    watch.note('plugin', DOWN);
+    state.now += 5 * MINUTE;
+    const notifying = watch.check();
+    watch.note('plugin', { state: 'off' });
+    watch.note('plugin', WORKING);
+    releaseFirst!();
+    await notifying;
+    await pass(watch, 6, { plugin: OK });
+    expect(sent).toHaveLength(0);
+  });
+
+  it('persists clearing an untold outage when a source is switched off', async () => {
+    const { state, sent, create, pass } = fixture();
+    const watch = create();
+    state.sendable = false;
+    await pass(watch, 6, { plugin: DOWN });
+    watch.note('plugin', { state: 'off' });
+    state.sendable = true;
+    await pass(create(), 6, { plugin: OK });
+    expect(sent).toHaveLength(0);
+  });
+
+  it('reads the legacy top-level announced map without repeating an outage', async () => {
+    const { sent, create, pass, dataDir } = fixture();
+    const directory = join(dataDir, '.personal-substitute-alerts');
+    const name = createHash('sha256').update('cli_target').digest('hex');
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, `${name}.intake.json`), JSON.stringify({ group: ['provider'] }));
+    await pass(create(), 20, { group: DOWN });
+    expect(sent).toHaveLength(0);
   });
 
   it('has nothing to say about a source that was switched off', async () => {
@@ -276,6 +434,36 @@ describe('undeliverable questions', () => {
     expect(fail('om_rare', 61 * MINUTE)).toBe(true);
     expect(fail('om_rare', 62 * MINUTE)).toBe(true);
     expect(reported).toEqual(['om_rare']);
+  });
+
+  it('tracks distinct event identities independently when their message ids collide', () => {
+    const reported: string[] = [];
+    const failing = new FailingDeliveries(MINUTE, question => { reported.push(question.eventId ?? question.messageId); });
+    const first = { messageId: '9007199254740991', eventId: 'event-a', reason: 'broken-a' };
+    const second = { messageId: '9007199254740991', eventId: 'event-b', reason: 'broken-b' };
+    expect(failing.giveUp(first, 0)).toBe(false);
+    expect(failing.giveUp(first, 1_000)).toBe(false);
+    expect(failing.giveUp(first, 61_000)).toBe(true);
+    expect(failing.giveUp(second, 61_000)).toBe(false);
+    expect(failing.giveUp(second, 62_000)).toBe(false);
+    expect(failing.giveUp(second, 122_000)).toBe(true);
+    expect(reported).toEqual(['event-a', 'event-b']);
+  });
+
+  it('restarts a pending failure window after a clock rollback without reviving terminal outcomes', () => {
+    const reported: string[] = [];
+    const failing = new FailingDeliveries(5 * MINUTE, question => { reported.push(question.messageId); });
+    const question = { messageId: 'om_clock', eventId: 'event-clock', reason: 'broken' };
+    const noon = Date.parse('2027-01-01T12:00:00.000Z');
+    expect(failing.giveUp(question, noon)).toBe(false);
+    expect(failing.giveUp(question, noon + 1_000)).toBe(false);
+    const rolledBack = noon - 60 * MINUTE;
+    expect(failing.giveUp(question, rolledBack)).toBe(false);
+    expect(failing.giveUp(question, rolledBack + 2 * MINUTE)).toBe(false);
+    expect(failing.giveUp(question, rolledBack + 5 * MINUTE)).toBe(true);
+    expect(reported).toEqual(['om_clock']);
+    expect(failing.giveUp(question, rolledBack - 60 * MINUTE)).toBe(true);
+    expect(reported).toEqual(['om_clock']);
   });
 
   it('bounds a delivery that never returns and passes every other outcome through', async () => {
@@ -362,6 +550,30 @@ describe('notices about skipped questions', () => {
     run.state.sendable = true;
     await eventually(() => expect(run.told()).toBe(1));
     notices.dispose();
+  });
+
+  it('keep distinct events with one message id in the persisted waiting batch', async () => {
+    const run = alerts();
+    const first = run.create(60_000);
+    first.report({ ...question(7), eventId: 'event-a' });
+    first.report({ ...question(7), eventId: 'event-b' });
+    first.dispose();
+    const second = run.create();
+    second.start();
+    await eventually(() => expect(run.told()).toBe(2));
+    second.dispose();
+    expect(run.sent).toHaveLength(1);
+  });
+
+  it('use event identity in notification idempotency keys', async () => {
+    const run = alerts();
+    const notices = run.create(1);
+    notices.report({ ...question(8), eventId: 'event-a' });
+    await eventually(() => expect(run.told()).toBe(1));
+    notices.report({ ...question(8), eventId: 'event-b' });
+    await eventually(() => expect(run.told()).toBe(2));
+    notices.dispose();
+    expect(new Set(run.sent.map(notice => notice.key)).size).toBe(2);
   });
 
   it('survive a restart, and do not come sooner because of it', async () => {

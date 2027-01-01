@@ -2137,6 +2137,7 @@ describe('plugin intake that keeps going', () => {
     const reports: string[] = [];
     const states: string[] = [];
     const unanswered: string[] = [];
+    const unansweredEvents: string[] = [];
     const pass = async (ms: number) => {
       clock.now += ms;
       await new Promise(resolve => setTimeout(resolve, 0));
@@ -2165,10 +2166,13 @@ describe('plugin intake that keeps going', () => {
         reports.push(label);
         if (label !== 'working' && states.at(-1) !== label) states.push(label);
       },
-      onUnanswered: question => { unanswered.push(question.messageId); },
+      onUnanswered: question => {
+        unanswered.push(question.messageId);
+        unansweredEvents.push(question.eventId ?? question.messageId);
+      },
       ...patch,
     });
-    return { clock, reports, states, unanswered, poller };
+    return { clock, reports, states, unanswered, unansweredEvents, poller };
   }
 
   const start = (since: string) => since === 'now' ? { cursor: 'c0', messages: [] } : undefined;
@@ -2230,6 +2234,40 @@ describe('plugin intake that keeps going', () => {
       // The owner was told that it is skipped, so it stays skipped.
       expect(attempts.slice(attempts.indexOf('om_answered'))).toEqual(['om_answered', 'om_slow', 'om_slow']);
     } finally { await run.poller.stop(); }
+  });
+
+  it('tracks failures independently for distinct events that share a provider message id', async () => {
+    const first = message({
+      eventId: 'shared-provider-a', providerMessageId: '9007199254740991', openMessageId: undefined,
+      chatId: 'oc_first', providerChatId: 'oc_first', openChatId: undefined, chatName: 'First chat',
+    });
+    const second = message({
+      eventId: 'shared-provider-b', providerMessageId: '9007199254740991', openMessageId: undefined,
+      chatId: 'oc_second', providerChatId: 'oc_second', openChatId: undefined, chatName: 'Second chat',
+    });
+    const attempts: string[] = [];
+    let releaseSecondThird: (() => void) | undefined;
+    const secondThird = new Promise<void>(resolve => { releaseSecondThird = () => resolve(); });
+    const run = watched({
+      poll: since => start(since) ?? (since === 'c0'
+        ? { cursor: 'c1', messages: [first, second] } : { cursor: since, messages: [] }),
+    }, async received => {
+      attempts.push(received.eventId);
+      if (received.eventId === second.eventId
+          && attempts.filter(id => id === second.eventId).length === 3) await secondThird;
+      throw new Error(`fixture_busy_${received.eventId}`);
+    });
+    run.poller.start();
+    try {
+      await vi.waitFor(() => expect(attempts.filter(id => id === second.eventId)).toHaveLength(3), { timeout: 4_000 });
+      // The third attempt is still in flight, so the second event has not had
+      // its own 60-second window and must not inherit the first one's outcome.
+      expect(run.unansweredEvents).toEqual([first.eventId]);
+      expect(run.unansweredEvents).not.toContain(second.eventId);
+    } finally {
+      releaseSecondThird?.();
+      await run.poller.stop();
+    }
   });
 
   it('shows that it is still at it with every handled message of a large batch', async () => {

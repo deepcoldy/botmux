@@ -934,7 +934,8 @@ export class PersonalSubstituteNativeP2pPoller {
         // A durable FIFO/opening write owns even a turn whose cleanup failed.
         if (!this.persistedOutcome(chatId, messageId)) {
           if (signal.aborted || !this.failingDeliveries.giveUp({
-            messageId, ...(converted.message.chatName ? { chatName: converted.message.chatName } : {}),
+            messageId, eventId: converted.message.eventId,
+            ...(converted.message.chatName ? { chatName: converted.message.chatName } : {}),
             reason: error instanceof Error ? error.message : String(error),
           }, this.now())) throw new NativeP2pDeliveryFailure();
         }

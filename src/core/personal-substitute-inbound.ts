@@ -1497,6 +1497,7 @@ export class PersonalSubstituteInboundPoller {
             // handled must not hold the others back for long.
             if (stale() || !this.failingDeliveries.giveUp({
               messageId: message.openMessageId ?? message.providerMessageId,
+              eventId: message.eventId,
               ...(message.chatName ? { chatName: message.chatName } : {}),
               reason: error instanceof Error ? error.message : String(error),
             }, this.now())) {
