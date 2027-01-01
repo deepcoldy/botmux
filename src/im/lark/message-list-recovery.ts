@@ -8,6 +8,8 @@
  *   `partialRecovery` and keep their existing fail-closed behavior unchanged.
  * - Page 1 failures, zero retained messages, auth/permission/scope/boundary
  *   rejections, and explicit caller cancellation NEVER degrade to partial data.
+ * - An incomplete error chain cannot rule out a nested rejection and must
+ *   never be treated as a transient failure.
  * - Recoverable later-page failures (transient network/timeout/5xx/429/known
  *   transient Lark codes) preserve already-fetched authorized messages, record
  *   an explicit structured gap, and stay uncached so callers can retry later.
@@ -23,26 +25,29 @@ import { LarkCallTimeoutError } from './lark-get.js';
 
 const MAX_CHAIN_NODES = 16;
 
-function collectErrorChain(err: unknown): unknown[] {
-  const chain: unknown[] = [];
-  const seen = new Set<unknown>();
-  const queue: unknown[] = [err];
-  while (queue.length > 0 && chain.length < MAX_CHAIN_NODES) {
-    const cur = queue.shift();
-    if (cur === undefined || cur === null || seen.has(cur)) continue;
-    seen.add(cur);
-    chain.push(cur);
-    if (typeof cur === 'object') {
-      const record = cur as { cause?: unknown; errors?: unknown };
-      if (record.cause !== undefined) queue.push(record.cause);
-      if (Array.isArray(record.errors)) {
-        for (const sub of record.errors) {
-          if (sub !== undefined) queue.push(sub);
-        }
+function collectErrorChain(err: unknown): { nodes: Set<unknown>; truncated: boolean } {
+  // Set iteration visits newly added nodes in insertion order. Deduplicate
+  // before checking the limit so cycles and shared causes do not spend it.
+  const nodes = new Set<unknown>();
+  function enqueue(node: unknown): boolean {
+    if (node === undefined || node === null || nodes.has(node)) return true;
+    if (nodes.size >= MAX_CHAIN_NODES) return false;
+    nodes.add(node);
+    return true;
+  }
+
+  enqueue(err);
+  for (const node of nodes) {
+    if (typeof node !== 'object') continue;
+    const record = node as { cause?: unknown; errors?: unknown };
+    if (!enqueue(record.cause)) return { nodes, truncated: true };
+    if (Array.isArray(record.errors)) {
+      for (const sub of record.errors) {
+        if (!enqueue(sub)) return { nodes, truncated: true };
       }
     }
   }
-  return chain;
+  return { nodes, truncated: false };
 }
 
 function extractSingleErrorShape(err: unknown): {
@@ -88,7 +93,7 @@ function extractReadErrorShape(err: unknown): {
   let larkCode: number | undefined;
   let httpStatus: number | undefined;
   let message = '';
-  for (const node of collectErrorChain(err)) {
+  for (const node of collectErrorChain(err).nodes) {
     const shape = extractSingleErrorShape(node);
     if (!message && shape.message) message = shape.message;
     if (larkCode === undefined && shape.larkCode !== undefined) larkCode = shape.larkCode;
@@ -244,12 +249,13 @@ export function isAbortCancellationError(err: unknown, signal?: AbortSignal): bo
  *  so any wrapped auth/scope/permission/quota/transport-disabled error fails
  *  closed even if the outer wrapper message mentions transient wording. */
 export function isRecoverableLaterPageError(err: unknown, signal?: AbortSignal): boolean {
-  if (isAbortCancellationError(err, signal)) return false;
+  if (signal?.aborted) return false;
 
-  const chain = collectErrorChain(err);
+  const { nodes, truncated } = collectErrorChain(err);
+  if (truncated) return false;
   let hasTransientSignal = false;
 
-  for (const node of chain) {
+  for (const node of nodes) {
     if (isAbortCancellationError(node)) return false;
     if (node && typeof node === 'object' && (node as { name?: unknown }).name === 'LarkTransportDisabledError') {
       return false;
