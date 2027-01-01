@@ -196,19 +196,22 @@ describe('extractInteractiveCardReplyText', () => {
     })).toBe('真实正文');
   });
 
-  it('leaves the feedback control subtree out but keeps third-party same-prefix containers', () => {
+  it('drops only structurally proven feedback controls and keeps third-party id collisions', () => {
     const cell = (element_id: string, text: string) => ({
       tag: 'interactive_container', element_id, behaviors: [], elements: [{ tag: 'div', text: { tag: 'plain_text', content: text } }],
     });
-    const feedback = {
-      tag: 'column_set', element_id: 'botmux_feedback',
-      columns: [{ tag: 'column', elements: [cell('botmux_act_fb_0', 'Good')] }],
-    };
+    const feedback = (control: unknown) => ({
+      tag: 'column_set', element_id: 'botmux_feedback', columns: [{ tag: 'column', elements: [control] }],
+    });
     expect(extractInteractiveCardReplyText({ schema: '2.0', body: { elements: [
       { tag: 'markdown', content: 'answer' },
-      feedback,
+      feedback(cell('botmux_act_fb_0', 'Good')),
+      feedback({ tag: 'button', text: { tag: 'plain_text', content: 'Good' }, behaviors: [] }),
       cell('botmux_act_notice', 'Payment approved'),
-    ] } })).toBe('answer\nPayment approved');
+      { tag: 'markdown', element_id: 'botmux_feedback', content: 'Third-party exact-id markdown' },
+      cell('botmux_feedback', 'Third-party exact-id container'),
+      feedback({ tag: 'markdown', content: 'Third-party mixed column' }),
+    ] } })).toBe('answer\nPayment approved\nThird-party exact-id markdown\nThird-party exact-id container\nThird-party mixed column');
   });
 
   it('bounds pathological nesting and size instead of recursing or scanning without limit', () => {

@@ -40,3 +40,37 @@ export function buildCompactActionCell(cell: CompactActionCell): Record<string, 
     ],
   };
 }
+
+type CardElement = {
+  tag?: unknown;
+  element_id?: unknown;
+  columns?: unknown;
+  elements?: unknown;
+};
+
+function isFeedbackControl(element: unknown): boolean {
+  const control = element as CardElement | null | undefined;
+  if (!control || typeof control !== 'object') return false;
+  if (control.tag === 'button') return true;
+  if (control.tag !== 'interactive_container' || typeof control.element_id !== 'string') return false;
+  const prefix = `${COMPACT_ACTION_ID_PREFIX}fb_`;
+  return control.element_id.startsWith(prefix) && /^\d+$/.test(control.element_id.slice(prefix.length));
+}
+
+/**
+ * Ownership proof for text projections: a public element id alone is not enough.
+ * Require the exact feedback column_set and only known bordered/plain controls,
+ * so third-party markdown, containers and lookalike mixed columns keep their text.
+ */
+export function isBotmuxFeedbackElement(element: unknown): boolean {
+  const node = element as CardElement | null | undefined;
+  if (!node || typeof node !== 'object' || node.tag !== 'column_set'
+    || node.element_id !== 'botmux_feedback' || !Array.isArray(node.columns) || node.columns.length === 0) return false;
+  const controls: unknown[] = [];
+  for (const column of node.columns) {
+    const value = column as CardElement | null | undefined;
+    if (!value || typeof value !== 'object' || value.tag !== 'column' || !Array.isArray(value.elements)) return false;
+    controls.push(...value.elements);
+  }
+  return controls.length > 0 && controls.every(isFeedbackControl);
+}
