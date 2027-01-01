@@ -49,6 +49,7 @@ import * as sessionStore from '../src/services/session-store.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 import { WorkerOutputJournal } from '../src/services/worker-output-journal.js';
+import { PersonalSubstituteNativeP2pStore } from '../src/services/personal-substitute-native-p2p-store.js';
 import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../src/types.js';
 
 type Kind = 'native group' | 'native DM' | 'native DM private Bot' | 'Bot WS group';
@@ -375,7 +376,7 @@ describe('owner answers survive a daemon that dies during the provider request',
     expect(storedOutput(resumed)).toMatchObject({ state: 'settled', receipt: { status: 'suppressed' } });
   });
 
-  it.each(NATIVE.flatMap(kind => ['direct', 'handed-off'].flatMap(path =>
+  it.each(ALL.flatMap(kind => ['direct', 'handed-off'].flatMap(path =>
     (['after the receipt', 'after the turn was marked answered'] as const).flatMap(when =>
       [2, 61, 3 * 24 * 60].map(minutes => [kind, path, when, minutes] as const)))))(
     '%s: a %s answer whose daemon died %s is settled as delivered %i minutes later', async (kind, path, when, minutes) => {
@@ -390,6 +391,50 @@ describe('owner answers survive a daemon that dies during the provider request',
       expect(fixture.ownerDm).not.toHaveBeenCalled();
       expect(storedOutput(resumed)).toMatchObject({ state: 'settled', receipt: { status: 'delivered', messageId: 'om_answer' } });
     });
+
+  it('adopts a delivered personal-outbox receipt after the session moves chats', async () => {
+    const turn = finishedTurn('native DM');
+    await crash(turn, 'after the receipt');
+    vi.restoreAllMocks();
+    turn.ds.worker!.killed = true;
+    vi.setSystemTime(Date.now() + 61 * MINUTE);
+    const resumed = await recoverAfterRestart(turn, { prepare: next => {
+      next.ds.chatId = next.ds.session.chatId = 'oc_rehomed_after_receipt';
+      setActiveSessionsRegistry(new Map([[activeSessionKey(next.ds), next.ds]]));
+    } });
+    expect(fixture.post).not.toHaveBeenCalled();
+    expect({ dms: fixture.ownerDm.mock.calls.length, stored: storedOutput(resumed) }).toMatchObject({
+      dms: 0, stored: { state: 'settled', receipt: { status: 'delivered', messageId: 'om_answer' } },
+    });
+  });
+
+  it('repairs a personal-only native-platform thread receipt after the retry window', async () => {
+    const asThread = (turn: Turn): void => {
+      const target = { mode: 'thread' as const, rootMessageId: 'om_question' };
+      turn.target = target;
+      turn.policy.personalBridge!.source!.replyTarget = target;
+      turn.ds.scope = turn.ds.session.scope = 'thread';
+      turn.ds.session.rootMessageId = 'om_question';
+      turn.sink.context.target = target;
+      setActiveSessionsRegistry(new Map([[activeSessionKey(turn.ds), turn.ds]]));
+    };
+    const turn = finishedTurn('native DM');
+    asThread(turn);
+    new PersonalSubstituteNativeP2pStore(config.session.dataDir).ensureOwner(app, owner.openId, 0, Date.now());
+    await crash(turn, 'after the receipt');
+    vi.restoreAllMocks();
+    turn.ds.worker!.killed = true;
+    vi.setSystemTime(Date.now() + 61 * MINUTE);
+    const store = new PersonalSubstituteNativeP2pStore(config.session.dataDir);
+    expect(store.trackedThreads(app, owner.openId)).toEqual([]);
+    const resumed = await recoverAfterRestart(turn, { prepare: asThread });
+    expect(fixture.post).not.toHaveBeenCalled();
+    expect(fixture.ownerDm).not.toHaveBeenCalled();
+    expect(storedOutput(resumed)).toMatchObject({ state: 'settled', receipt: { status: 'delivered', messageId: 'om_answer' } });
+    expect(store.trackedThreads(app, owner.openId)).toMatchObject([
+      { thread: { rootMessageId: 'om_question' } },
+    ]);
+  });
 
   const foreign: Array<[string, (turn: Turn) => void]> = [
     ['a failure report', turn => { turn.output.turnFailed = true; }],

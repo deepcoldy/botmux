@@ -42,6 +42,21 @@ export interface OutputProviderRequestIdentity {
 export interface OutputProviderPayload {
   msgType: string;
   content: string;
+  /** Echo-suppression aliases captured with the frozen signature content. */
+  mentionAliases?: Record<string, string[]>;
+}
+
+export interface OutputTransport extends OutputProviderPayload {
+  providerUuid: string;
+}
+
+/** Complete owner-answer receipt needed by post-commit local reconciliation. */
+export interface OutputOwnerFinalReceipt {
+  messageId: string;
+  pluginId?: string;
+  openMessageId?: string;
+  threadId?: string;
+  nativeP2pEpoch?: number;
 }
 
 export interface OutputProviderEffectHooks {
@@ -364,7 +379,7 @@ export class OutputDeliveryJournal {
     const row = this.db.prepare('SELECT value FROM output_sinks WHERE session_id=? AND turn_id=?').get(sessionId, turnId) as { value: string } | undefined;
     return row ? JSON.parse(row.value) : undefined;
   }
-  freezeTransport(id: string, owner: string, key: string, proposed: { content: string; msgType: string; providerUuid: string }): typeof proposed {
+  freezeTransport(id: string, owner: string, key: string, proposed: OutputTransport): typeof proposed {
     return this.transaction(() => {
       if (!this.owns(id, owner)) throw new Error('output_transport_authority_changed');
       const row = this.db.prepare('SELECT value FROM output_transports WHERE output_id=? AND transport_key=?').get(id, key) as { value: string } | undefined;
@@ -373,7 +388,7 @@ export class OutputDeliveryJournal {
       return proposed;
     });
   }
-  readTransport(id: string, key: string): { content: string; msgType: string; providerUuid: string } | undefined {
+  readTransport(id: string, key: string): OutputTransport | undefined {
     const row = this.db.prepare('SELECT value FROM output_transports WHERE output_id=? AND transport_key=?').get(id, key) as { value: string } | undefined;
     return row ? JSON.parse(row.value) : undefined;
   }
@@ -574,14 +589,39 @@ export class OutputDeliveryJournal {
     if (Number(saved.changes) !== 1) throw new Error('personal_delivery_receipt_conflict');
   }
 
-  /** Provider receipt of a turn's owner-authored final, whichever of its outputs
-   * and of the two journals owned the request. */
-  deliveredOwnerFinal(outputIds: readonly string[], requestId: string): string | undefined {
-    const row = this.db.prepare(`SELECT message_id AS messageId FROM personal_deliveries WHERE request_id=? AND state='delivered'
-      UNION ALL SELECT json_extract(receipt,'$.messageId') FROM output_effects
-        WHERE output_id IN (SELECT value FROM json_each(?)) AND effect_key='substitute-owner-final' AND state='delivered' LIMIT 1`)
-      .get(requestId, JSON.stringify(outputIds)) as { messageId: string | null } | undefined;
-    return row?.messageId ?? undefined;
+  /** Complete provider receipt of a turn's owner-authored final, whichever of
+   * its outputs and of the two journals owned the request. Post-commit recovery
+   * needs the native thread id and frozen epoch, not only the message id. */
+  deliveredOwnerFinal(outputIds: readonly string[], requestId: string): OutputOwnerFinalReceipt | undefined {
+    const personal = this.db.prepare(`SELECT message_id AS messageId,open_message_id AS openMessageId
+      FROM personal_deliveries WHERE request_id=? AND state='delivered'`).get(requestId) as {
+      messageId: unknown; openMessageId: unknown;
+    } | undefined;
+    const personalReceipt = typeof personal?.messageId === 'string' && personal.messageId
+      ? {
+        messageId: personal.messageId,
+        ...(typeof personal.openMessageId === 'string' && personal.openMessageId
+          ? { openMessageId: personal.openMessageId } : {}),
+      } : undefined;
+    const effects = this.db.prepare(`SELECT receipt FROM output_effects
+      WHERE output_id IN (SELECT value FROM json_each(?)) AND effect_key='substitute-owner-final' AND state='delivered'`)
+      .all(JSON.stringify(outputIds)) as Array<{ receipt: string | null }>;
+    for (const row of effects) {
+      if (!row.receipt) continue;
+      try {
+        const receipt = JSON.parse(row.receipt) as unknown;
+        if (receipt && typeof receipt === 'object' && !Array.isArray(receipt)
+          && typeof (receipt as OutputOwnerFinalReceipt).messageId === 'string'
+          && (receipt as OutputOwnerFinalReceipt).messageId) {
+          const complete = receipt as OutputOwnerFinalReceipt;
+          if (!personalReceipt) return complete;
+          // Legacy dual writers committed the same provider effect twice. Keep
+          // the personal row's identity while recovering native-only evidence.
+          if (complete.messageId === personalReceipt.messageId) return { ...complete, ...personalReceipt };
+        }
+      } catch { /* A damaged receipt cannot settle this output; try the other copies. */ }
+    }
+    return personalReceipt;
   }
 
   /** Read-only evidence for personal-owner echo suppression after a restart.

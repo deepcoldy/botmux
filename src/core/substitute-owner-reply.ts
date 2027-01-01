@@ -343,10 +343,12 @@ function nativeThreadReceiptFields(
   };
 }
 
+type NativeThreadReceiptInput = Pick<SubstituteOwnerFinalInput, 'bot' | 'chatId' | 'target' | 'ownerPolicy'>;
+
 // The outbox can commit before either local write. Repeat both on recovery
 // without repeating the POST, even if the topic id still needs a root lookup.
 function writeNativeThreadReceipt(
-  input: SubstituteOwnerFinalInput, receipt: SubstituteOwnerFinalReceipt,
+  input: NativeThreadReceiptInput, receipt: SubstituteOwnerFinalReceipt,
   onError: (stage: 'settlement' | 'registration', error: unknown) => void,
 ): void {
   const source = input.ownerPolicy?.personalBridge?.source;
@@ -357,7 +359,9 @@ function writeNativeThreadReceipt(
     try { recordNativeP2pSettlement(input.bot.larkAppId, input.chatId, id, config.session.dataDir); }
     catch (error) { onError('settlement', error); }
   }
-  const epoch = receipt.nativeP2pEpoch;
+  // A personal-only receipt stores just message IDs. Rehydrate its epoch from
+  // the frozen turn, never from a newer global polling generation.
+  const epoch = receipt.nativeP2pEpoch ?? source.nativeP2pEpoch;
   if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0) {
     // Legacy receipts without a frozen epoch may settle their ids, but must not
     // re-enter a new polling generation. The chat-list discovery fallback remains.
@@ -377,7 +381,7 @@ function writeNativeThreadReceipt(
 }
 
 function recordNativeThreadReceipt(
-  input: SubstituteOwnerFinalInput, receipt: SubstituteOwnerFinalReceipt,
+  input: NativeThreadReceiptInput, receipt: SubstituteOwnerFinalReceipt,
 ): void {
   writeNativeThreadReceipt(input, receipt, (stage, _error) => {
     logger.warn(stage === 'settlement'
@@ -386,12 +390,11 @@ function recordNativeThreadReceipt(
   });
 }
 
-/** Run only after the provider receipt is durable. Both production callers invoke
- * this after sendSubstituteOwnerFinal: the guest draft stays recoverable, while a
- * delivered output effect replays this local write without dispatching another
+/** Run only after the provider receipt is durable. Every production caller
+ * reuses the committed receipt to finish local writes without dispatching another
  * POST. Raw local errors deliberately retain that recovery path. */
 export function reconcileNativeThreadReceipt(
-  input: SubstituteOwnerFinalInput, receipt: SubstituteOwnerFinalReceipt,
+  input: NativeThreadReceiptInput, receipt: SubstituteOwnerFinalReceipt,
 ): void {
   writeNativeThreadReceipt(input, receipt, (_stage, error) => { throw error; });
 }

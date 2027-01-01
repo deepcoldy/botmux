@@ -9,6 +9,7 @@ import { sendOwnerTextViaPlatform } from '../src/core/owner-platform-send.js';
 import { SEND_AS_USER_OAUTH_SCOPES } from '../src/utils/lark-scope-catalog.js';
 import { buildOwnerSignedPayload } from '../src/core/owner-send-payload.js';
 import { logger } from '../src/utils/logger.js';
+import { isPersonalSubstituteOwnerOutboundEcho } from '../src/services/personal-substitute-state-store.js';
 
 vi.mock('../src/bot-registry.js', () => ({
   getAllBots: () => [{ config: { larkAppId: 'cli_target' }, botName: 'Demo', botOpenId: 'ou_self' }],
@@ -526,5 +527,68 @@ describe('substitute owner platform OpenAPI transport', () => {
     const [url, body] = post.mock.calls[0]!;
     expect(url).toBe('https://open.feishu.cn/open-apis/im/v1/messages/om_topic_root/reply');
     expect(body).toMatchObject({ msg_type: 'post', reply_in_thread: true });
+  });
+
+  it('replays the frozen request after a mentioned bot leaves the roster', async () => {
+    const firstPost = vi.fn(async () => ({ status: 503, json: null }));
+    let firstPayload: { msgType: string; content: string } | undefined;
+    const request = {
+      bot: { larkAppId: 'cli_target', larkAppSecret: 'not-used' },
+      owner: { openId: 'ou_owner', unionId: 'on_owner' }, sessionId: 'session-platform',
+      target: { chatId: 'oc_group' }, text: 'answer',
+      personalPost: { replyFormat: 'post' as const, chatIds: ['oc_group'], journaled: true },
+      mentions: [{ botName: 'Helper', name: 'Helper' }], clientRequestId: 'roster-retry-probe',
+    };
+    const roster = (items: Array<{ bot_id: string; bot_name: string }>) => vi.fn(async () => ({
+      status: 200, json: { code: 0, data: { items, has_more: false } },
+    }));
+    const first = await sendOwnerTextViaPlatform({
+      ...request, beforeSend: (_identity, payload) => { firstPayload = payload; },
+    }, { requestGrant: vi.fn(async () => grantResult()), post: firstPost,
+      get: roster([{ bot_id: 'ou_helper', bot_name: 'Helper' }]) });
+    expect(first).toMatchObject({ ok: false, code: 'lark_send_http_503', providerAttempted: true });
+    expect(firstPayload).toBeDefined();
+    const secondPost = successPost();
+    const second = await sendOwnerTextViaPlatform({ ...request, firstPayload }, {
+      requestGrant: vi.fn(async () => grantResult()), post: secondPost, get: roster([]),
+    });
+    expect(second).toEqual({ ok: true, messageId: 'om_platform' });
+    expect(secondPost).toHaveBeenCalledOnce();
+    expect(secondPost.mock.calls[0]!.slice(0, 2)).toEqual(firstPost.mock.calls[0]!.slice(0, 2));
+  });
+
+  it('retains signature echo aliases when a frozen retry follows a roster change', async () => {
+    const grant = grantResult();
+    grant.value.grantedScopes.push('im:chat.members:read');
+    const get = vi.fn(async () => ({ status: 200, json: { code: 0, data: { items: [
+      { bot_name: 'Demo', bot_id: 'ou_platform' },
+    ], has_more: false } } }));
+    const emptyRoster = vi.fn(async () => ({ status: 200, json: { code: 0, data: { items: [], has_more: false } } }));
+    let firstPayload: SubstituteOwnerPlatformSendInput['firstPayload'];
+    const request = input({
+      ownerSendSignature: '🤖 @{{bot}} 回复', clientRequestId: 'pre-post-alias-retry',
+      beforeSend: (_identity, payload) => { firstPayload = payload; throw new Error('stop_before_first_post'); },
+    });
+    const firstPost = vi.fn();
+    await sendSubstituteOwnerPlatform(request, { requestGrant: async () => grant, post: firstPost, get });
+    expect(firstPayload).toBeDefined();
+    expect(firstPost).not.toHaveBeenCalled();
+
+    // The receiving app projects the platform mention onto its own source Bot ID.
+    // Only the persisted alias evidence can still recognize this as our echo.
+    let echoMatches = false;
+    const secondPost = vi.fn(async (_url: string, body: any) => {
+      echoMatches = isPersonalSubstituteOwnerOutboundEcho('cli_target', {
+        message_type: body.msg_type, chat_id: 'oc_group',
+        content: body.content.replaceAll('ou_platform', 'ou_self'), create_time: String(Date.now()),
+      }, { sender_type: 'user', sender_id: { union_id: 'on_owner' } });
+      return { status: 200, json: { code: 0, data: { message_id: 'om_platform' } } };
+    });
+    const replay = input({
+      ownerSendSignature: '🤖 @{{bot}} 回复', clientRequestId: 'pre-post-alias-retry', firstPayload,
+    });
+    await expect(sendSubstituteOwnerPlatform(replay, { requestGrant: async () => grant, post: secondPost, get: emptyRoster }))
+      .resolves.toEqual({ ok: true, messageId: 'om_platform' });
+    expect(echoMatches).toBe(true);
   });
 });

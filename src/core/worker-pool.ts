@@ -50834,13 +50834,28 @@ async function concludeOwnerReply(
   const { output } = control.record;
   const policy = ownerBridgePolicy(ds, output)!;
   const journal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+  const sink = control.record.sink;
+  // The request and its native-thread side effects belong to the frozen source
+  // chat, even if the session's live route moved while the daemon was down.
+  const sourceChatId = policy.personalBridge?.source?.chatId
+    ?? (sink.kind === 'im' ? sink.chatId : ds.chatId);
   // The daemon may have died after Feishu's receipt, before the turn was marked
-  // answered. An earlier attempt's receipt answers this one too.
-  const messageId = turnFinalMessageId
-    ?? journal.deliveredOwnerFinal(journal.forTurn(ds.session.sessionId, output.turnId).map(row => row.id),
-      personalOwnerDeliveryRequestId(ds.larkAppId, policy.personalOwner?.unionId ?? '',
-        ds.chatId, policy.personalBridge?.source?.messageId ?? '', 'final'));
-  if (messageId) return { status: 'delivered', messageId };
+  // answered. An earlier attempt's complete receipt answers this one too.
+  const stored = journal.deliveredOwnerFinal(journal.forTurn(ds.session.sessionId, output.turnId).map(row => row.id),
+    personalOwnerDeliveryRequestId(ds.larkAppId, policy.personalOwner?.unionId ?? '',
+      sourceChatId, policy.personalBridge?.source?.messageId ?? '', 'final'));
+  const receipt = turnFinalMessageId === undefined ? stored
+    : stored?.messageId === turnFinalMessageId ? stored : { messageId: turnFinalMessageId };
+  if (receipt) {
+    const destination = policy.personalBridge?.source?.replyTarget ?? target
+      ?? (sink.kind === 'im' ? sink.context.target : undefined);
+    if (destination) {
+      reconcileNativeThreadReceipt({
+        bot: getBot(ds.larkAppId).config, chatId: sourceChatId, target: destination, ownerPolicy: policy,
+      }, receipt);
+    }
+    return { status: 'delivered', messageId: receipt.messageId };
+  }
   if (silent) return { status: 'suppressed', owner: 'rejected:owner_reply_outdated' };
   control.recordOwnerSendFailure?.('delivery_uncertain');
   return recoverOwnerFailureNotice(ds, control, target);

@@ -821,7 +821,7 @@ async function sendOwnerTextViaPlatformInner(
   // provider body is rebuilt and checked again after bot resolution.
   const preflight = prepareRequest(mentions);
   if (!preflight.ok) return { ok: false, code: preflight.code, providerAttempted: false };
-  const prepared = botMentions.length || needsSignatureBot ? undefined : preflight;
+  const prepared = input.firstPayload || (!botMentions.length && !needsSignatureBot) ? preflight : undefined;
 
   // Identity lookups and authority revalidation live in the shared grant path,
   // which applies the exact scopes this request needs.
@@ -908,13 +908,15 @@ async function sendOwnerTextViaPlatformInner(
     return { ok: true, bots };
   };
 
+  // Bot-mention roster matching is skipped for a saved replay below. Signature
+  // resolution still runs: its echo aliases are required by the receiving app.
   if (needsSignatureBot) {
     signatureBot = await resolveSignatureBot(
       input.bot.larkAppId, input.target.chatId, origin, grant, input.signal, get,
     );
   }
 
-  if (botMentions.length) {
+  if (!input.firstPayload && botMentions.length) {
     const rosterRes = await fetchPlatformBots(input.target.chatId);
     if (!rosterRes.ok) {
       return { ok: false, code: rosterRes.code, providerAttempted: false };
@@ -991,6 +993,10 @@ async function sendOwnerTextViaPlatformInner(
       rollbackOwnerSendProvenancePrePost(provenanceDataDir, handle);
     }
   };
+  // The alias set belongs to the frozen signature, not to a later roster. Persist
+  // it beside firstPayload so even a pre-commit crash cannot lose echo evidence.
+  const mentionAliases = input.firstPayload?.mentionAliases
+    ?? (signatureBot?.openId && signatureBot.echoIds?.length ? { [signatureBot.openId]: signatureBot.echoIds } : undefined);
   if (input.personalPost) {
     // Validate and persist before the journal claim. Never switch payloads
     // after beforeSend, including on a timeout or ambiguous receipt.
@@ -998,8 +1004,7 @@ async function sendOwnerTextViaPlatformInner(
     catch (error) { return { ok: false, code: errorCode(error, 'session_not_current'), providerAttempted: false }; }
     const recordBody = (body: PersonalPayload) => notePersonalSubstituteOwnerOutbound(
       input.bot.larkAppId, input.clientRequestId, body.msg_type, body.content, chatIds, input.owner, Date.now(),
-      signatureBot?.openId && signatureBot.echoIds?.length ? { [signatureBot.openId]: signatureBot.echoIds } : undefined,
-      evidenceTransactionId,
+      mentionAliases, evidenceTransactionId,
     );
     try {
       outboxRollback = recordBody(request.body);
@@ -1076,7 +1081,10 @@ async function sendOwnerTextViaPlatformInner(
     requestFingerprint: createHash('sha256').update(JSON.stringify([url, request.body])).digest('hex'),
   };
   try {
-    input.beforeSend?.(requestIdentity, { msgType: request.body.msg_type, content: request.body.content });
+    input.beforeSend?.(requestIdentity, {
+      msgType: request.body.msg_type, content: request.body.content,
+      ...(mentionAliases ? { mentionAliases } : {}),
+    });
   } catch (error) {
     rollbackPrePostEvidence();
     // Journal fence errors are control-plane evidence, not a provider/session

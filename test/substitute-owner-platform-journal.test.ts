@@ -346,6 +346,24 @@ describe('personal owner outbox', () => {
     expect(db.personalDelivery('request')).toMatchObject({ state: 'delivered', messageId: 'om_answer', openMessageId: 'om_open_answer' });
   });
 
+  it('retains native thread evidence when legacy dual journals both have the receipt', async () => {
+    expect(begin(request)).toBe(true);
+    db.confirmPersonalDelivery('request', 'om_answer', 'om_open_answer');
+    const saved = db.accept(outputSnapshot('cli_target', {
+      type: 'final_output', sessionId: 'session-platform', turnId: 'om_turn',
+      lastUuid: 'dual-receipt', content: 'answer',
+    }), { kind: 'im', context: {} as any, chatId: 'oc_group', chatType: 'group' });
+    expect(db.claim(saved.id, 'owner')).toBe(true);
+    await db.effect(saved.id, 'owner', 'substitute-owner-final', async hooks => {
+      hooks.beforeProviderEffect();
+      hooks.providerRequestStarted(request);
+      return { messageId: 'om_answer', openMessageId: 'om_open_answer', threadId: 'omt_answer', nativeP2pEpoch: 0 };
+    }, () => {}, EFFECT_OPTIONS);
+    expect(db.deliveredOwnerFinal([saved.id], 'request')).toEqual({
+      messageId: 'om_answer', openMessageId: 'om_open_answer', threadId: 'omt_answer', nativeP2pEpoch: 0,
+    });
+  });
+
   it('ends repeating before Feishu forgets the first request after an hour', () => {
     expect(begin(request)).toBe(true);
     db.uncertainPersonalDelivery('request', 'lark_send_network');
