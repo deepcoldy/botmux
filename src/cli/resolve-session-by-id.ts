@@ -39,6 +39,9 @@ export type ResolveSessionDiagnostics = {
 };
 export type ResolveSessionByIdResult = ResolveSessionByIdOk | ResolveSessionByIdErr;
 
+export const DEFAULT_DAEMON_IPC_TIMEOUT_MS = 1500;
+export const DEFAULT_MAX_DAEMON_PROBE_CONCURRENCY = 8;
+
 export type ResolveSessionByIdDeps = {
   dataDir: string;
   env?: NodeJS.ProcessEnv;
@@ -52,7 +55,76 @@ export type ResolveSessionByIdDeps = {
   knownAppIds?: ReadonlySet<string>;
   /** Version of this CLI, to flag a daemon still running another build. */
   cliVersion?: string;
+  /** Per-daemon loopback IPC timeout in milliseconds (default: 1500). */
+  ipcTimeoutMs?: number;
+  /** Maximum concurrent daemon IPC probes when enumerating multiple daemons (default: 8). */
+  maxConcurrency?: number;
 };
+
+type AskDaemonResult =
+  | { status: 'ok'; session: Session }
+  | { status: 'not_found' }
+  | { status: 'unreachable' }
+  | { status: 'rejected'; err: ResolveSessionByIdErr };
+
+function resolveTimeoutMs(value: number | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? value
+    : DEFAULT_DAEMON_IPC_TIMEOUT_MS;
+}
+
+function resolveMaxConcurrency(value: number | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 1
+    ? Math.floor(value)
+    : DEFAULT_MAX_DAEMON_PROBE_CONCURRENCY;
+}
+
+function createTimeoutError(timeoutMs: number): Error {
+  if (typeof DOMException === 'function') {
+    return new DOMException(`daemon IPC timed out after ${timeoutMs}ms`, 'TimeoutError');
+  }
+  const err = new Error(`daemon IPC timed out after ${timeoutMs}ms`);
+  err.name = 'TimeoutError';
+  return err;
+}
+
+function abortReason(signal: AbortSignal): unknown {
+  if (signal.reason !== undefined && signal.reason !== null) return signal.reason;
+  if (typeof DOMException === 'function') {
+    return new DOMException('The operation was aborted.', 'AbortError');
+  }
+  const err = new Error('The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(abortReason(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = () => {
+      signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      promise.catch(() => {});
+      reject(abortReason(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => {
+        cleanup();
+        resolve(value);
+      },
+      err => {
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
 
 function asSession(row: unknown): Session | undefined {
   if (!row || typeof row !== 'object' || Array.isArray(row)) return undefined;
@@ -85,43 +157,115 @@ function checkReturnedRow(
 async function askDaemon(
   daemon: OnlineDaemonInfo,
   sessionId: string,
+  secret: string,
   deps: ResolveSessionByIdDeps,
-): Promise<
-  | { status: 'ok'; session: Session }
-  | { status: 'not_found' }
-  | { status: 'unreachable' }
-  | { status: 'rejected'; err: ResolveSessionByIdErr }
-> {
-  let secret: string;
-  try {
-    secret = (deps.loadSecret ?? loadDaemonIpcSecret)();
-  } catch {
-    return { status: 'unreachable' };
+  timeoutMs: number,
+  batchSignal?: AbortSignal,
+): Promise<AskDaemonResult> {
+  if (batchSignal?.aborted) return { status: 'unreachable' };
+
+  const controller = new AbortController();
+  const onBatchAbort = () => controller.abort(abortReason(batchSignal!));
+  if (batchSignal) {
+    batchSignal.addEventListener('abort', onBatchAbort, { once: true });
   }
-  let res: Response;
+  const timer = setTimeout(() => {
+    controller.abort(createTimeoutError(timeoutMs));
+  }, timeoutMs);
+
+  let res: Response | undefined;
   try {
-    res = await (deps.fetchIpc ?? fetchDaemonIpc)(
-      daemon.ipcPort,
-      `/api/sessions/${encodeURIComponent(sessionId)}`,
-      { method: 'GET' },
-      secret,
+    res = await raceWithAbort(
+      (deps.fetchIpc ?? fetchDaemonIpc)(
+        daemon.ipcPort,
+        `/api/sessions/${encodeURIComponent(sessionId)}`,
+        { method: 'GET', signal: controller.signal },
+        secret,
+      ),
+      controller.signal,
     );
+    if (res.status === 404) return { status: 'not_found' };
+    if (!res.ok) return { status: 'unreachable' };
+    const body: unknown = await raceWithAbort(res.json(), controller.signal);
+    const row = asSession(
+      body && typeof body === 'object' && 'session' in body
+        ? (body as { session: unknown }).session
+        : body,
+    );
+    if (!row) return { status: 'unreachable' };
+    const bad = checkReturnedRow(row, sessionId, deps.env?.BOTMUX_LARK_APP_ID);
+    if (bad) return { status: 'rejected', err: bad };
+    return { status: 'ok', session: row };
   } catch {
+    try { res?.body?.cancel?.().catch?.(() => {}); } catch { /* ignore */ }
     return { status: 'unreachable' };
+  } finally {
+    clearTimeout(timer);
+    if (batchSignal) {
+      batchSignal.removeEventListener('abort', onBatchAbort);
+    }
   }
-  if (res.status === 404) return { status: 'not_found' };
-  if (!res.ok) return { status: 'unreachable' };
-  let body: unknown;
-  try { body = await res.json(); } catch { return { status: 'unreachable' }; }
-  const row = asSession(
-    body && typeof body === 'object' && 'session' in body
-      ? (body as { session: unknown }).session
-      : body,
-  );
-  if (!row) return { status: 'unreachable' };
-  const bad = checkReturnedRow(row, sessionId, deps.env?.BOTMUX_LARK_APP_ID);
-  if (bad) return { status: 'rejected', err: bad };
-  return { status: 'ok', session: row };
+}
+
+async function probeCandidatesInParallel(
+  candidates: readonly OnlineDaemonInfo[],
+  sessionId: string,
+  secret: string,
+  deps: ResolveSessionByIdDeps,
+  timeoutMs: number,
+  maxConcurrency: number,
+): Promise<ResolveSessionByIdResult | undefined> {
+  const batchController = new AbortController();
+  const workerCount = Math.min(candidates.length, maxConcurrency);
+  let nextIndex = 0;
+  let activeWorkers = 0;
+  let settled = false;
+
+  return new Promise<ResolveSessionByIdResult | undefined>(resolve => {
+    const settle = (result: ResolveSessionByIdResult | undefined) => {
+      if (settled) return;
+      settled = true;
+      if (result !== undefined) {
+        batchController.abort();
+      }
+      resolve(result);
+    };
+
+    const runWorker = async () => {
+      while (!settled && !batchController.signal.aborted) {
+        const idx = nextIndex;
+        if (idx >= candidates.length) break;
+        nextIndex += 1;
+        const asked = await askDaemon(
+          candidates[idx]!,
+          sessionId,
+          secret,
+          deps,
+          timeoutMs,
+          batchController.signal,
+        );
+        if (settled) return;
+        if (asked.status === 'ok') {
+          settle({ ok: true, session: asked.session, source: 'daemon' });
+          return;
+        }
+        if (asked.status === 'rejected') {
+          settle(asked.err);
+          return;
+        }
+      }
+    };
+
+    for (let i = 0; i < workerCount; i += 1) {
+      activeWorkers += 1;
+      void runWorker().finally(() => {
+        activeWorkers -= 1;
+        if (!settled && activeWorkers === 0) {
+          settle(undefined);
+        }
+      });
+    }
+  });
 }
 
 function readFromStore(
@@ -182,16 +326,41 @@ export async function resolveSessionById(
     try { candidates.push(...listDaemons(deps.dataDir)); } catch { /* store fallback */ }
   }
 
+  const depsWithEnv: ResolveSessionByIdDeps = { ...deps, env };
+  const timeoutMs = resolveTimeoutMs(deps.ipcTimeoutMs);
+  const maxConcurrency = resolveMaxConcurrency(deps.maxConcurrency);
+
   let sawAuthoritativeMiss = false;
-  for (const daemon of candidates) {
-    const asked = await askDaemon(daemon, sessionId, { ...deps, env });
-    if (asked.status === 'ok') return { ok: true, session: asked.session, source: 'daemon' };
-    if (asked.status === 'rejected') return asked.err;
-    if (asked.status === 'not_found') {
-      // Only the owning daemon's 404 is authoritative. A 404 from a daemon
-      // reached by enumeration covers just that bot's store — keep asking,
-      // then read the store (an offline bot's rows live only on disk).
-      if (envAppId) { sawAuthoritativeMiss = true; break; }
+  if (candidates.length > 0) {
+    let secret: string | undefined;
+    try {
+      secret = (deps.loadSecret ?? loadDaemonIpcSecret)();
+    } catch {
+      // Unreadable secret (e.g. sandboxed CLI): skip daemon IPC and fall back
+      // to the store while preserving `askedDaemons` diagnostics.
+    }
+    if (secret !== undefined) {
+      if (candidates.length === 1) {
+        const asked = await askDaemon(candidates[0]!, sessionId, secret, depsWithEnv, timeoutMs);
+        if (asked.status === 'ok') return { ok: true, session: asked.session, source: 'daemon' };
+        if (asked.status === 'rejected') return asked.err;
+        if (asked.status === 'not_found' && envAppId) {
+          // Only the owning daemon's 404 is authoritative. A 404 from a daemon
+          // reached by enumeration covers just that bot's store — keep asking,
+          // then read the store (an offline bot's rows live only on disk).
+          sawAuthoritativeMiss = true;
+        }
+      } else {
+        const parallelHit = await probeCandidatesInParallel(
+          candidates,
+          sessionId,
+          secret,
+          depsWithEnv,
+          timeoutMs,
+          maxConcurrency,
+        );
+        if (parallelHit !== undefined) return parallelHit;
+      }
     }
   }
   const askedDaemons = candidates.map(d => ({
@@ -199,9 +368,9 @@ export async function resolveSessionById(
     ...(d.botmuxVersion ? { version: d.botmuxVersion } : {}),
   }));
   if (sawAuthoritativeMiss) {
-    return authoritativeMiss(sessionId, envAppId!, askedDaemons, { ...deps, env });
+    return authoritativeMiss(sessionId, envAppId!, askedDaemons, depsWithEnv);
   }
-  const fromStore = readFromStore(sessionId, { ...deps, env });
+  const fromStore = readFromStore(sessionId, depsWithEnv);
   if (fromStore.ok) return fromStore;
   const stale = fromStore.reason === 'not_found'
     ? staleDaemonNote(askedDaemons, deps.cliVersion, env)

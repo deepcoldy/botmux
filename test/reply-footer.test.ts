@@ -8,7 +8,7 @@ const D = REPLY_FOOTER_SESSION_NAME_DELIMITER;
 import { normalizeCardUsageSnapshot } from '../src/cli/card-usage-normalize.js';
 import { markGroupContextCardPurpose, projectGroupContextCard } from '../src/im/lark/group-context-card.js';
 import { buildTurnTerminalFooterPatch } from '../src/im/lark/card-builder.js';
-import { REPLY_FOOTER_KEYS, normalizeReplyFooter, projectSendUsageSnapshot, replyFooterTemplateRequirements, selectFooterUsageFields } from '../src/services/reply-footer.js';
+import { REPLY_FOOTER_KEYS, normalizeReplyFooter, projectSendUsageSnapshot, renderReplyFooterTemplate, replyFooterTemplateRequirements, selectFooterUsageFields } from '../src/services/reply-footer.js';
 import { t } from '../src/i18n/index.js';
 
 const facts: CardUsageSnapshot = {
@@ -53,7 +53,7 @@ describe('reply footer display policy', () => {
     }
   });
 
-  it.each(['on', 'strict', 'off'] as const)('shows context sharing status %s on reply and live cards unless hidden', status => {
+  it.each(['on', 'strict'] as const)('shows context sharing status %s on reply and live cards unless hidden', status => {
     for (const locale of ['zh', 'en'] as const) {
       const label = t(`card.context_sharing.${status}`, undefined, locale);
       const footer = (footerPreferences: object) => {
@@ -77,6 +77,53 @@ describe('reply footer display policy', () => {
       expect(isUnsignedReplyFooterLine(`⏱ 5s · ${label}`)).toBe(true);
       expect(isUnsignedReplyFooterLine(label)).toBe(false);
     }
+  });
+
+  it('hides the off status on reply and live cards while keeping it in the frozen snapshot', () => {
+    for (const locale of ['zh', 'en'] as const) {
+      const label = t('card.context_sharing.off', undefined, locale);
+      const snapshot = normalizeReplyCardRenderSnapshot(JSON.parse(JSON.stringify(
+        { usage: facts, footerPreferences: {}, contextSharing: 'off' })))!;
+      // 存储/IPC 仍保留 off（100% 向后兼容），只是渲染层不展示。
+      expect(snapshot.contextSharing).toBe('off');
+      const footer = buildReplyCardFooter({ ...opts, locale, usage: snapshot.usage, presentation: snapshot })!.content;
+      expect(footer).not.toContain(label);
+      expect(footer).not.toMatch(/漏读提示|Missed-msg hint/);
+      const live = buildStreamingCard('sid', 'om_root', '', 'title', '', 'idle', 'codex', 'hidden',
+        undefined, undefined, undefined, undefined, locale, undefined, undefined, false, { ...facts, contextSharing: 'off' },
+        undefined, undefined, undefined, undefined, [], false, undefined, false, undefined, true, undefined, undefined, undefined);
+      expect(live).not.toContain(label);
+      expect(live).not.toMatch(/漏读提示|Missed-msg hint/);
+    }
+  });
+
+  it('collapses an empty {contextSharing} template segment without residual separators or brackets', () => {
+    const empty = { model: 'gpt-6.1-sol', contextSharing: null };
+    expect(renderReplyFooterTemplate('{model} · {contextSharing}', empty)).toBe('gpt-6.1-sol');
+    expect(renderReplyFooterTemplate('{contextSharing} · {model}', empty)).toBe('gpt-6.1-sol');
+    expect(renderReplyFooterTemplate('({contextSharing})', empty)).toBeNull();
+    expect(renderReplyFooterTemplate('[{contextSharing}] {model}', empty)).toBe('gpt-6.1-sol');
+    expect(renderReplyFooterTemplate('{model} · {contextSharing}', {
+      model: 'gpt-6.1-sol', contextSharing: '漏读提示：开',
+    })).toBe('gpt-6.1-sol · 漏读提示：开');
+  });
+
+  it.each([
+    ['zh', '漏读提示：开'],
+    ['zh', '漏读提示：开（禁查历史）'],
+    ['zh', '漏读提示：关'],
+    ['zh', '上下文共享：开'],
+    ['zh', '上下文共享：开（严格）'],
+    ['zh', '上下文共享：关'],
+    ['en', 'Missed-msg hint: on'],
+    ['en', 'Missed-msg hint: on (no history)'],
+    ['en', 'Missed-msg hint: off'],
+    ['en', 'Context sharing: on'],
+    ['en', 'Context sharing: on (strict)'],
+    ['en', 'Context sharing: off'],
+  ] as const)('recognizes the %s footer status line %j from new and legacy cards', (_locale, label) => {
+    expect(isUnsignedReplyFooterLine(`⏱ 5s · ${label}`)).toBe(true);
+    expect(isUnsignedReplyFooterLine(label)).toBe(false);
   });
 
   it('omits an unknown or absent context sharing status', () => {
@@ -833,5 +880,101 @@ describe('reply footer tokens, custom template, and per-reply extra', () => {
     expect(full.context?.percentUsed).toBe(10);
     expect((full as any).quota.fiveHourPercent).toBe(90);
     expect(full.extensionSegments).toEqual(['team-pro']);
+  });
+
+  it('wires replyFooterQuotaRemaining and replyFooterQuotaReset through footer prefs, normalization, and template placeholders', () => {
+    expect(REPLY_FOOTER_KEYS).toContain('replyFooterQuotaRemaining');
+    expect(REPLY_FOOTER_KEYS).toContain('replyFooterQuotaReset');
+    expect(normalizeReplyFooter({ replyFooterQuotaRemaining: true, replyFooterQuotaReset: true })).toEqual({
+      replyFooterQuotaRemaining: true,
+      replyFooterQuotaReset: true,
+    });
+
+    // Template placeholders requesting remaining quota or reset countdowns require context/quota fetch.
+    expect(replyFooterTemplateRequirements('{model} · {quotaRemaining}').needsContext).toBe(true);
+    expect(replyFooterTemplateRequirements('5h {quota5hPct}').needsContext).toBe(true);
+    expect(replyFooterTemplateRequirements('5h剩 {quota5hRemainingPct}').needsContext).toBe(true);
+    expect(replyFooterTemplateRequirements('7d {quota7dPct}').needsContext).toBe(true);
+    expect(replyFooterTemplateRequirements('7天限额剩 {quota7dRemainingPct}').needsContext).toBe(true);
+    expect(replyFooterTemplateRequirements('{quota} ({quota5hReset})').needsContext).toBe(true);
+    expect(replyFooterTemplateRequirements('{quota} ({quota7dReset})').needsContext).toBe(true);
+
+    const future5h = Date.now() + (4 * 60 + 15) * 60_000;
+    const future7d = Date.now() + (2 * 24 + 3) * 3_600_000;
+    const usageWithQuota: CardUsageSnapshot = {
+      ...facts,
+      quota: {
+        contextPercent: 25,
+        fiveHourPercent: 2,
+        fiveHourResetsAtMs: future5h,
+        sevenDayPercent: 83,
+        sevenDayResetsAtMs: future7d,
+      },
+    };
+
+    // Boolean toggles render remaining % + reset countdown in standard reply card footer.
+    const zhFooter = buildReplyCardFooter({
+      ...opts,
+      locale: 'zh',
+      usage: usageWithQuota,
+      presentation: {
+        footerPreferences: {
+          replyFooterQuotaRemaining: true,
+          replyFooterQuotaReset: true,
+        },
+      },
+    });
+    expect(zhFooter?.content).toContain('5h 剩98% (4h1');
+    expect(zhFooter?.content).toContain('7d 剩17% (2d3h)');
+
+    const enFooter = buildReplyCardFooter({
+      ...opts,
+      locale: 'en',
+      usage: usageWithQuota,
+      presentation: {
+        footerPreferences: {
+          replyFooterQuotaRemaining: true,
+          replyFooterQuotaReset: true,
+        },
+      },
+    });
+    expect(enFooter?.content).toContain('5h 98% left (4h1');
+    expect(enFooter?.content).toContain('7d 17% left (2d3h)');
+
+    // Custom template can compose {quotaRemaining}, {quota5hReset}, and {quota7dReset} directly;
+    // missing reset timestamps collapse optional brackets cleanly.
+    const tplFooter = buildReplyCardFooter({
+      ...opts,
+      locale: 'zh',
+      usage: {
+        ...facts,
+        quota: {
+          fiveHourPercent: 2,
+          sevenDayPercent: 83,
+          sevenDayResetsAtMs: future7d,
+        },
+      },
+      presentation: {
+        footerPreferences: {
+          replyFooterTemplate: '{quotaRemaining} (5h重置 {quota5hReset}) (周重置 {quota7dReset})',
+        },
+      },
+    });
+    expect(tplFooter?.content).toContain('5h 剩98% · 7d 剩17% (周重置 2d3h)');
+    expect(tplFooter?.content).not.toContain('5h重置');
+
+    // Granular per-window placeholders allow arbitrary custom wording per bucket.
+    const customLabelFooter = buildReplyCardFooter({
+      ...opts,
+      locale: 'zh',
+      usage: usageWithQuota,
+      presentation: {
+        footerPreferences: {
+          replyFooterTemplate: '5h限额 剩{quota5hRemainingPct} ({quota5hReset}后重置) · 7天限额 剩{quota7dRemainingPct} ({quota7dReset}后重置)',
+        },
+      },
+    });
+    expect(customLabelFooter?.content).toContain('5h限额 剩98% (4h1');
+    expect(customLabelFooter?.content).toContain('7天限额 剩17% (2d3h后重置)');
   });
 });

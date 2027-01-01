@@ -102,6 +102,9 @@ interface InternalPending extends Omit<PendingAsk, 'selections'> {
    *  time, invalidating the ask (and any stashed answer nobody can claim).
    *  Cleared on re-attach or settle. */
   reclaimHandle?: NodeJS.Timeout;
+  /** Aborted immediately when `settle()` runs so in-flight upload/retry
+   *  backoff sleeps exit without waiting out long Retry-After windows. */
+  dispatchAbort?: AbortController;
   /**
    * 按问题序号（questionIndex）累积的勾选 key 集合。
    */
@@ -193,6 +196,23 @@ export function _setHookReclaimGraceForTest(ms: number): void {
 const answerActors = new WeakMap<AskResult, AskAnswerActor>();
 /** In-process attribution, deliberately absent from the public AskResult JSON. */
 export function askAnswerActorFor(result: AskResult): AskAnswerActor | undefined { return answerActors.get(result); }
+
+/** Who clicked a card, and the topic that card sits in (undefined: the chat's top level). */
+export interface AskCardClick { openId: string; rootMessageId: string | undefined }
+/** Results settled by a card click that passed the nonce and talk gates. Lark only
+ *  delivers card actions of real people, so the answerer is a person here; every other
+ *  answer path (text, document, Desktop, gateway) leaves its result out, and so does a
+ *  group card stored before topics were recorded, whose place is unknown. In process only, like
+ *  answerActors. */
+const cardClicks = new WeakMap<AskResult, AskCardClick>();
+export function askCardClickFor(result: AskResult): AskCardClick | undefined { return cardClicks.get(result); }
+function cardClickAnswer(ask: InternalPending, result: AskResult & { kind: 'answered' }): AskResult {
+  if (!ask.legacyUnscopedChatText) {
+    cardClicks.set(result, { openId: result.by, rootMessageId: normalizeCardRoot(ask.cardRootMessageId, ask.chatId)
+      ?? normalizeCardRoot(ask.rootMessageId ?? undefined, ask.chatId) });
+  }
+  return result;
+}
 
 export interface AskAnswerActor {
   senderType?: 'user' | 'bot';
@@ -696,12 +716,15 @@ const CARD_DISPATCH_BACKOFF_CAP_MS = 4_000;
  *  (deterministic 4xx / withdrawn) — or a plain untyped throw (fail closed) —
  *  invalidates immediately. */
 function sendCardForAsk(ask: InternalPending): void {
+  ask.dispatchAbort?.abort();
+  const dispatchAbort = new AbortController();
+  ask.dispatchAbort = dispatchAbort;
   void (async () => {
     for (let attempt = 1; attempt <= CARD_DISPATCH_MAX_ATTEMPTS; attempt++) {
       // Bail if the ask settled out from under us (timeout / invalidate / a click
       // on a restored dormant card) — nothing left to dispatch.
       const live = pending.get(ask.askId);
-      if (!live || live.settled) return;
+      if (!live || live.settled || dispatchAbort.signal.aborted) return;
       try {
         // The displayed deadline is a best estimate made immediately before
         // dispatch. Correctness does not depend on it: the broker clock below
@@ -709,7 +732,11 @@ function sendCardForAsk(ask: InternalPending): void {
         if (live.timeoutMs !== 0 && live.timeoutStartsAfterDelivery && live.timeoutStartedAt === undefined) {
           live.deadlineAt = Date.now() + live.timeoutMs;
         }
-        const { messageId } = await dispatcher!.send(snapshot(ask), () => pending.get(ask.askId) === live && !live.settled);
+        const { messageId } = await dispatcher!.send(
+          snapshot(ask),
+          () => pending.get(ask.askId) === live && !live.settled,
+          dispatchAbort.signal,
+        );
         const cur = pending.get(ask.askId);
         if (cur) {
           cur.cardMessageId = messageId;
@@ -731,8 +758,23 @@ function sendCardForAsk(ask: InternalPending): void {
         const msg = err instanceof Error ? err.message : String(err);
         if (err instanceof AskDispatchError && err.releasedBySettle) {
           // The dispatcher released this send because the ask settled; nothing
-          // is waiting on this card, so it is not a delivery failure.
+          // is waiting on this card, so it is not a delivery failure. If a wire
+          // card POST may already have committed before release, re-trigger
+          // onSettle so the IM layer can reconcile the same dispatchUuid and
+          // PATCH any committed card to its terminal state.
+          const cur = pending.get(ask.askId);
+          if (err.mayHaveCommitted && cur?.settled && cur.terminalResult && !cur.cardMessageId) {
+            notifyOnSettle(cur, cur.terminalResult);
+          }
           logger.debug(`ask-broker: ${ask.askId} card dispatch released after the ask settled: ${msg}`);
+          return;
+        }
+        // A reconnecting hook re-attaches to the same ask and replaces this
+        // controller via sendCardForAsk. The stale loop's abort (including a
+        // gate backoff AbortError) must not invalidate the ask and abort the
+        // replacement dispatch; the new loop owns delivery now.
+        if (dispatchAbort.signal.aborted && ask.dispatchAbort !== dispatchAbort) {
+          logger.debug?.(`ask-broker: ${ask.askId} stale card dispatch superseded by re-attach: ${msg}`);
           return;
         }
         const retryable = err instanceof AskDispatchError && err.retryable;
@@ -741,7 +783,7 @@ function sendCardForAsk(ask: InternalPending): void {
           logger.warn?.(
             `ask-broker: ${ask.askId} card dispatch attempt ${attempt} failed (transient): ${msg} — retrying in ${backoff}ms`,
           );
-          await sleep(backoff);
+          await sleep(backoff, dispatchAbort.signal);
           continue;
         }
         // Deterministic failure, exhausted retries, or an untyped throw (fail
@@ -775,10 +817,16 @@ function armAskTimeout(ask: InternalPending, timeoutMs: number, startedAt: numbe
 }
 
 /** Promise-based sleep whose timer never keeps the process alive (unref). */
-function sleep(ms: number): Promise<void> {
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
-    const h = setTimeout(resolve, ms);
+    if (signal?.aborted) { resolve(); return; }
+    const onAbort = () => { clearTimeout(h); resolve(); };
+    const h = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
     h.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -1051,13 +1099,14 @@ function submitAskWith(
     return 'needs_empty_confirm';
   }
 
-  settle(args.askId, {
+  const result: AskResult & { kind: 'answered' } = {
     kind: 'answered',
     answers,
     by: args.by,
     comment: null,
     timedOut: false,
-  });
+  };
+  settle(args.askId, authority === TALK_AUTHORITY ? cardClickAnswer(ask, result) : result);
   return 'accepted';
 }
 
@@ -1089,7 +1138,8 @@ function submitAskFormWith(
   if (!ask || !hasAskForm(ask.questions)) return 'stale';
   const values = parseAskFormValues(ask.questions, args.values);
   if (!values) return 'invalid_form';
-  settle(args.askId, { kind: 'answered', ...values, by: args.by, comment: null, timedOut: false });
+  const result: AskResult & { kind: 'answered' } = { kind: 'answered', ...values, by: args.by, comment: null, timedOut: false };
+  settle(args.askId, authority === TALK_AUTHORITY ? cardClickAnswer(ask, result) : result);
   return 'accepted';
 }
 
@@ -1145,11 +1195,11 @@ export function applyAskForm(args: {
       saveDraft();
       return 'needs_empty_confirm';
     }
-    settle(args.askId, {
+    settle(args.askId, cardClickAnswer(ask, {
       kind: 'answered', answers,
       ...(custom.some(Boolean) ? { customAnswers: custom } : {}),
       by: args.by, comment: null, timedOut: false,
-    });
+    }));
     return 'accepted';
   }
   // One durable projection holds both the option state and text drafts.
@@ -1212,12 +1262,12 @@ export function submitAskChoices(args: {
     ask.selections = nextSelections;
     return 'needs_empty_confirm';
   }
-  settle(args.askId, {
+  settle(args.askId, cardClickAnswer(ask, {
     kind: 'answered',
     answers: selections,
     ...splitAskTexts(selections, custom),
     by: args.by, comment: null, timedOut: false,
-  });
+  }));
   return 'accepted';
 }
 
@@ -1907,6 +1957,7 @@ function settle(askId: string, result: AskResult): void {
     ask.settledAt = Date.now();
     ask.answeredResult = result;
     ask.terminalResult = result;
+    ask.dispatchAbort?.abort();
     clearTimeout(ask.timeoutHandle);
     publishPermissionPromptActive(ask);
     persistFromInternal(ask); // re-persist WITH answeredResult + answeredAt (kept until claimed)
@@ -1924,6 +1975,7 @@ function settle(askId: string, result: AskResult): void {
   ask.settled = true;
   ask.settledAt = Date.now();
   ask.terminalResult = result; // retained for a same-requestId replay in the ambiguous window
+  ask.dispatchAbort?.abort();
   // Terminal non-answers must replay directly instead of reattaching a waiter.
   // The answered-stash branch above keeps dormant until its answer is claimed.
   ask.dormant = false;
@@ -2034,7 +2086,7 @@ function snapshot(ask: InternalPending): PendingAsk {
   const {
     // Runtime-only / broker-internal fields excluded from the IM contract:
     waiters: _w, timeoutHandle: _t, settledAt: _sat, selections: _sel,
-    handoffExpiryHandle: _he, reclaimHandle: _rh,
+    handoffExpiryHandle: _he, reclaimHandle: _rh, dispatchAbort: _da,
     timeoutMs: _tm, timeoutStartsAfterDelivery: _td, timeoutStartedAt: _ts,
     askKey: _ak, requestId: _rid, resumable: _rs,
     dormant: _dm, answeredResult: _ar, terminalResult: _tr,
@@ -2198,6 +2250,7 @@ export function _allAskIds(): string[] {
  *  so tests must not call this while real CLI processes might be waiting. */
 export function _resetForTest(): void {
   for (const ask of pending.values()) {
+    ask.dispatchAbort?.abort();
     clearTimeout(ask.timeoutHandle);
     clearTimeout(ask.handoffExpiryHandle);
     clearTimeout(ask.reclaimHandle);

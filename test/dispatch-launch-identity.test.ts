@@ -58,6 +58,12 @@ describe('resolveDispatchLaunchIdentity target-defaults', () => {
     )).toThrow('existing app server');
   });
 
+  it('refuses readonly targets at both preparation and final identity resolution', () => {
+    const readonlyBot = botConfig({ cliId: 'claude-code', sandbox: 'readonly', dispatchLaunchPolicy: policy });
+    expect(() => resolveDispatchLaunchIdentity(readonlyBot, true)).toThrow('does not support readonly');
+    expect(() => resolveDispatchLaunchIdentity(readonlyBot, false)).toThrow('does not support readonly');
+  });
+
   it.each(ALL_CLI_IDS)('resolves the workspace and executable of registered adapter %s', cliId => {
     const resolve = () => resolveDispatchLaunchIdentity(botConfig({ cliId, backendType: 'tmux' }), true);
     if (isRemoteCliId(cliId)) {

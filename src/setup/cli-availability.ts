@@ -74,6 +74,7 @@ function requiredCommand(input: CliAvailabilityInput, env: NodeJS.ProcessEnv = p
   if (input.cliId === 'riff' || input.cliId === 'mira') return undefined;
   if (input.cliId === 'mir') return input.cliPathOverride?.trim() || env.MIRCLI_BIN?.trim() || 'mircli';
   if (input.cliId === 'linbo') return input.cliPathOverride?.trim() || env.LINBO_BIN?.trim() || 'linbo';
+  if (input.cliId === 'arkloop') return input.cliPathOverride?.trim() || env.ARKLOOP_BIN?.trim() || 'arkloop';
   return rawCliExecutable(input.cliId, input.cliPathOverride);
 }
 

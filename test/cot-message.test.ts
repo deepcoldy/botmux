@@ -23,7 +23,7 @@ import { tmpdir } from 'node:os';
 import {
   handleCotThinkingUpdate, finalizeCotMessage, cotMessageFinishStatus, abortCotMessage, sweepOrphanCotMessages,
   settleCotMessageForShutdown, prepareCotMessageBeforeReply, deferCodexAppDetails, codexAppDetailsButton,
-  openCodexAppDetails, handleCotThinkingSuperseded,
+  openCodexAppDetails, handleCotThinkingSuperseded, setCotAppendRetryDelaysForTest,
 } from '../src/im/lark/cot-message.js';
 import { getBot } from '../src/bot-registry.js';
 import { armSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
@@ -79,6 +79,18 @@ beforeEach(() => {
 });
 
 import { setHideLocalAddressesResolver } from '../src/im/lark/local-address-switch.js';
+
+describe('native personal-substitute CoT boundary', () => {
+  it.each([
+    { scene: 'native P2P', chatType: 'p2p', session: { substitutePersonalBridge: true } },
+    { scene: 'native group', chatType: 'group', session: { nativeGroupSubstitute: true } },
+  ])('never issues Bot CreateCOT for $scene, even when forced', async ({ chatType, session }) => {
+    const ds = makeDs({ chatType, cotForced: true, session });
+    expect(handleCotThinkingUpdate(ds, upd([think('private native progress')]))).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+  });
+});
 
 describe('Codex App execution details on demand', () => {
   const main = () => makeDs({ workerGeneration: 1, streamCardId: 'om_card', streamCardNonce: 'nonce',
@@ -2472,4 +2484,490 @@ describe('AG-UI event ordering and tool call parent binding', () => {
     const all = request.mock.calls.filter(([r]) => r.method === 'PUT').flatMap(([r]) => r.data.events as any[]);
     expect(all.some(e => e.event_type === 'TOOL_CALL_RESULT' && e.content.includes('tc_29'))).toBe(true);
   });
+
+  it('rewrites configured sidebar link domains in CoT thinking/text before protocol-safe chunking', async () => {
+    const { mergeDashboardConfig, invalidateGlobalConfigCache } = await import('../src/global-config.js');
+    const { sidebarWebUrlAppLink } = await import('../src/im/lark/lark-hosts.js');
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, brand: 'lark' } } as any);
+    try {
+      mergeDashboardConfig({ sidebarLinkDomains: ['.internal.example'] });
+      invalidateGlobalConfigCache();
+      const target = 'https://ci.internal.example/jobs/42';
+      // Exceed Feishu's external 4096-byte event ceiling before URL expansion:
+      // multiple events remain necessary even if the internal chunk budget moves.
+      const longText = `${'a'.repeat(5000)} see ${target} and https://example.org/foo_bar`;
+      const ds = makeDs();
+      handleCotThinkingUpdate(ds, upd([think(longText), say(`Done [job](${target})`)]));
+      await flush();
+
+      const events = pushedEvents();
+      const reasoningDeltas = events.filter(e => e.type === 'REASONING_MESSAGE_CONTENT');
+      expect(reasoningDeltas.length).toBeGreaterThanOrEqual(2);
+      for (const e of reasoningDeltas) {
+        expect(Buffer.byteLength(JSON.stringify(e.content), 'utf8')).toBeLessThanOrEqual(4096);
+      }
+      const joinedReasoning = reasoningDeltas.map(e => e.content.delta).join('');
+      const expectedAppLink = sidebarWebUrlAppLink(target, 'lark');
+      expect(joinedReasoning).toContain(expectedAppLink);
+      // Non-matching URL stays raw in CoT (onlySidebar mode).
+      expect(joinedReasoning).toContain('https://example.org/foo_bar');
+
+      const textDelta = events.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta).join('');
+      expect(textDelta).toBe(`Done [job](${expectedAppLink})`);
+    } finally {
+      mergeDashboardConfig({ sidebarLinkDomains: undefined });
+      invalidateGlobalConfigCache();
+      vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true } } as any);
+    }
+  });
+  it('closes the previous segment bubble and opens a fresh bubble when cotSegment advances, then finalizes cleanly', async () => {
+    let createdCount = 0;
+    request.mockImplementation(async (req: any) => {
+      if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
+        createdCount += 1;
+        return { code: 0, data: { cot_id: `cot_seg_${createdCount}`, message_id: `om_cot_seg_${createdCount}` } };
+      }
+      return { code: 0, data: {} };
+    });
+
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([say('seg 0 step 1')]));
+    await flush();
+    expect(createdCount).toBe(1);
+
+    // Advance to segment 1 for the same turn: segment 0 receives RUN_FINISHED and segment 1 creates a new bubble.
+    handleCotThinkingUpdate(ds, { ...upd([say('seg 1 step 1')]), cotSegment: 1 });
+    await flush();
+    await flush();
+    expect(createdCount).toBe(2);
+
+    const putCalls = request.mock.calls
+      .map(([req]: any[]) => req)
+      .filter((req: any) => req.method === 'PUT' && req.url === '/open-apis/im/v1/message_cot');
+    const seg0Finished = putCalls.some((req: any) =>
+      req.data.cot_id === 'cot_seg_1'
+      && req.data.events.some((e: any) => e.event_type === 'RUN_FINISHED'));
+    expect(seg0Finished).toBe(true);
+
+    // Finalizing the turn settles the active segment 1 bubble.
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed')).toBe(true);
+    await flush();
+    const seg1Finished = request.mock.calls
+      .map(([req]: any[]) => req)
+      .filter((req: any) => req.method === 'PUT' && req.url === '/open-apis/im/v1/message_cot')
+      .some((req: any) =>
+        req.data.cot_id === 'cot_seg_2'
+        && req.data.events.some((e: any) => e.event_type === 'RUN_FINISHED'));
+    expect(seg1Finished).toBe(true);
+
+    // A late update for segment 2 after turn finalization must not spawn a zombie bubble.
+    expect(handleCotThinkingUpdate(ds, { ...upd([say('too late seg 2')]), cotSegment: 2 })).toBe(false);
+    await flush();
+    expect(createdCount).toBe(2);
+  });
+
+  it('renders dedicated subagent and swarm labels and task icons', async () => {
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([
+      { kind: 'tool_call', id: 'sub1', name: 'invoke_subagent', args: JSON.stringify({ Role: '财务视觉质检', TypeName: 'research' }), subject: '财务视觉质检 (research)' },
+      { kind: 'tool_result', id: 'sub1', result: 'ok' },
+      { kind: 'tool_call', id: 'sw1', name: 'swarm', args: JSON.stringify({ action: 'add', name: 'billing-auditor' }), subject: 'add billing-auditor' },
+      { kind: 'tool_result', id: 'sw1', result: 'ok' },
+    ]));
+    await flush();
+    const starts = pushedEvents().filter(e => e.type === 'TOOL_CALL_START');
+    const subStart = starts.find(e => e.content.toolCallId === 'sub1')!.content;
+    const swStart = starts.find(e => e.content.toolCallId === 'sw1')!.content;
+    expect(subStart.icon).toBe('task');
+    expect(subStart.title).toBe('子代理 · 财务视觉质检 (research)');
+    expect(swStart.icon).toBe('task');
+    expect(swStart.title).toBe('Swarm 协作 · add billing-auditor');
+  });
+  it('skips CoT creation for non-Lark virtual chatIds such as schedule-private:*', async () => {
+    const ds = makeDs({ chatId: 'schedule-private:52c23661' });
+    expect(handleCotThinkingUpdate(ds, upd([think('scheduled step')]))).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+    expect(existsSync(orphanDir) ? readdirSync(orphanDir) : []).toEqual([]);
+  });
+
+  it('retries transient PUT timeouts and socket errors instead of disabling CoT for the rest of the turn', async () => {
+    setCotAppendRetryDelaysForTest([0, 0]);
+    try {
+      const ds = makeDs();
+      let putAttempts = 0;
+      request.mockImplementation(async (req: any) => {
+        if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
+          return { code: 0, data: { cot_id: 'cot1', message_id: 'om_cot_msg1' } };
+        }
+        if (req.method === 'PUT') {
+          putAttempts++;
+          if (putAttempts === 2) {
+            const timeoutErr = Object.assign(new Error('timeout of 15000ms exceeded'), { code: 'ECONNABORTED' });
+            throw timeoutErr;
+          }
+          if (putAttempts === 3) {
+            const socketErr = Object.assign(new Error('Socket is closed'), { code: 'ERR_SOCKET_CLOSED' });
+            throw socketErr;
+          }
+        }
+        return { code: 0, data: {} };
+      });
+
+      expect(handleCotThinkingUpdate(ds, upd([think('step 1')]))).toBe(true);
+      await flush();
+      await flush();
+      // Subsequent update must still succeed (turn was NOT disabled after transient failures).
+      expect(handleCotThinkingUpdate(ds, upd([think('step 1'), say('step 2 after recovery')]))).toBe(true);
+      await flush();
+      await flush();
+      expect(pushedEvents().some(e => e.type === 'TEXT_MESSAGE_CONTENT' && e.content.delta === 'step 2 after recovery')).toBe(true);
+    } finally {
+      setCotAppendRetryDelaysForTest();
+    }
+  });
+
+  it('still disables CoT cleanly once transient PUT retries are exhausted', async () => {
+    setCotAppendRetryDelaysForTest([0, 0]);
+    try {
+      const ds = makeDs();
+      let putAttempts = 0;
+      request.mockImplementation(async (req: any) => {
+        if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
+          return { code: 0, data: { cot_id: 'cot1', message_id: 'om_cot_msg1' } };
+        }
+        if (req.method === 'PUT') {
+          putAttempts++;
+          if (putAttempts >= 2) {
+            throw Object.assign(new Error('timeout of 15000ms exceeded'), { code: 'ECONNABORTED' });
+          }
+        }
+        return { code: 0, data: {} };
+      });
+
+      handleCotThinkingUpdate(ds, upd([think('step 1')]));
+      await flush();
+      await flush();
+      // 1 prologue PUT + 1 initial entry PUT + 2 retries = 4 total PUT calls before giving up.
+      expect(putAttempts).toBe(4);
+      expect(handleCotThinkingUpdate(ds, upd([think('step 1'), say('too late')]))).toBe(false);
+    } finally {
+      setCotAppendRetryDelaysForTest();
+    }
+  });
+
+  it('retries rate-limit and gateway HTTP status errors with the stable error shape', async () => {
+    setCotAppendRetryDelaysForTest([0, 0]);
+    try {
+      const ds = makeDs();
+      let putAttempts = 0;
+      request.mockImplementation(async (req: any) => {
+        if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
+          return { code: 0, data: { cot_id: 'cot1', message_id: 'om_cot_msg1' } };
+        }
+        if (req.method === 'PUT') {
+          putAttempts++;
+          if (putAttempts === 2) {
+            throw Object.assign(new Error('Request failed with status code 502'), {
+              response: { status: 502 },
+            });
+          }
+          if (putAttempts === 3) {
+            throw Object.assign(new Error('Request failed with status code 429'), { status: 429 });
+          }
+        }
+        return { code: 0, data: {} };
+      });
+
+      expect(handleCotThinkingUpdate(ds, upd([think('step 1')]))).toBe(true);
+      await flush();
+      await flush();
+      // 1 prologue + 1 initial entry + 2 retries = 4 PUTs, then success.
+      expect(putAttempts).toBe(4);
+      expect(handleCotThinkingUpdate(ds, upd([think('step 1'), say('step 2 after recovery')]))).toBe(true);
+      await flush();
+      await flush();
+    } finally {
+      setCotAppendRetryDelaysForTest();
+    }
+  });
+
+  it('retries a resolved transient business code in a legacy (non-recovery) session', async () => {
+    // Legacy sessions have no recovery binding, so assertCotResponse() swallows
+    // a non-zero body code; apiAppend must still retry the known transient code
+    // through the resolved-response path instead of accepting the rejected batch.
+    setCotAppendRetryDelaysForTest([0, 0]);
+    try {
+      const ds = makeDs({ session: { cliId: 'claude-code' } });
+      let putAttempts = 0;
+      request.mockImplementation(async (req: any) => {
+        if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
+          return { code: 0, data: { cot_id: 'cot1', message_id: 'om_cot_msg1' } };
+        }
+        if (req.method === 'PUT') {
+          putAttempts++;
+          if (putAttempts === 2) return { code: 99991400, msg: 'frequency limit' };
+        }
+        return { code: 0, data: {} };
+      });
+
+      expect(handleCotThinkingUpdate(ds, upd([think('step 1')]))).toBe(true);
+      await flush();
+      await flush();
+      // 1 prologue + 1 initial entry + 1 retry = 3 PUTs, then accepted.
+      expect(putAttempts).toBe(3);
+      expect(handleCotThinkingUpdate(ds, upd([think('step 1'), say('step 2 after recovery')]))).toBe(true);
+      await flush();
+      await flush();
+    } finally {
+      setCotAppendRetryDelaysForTest();
+    }
+  });
+
+  it('retries a resolved transient business code in a recovery-bound session', async () => {
+    setCotAppendRetryDelaysForTest([0, 0]);
+    try {
+      vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, cliId: 'antigravity' } } as any);
+      const ds = makeDs({
+        session: { status: 'active', cliId: 'antigravity', backendType: 'tmux', cliSessionId: 'native1' },
+      });
+      let putAttempts = 0;
+      request.mockImplementation(async (req: any) => {
+        if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
+          return { code: 0, data: { cot_id: 'cot1', message_id: 'om_cot_msg1' } };
+        }
+        if (req.method === 'PUT') {
+          putAttempts++;
+          if (putAttempts === 2) return { code: 10011, msg: 'busy' };
+        }
+        return { code: 0, data: {} };
+      });
+
+      expect(handleCotThinkingUpdate(ds, upd([think('step 1')]))).toBe(true);
+      await flush();
+      await flush();
+      // assertCotResponse throws for the recovery binding; the wrapped code is
+      // classified and retried: 1 prologue + 1 entry + 1 retry = 3 PUTs.
+      expect(putAttempts).toBe(3);
+      expect(handleCotThinkingUpdate(ds, upd([think('step 1'), say('step 2 after recovery')]))).toBe(true);
+      await flush();
+      await flush();
+    } finally {
+      setCotAppendRetryDelaysForTest();
+    }
+  });
+
+  it('retries HTTP 400 responses carrying the nested frequency-limit code', async () => {
+    // Legacy gateway surfaces 99991400 as HTTP 400 with response.data.code.
+    setCotAppendRetryDelaysForTest([0, 0]);
+    try {
+      const ds = makeDs();
+      let putAttempts = 0;
+      request.mockImplementation(async (req: any) => {
+        if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
+          return { code: 0, data: { cot_id: 'cot1', message_id: 'om_cot_msg1' } };
+        }
+        if (req.method === 'PUT') {
+          putAttempts++;
+          if (putAttempts === 2) {
+            throw Object.assign(new Error('Request failed with status code 400'), {
+              response: { status: 400, data: { code: 99991400, msg: 'frequency limit' } },
+            });
+          }
+        }
+        return { code: 0, data: {} };
+      });
+
+      expect(handleCotThinkingUpdate(ds, upd([think('step 1')]))).toBe(true);
+      await flush();
+      await flush();
+      expect(putAttempts).toBe(3);
+    } finally {
+      setCotAppendRetryDelaysForTest();
+    }
+  });
+
+  it('keeps legacy best-effort tolerance after transient-code retries are exhausted', async () => {
+    setCotAppendRetryDelaysForTest([0, 0]);
+    try {
+      const ds = makeDs({ session: { cliId: 'claude-code' } });
+      let putAttempts = 0;
+      request.mockImplementation(async (req: any) => {
+        if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
+          return { code: 0, data: { cot_id: 'cot1', message_id: 'om_cot_msg1' } };
+        }
+        if (req.method === 'PUT') {
+          putAttempts++;
+          if (putAttempts >= 2 && putAttempts <= 4) return { code: 99991400, msg: 'frequency limit' };
+        }
+        return { code: 0, data: {} };
+      });
+
+      handleCotThinkingUpdate(ds, upd([think('step 1')]));
+      await flush();
+      await flush();
+      // 1 prologue + 3 entry attempts (initial + 2 retries), then legacy break.
+      expect(putAttempts).toBe(4);
+      // The turn is not disabled in legacy mode: later updates still pump.
+      expect(handleCotThinkingUpdate(ds, upd([think('step 1'), say('step 2')]))).toBe(true);
+      await flush();
+      await flush();
+    } finally {
+      setCotAppendRetryDelaysForTest();
+    }
+  });
+
+  it('does not retry deterministic HTTP 4xx append failures', async () => {
+    setCotAppendRetryDelaysForTest([0, 0]);
+    try {
+      const ds = makeDs();
+      let putAttempts = 0;
+      request.mockImplementation(async (req: any) => {
+        if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
+          return { code: 0, data: { cot_id: 'cot1', message_id: 'om_cot_msg1' } };
+        }
+        if (req.method === 'PUT') {
+          putAttempts++;
+          if (putAttempts === 2) {
+            throw Object.assign(new Error('Request failed with status code 400'), {
+              response: { status: 400 },
+            });
+          }
+        }
+        return { code: 0, data: {} };
+      });
+
+      handleCotThinkingUpdate(ds, upd([think('step 1')]));
+      await flush();
+      await flush();
+      // Only the prologue and the single failed entry attempt: no retry.
+      expect(putAttempts).toBe(2);
+      expect(handleCotThinkingUpdate(ds, upd([think('step 1'), say('too late')]))).toBe(false);
+    } finally {
+      setCotAppendRetryDelaysForTest();
+    }
+  });
+
+  it('keeps the terminal cap ellipsis visible when cotShowThinking is false', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, cotShowThinking: false } } as any);
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([think('hidden reasoning'), say('visible step'), think('…')]));
+    await flush();
+    const events = pushedEvents();
+    expect(events.some(e => e.type === 'REASONING_MESSAGE_CONTENT')).toBe(false);
+    const texts = events.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta);
+    expect(texts).toEqual(['visible step', '…']);
+  });
+
+  it('closes an open reasoning span before the cap ellipsis after a live thinking hide', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true } } as any);
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([think('reasoning')]));
+    await flush();
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, cotShowThinking: false } } as any);
+    // Cumulative snapshot: only the new terminal marker (index 1) is pumped.
+    handleCotThinkingUpdate(ds, upd([think('reasoning'), think('…')]));
+    await flush();
+    const events = pushedEvents();
+    const ellipsisContent = events.findIndex(e =>
+      e.type === 'TEXT_MESSAGE_CONTENT' && e.content.delta === '…');
+    expect(ellipsisContent).toBeGreaterThanOrEqual(0);
+    expect(events.slice(0, ellipsisContent).some(e => e.type === 'REASONING_END')).toBe(true);
+    // The ellipsis must not reopen a reasoning node.
+    expect(events.slice(ellipsisContent).some(e => e.type.startsWith('REASONING_'))).toBe(false);
+  });
+
+  it('admits a cap-only hidden-thinking snapshot so the ellipsis notice is not dropped before create', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, cotShowThinking: false } } as any);
+    const ds = makeDs();
+    const accepted = handleCotThinkingUpdate(ds, upd([think('hidden reasoning'), think('…')]));
+    expect(accepted).toBe(true);
+    await flush();
+    const creates = request.mock.calls.filter(([req]) => req.method === 'POST').length;
+    expect(creates).toBe(1);
+    const events = pushedEvents();
+    expect(events.some(e => e.type === 'REASONING_MESSAGE_CONTENT')).toBe(false);
+    expect(events.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta)).toEqual(['…']);
+  });
+
+  it('renders simplified MCP server/tool titles, friendly i18n labels, toolSummary priority, secret redaction, and prototype-safe names', async () => {
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([
+      {
+        kind: 'tool_call',
+        id: 'mcp-normal',
+        name: 'mcp_dataworks_dataworks_query',
+        args: JSON.stringify({ query: 'SELECT 1' }),
+      },
+      {
+        kind: 'tool_call',
+        id: 'mcp-compact',
+        name: 'mcp_dataworks_dataworks_query',
+        args: '',
+        subject: 'SELECT 1',
+        compact: true,
+      },
+      {
+        kind: 'tool_call',
+        id: 'mcp-search',
+        name: 'mcp_serena_find_symbol',
+        args: JSON.stringify({ query: 'parseToolName' }),
+      },
+      {
+        kind: 'tool_call',
+        id: 'summary-prio',
+        name: 'default_api:run_command',
+        args: JSON.stringify({
+          CommandLine: 'OPENAI_API_KEY=sk-proj-secret12345678 bun test',
+          toolSummary: '运行核心单测',
+        }),
+      },
+      {
+        kind: 'tool_call',
+        id: 'secret-redact',
+        name: 'Bash',
+        args: JSON.stringify({
+          command: 'curl -H "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret" https://api.test/v1?token=abc123',
+        }),
+      },
+      {
+        kind: 'tool_call',
+        id: 'ns-strip',
+        name: 'default_api:custom_deploy',
+        args: JSON.stringify({ subject: 'prod' }),
+      },
+      {
+        kind: 'tool_call',
+        id: 'proto-safe',
+        name: 'constructor',
+        args: JSON.stringify({ subject: 'safe' }),
+      },
+    ]));
+    await flush();
+
+    const startOf = (id: string) =>
+      pushedEvents().find(e => e.type === 'TOOL_CALL_START' && e.content.toolCallId === id)!.content;
+
+    expect(startOf('mcp-normal').title).toBe('dataworks/query · SELECT 1');
+    expect(startOf('mcp-normal').icon).toBe('default');
+
+    expect(startOf('mcp-compact').title).toBe('dataworks/query SELECT 1');
+
+    expect(startOf('mcp-search').title).toBe('serena/find_symbol · parseToolName');
+    expect(startOf('mcp-search').icon).toBe('search');
+
+    expect(startOf('summary-prio').title).toBe('执行命令 · 运行核心单测');
+    expect(startOf('summary-prio').icon).toBe('bash');
+
+    expect(startOf('secret-redact').title).toContain('Bearer [REDACTED]');
+    expect(startOf('secret-redact').title).toContain('token=[REDACTED]');
+    expect(startOf('secret-redact').title).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+    expect(startOf('secret-redact').title).not.toContain('abc123');
+
+    expect(startOf('ns-strip').title).toBe('调用 custom_deploy · prod');
+
+    expect(startOf('proto-safe').title).toBe('调用 constructor · safe');
+    expect(startOf('proto-safe').icon).toBe('default');
+  });
 });
+

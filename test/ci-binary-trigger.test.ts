@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -1129,10 +1129,44 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
       expect(docTests!.run).toContain(docTest);
     }
 
-    const testCtx = (docsOnly: string, vitestMode: string, shard: number) => ({
-      steps: { [testGate!.id!]: { outputs: { docs_only: docsOnly, vitest_mode: vitestMode } } },
+    const emptyList = testSteps.find((s) => s.run?.includes('test/vitest-only-allowlist.json') && s.id);
+    expect(emptyList?.id).toBeTruthy();
+    const testCtx = (docsOnly: string, vitestMode: string, shard: number, nothingToRun = false) => ({
+      steps: {
+        [testGate!.id!]: { outputs: { docs_only: docsOnly, vitest_mode: vitestMode } },
+        [emptyList!.id!]: { outputs: nothingToRun ? { empty: 'true' } : {} },
+      },
       matrix: { shard },
     });
+    // An empty Vitest-only list: no shard installs, builds or starts Vitest, in any mode.
+    // A docs-only PR still runs its doc tests; a missing output (above) keeps the full leg.
+    for (const shard of [1, 2]) {
+      for (const mode of ['full', 'targeted', 'targeted-empty']) {
+        for (const step of [bwrapStep, setupBun, bunInstall, buildStep, unitShard]) {
+          expect(stepRuns(step, testCtx('false', mode, shard, true)), `${mode} ${shard} ${step?.run ?? step?.uses}`).toBe(false);
+        }
+      }
+    }
+    expect(stepRuns(bunInstall, testCtx('true', 'skip', 1, true))).toBe(true);
+    expect(stepRuns(docTests, testCtx('true', 'skip', 1, true))).toBe(true);
+    // The step itself: only a readable, truly empty array may report "nothing to run".
+    const probe = (list: string) => {
+      const dir = mkdtempSync(join(tmpdir(), 'vitest-only-'));
+      try {
+        mkdirSync(join(dir, 'test'));
+        writeFileSync(join(dir, 'test/vitest-only-allowlist.json'), list);
+        const output = join(dir, 'output');
+        writeFileSync(output, '');
+        const run = spawnSync('bash', ['-c', emptyList!.run!.replaceAll('${{ matrix.shard }}', '1')], {
+          cwd: dir, env: { ...process.env, GITHUB_OUTPUT: output }, encoding: 'utf8',
+        });
+        return { ok: run.status === 0, output: readFileSync(output, 'utf8').trim() };
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    };
+    expect(probe('[]')).toEqual({ ok: true, output: 'empty=true' });
+    expect(probe('["test/a.test.ts"]')).toEqual({ ok: true, output: '' });
+    expect(probe('{}').ok).toBe(false);
+    expect(probe('not json').ok).toBe(false);
     // Shard 1 on docs-only PR: installs deps and runs all doc consistency tests, skips build, bwrap & unit shards.
     expect(stepRuns(docsSkipStep, testCtx('true', 'skip', 1))).toBe(false);
     expect(stepRuns(targetedSkipStep, testCtx('true', 'skip', 1))).toBe(false);
@@ -1313,6 +1347,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     for (const sensitive of [
       'scripts/run-bun-tests.mjs',
       'scripts/bun-test-batch.mjs',
+      'scripts/bun-test-lanes.mjs',
       'test/bun-test-shim.ts',
       'test/bun-foo.test.ts',
       'test/vitest-only-allowlist.json',

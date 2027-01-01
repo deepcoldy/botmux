@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer, request as httpRequest, type Server } from 'node:http';
+import { connect as connectNet, type Socket } from 'node:net';
 import { once } from 'node:events';
 import type { Session } from '../src/types.js';
 import type {
@@ -81,6 +82,50 @@ function httpJson(port: number, opts: {
     });
     req.on('error', reject);
     req.end(rawBody);
+  });
+}
+
+function sendKeepAliveRawRequest(
+  port: number,
+  path: string,
+  partialBody: string,
+  contentLength = 128,
+): Promise<{ status: number; headers: Record<string, string>; body: string; socket: Socket }> {
+  return new Promise((resolve, reject) => {
+    const socket = connectNet(port, '127.0.0.1');
+    const chunks: Buffer[] = [];
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const headerEnd = raw.indexOf('\r\n\r\n');
+      if (headerEnd < 0) {
+        reject(new Error('response ended before HTTP headers'));
+        return;
+      }
+      const headerLines = raw.slice(0, headerEnd).split('\r\n');
+      const status = Number(headerLines[0]?.split(' ')[1] ?? 0);
+      const headers: Record<string, string> = {};
+      for (const line of headerLines.slice(1)) {
+        const colon = line.indexOf(':');
+        if (colon > 0) headers[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
+      }
+      resolve({ status, headers, body: raw.slice(headerEnd + 4), socket });
+    };
+    socket.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    socket.on('close', finish);
+    socket.on('error', reject);
+    const request = [
+      `POST ${path} HTTP/1.1`,
+      `Host: 127.0.0.1:${port}`,
+      'Content-Type: application/json',
+      `Content-Length: ${contentLength}`,
+      'Connection: keep-alive',
+      '',
+      '',
+    ].join('\r\n');
+    socket.write(request + partialBody);
   });
 }
 
@@ -226,6 +271,43 @@ describe('imUserBridge v0.2 Dashboard and daemon API behavior', () => {
       },
     });
     expect(fetchDetail).toHaveBeenCalledTimes(1);
+  });
+
+  it('derives reactionOpenId only for a same-app ou_ identity and strips plugin assertions', async () => {
+    const session = makeSession();
+    const { gateway, probeStatus } = fakeGateway();
+    const base = (await probeStatus()).bridges[0]!;
+    probeStatus.mockResolvedValue({
+      platform: 'lark',
+      available: true,
+      bridges: [
+        {
+          ...base,
+          pluginId: 'same-app',
+          user: { id: 'ou_same', name: 'Same', openIdAppId: 'cli_demo_app' },
+        },
+        {
+          ...base,
+          pluginId: 'cross-app',
+          user: { id: 'ou_cross', name: 'Cross', openIdAppId: 'cli_other_app' },
+        },
+        {
+          ...base,
+          pluginId: 'unproven',
+          user: { id: 'ou_unproven', name: 'Unproven', reactionOpenId: 'ou_forged' },
+        },
+      ],
+    });
+    const port = await startDaemonApi(apiDeps(session, gateway));
+    const status = await httpJson(port, {
+      method: 'GET', path: '/api/im-user-bridge/status?platform=lark&sessionId=sess-v02',
+    });
+    expect(status.status).toBe(200);
+    expect(status.json.bridges.map((bridge: any) => bridge.user)).toEqual([
+      { id: 'ou_same', name: 'Same', reactionOpenId: 'ou_same' },
+      { id: 'ou_cross', name: 'Cross' },
+      { id: 'ou_unproven', name: 'Unproven' },
+    ]);
   });
 
   it('keeps text-only validation and bounded body behavior while allowing attachments with empty text', () => {
@@ -417,5 +499,59 @@ describe('imUserBridge v0.2 Dashboard and daemon API behavior', () => {
       body: { messageId: 'om_1', emojiType: 'THUMBSUP' },
     });
     expect(nonAdmin.status).toBe(403);
+  });
+
+  it('aborts stalled request bodies in react-as-user with 504 and returns 504 daemon_timeout when react-as-user proxy body stalls', async () => {
+    const session = makeSession();
+    const { gateway, react } = fakeGateway();
+    const deps = apiDeps(session, gateway);
+    deps.reactDeadlineMs = 60;
+    const daemonPort = await startDaemonApi(deps);
+
+    const stalledBodyResp = await sendKeepAliveRawRequest(
+      daemonPort,
+      '/api/sessions/sess-v02/react-as-user',
+      '{"messageId":"om_1"',
+    );
+    expect(stalledBodyResp.status).toBe(504);
+    expect(stalledBodyResp.headers.connection).toBe('close');
+    expect(JSON.parse(stalledBodyResp.body)).toMatchObject({
+      ok: false,
+      code: 'plugin_im_user_bridge_timeout',
+    });
+    expect(react).not.toHaveBeenCalled();
+    if (!stalledBodyResp.socket.destroyed) await once(stalledBodyResp.socket, 'close');
+
+    const csrfTokens = new ControlCsrfTokens();
+    const csrf = csrfTokens.mint(ADMIN_IDENTITY.authSessionId);
+    const dashServer = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+      await handleDashboardImUserBridgeHttp(req, res, url, {
+        identity: ADMIN_IDENTITY,
+        csrfTokens,
+        ownerOf: sid => sid === 'sess-v02' ? 'cli_demo_app' : undefined,
+        proxyTimeoutMs: 60,
+        proxyToDaemon: async () => new Response(new ReadableStream({ start() {} }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      });
+    });
+    servers.push(dashServer);
+    const dashPort = await listen(dashServer);
+
+    const proxyTimeout = await httpJson(dashPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-v02/react-as-user',
+      headers: {
+        host: `127.0.0.1:${dashPort}`,
+        origin: `http://127.0.0.1:${dashPort}`,
+        'sec-fetch-site': 'same-origin',
+        [CONTROL_CSRF_HEADER]: csrf,
+      },
+      body: { messageId: 'om_1', emojiType: 'THUMBSUP' },
+    });
+    expect(proxyTimeout.status).toBe(504);
+    expect(proxyTimeout.json).toMatchObject({ ok: false, error: 'daemon_timeout', code: 'daemon_timeout' });
   });
 });

@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
-import { resolveCommandEntry, resolveCommandReal } from './registry.js';
+import { resolveCommandEntry } from './registry.js';
+import { isExecutablePathReference, resolveExecutableForInspection } from './executable-inspection.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
 import { writeRunnerInput } from './runner-input.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
@@ -55,9 +56,16 @@ export function createMinimaxAdapter(pathOverride?: string): CliAdapter {
   let cachedBin: string | undefined;
   let dataDir = minimaxDataDir();
   let nodeBin: string | undefined;
+  let inspectionCwd: string | undefined;
+  let inspectionEnv: NodeJS.ProcessEnv | undefined;
   const nativeBin = () => (cachedBin ??= resolveCommandEntry(rawBin));
+  const realBin = () => {
+    const entry = nativeBin();
+    return resolveExecutableForInspection(entry, { cwd: inspectionCwd, env: inspectionEnv }) ?? entry;
+  };
+  const sandboxBin = () => isExecutablePathReference(nativeBin()) ? nativeBin() : realBin();
   const installRoot = () => {
-    const root = dirname(dirname(resolveCommandReal(nativeBin())));
+    const root = dirname(dirname(realBin()));
     return existsSync(join(root, 'install.json')) ? root : undefined;
   };
   return {
@@ -72,25 +80,27 @@ export function createMinimaxAdapter(pathOverride?: string): CliAdapter {
     sandboxExtraExecPaths() {
       const root = installRoot();
       const runtime = root ? officialNodeExecutable(root) : nodeBin;
-      return [nativeBin(), ...(runtime ? [runtime] : [])];
+      return [sandboxBin(), ...(runtime ? [runtime] : [])];
     },
     sandboxReadonlyPaths() {
       // Official launchers in <install>/bin read sibling current/releases and
       // the managed Node runtime; the bin directory alone is insufficient.
       const root = installRoot();
-      const npmRoot = root ? undefined : npmPackageRoot(resolveCommandReal(nativeBin()));
+      const npmRoot = root ? undefined : npmPackageRoot(realBin());
       return root ? [root] : npmRoot ? [npmRoot] : [];
     },
     buildArgs({ resume, resumeSessionId, workingDir, model, reasoningEffort, disableCliBypass, turnTimeoutMs, forkSession, env }) {
       if (resume && forkSession) throw new Error('MiniMax Code exec does not support session forks; create a new topic instead.');
       const nativeEnv = { ...process.env, ...env };
       dataDir = minimaxDataDir(nativeEnv);
+      inspectionCwd = workingDir ?? process.cwd();
+      inspectionEnv = nativeEnv;
       // Official installer tracks active processes outside the data directory.
       // Keep only this marker directory writable; releases/runtime stay read-only.
       const root = installRoot();
       prepareNativeDirectories(dataDir, root);
       nodeBin = undefined;
-      if (!root && npmPackageRoot(resolveCommandReal(nativeBin()))) {
+      if (!root && npmPackageRoot(realBin())) {
         const node = locateExecutable('node', nativeEnv);
         if (!node) throw new Error('MiniMax Code npm installation requires node on PATH.');
         nodeBin = node;

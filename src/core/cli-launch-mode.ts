@@ -19,7 +19,7 @@ export function validateCliLaunchModeConfig(input: {
   wrapperCli?: string;
   cliRuntime?: unknown;
   cliPathOverride?: string;
-  sandbox?: boolean | 'off' | 'oncall' | 'scratch';
+  sandbox?: boolean | 'off' | 'readonly' | 'oncall' | 'scratch';
   readIsolation?: boolean;
 }, context = 'Bot config'): void {
   if (!input.cliLaunchMode) return;

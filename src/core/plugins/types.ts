@@ -136,7 +136,7 @@ export type PluginImUserBridgeCapability = 'status' | 'send' | 'react' | 'inboun
 
 export interface PluginImUserBridgeEndpoints {
   status: string;
-  send: string;
+  send?: string;
   react?: string;
   inboundPoll?: string;
 }

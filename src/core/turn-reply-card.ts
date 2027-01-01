@@ -13,7 +13,7 @@ import { getBot } from '../bot-registry.js';
 import { cotMessageCarriesTurn, handleCotThinkingUpdate, finalizeCotMessage, hasCotMessageForTurn, prepareCotMessageBeforeReply } from '../im/lark/cot-message.js';
 import { normalizeCostDisplay, normalizeUsageDisplay } from '../bot-registry.js';
 import { getSessionUsageSnapshot } from './cost-calculator.js';
-import { sessionTraexHome } from '../services/transcript-resolver.js';
+import { liveTraexHomeForDaemonSession } from './dashboard-rows.js';
 import { withCardRuntimeIdentity } from './card-runtime-identity.js';
 import { controllerForSession } from './session-controller.js';
 import { estimateRemoteTokensCostUsd, resolveCardCost, resolveCardPricingConfig, resolvePricingConfig } from '../services/model-pricing.js';
@@ -436,7 +436,7 @@ export async function updateTurnReplyCard(
           cliSessionId, cwd,
           larkAppId: ds.larkAppId, fresh: event.kind === 'final' || event.kind === 'terminal',
           ...(resolvedCliId === 'traex'
-            ? { traeHome: sessionTraexHome(ds.session.sessionId, ds.larkAppId, cwd) }
+            ? { traeHome: liveTraexHomeForDaemonSession(ds) }
             : {}),
           pricing: costDisplay !== 'off'
             ? resolveCardPricingConfig(cfg.pricing)
@@ -520,6 +520,8 @@ export async function updateTurnReplyCard(
       const taskProgress = keepProgress ? undefined : readRenderableSessionTaskProgress({
         larkAppId: ds.larkAppId,
         sessionId: ds.session.sessionId,
+        chatId: ds.session.chatId ?? ds.chatId,
+        rootMessageId: ds.session.rootMessageId,
         cliId: cli,
         cliSessionId: ds.session.cliSessionId,
         cwd: ds.workingDir ?? ds.session.workingDir,
@@ -565,8 +567,7 @@ export async function updateTurnReplyCard(
       text = sanitizeLocalAddressText(text, localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir));
       const file = join(store.directory, `${store.id(key)}-reply.md`);
       atomicWriteFileSync(file, text, { mode: 0o600, followTargetSymlink: false });
-      const fileKey = await uploadFile(ds.larkAppId, file);
-      beforeEffect();
+      const fileKey = await uploadFile(ds.larkAppId, file, { beforeWrite: beforeEffect });
       beforeEffect();
       const content = JSON.stringify({ file_key: fileKey });
       const messageId = await send(content, 'file', uuid, beforeEffect);
@@ -1032,7 +1033,7 @@ export async function flushTurnReplyTools(ds: DaemonSession, turnId: string, dis
 export function cardTerminalForRequiredReply<
   M extends {
     status: 'completed' | 'failed' | 'cancelled' | 'ambiguous';
-    outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered';
+    outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered' | 'scheduled_wait';
   },
 >(msg: M, answerRequired: boolean, isAnswered: () => boolean): M {
   if (answerRequired && msg.status === 'completed'
@@ -1071,7 +1072,7 @@ export function readHistoricalSink(
 export function cardTerminalForHistoricalReply<
   M extends {
     status: 'completed' | 'failed' | 'cancelled' | 'ambiguous';
-    outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered';
+    outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered' | 'scheduled_wait';
   },
 >(msg: M, sink: OutputSink | undefined, readFinalMessageId: () => string | undefined): M {
   const answerRequired = sink?.kind === 'im' && sink.answerRequired === true;
@@ -1093,8 +1094,9 @@ export function cardTerminalForHistoricalReply<
  * it must not wait on this card's network PATCH. */
 export async function settleTurnReplyCardTerminal(
   ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number; status: 'completed' | 'failed' | 'cancelled' | 'ambiguous'; errorCode?: string; durationMs?: number; completedAtMs?: number;
-    outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered';
+    outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered' | 'scheduled_wait';
     unprocessedQueuedCount?: number;
+    hasSameConversationFollowUp?: boolean;
     inactivity?: { idleMs: number; lastStage?: string } },
   send: ReplyCardSender, owns: () => boolean,
 ): Promise<void> {
@@ -1104,6 +1106,8 @@ export async function settleTurnReplyCardTerminal(
   // Progress evidence is attempt-specific. Never borrow the unattempted card:
   // doing so would mark a retry with no output as having delivered progress.
   const prior = store.read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt));
+  const ownFinalAlreadyDelivered = (prior?.finalDelivered === true && prior.failureFinal !== true)
+    || prior?.externalFinal === true;
   let progressDelivered = prior?.progress.some(text => text.trim().length > 0) === true;
   if (!progressDelivered) {
     try {
@@ -1123,12 +1127,22 @@ export async function settleTurnReplyCardTerminal(
       }, locale)
     : undefined;
   // Display-only mapping: an ambiguous terminal superseded by newer input
-  // renders as superseded instead of an unconfirmed interruption, while
-  // native/durable turn state keeps its original `ambiguous` status.
-  const phase = isSupersededByNewerInputFailure({
+  // renders as superseded only when the turn's own conversation has a live or
+  // completed follow-up (or when an own final was already delivered); otherwise
+  // it stays `ambiguous` so the original requester is notified in place.
+  const isSupersededCode = isSupersededByNewerInputFailure({
     status: msg.status,
     ...(msg.errorCode !== undefined ? { errorCode: msg.errorCode } : {}),
-  }) ? 'superseded' : msg.status;
+  });
+  const phase = ownFinalAlreadyDelivered && isSupersededCode
+    ? 'completed'
+    : isSupersededByNewerInputFailure({
+        status: msg.status,
+        ...(msg.errorCode !== undefined ? { errorCode: msg.errorCode } : {}),
+        ...(msg.hasSameConversationFollowUp !== undefined
+          ? { hasSameConversationFollowUp: msg.hasSameConversationFollowUp }
+          : {}),
+      }) ? 'superseded' : msg.status;
   await updateTurnReplyCard(ds, msg.turnId, {
     kind: 'terminal', phase, durationMs: msg.durationMs, completedAtMs: msg.completedAtMs,
     progressDelivered,
@@ -1249,6 +1263,50 @@ export async function supersedeTurnReplyCard(
   if (owns() && ds.replyCardRunningTurnId === msg.turnId) ds.replyCardRunningTurnId = undefined;
 }
 
+/** A turn cut short by another conversation or terminal input has no follow-up
+ *  in its own thread. Settle its reply card in place as `ambiguous` (creating
+ *  the card at the turn's original reply location if none was shown yet), while
+ *  protecting already-delivered finals and already-settled terminals. */
+export async function interruptSupersededTurnReplyCard(
+  ds: DaemonSession,
+  msg: Pick<ToolsUpdate, 'turnId' | 'dispatchAttempt'>,
+  send: ReplyCardSender,
+  owns: () => boolean,
+): Promise<void> {
+  if (!owns() || replyCardModeFor(ds, msg.turnId) === 'legacy') return;
+  const store = new TurnReplyCardStore(config.session.dataDir);
+  const record = store.read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt));
+  if (record && (
+    (record.finalDelivered === true && record.failureFinal !== true)
+    || !!record.finalCard
+    || record.externalFinal === true
+    || (replyCardIsTerminal(record) && !record.disconnected)
+  )) {
+    return;
+  }
+  await settlePendingTurnReplyTools(ds, msg.turnId, msg.dispatchAttempt);
+  let progressDelivered = record?.progress.some(text => text.trim().length > 0) === true;
+  if (!progressDelivered) {
+    try {
+      progressDelivered = hasProgressBridgeReplyMarker({
+        dataDir: config.session.dataDir,
+        sessionId: ds.session.sessionId,
+        turnId: msg.turnId,
+        ...(msg.dispatchAttempt !== undefined ? { dispatchAttempt: msg.dispatchAttempt } : {}),
+      });
+    } catch { /* unreadable journal = no positive progress evidence */ }
+  }
+  const now = Date.now();
+  await updateTurnReplyCard(ds, msg.turnId, {
+    kind: 'terminal',
+    phase: 'ambiguous',
+    completedAtMs: now,
+    progressDelivered,
+    ...(record?.startedAtMs !== undefined ? { durationMs: Math.max(0, now - record.startedAtMs) } : {}),
+  }, send, { dispatchAttempt: msg.dispatchAttempt, owns });
+  if (owns() && ds.replyCardRunningTurnId === msg.turnId) ds.replyCardRunningTurnId = undefined;
+}
+
 /** A disconnected worker does not prove a surviving tmux task completed.
  * Close the visible activity indicator with an honest unknown state, without
  * creating a message in a quiet/recovered session. */
@@ -1325,7 +1383,7 @@ async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: im
       const file = join(store.directory, `${store.id(record)}-reply.md`);
       atomicWriteFileSync(file, text, { mode: 0o600, followTargetSymlink: false });
       beforeEffect();
-      const fileKey = await uploadFile(record.larkAppId, file);
+      const fileKey = await uploadFile(record.larkAppId, file, { beforeWrite: beforeEffect });
       beforeEffect();
       const content = JSON.stringify({ file_key: fileKey });
       return record.rootId?.startsWith('om_') && record.rootId !== record.chatId
@@ -1347,6 +1405,10 @@ async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: im
       const taskProgress = keepProgress ? undefined : readRenderableSessionTaskProgress({
         larkAppId: record.larkAppId,
         sessionId: record.sessionId,
+        // Recovery PATCHes the persisted card destination. A later session
+        // transfer must not move the ticket query to the new router home.
+        chatId: record.chatId,
+        rootMessageId: record.rootId,
         cliId: sess?.cliLaunchSnapshot?.cliId ?? sess?.cliId ?? botCfg.cliId,
         cliSessionId: sess?.cliSessionId,
         cwd: sess?.workingDir,

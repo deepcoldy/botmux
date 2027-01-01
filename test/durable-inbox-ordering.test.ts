@@ -184,6 +184,33 @@ describe('edit ordering inheritance and chat mode warmer', () => {
     await store.close();
   });
 
+  it('exposes the receive row partition needed to route a recalled chatless edit', async () => {
+    const store = newStore();
+    await store.enqueueInbox(receive('om_partition', 'om_root_partition'));
+
+    await expect(store.readInboxOrderingKey('im.message.receive_v1:cli_app:om_partition')).resolves.toEqual({
+      orderingKey: 'om_root_partition',
+      partitionKey,
+    });
+    await store.close();
+  });
+
+  it('deduplicates a live edit replayed with authoritative recall metadata', async () => {
+    const store = newStore();
+    const input = {
+      larkAppId: 'cli_app',
+      eventType: 'lark.im.message.updated_v1' as const,
+      eventId: 'im.message.updated_v1:cli_app:evt_live_then_gone',
+      partitionKey,
+      data: { event_id: 'evt_live_then_gone', message: { message_id: 'om_live_then_gone', chat_id: 'oc_topic_group' } },
+    };
+    await expect(store.enqueueInbox(durableLarkMessageEvent({ ...input, now: 1 }))).resolves.toEqual({ kind: 'inserted' });
+    await expect(store.enqueueInbox(durableLarkMessageEvent({
+      ...input, authoritativeRecall: true, now: 2,
+    }))).resolves.toEqual({ kind: 'duplicate' });
+    await store.close();
+  });
+
   it('waits briefly for a delayed receive row and then joins its topic', async () => {
     const store = newStore();
     let clock = 0;

@@ -94,6 +94,16 @@ describe('createTask — id provided, task absent', () => {
 });
 
 describe('createTask — id provided, task exists with identical canonical input', () => {
+  it('replays a legacy host group task without adding the historical group chatType', async () => {
+    const { createTask, getTask } = await freshImport();
+    const id = 'host_group_replay';
+    const input = { ...BASE_PARAMS, id, chatId: 'oc_group' };
+    createTask(input);
+    const replayed = createTask(input);
+    expect(replayed.id).toBe(id);
+    expect(getTask(id)?.chatType).toBeUndefined();
+  });
+
   it('returns existing task without mutating runtime state', async () => {
     const { createTask, updateTask, getTask } = await freshImport();
     const id = 'wf_returns_existing';

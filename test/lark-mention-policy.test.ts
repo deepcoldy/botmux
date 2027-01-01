@@ -47,6 +47,20 @@ function hasRenderedMention(value: any): boolean {
 afterEach(() => vi.unstubAllEnvs());
 
 describe('Lark mention suppression at the provider write boundary', () => {
+  it('blocks rewritten group deliveries before claiming a write and sends the exact approved body', async () => {
+    const { app, writes } = capture();
+    const beforeWrite = vi.fn(async () => undefined);
+    const options = { beforeWrite, singleAttempt: true, requireExactText: true };
+    await expect(sendMessage(app, 'oc_test', text, 'text', undefined, undefined, options)).rejects.toThrow('approved_text_changed');
+    expect(beforeWrite).not.toHaveBeenCalled();
+    expect(writes).toHaveLength(0);
+    const approved = '包已下，开始分析。\n  请回复进度。';
+    await sendMessage(app, 'oc_test', approved, 'text', undefined, undefined, options);
+    expect(beforeWrite).toHaveBeenCalledOnce();
+    expect(writes).toHaveLength(1);
+    expect(writes[0].data).toMatchObject({ receive_id: 'oc_test', msg_type: 'text', content: JSON.stringify({ text: approved }) });
+  });
+
   it('rejects a rewritten approval before dispatch but delivers unchanged text to the exact topic', async () => {
     const { app, writes } = capture();
     const beforeWrite = vi.fn(async () => undefined);

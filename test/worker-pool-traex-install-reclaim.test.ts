@@ -567,6 +567,79 @@ describe('independent review regressions', () => {
     expect(ds.worker).toBeNull();
   });
 
+  it('persists a native P2P admission when a plain P2P turn has no generic reply root', () => {
+    const ds = makeDs({
+      scope: 'chat', chatType: 'p2p',
+      session: {
+        sessionId: 'sid-native-p2p', chatId: 'oc_direct', title: 'Native P2P',
+        status: 'active', createdAt: new Date('2026-11-09T00:00:00.000Z').toISOString(), chatType: 'p2p',
+        cliId: 'traex', workingDir: '/repo', workerGeneration: 7,
+        replyTargets: {
+          om_native_plain: {
+            updatedAt: new Date('2026-11-09T00:00:00.000Z').toISOString(),
+            substituteOwnerDelivery: true,
+            substituteOwnerPolicy: {
+              personal: true, transport: 'private-bot', personalOwner: { openId: 'ou_owner' },
+            },
+          },
+        },
+      } as DaemonSession['session'],
+    });
+    const worker = ds.worker as any;
+    __testOnly_setupWorkerHandlers(ds, worker);
+    const update = vi.mocked(sessionStore.updateSession);
+    update.mockClear();
+
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_native_plain' });
+
+    expect(update).toHaveBeenCalledWith(ds.session, {
+      nativeP2pAdmission: { messageId: 'om_native_plain' },
+    });
+  });
+
+  it('durably admits native live input before promoted worker IPC', () => {
+    const events: string[] = [];
+    const ds = makeDs({
+      scope: 'chat', chatType: 'p2p',
+      session: {
+        sessionId: 'sid-native-live', chatId: 'oc_direct', title: 'Native P2P',
+        status: 'active', createdAt: new Date('2026-11-09T00:00:00.000Z').toISOString(), chatType: 'p2p',
+        cliId: 'traex', workingDir: '/repo', workerGeneration: 7,
+        replyTargets: {
+          om_native_live: {
+            updatedAt: new Date('2026-11-09T00:00:00.000Z').toISOString(),
+            substituteOwnerDelivery: true,
+            substituteOwnerPolicy: {
+              personal: true, transport: 'private-bot', personalOwner: { openId: 'ou_owner' },
+            },
+          },
+        },
+      } as DaemonSession['session'],
+    });
+    const update = vi.mocked(sessionStore.updateSession);
+    update.mockImplementation((_session, options) => {
+      events.push(options?.nativeP2pAdmission
+        ? `admission:${options.nativeP2pAdmission.messageId}`
+        : 'session');
+    });
+    const worker = ds.worker as any;
+    worker.send.mockImplementation(() => { events.push('worker'); });
+    try {
+      expect(sendWorkerInput(ds, 'native live prompt', 'om_native_live')).toBe(true);
+      const admission = events.indexOf('admission:om_native_live');
+      const ipc = events.indexOf('worker');
+      expect(admission).toBeGreaterThanOrEqual(0);
+      expect(ipc).toBeGreaterThan(admission);
+      expect(worker.send.mock.calls[0][0]).toMatchObject({
+        type: 'message', turnId: 'om_native_live', queueAfterActiveTurn: true,
+      });
+      expect(worker.send.mock.calls[0][0].queuedActivationToken).toEqual(expect.any(String));
+      expect(ds.session.queuedActivationTurnId).toBe('om_native_live');
+    } finally {
+      update.mockReset();
+    }
+  });
+
   it('settles an early native receipt together with its later explicit commit', async () => {
     const ds = makeDs();
     const worker = ds.worker as any;
@@ -1816,7 +1889,13 @@ function loadDaemonFunction(scope: Record<string, unknown>, name = 'startReplace
   const code = ts.transpileModule(declaration.getText(source), {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   }).outputText;
-  return new Function('scope', `with (scope) { ${code}; return ${name}; }`)(scope);
+  // The replacement start spawns through the daemon retry wrapper; this suite
+  // exercises activation-tail promotion, so run the injected fork directly.
+  const effectiveScope = {
+    retryWorkerSpawn: async (_ds: unknown, operation: (attempt: number) => unknown) => operation(0),
+    ...scope,
+  };
+  return new Function('scope', `with (scope) { ${code}; return ${name}; }`)(effectiveScope);
 }
 
 describe('activation tail claim cancellation', () => {

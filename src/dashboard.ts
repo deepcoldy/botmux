@@ -23,12 +23,15 @@ import {
 } from './dashboard/session-content-search.js';
 import { TopicIndexError } from './services/topic-search/query.js';
 import { queryTopicSearchOffMainThread } from './dashboard/topic-search-client.js';
+import * as sessionStore from './services/session-store.js';
 import { proxySessionStopControl } from './dashboard/session-stop-control.js';
 import { prepareDashboardGroupCreate } from './core/group-ipc-options.js';
+import { groupSerialInputOrOff } from './core/group-serial-input.js';
 // src/dashboard.ts
 import { createServer, get as httpGet, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createTcpServer } from 'node:net';
 import { applyVcMeetingInviterPolicyPatch } from './services/vc-meeting-inviter-policy.js';
+import { applyVcMeetingListenerChatPolicyPatch } from './services/vc-meeting-listener-chat-policy.js';
 import type { Duplex } from 'node:stream';
 import {
   readFileSync, existsSync, mkdirSync, readdirSync, writeFileSync, statSync, createReadStream, realpathSync,
@@ -91,8 +94,8 @@ import {
 } from './dashboard/control-csrf.js';
 import { DaemonRegistry, botsRosterSignature, trackRosterFrames } from './dashboard/registry.js';
 import { fanoutCrossPrincipalInterruptionDisable } from './dashboard/xpi-disable-fanout.js';
-import { Aggregator, subscribeDaemon } from './dashboard/aggregator.js';
-import { reconcileAllDaemonSessions, reconcileDaemonSnapshot } from './dashboard/daemon-reconcile.js';
+import { Aggregator, subscribeDaemon, type DaemonConnectedContext } from './dashboard/aggregator.js';
+import { reconcileAllDaemonSessions, reconcileDaemonSchedules, reconcileDaemonSnapshot } from './dashboard/daemon-reconcile.js';
 import { createSessionPresentationCoordinator } from './dashboard/session-presentation.js';
 import {
   adoptSessionGroupFields,
@@ -105,6 +108,7 @@ import {
   type GroupsMatrix,
 } from './dashboard/groups-matrix-snapshot.js';
 import { createInsightsSummaryCache } from './dashboard/insights-summary-cache.js';
+import { handleInsightsTrajectoryApi } from './dashboard/insights-trajectory-api.js';
 import {
   parseDashboardAskAnswerRequest,
   proxyDashboardAskAnswer,
@@ -118,6 +122,7 @@ import {
 import {
   previewDescriptorFromRow,
   previewTeardownForDaemonEvent,
+  seedSessionPreviewFingerprintFromRow,
   projectSessionDetailForBrowser,
   projectSessionPreviewEventForBrowser,
   projectSessionPreviewsForBrowser,
@@ -269,7 +274,7 @@ import {
 } from './dashboard/workbench-ticket.js';
 import { handleWorkbenchStandingLink } from './dashboard/standing-link.js';
 import { createTerminalFrontProxy, parseTerminalFrontPath } from './dashboard/terminal-front-proxy.js';
-import { signTerminalWakeProof } from './core/terminal-control-grant.js';
+import { signPersonalOwnerDmProof, signTerminalWakeProof, verifyPersonalOwnerDmProof } from './core/terminal-control-grant.js';
 import {
   centralViewLinkPath,
   mintTerminalViewCapability,
@@ -304,7 +309,9 @@ import { invalidWorkingDirs } from './utils/working-dir.js';
 import { applyGlobalSessionEnvOps, assertGlobalConfigReadable, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, readBuiltinCodexUpdateSource, readGlobalConfig, updateGlobalConfigBlock, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { personalSubstituteRevision } from './core/personal-substitute-revision.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
-import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, effectivePersonalSubstituteTriggerPrefixes } from './core/personal-substitute-config.js';
+import { DEFAULT_NATIVE_P2P_DONE_REACTION_EMOJI, DEFAULT_NATIVE_P2P_REACTION_EMOJI, DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT, effectivePersonalSubstituteTriggerPrefixes, personalSubstituteTransport } from './core/personal-substitute-config.js';
+import { resolveGuestToolPolicy, type ResolvedGuestToolPolicy } from './core/guest-tool-policy.js';
+import { guestGuardSupport } from './core/guest-guard/support.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { validatePersonalSubstituteTargetBot } from './core/personal-substitute-target-policy.js';
 import { resolveOAuthRedirectBase, type OAuthRedirectBaseSource } from './utils/oauth-redirect.js';
@@ -422,6 +429,7 @@ import {
   setCardModeForGroup,
   setIdleCloseForGroup,
   setReplyModeForGroup,
+  setGroupChatPolicyForGroup,
   getChatModeForGroup,
   unbindOncall,
   type GroupsActionDeps,
@@ -530,12 +538,20 @@ import {
   type PlatformBinding,
 } from './platform/binding.js';
 import { startPlatformTunnelClient, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
+import { createPlatformOAuthRedirectRepairTrigger } from './platform/oauth-redirect-repair.js';
 import { readPlatformBotsInfo } from './platform/bots-info.js';
 import { probeLarkCapabilities } from './platform/lark-capabilities-client.js';
 import {
   handlePersonalSubstitutePlatformStatusApi,
   validatePersonalSubstitutePlatformConfig,
 } from './dashboard/personal-substitute-platform-api.js';
+import {
+  handlePersonalSubstitutePrivateBotP2pApi,
+} from './dashboard/personal-substitute-private-bot-p2p-api.js';
+import {
+  handleNativeOwnerSendDashboardRoutes,
+} from './dashboard/native-owner-send-api.js';
+import { NativeOwnerSendProbeCoordinator } from './core/native-owner-send-probe.js';
 import { PlatformTunnelSupervisor } from './platform/tunnel-supervisor.js';
 import {
   HostedTunnelStateReporter,
@@ -1211,10 +1227,18 @@ const sessionPreviewProxy = createSessionPreviewProxy({
  * 重连都会误杀全部预览长连接。
  */
 const lastSeenPreviewFingerprints = new Map<string, string>();
-aggregator.on(ev => {
+const handlePreviewLifecycleEvent = (ev: { type: string; body: unknown }): void => {
   const sessionId = previewTeardownForDaemonEvent(ev, lastSeenPreviewFingerprints);
   if (sessionId) teardownSessionPreview(sessionId);
+};
+// Hydration only seeds a missing baseline: duplicate SSE replay can be deduped
+// without leaving the consumer blind to a later target change. Existing
+// fingerprints change only through the lifecycle path, never through a possibly
+// older snapshot arriving after a newer observation.
+aggregator.onSessionHydrated(rows => {
+  for (const row of rows) seedSessionPreviewFingerprintFromRow(row, lastSeenPreviewFingerprints);
 });
+aggregator.on(handlePreviewLifecycleEvent);
 const previewGuardPage = createPreviewGuardPage({
   authenticated: req => dashboardRequestIdentity(req) !== null,
   resolve: resolveDashboardSessionPreview,
@@ -1523,6 +1547,10 @@ durableApiTokenStore?.startPolling({
   },
   onInactive: tokenId => endDashboardAuthSession(apiTokenAuthSessionId(tokenId)),
 });
+const personalOwnerDmUnionIdForTurn = (sessionId: string, turnId: string): string | undefined => {
+  const policy = sessionStore.getSession(sessionId)?.replyTargets?.[turnId]?.substituteOwnerPolicy;
+  return policy?.personal === true ? policy.personalOwner?.unionId : undefined;
+};
 const terminalFrontProxy = createTerminalFrontProxy({
   resolvePort: sessionId => (
     aggregator.terminalProxyPortOf(sessionId) ?? liveV3TerminalPortForSession(v3RunsDir(), sessionId)
@@ -1539,6 +1567,21 @@ const terminalFrontProxy = createTerminalFrontProxy({
       }
     : {}),
   resolveActor: dashboardRequestIdentity,
+  personalOwnerDmUnionId: personalOwnerDmUnionIdForTurn,
+  ownerDmProof: (sessionId, turnId, capability) => {
+    const ownerUnionId = personalOwnerDmUnionIdForTurn(sessionId, turnId);
+    if (!ownerUnionId || !peerForwardConfig.secret) return null;
+    return signPersonalOwnerDmProof(peerForwardConfig.secret, {
+      sessionId, turnId, ownerUnionId, capability: capability ?? 'controlled',
+    });
+  },
+  verifyOwnerDmProof: (sessionId, turnId, capability, proof) => {
+    const ownerUnionId = personalOwnerDmUnionIdForTurn(sessionId, turnId);
+    if (!ownerUnionId || !peerForwardConfig.secret) return false;
+    return verifyPersonalOwnerDmProof(peerForwardConfig.secret, {
+      sessionId, turnId, ownerUnionId, capability,
+    }, proof);
+  },
   control: terminalControl,
   // P1-5: bound `?viewToken=` capabilities are refused once the auth session
   // they were minted under ended, and their bridged sockets are indexed so
@@ -1578,19 +1621,18 @@ if (terminalRouteRegistry && terminalRouteHost && terminalRoutePort !== undefine
     port: terminalRoutePort,
     onWarn: message => logger.warn(`[terminal-route] ${message}`),
   });
-  let terminalRoutePublishInFlight: Promise<void> | undefined;
-  const scheduleTerminalRoutePublish = (): void => {
-    if (terminalRoutePublishInFlight) return;
-    terminalRoutePublishInFlight = terminalRoutePublisher.publishDue()
-      .catch(error => logger.warn(`[terminal-route] publish failed: ${error instanceof Error ? error.message : String(error)}`))
-      .finally(() => { terminalRoutePublishInFlight = undefined; });
-  };
   aggregator.on(ev => {
     if (ev.type === 'session.spawned' || ev.type === 'session.update') {
-      scheduleTerminalRoutePublish();
+      void terminalRoutePublisher.schedule();
     }
   });
-  const terminalRouteHeartbeat = setInterval(scheduleTerminalRoutePublish, 10_000);
+  // A restored live row must publish even when its first SSE replay is wholly
+  // unchanged and therefore deduped. schedule() coalesces bursts and trails
+  // rows observed during an in-flight pass, without bypassing freshness throttling.
+  aggregator.onSessionHydrated(() => { void terminalRoutePublisher.schedule(); });
+  const terminalRouteHeartbeat = setInterval(() => {
+    void terminalRoutePublisher.schedule();
+  }, 10_000);
   terminalRouteHeartbeat.unref?.();
 } else if (terminalRouteRegistry) {
   logger.warn('[terminal-route] primary coordination is on but BOTMUX_TERMINAL_ROUTE_HOST / '
@@ -1864,6 +1906,7 @@ interface ResolvedDashboardSettings {
   /** Default-OFF switch: local TCP peers (loopback / host NIC addresses) auto-owner. */
   trustLocalPeer: boolean;
   openTerminalInFeishu: boolean;
+  sidebarLinkDomains: string[];
   taskProgressInCard: boolean;
   taskProgressMinSteps: number;
   enableLocalCliOpen: boolean;
@@ -1936,6 +1979,9 @@ interface ResolvedDashboardSettings {
       online: boolean;
       legacyReplyAsOwner: boolean;
       readOnlySupported: boolean;
+      guestGuardSupported: boolean;
+      guestToolPolicy: ResolvedGuestToolPolicy;
+      sandbox: BotConfig['sandbox'];
       ownerGroupFollow: { enabled: boolean };
       /** Safe, already-resolved owner suggestion for this app; never a write. */
       defaultOwnerTarget?: SubstituteTarget;
@@ -2150,6 +2196,7 @@ function personalSubstituteBotOptions(
   snapshot: SettingsBotSnapshot,
 ): ResolvedDashboardSettings['personalSubstitute']['botOptions'] {
   const { configs, nameOf, onlineByAppId } = snapshot;
+  const personal = readGlobalConfig().personalSubstitute;
   return configs.filter(bot => bot.apiOnly !== true).map(bot => {
     const defaultOwnerTarget = botPersonalSubstituteOwnerTarget(bot, onlineByAppId.get(bot.larkAppId));
     return {
@@ -2159,6 +2206,9 @@ function personalSubstituteBotOptions(
       online: onlineByAppId.has(bot.larkAppId),
       legacyReplyAsOwner: bot.substituteMode?.replyAsOwner === true,
       readOnlySupported: substituteReadOnlySupportReason(bot) === undefined,
+      guestGuardSupported: guestGuardSupport(bot).ok,
+      guestToolPolicy: resolveGuestToolPolicy(bot, personal),
+      sandbox: bot.sandbox,
       ownerGroupFollow: { enabled: bot.ownerGroupFollow?.enabled === true },
       ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
     };
@@ -2271,7 +2321,7 @@ function vcMeetingConsumerProfilesApiDeps(): VcMeetingConsumerProfilesApiDeps {
     updateCatalog: input => runDurableConfigMutation({
       scope: 'global',
       path: globalConfigPath(),
-      mutation: async () => updateVcMeetingSharedConsumerCatalog(input),
+      mutation: async _boundPath => updateVcMeetingSharedConsumerCatalog(input),
     }),
     loadBotConfigs,
     effectiveDefaultWorkingDir,
@@ -2293,7 +2343,7 @@ function vcMeetingConsumerProfilesApiDeps(): VcMeetingConsumerProfilesApiDeps {
       }
     },
     managedSideEffectEligible: bot => evaluateVcMeetingConsumerIsolation({
-      sandbox: bot.sandbox,
+      sandbox: bot.sandbox === 'readonly' ? false : bot.sandbox,
       platform: process.platform,
       backendType: resolvePairedSpawnBackendType(
         bot.cliId ?? config.daemon.cliId,
@@ -2304,7 +2354,7 @@ function vcMeetingConsumerProfilesApiDeps(): VcMeetingConsumerProfilesApiDeps {
     }).ok,
     sandboxIsolated: bot => {
       const decision = evaluateVcMeetingConsumerIsolation({
-        sandbox: bot.sandbox,
+        sandbox: bot.sandbox === 'readonly' ? false : bot.sandbox,
         platform: process.platform,
         backendType: resolvePairedSpawnBackendType(
           bot.cliId ?? config.daemon.cliId,
@@ -2324,6 +2374,7 @@ function vcMeetingConsumerProfilesApiDeps(): VcMeetingConsumerProfilesApiDeps {
         // 「接收会议事件」开关。VC 对每个连着飞书的 bot 默认可用，`enabled: false`
         // 才是显式退出——所以打开时删掉这个 key 回到默认，而不是写 `enabled: true`。
         applyVcMeetingInviterPolicyPatch(vc, patch.inviterManagementEnabled);
+        applyVcMeetingListenerChatPolicyPatch(vc, patch.listenerChatPolicy);
         if (patch.vcEnabled) delete vc.enabled;
         else vc.enabled = false;
         const consumer = (vc.meetingConsumer && typeof vc.meetingConsumer === 'object' && !Array.isArray(vc.meetingConsumer))
@@ -2656,9 +2707,9 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
     await runDurableConfigMutation({
       scope: 'bots',
       path,
-      mutation: async () => {
-        await withFileLock(path, async () => {
-          const raw = await readRawConfig(path);
+      mutation: async boundPath => {
+        await withFileLock(boundPath, async () => {
+          const raw = await readRawConfig(boundPath);
           const idx = findEntryIndex(raw, targetAppId);
           if (idx < 0) throw new Error('bot_not_in_config');
           const entry = raw[idx] as Record<string, unknown>;
@@ -2668,7 +2719,7 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
           compactVcMeetingAgentEntry(entry, next);
           // 落盘前整份校验，和 daemon bootstrap 保持对称，避免 Dashboard 写出非法 registry。
           parseBotConfigsFromText(JSON.stringify(raw));
-          await writeRawConfigAtomic(path, raw);
+          await writeRawConfigAtomic(boundPath, raw);
           changed = true;
         });
       },
@@ -2714,6 +2765,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     publicReadOnly: dashboard.publicReadOnly ?? config.dashboard.publicReadOnly,
     trustLocalPeer: dashboard.trustLocalPeer ?? config.dashboard.trustLocalPeer,
     openTerminalInFeishu: dashboard.openTerminalInFeishu === true,
+    sidebarLinkDomains: dashboard.sidebarLinkDomains ?? [],
     taskProgressInCard: dashboard.taskProgressInCard === true,
     taskProgressMinSteps: dashboard.taskProgressMinSteps ?? 3,
     enableLocalCliOpen: dashboard.enableLocalCliOpen === true,
@@ -2759,21 +2811,29 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     },
     personalSubstitute: {
       ...personalSubstitute,
+      // Only outbound has a wire default. Missing inbound preserves legacy WS.
+      transport: personalSubstituteTransport(personalSubstitute),
       revision: personalSubstituteRevision(personalSubstitute),
       enabled: personalSubstitute?.enabled === true,
       targetBotAppId: personalSubstitute?.targetBotAppId ?? null,
       enableGroup: personalSubstitute?.enableGroup !== false,
       enableDm: personalSubstitute?.enableDm !== false,
-      chatScope: personalSubstitute?.chatScope ?? 'all',
       allowExternal: personalSubstitute?.allowExternal === true,
       replyMode: personalSubstitute?.replyMode ?? 'quote',
-      topicGroups: personalSubstitute?.topicGroups !== false,
-      topicActiveSessionTrigger: personalSubstitute?.topicActiveSessionTrigger !== false,
+      replyFormat: personalSubstitute?.replyFormat ?? DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT,
+      // Leave the field absent for existing installations with legacy DM behavior.
+      dmReplyMode: personalSubstitute?.dmReplyMode,
       disableControlCard: personalSubstitute?.disableControlCard === true,
+      ownerDmStreamingCard: personalSubstitute?.ownerDmStreamingCard !== false
+        && personalSubstitute?.disableControlCard !== true,
       requireMention: personalSubstitute?.requireMention !== false,
       triggerPrefixes: effectivePersonalSubstituteTriggerPrefixes(personalSubstitute),
       groupRequirePrefix: personalSubstitute?.groupRequirePrefix !== false,
       dmRequirePrefix: personalSubstitute?.dmRequirePrefix !== false,
+      nativeP2pEnabled: personalSubstitute?.nativeP2pEnabled === true,
+      nativeP2pReactionReceipts: personalSubstitute?.nativeP2pReactionReceipts !== false,
+      nativeP2pReactionEmoji: personalSubstitute?.nativeP2pReactionEmoji ?? DEFAULT_NATIVE_P2P_REACTION_EMOJI,
+      nativeP2pDoneReactionEmoji: personalSubstitute?.nativeP2pDoneReactionEmoji ?? DEFAULT_NATIVE_P2P_DONE_REACTION_EMOJI,
       ownerSendSignature: personalSubstitute?.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
       readOnlyTools: personalSubstitute?.readOnlyTools !== false,
       ...(personalSubstitute?.targets === undefined && personalTarget?.substituteMode?.targets
@@ -2885,7 +2945,7 @@ const botOnboarding = new BotOnboardingManager({
   runBotsMutation: mutation => runDurableConfigMutation({
     scope: 'bots',
     path: BOTS_JSON_PATH,
-    mutation: async () => mutation(),
+    mutation: async _boundPath => mutation(),
   }),
 });
 
@@ -2913,6 +2973,13 @@ const personalSubstitutePlatformApiDeps = {
     : readPlatformBindingByUrl(platformUrl),
   probe: probeLarkCapabilities,
 };
+const personalSubstitutePrivateBotP2pApiDeps = {
+  loadBot: (appId: string) => loadBotConfigs().find(bot => bot.larkAppId === appId),
+  readPersonal: () => readGlobalConfig().personalSubstitute,
+};
+const offlineNativeOwnerSendProbeCoordinator = new NativeOwnerSendProbeCoordinator({
+  readGlobalConfig: () => readGlobalConfig(),
+});
 const settingsWriteApplierDeps = defaultSettingsWriteApplierDeps(
   resolveDashboardSettings,
   reloadLocaleOnAllDaemons,
@@ -2927,7 +2994,7 @@ settingsWriteApplierDeps.validatePersonalSubstitutePlatform = config =>
 settingsWriteApplierDeps.runConfigMutation = mutation => runDurableConfigMutation({
   scope: 'global',
   path: globalConfigPath(),
-  mutation: async () => {
+  mutation: async _boundPath => {
     invalidateGlobalConfigCache();
     return mutation();
   },
@@ -3298,10 +3365,11 @@ async function runLocalDevUpdate(forceToken?: string): Promise<{ dir: string; ch
  * THEN open the SSE subscription.
  *
  * The subscription runs a snapshot barrier (subscribeDaemon's `onConnected`):
- * after every stream establishment — the first included — and BEFORE any
- * frame is read, we install a fresh authoritative snapshot while incoming
- * frames stay queued in the stream; frames then apply on top in order. This
- * gives two guarantees at once:
+ * after every stream establishment and BEFORE any frame is read. When step 1
+ * already hydrated sessions, the first barrier skips only their duplicate fetch;
+ * schedules are still refreshed because they have no SSE replay. All retries and
+ * reconnects install a fresh full snapshot. Incoming frames stay queued in the
+ * stream and then apply on top in order. This gives two guarantees at once:
  *
  * 1. No reverse clobber: the barrier snapshot is installed before any frame
  *    is applied, so a slow snapshot response can never overwrite state that
@@ -3354,7 +3422,7 @@ async function attachDaemon(d: import('./dashboard/registry.js').DaemonInfo): Pr
           // events. The subscription signal is the generation arbitration:
           // if aborted mid-flight (daemon offline, newer generation), the
           // snapshot is discarded instead of clobbering the new generation.
-          signal => reconcileDaemon(d, signal),
+          (signal, context) => reconcileDaemon(d, signal, context),
         ),
       });
     }
@@ -3365,13 +3433,21 @@ async function attachDaemon(d: import('./dashboard/registry.js').DaemonInfo): Pr
 
 /**
  * Reconcile one daemon's snapshot into the aggregator (subscribeDaemon
- * barrier). Thin wrapper over reconcileDaemonSnapshot that also schedules
- * presentation enrichment for the session rows.
+ * barrier). The full path refreshes sessions and schedules and schedules
+ * presentation enrichment; the initial sessions-hydrated path refreshes only
+ * schedules, while session presentation was already scheduled in step 1.
  */
 async function reconcileDaemon(
   d: import('./dashboard/registry.js').DaemonInfo,
   signal: AbortSignal,
+  context: DaemonConnectedContext,
 ): Promise<void> {
+  if (context.skipSessionFetch) {
+    // Sessions already have a pre-subscribe snapshot plus SSE replay. Schedules
+    // have no replay and must retain their post-connect authoritative barrier.
+    await reconcileDaemonSchedules(d, aggregator, signal);
+    return;
+  }
   const snapshot = await reconcileDaemonSnapshot(d, aggregator, signal);
   if (!snapshot) return;
   for (const row of snapshot.sessions) {
@@ -3761,7 +3837,7 @@ async function writeDashboardPluginPin(pluginId: string, pinned: boolean): Promi
   await runDurableConfigMutation({
     scope: 'global',
     path: globalConfigPath(),
-    mutation: async () => {
+    mutation: async _boundPath => {
       invalidateGlobalConfigCache();
       const current = normalizePluginIdList(readGlobalConfig().dashboard?.pinnedPlugins) ?? [];
       const next = pinned ? addPluginId(current, pluginId) : removePluginId(current, pluginId);
@@ -3871,7 +3947,7 @@ async function writeGlobalPluginBinding(pluginId: string, enabled: boolean): Pro
   await runDurableConfigMutation({
     scope: 'global',
     path: globalConfigPath(),
-    mutation: async () => {
+    mutation: async _boundPath => {
       invalidateGlobalConfigCache();
       // Compose from the latest on-disk plugins list inside the global lock so
       // two concurrent enable/disable toggles cannot overwrite each other's id
@@ -3905,8 +3981,8 @@ async function writeBotPluginBinding(pluginId: string, larkAppId: string, enable
   return runDurableConfigMutation({
     scope: 'bots',
     path,
-    mutation: () => withFileLock(path, async () => {
-      const raw = await readRawConfig(path);
+    mutation: boundPath => withFileLock(boundPath, async () => {
+      const raw = await readRawConfig(boundPath);
       const index = findEntryIndex(raw, larkAppId);
       if (index < 0) return false;
       const entry = raw[index];
@@ -3920,7 +3996,7 @@ async function writeBotPluginBinding(pluginId: string, larkAppId: string, enable
       const next = updateBotPluginOverride(current, pluginId, enabled);
       if (next.length > 0) entry.plugins = next;
       else delete entry.plugins;
-      await writeRawConfigAtomic(path, raw);
+      await writeRawConfigAtomic(boundPath, raw);
       return true;
     }),
   });
@@ -4276,6 +4352,7 @@ function configuredBotAgentFields(configs?: readonly BotConfig[]): Map<string, C
       qoderPermissionMode: b.qoderPermissionMode,
       disableCliBypass: b.disableCliBypass,
       cliConfigDir: b.cliConfigDir,
+      codexAdoptHistoryDir: b.codexAdoptHistoryDir,
     }]));
   } catch {
     return new Map();
@@ -4357,6 +4434,7 @@ async function configuredBotDefaultsRecoveryRows(
           qoderPermissionMode: bot.qoderPermissionMode,
           disableCliBypass: bot.disableCliBypass,
           cliConfigDir: bot.cliConfigDir,
+          codexAdoptHistoryDir: bot.codexAdoptHistoryDir,
           promptInjection: bot.promptInjection,
           compiledWiki: bot.compiledWiki,
         }, {
@@ -4612,7 +4690,7 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
         }
         const {
           oncallChat,
-          defaultModels, serialInput, idleClose, replyMode, agentCliId, agentModel, agentReasoningEffort, agentServiceTier,
+          defaultModels, serialInput, idleClose, replyMode, groupChatPolicy, agentCliId, agentModel, agentReasoningEffort, agentServiceTier,
           firstSeenAt,
           hasRole,
           hasMessageListener,
@@ -4643,9 +4721,10 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
           inChat: true,
           oncallChat: oncallChat ?? null,
           defaultModels: defaultModels ?? {},
-          serialInput: serialInput === true,
+          serialInput: groupSerialInputOrOff(serialInput),
           idleClose,
           ...(replyMode ? { replyMode } : {}),
+          ...(groupChatPolicy ? { groupChatPolicy } : {}),
           agentCliId, agentModel, agentReasoningEffort, agentServiceTier,
           hasRole: hasRole ?? false,
           hasMessageListener: hasMessageListener ?? false,
@@ -6538,6 +6617,14 @@ const server = createServer(async (req, res) => {
       });
       return jsonRes(res, 200, result);
     }
+    if (await handleInsightsTrajectoryApi(req, res, url, {
+      canManageHost: authed,
+      isHostOwner: legacyAuthed || platformOwner,
+      enforceCsrf: () => Boolean(requestIdentity && enforceControlCsrf(req, res, requestIdentity)),
+      listSessions: () => aggregator.getSessions(),
+      getSession: (sid) => aggregator.getSession(sid),
+      invalidateInsightsSummary: () => insightsSummaryCache.clear(),
+    })) return;
     if (req.method === 'GET' && url.pathname === '/api/insights/summary') {
       const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') ?? '200', 10) || 200, 1), 500);
       const overview = await insightsSummaryCache.get(limit, { force: url.searchParams.get('refresh') === '1' });
@@ -6559,6 +6646,9 @@ const server = createServer(async (req, res) => {
     }
     if (await handlePersonalSubstitutePlatformStatusApi(
       req, res, url, requestIdentity, personalSubstitutePlatformApiDeps,
+    )) return;
+    if (await handlePersonalSubstitutePrivateBotP2pApi(
+      req, res, url, requestIdentity, personalSubstitutePrivateBotP2pApiDeps, readJsonBody,
     )) return;
     if (req.method === 'GET' && url.pathname === '/api/settings') {
       const dashboardSettings = resolveDashboardSettings();
@@ -6635,7 +6725,7 @@ const server = createServer(async (req, res) => {
         deps.writeGlobal = async (personal, expectedCurrent) => {
           await runDurableConfigMutation({
             scope: 'global', path: globalConfigPath(),
-            mutation: async () => {
+            mutation: async _boundPath => {
               invalidateGlobalConfigCache();
               const { writePersonalSubstituteMigrationConfig } = await import('./global-config.js');
               writePersonalSubstituteMigrationConfig(personal, { current: expectedCurrent });
@@ -6646,6 +6736,7 @@ const server = createServer(async (req, res) => {
           revision: record?.revision,
           targetBotAppId,
           ...(rawConfig !== undefined ? { config: rawConfig as PersonalSubstituteGlobalConfig } : {}),
+          ...(record?.confirmAccessExpansion === true ? { confirmAccessExpansion: true } : {}),
         }, deps);
         const knownBotIds = new Set(deps.loadBots().map(bot => bot.larkAppId));
         const reloadBotAppIds = [...new Set([
@@ -7574,7 +7665,7 @@ const server = createServer(async (req, res) => {
       await runDurableConfigMutation({
         scope: 'global',
         path: globalConfigPath(),
-        mutation: async () => {
+        mutation: async _boundPath => {
           invalidateGlobalConfigCache();
           // Merge the patch over the latest on-disk skills block inside the
           // global lock; concurrent updates to trustProjectSkills/delivery
@@ -8915,6 +9006,21 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    if (await handleNativeOwnerSendDashboardRoutes(req, res, url, {
+      identity: requestIdentity,
+      csrfTokens: controlCsrfTokens,
+      loadBot: appId => loadBotConfigs().find(bot => bot.larkAppId === appId),
+      readGlobalConfig: () => readGlobalConfig(),
+      hasOnlineDaemon: appId => Boolean(registry.getByAppId(appId)),
+      ownerOfSession: sid => aggregator.ownerOf(sid),
+      proxyToDaemon,
+      readJsonBody,
+      isBodyTooLarge: err => err instanceof DashboardJsonBodyTooLargeError,
+      probeCoordinator: offlineNativeOwnerSendProbeCoordinator,
+    })) {
+      return;
+    }
+
     if (await handleDashboardImUserBridgeHttp(req, res, url, {
       identity: requestIdentity,
       csrfTokens: controlCsrfTokens,
@@ -10088,6 +10194,18 @@ const server = createServer(async (req, res) => {
       return writeHandlerResult(res, result);
     }
 
+    let mChatPolicy: RegExpMatchArray | null;
+    if (req.method === 'PUT' && (mChatPolicy = url.pathname.match(/^\/api\/groups\/([^/]+)\/chat-policy\/([^/]+)$/))) {
+      let body: unknown;
+      try { body = await readJsonBody(req, 4096); }
+      catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
+      const result = await setGroupChatPolicyForGroup(
+        decodeURIComponent(mChatPolicy[1]), decodeURIComponent(mChatPolicy[2]),
+        JSON.stringify(body), groupsActionDeps,
+      );
+      return writeHandlerResult(res, result);
+    }
+
     let mIdleClose: RegExpMatchArray | null;
     if (req.method === 'PUT' && (mIdleClose = url.pathname.match(/^\/api\/groups\/([^/]+)\/idle-close\/([^/]+)$/))) {
       let body: unknown;
@@ -10727,6 +10845,7 @@ const server = createServer(async (req, res) => {
               chatId, content, column, role, coworkers,
               images: parsedImages.images,
               postBanner: appId === creatorLarkAppId,
+              ...(allowOwnerActor ? { actor: 'owner' } : {}),
             }),
           });
           const b = await up.json().catch(() => null);
@@ -11150,6 +11269,9 @@ const hostedTunnelStateReporter = new HostedTunnelStateReporter({
     }
   },
 });
+const requestPlatformOAuthRedirectRepair = createPlatformOAuthRedirectRepairTrigger({
+  log: message => logger.warn(`[platform-tunnel] ${message}`),
+});
 const platformTunnels = new PlatformTunnelSupervisor({
   readBindings: readPlatformBindings,
   removeBinding: (platformUrl, expected) => removePlatformBinding(platformUrl, expected),
@@ -11189,6 +11311,7 @@ const platformTunnels = new PlatformTunnelSupervisor({
       binding,
       representedBindings: hooks.representedBindings,
       onRepresentedBindingsChanged: hooks.onRepresentedBindingsChanged,
+      onOAuthRedirectRepairRequired: requestPlatformOAuthRedirectRepair,
       getDashboardPort: () => boundDashboardPort,
       getDashboardToken: currentDashboardToken,
       getVersion: () => version,

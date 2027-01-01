@@ -59,12 +59,12 @@ describe('fork init attempt watermark', () => {
     const session = {
       sessionId: 'sid-fork-init-hw', rootMessageId: 'om_root', chatId: 'oc_fork_hw', title: 't',
       status: 'active', createdAt: Date.now(), updatedAt: Date.now(), chatType: 'p2p', scope: 'thread',
-      cliId: 'codex', larkAppId: 'app_fork_hw', workingDir: '/tmp',
+      cliId: 'codex', larkAppId: 'app_fork_hw', workingDir: '/tmp', suspendedColdResume: true,
     } as any;
     const ds: any = {
       session, larkAppId: 'app_fork_hw', chatId: 'oc_fork_hw', chatType: 'p2p', scope: 'thread',
       worker: null, workerGeneration: 1, spawnedAt: Date.now(), lastMessageAt: Date.now(), hasHistory: true,
-      currentTurnId: turnId, lastScreenStatus: 'working', workingDir: '/tmp',
+      currentTurnId: turnId, lastScreenStatus: 'working', workingDir: '/tmp', lastSuspendReason: 'idle_ttl',
     };
     const worker = fakeWorker();
     pool.__testOnly_setWorkerSpawner(() => worker);
@@ -83,6 +83,8 @@ describe('fork init attempt watermark', () => {
     expect(init.dispatchAttempt).toBe(2);
     expect(ds.workerGeneration).toBe(ds.session.workerGeneration);
     expect(ds.workerGeneration).toBeGreaterThan(1);
+    expect(ds.lastSuspendReason).toBeUndefined();
+    expect(session.suspendedColdResume).toBeUndefined();
 
     // The real fork init recording advanced the fence to attempt 2 in the new
     // generation: attempt 2 is current, attempt 1 is stale.

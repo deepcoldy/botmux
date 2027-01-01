@@ -69,14 +69,14 @@ The bot updates its card as it works and posts the result when finished. You can
 - **Review code together** — Have different AI bots review the same change independently and add their perspectives. See [Multi-bot collaboration](https://deepcoldy.github.io/botmux/en/multi-bot).
 - **Schedule updates** — “Every weekday morning, summarize yesterday's progress and today's risks.” See [Scheduled tasks](https://deepcoldy.github.io/botmux/en/schedule).
 - **Keep up while away** — Reply or interrupt from your phone, or take over in a browser with the [Web Terminal](https://deepcoldy.github.io/botmux/en/web-terminal).
-- **Search past topics** — Use `botmux topic search` to search message content. Put phrases in double quotes, for example `botmux topic search '"claude code"'`.
+- **Search past topics** — Use `botmux topic search` to search message content. Put phrases in double quotes, for example `botmux topic search '"claude code"'`. List locally updated topics with `botmux topic recent --limit 50 --format text`. Use `--since` and `--until` for a time range, or `--exclude-scheduled` to omit scheduled updates. Group sessions default to the current group; `--all-chats` includes other groups, and `--include-p2p` includes private chats. Coverage notes identify missing records.
 - **Continue work already in progress** — Bring a running session into Lark or move it to another group. See [Adopt and relay sessions](https://deepcoldy.github.io/botmux/en/adopt).
 
 ## More capabilities and docs
 
 - **New-user path**: [Documentation home](https://deepcoldy.github.io/botmux/en/) · [Quickstart](https://deepcoldy.github.io/botmux/en/quickstart) · [FAQ](https://deepcoldy.github.io/botmux/en/faq)
 - **More ways to collaborate**: [Parallel topics](https://deepcoldy.github.io/botmux/en/multi-topic) · [Roles and teams](https://deepcoldy.github.io/botmux/en/roles) · [Separate sessions per person](https://deepcoldy.github.io/botmux/en/global-settings#xpi) · [Voice summaries](https://deepcoldy.github.io/botmux/en/voice)
-- **Supported AI tools**: 30+ CLI / agent adapters, including DeepSeek Harness Web, local NCA, AtomCode, CodeBuddy Code, Qoder CLI, OnlyLoops, Linbo, and CodeM. [See the full list and configuration](https://deepcoldy.github.io/botmux/en/adapters).
+- **Supported AI tools**: 30+ CLI / agent adapters, including DeepSeek Harness Web, local NCA, AtomCode, CodeBuddy Code, Qoder CLI, OnlyLoops, Linbo, ArkLoop, and CodeM. [See the full list and configuration](https://deepcoldy.github.io/botmux/en/adapters).
 - **Go deeper when needed**: [Command reference](https://deepcoldy.github.io/botmux/en/cli-commands) · [bots.json configuration](https://deepcoldy.github.io/botmux/en/bots-json) · [Zero prompt injection](https://deepcoldy.github.io/botmux/en/bots-json#zero-prompt-injection) · [Best practices](https://deepcoldy.github.io/botmux/en/best-practices) · [Architecture](https://deepcoldy.github.io/botmux/en/architecture)
 - **Multiple machines and teams**: self-host the open-source [Central Platform](https://deepcoldy.github.io/botmux/en/platform); a single machine doesn't need it.
 - **Multi-replica cluster operations**: replica pools, graceful drain/rolling updates, signed peer trigger forwarding, and Prometheus cluster observability; see the [Multi-Replica Operations Guide](docs/replicas.md) (not needed for single-host setups).

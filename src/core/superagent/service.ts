@@ -38,9 +38,11 @@ import {
 } from './model.js';
 import {
   SUPERAGENT_GUIDE_TEXT,
+  buildSuperAgentMirrorCard,
   buildSuperAgentReceiptCard,
   buildSuperAgentRelayCard,
   buildSuperAgentRelayMirrorCard,
+  buildSuperAgentSeedCard,
   decideSuperAgentInboundRoute,
   fitMarkdownToCardWire,
   formatConvergedRouterPrompt,
@@ -178,6 +180,8 @@ export interface SuperAgentServiceDeps {
   sendCard?: (chatId: string, cardJson: string, uuid?: string) => Promise<string>;
   /** 查询某条种子消息对应的飞书话题 ID（omt_...），用于拼接直达子话题的 threadAppLink。 */
   resolveThreadId?: (messageId: string) => Promise<string | undefined>;
+  /** 查询来源群聊的可读名称（用于子工单话题根卡片底栏；查不到或超时时温和降级为「打开来源会话」链接）。 */
+  getChatName?: (chatId: string) => Promise<string | undefined>;
   /** 当前 Bot 所属飞书/Lark 品牌（决定 applink 域名）。 */
   getBrand?: () => Brand;
   /** unified home 的话题形态与 regularGroupReplyMode，用于拒绝不确定的 thread 归属。 */
@@ -475,11 +479,41 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     return deps.replyText(targetMessageId, fallbackText, replyInThread, uuid);
   }
 
+  /** 若工单源自话题群/线程入口，将回执或回传卡片回复到原发起话题内；否则沿用原群顶层发送。 */
+  async function sendOrReplyOriginCard(
+    chatId: string,
+    originRootMessageId: string | undefined,
+    cardJson: string,
+    fallbackText: string,
+    uuid?: string,
+  ): Promise<string> {
+    const targetRoot = isValidMessageId(originRootMessageId) ? originRootMessageId.trim() : undefined;
+    if (targetRoot) {
+      try {
+        return await replyCardWithTextFallback(targetRoot, cardJson, fallbackText, true, uuid);
+      } catch (err) {
+        log('warn', `reply origin thread ${targetRoot} failed, falling back to top-level card in ${chatId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return sendCardWithTextFallback(chatId, cardJson, fallbackText, uuid);
+  }
+
   async function tryResolveThreadId(messageId: string): Promise<string | undefined> {
     if (!deps.resolveThreadId) return undefined;
     try {
       const tid = await deps.resolveThreadId(messageId);
       return typeof tid === 'string' && tid.startsWith('omt_') ? tid : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function tryResolveChatName(chatId: string): Promise<string | undefined> {
+    if (!deps.getChatName) return undefined;
+    try {
+      const name = await deps.getChatName(chatId);
+      const trimmed = typeof name === 'string' ? name.trim() : '';
+      return trimmed || undefined;
     } catch {
       return undefined;
     }
@@ -506,8 +540,21 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     const preview = truncateField(input.body, 800);
     if (!preview) return;
     const who = input.senderName ? `（${input.senderName}）` : '';
-    await deps
-      .replyText(ticket.workerThreadRoot, `↪ [${input.label} · ${ticket.ticketId}]${who}\n${preview}`, true)
+    const fallbackText = `↪ [${input.label} · ${ticket.ticketId}]${who}\n${preview}`;
+    const cardBody = truncateMarkdown(input.body, SUPERAGENT_LIMITS.maxRelayContentChars);
+    const renderCard = (body: string): string => buildSuperAgentMirrorCard({
+      ticketId: ticket.ticketId,
+      label: input.label,
+      body,
+      ...(input.senderName ? { senderName: input.senderName } : {}),
+    });
+    const fittedBody = fitMarkdownToCardWire({
+      content: cardBody,
+      renderCard,
+      chatId: ticket.workerChatId ?? ticket.originChatId,
+    });
+    const cardJson = renderCard(fittedBody);
+    await replyCardWithTextFallback(ticket.workerThreadRoot, cardJson, fallbackText, true)
       .catch(err => log('warn', `mirror to sub-thread ${ticket.ticketId} failed: ${err instanceof Error ? err.message : String(err)}`));
   }
 
@@ -697,12 +744,25 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         await deps.replyText(message.messageId, `⚠️ ${reason}。`, false).catch(() => undefined);
         return { handled: true, outcome: 'router_home_unsupported', homeChatId: resolvedHomeChatId, reason };
       }
+      const originChatMode = deps.getChatMode
+        ? await deps.getChatMode(message.chatId).catch(() => 'unknown')
+        : undefined;
+      const originChatIsTopic = message.chatType === 'group'
+        && message.routingScope === 'thread'
+        && originChatMode === 'topic';
+      // 话题群/原生话题的开场消息没有 root_id，此时 messageId 本身就是话题根。
+      const originRootMessageId = originChatIsTopic
+        ? (isValidMessageId(message.rootId)
+          ? message.rootId.trim()
+          : isValidMessageId(message.messageId) ? message.messageId.trim() : undefined)
+        : undefined;
       db.upsertRouterState(
         deps.larkAppId,
         {
           homeChatId: resolvedHomeChatId,
           lastOriginChatId: message.chatId,
           lastOriginMessageId: message.messageId,
+          lastOriginRootMessageId: originRootMessageId ?? null,
         },
         ts,
       );
@@ -719,6 +779,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         sourcePreview: formatRoutingSourcePreview(message.senderName, message.text, resolvedAttachments?.summary),
         parentMessageId: message.parentId,
         rootMessageId: message.rootId,
+        originRootMessageId,
         path: 'router_converge',
         targetAppId: deps.larkAppId,
         targetChatId: resolvedHomeChatId,
@@ -1148,17 +1209,70 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
 
     const routerState = db.getRouterState(deps.larkAppId);
     const homeChatId = cfg.routerHomeChatId ?? routerState?.homeChatId;
+    const unifiedMode = isUnifiedRouterMode(cfg);
+    const convergeSourceMessageId = unifiedMode && caller.turnId?.startsWith('sa-converge:')
+      ? caller.turnId.slice('sa-converge:'.length)
+      : undefined;
+    const convergeEvent = convergeSourceMessageId
+      ? db.getRoutingEvent(deps.larkAppId, convergeSourceMessageId)
+      : undefined;
+    const turnOriginChatId = convergeEvent?.path === 'router_converge'
+      ? convergeEvent.sourceChatId
+      : undefined;
+    const turnOriginRootMessageId = convergeEvent?.path === 'router_converge'
+      && isValidMessageId(convergeEvent.originRootMessageId)
+      ? convergeEvent.originRootMessageId.trim()
+      : undefined;
     const effectiveOriginChatId = req.originChatId
       ? (isValidChatId(req.originChatId) ? req.originChatId.trim() : (() => { throw new SuperAgentError(400, 'invalid_origin_chat', 'originChatId 非法'); })())
-      : (isUnifiedRouterMode(cfg) && homeChatId && caller.chatId === homeChatId && routerState?.lastOriginChatId
-          ? routerState.lastOriginChatId
+      : (unifiedMode && homeChatId && caller.chatId === homeChatId
+          ? (turnOriginChatId ?? routerState?.lastOriginChatId ?? caller.chatId)
           : caller.chatId);
     const finalOnlyOrigin = isFinalOnlyOrigin(cfg, effectiveOriginChatId);
     const routeSourceMessageId = req.externalRequestId?.trim()
       ? `external:${req.externalRequestId.trim()}`
-      : routerState?.lastOriginChatId === effectiveOriginChatId
-        ? routerState.lastOriginMessageId
-        : caller.rootMessageId;
+      : unifiedMode && turnOriginChatId === effectiveOriginChatId && convergeEvent?.sourceMessageId
+        ? convergeEvent.sourceMessageId
+        : unifiedMode && routerState && routerState.lastOriginChatId === effectiveOriginChatId
+          ? routerState.lastOriginMessageId
+          : caller.rootMessageId;
+    const callerChatMode = caller.chatType === 'group' && deps.getChatMode
+      ? await deps.getChatMode(caller.chatId).catch(() => 'unknown')
+      : undefined;
+    const callerRootCandidate = !req.externalRequestId?.trim()
+      && effectiveOriginChatId === caller.chatId
+      && caller.chatType === 'group'
+      && caller.scope === 'thread'
+      && callerChatMode === 'topic'
+      && isValidMessageId(caller.rootMessageId)
+      ? caller.rootMessageId.trim()
+      : undefined;
+    const callerRootIsWorkerThread = callerRootCandidate
+      ? Boolean(db.findTicketByWorkerThread(deps.larkAppId, caller.chatId, callerRootCandidate, { includeClosed: true }))
+      : false;
+    // 新建/认领允许把 Worker 自己的话题作为新工单来源；续接已有工单时则不能覆盖原话题。
+    const callerCreateOriginRootMessageId = callerRootCandidate;
+    const callerContinuationOriginRootMessageId = callerRootCandidate && !callerRootIsWorkerThread
+      ? callerRootCandidate
+      : undefined;
+    const turnBoundRouteOriginRootMessageId = unifiedMode && turnOriginChatId === effectiveOriginChatId
+      ? turnOriginRootMessageId
+      : undefined;
+    const turnOriginMatches = unifiedMode
+      && Boolean(convergeEvent?.path === 'router_converge')
+      && turnOriginChatId === effectiveOriginChatId;
+    const stateRouteOriginRootMessageId = req.externalRequestId?.trim() || !unifiedMode
+      ? undefined
+      : turnOriginMatches
+        // 当前回合已绑定事件：事件没有确认根就是明确的顶层来源，不能再回退到后续全局 state。
+        ? turnBoundRouteOriginRootMessageId
+        : (routerState?.lastOriginChatId === effectiveOriginChatId
+          && isValidMessageId(routerState.lastOriginRootMessageId)
+          ? routerState.lastOriginRootMessageId.trim()
+          : undefined);
+    // 新建/认领工单允许使用当前来源；全局最近来源仅在 unified 模式且无当前回合绑定时兜底。
+    const routeOriginRootMessageId = callerCreateOriginRootMessageId
+      ?? stateRouteOriginRootMessageId;
     const externalRequestId = req.externalRequestId?.trim();
     const priorExternalTurn = externalRequestId ? db.getExternalTurn(deps.larkAppId, externalRequestId) : undefined;
     const externalWorkerTurnId = externalRequestId
@@ -1236,6 +1350,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         summary: truncateField(brief, SUPERAGENT_LIMITS.maxSummaryChars),
         originChatId: effectiveOriginChatId,
         ...(routeSourceMessageId ? { originMessageId: routeSourceMessageId } : {}),
+        ...(routeOriginRootMessageId ? { originRootMessageId: routeOriginRootMessageId } : {}),
         ownerOpenId: caller.ownerOpenId,
         workerAppId: target.larkAppId,
         workerChatId: target.chatId,
@@ -1323,7 +1438,10 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       const latestTicket = db.getTicket(deps.larkAppId, ticket.ticketId) ?? ticket;
       const adoptedLabel = [target.botName ?? target.larkAppId, target.chatName ?? target.chatId].filter(Boolean).join(' · ');
       let receiptMessageId: string | undefined;
-      if (target.chatId !== effectiveOriginChatId && !finalOnlyOrigin) {
+      const adoptSameChatDifferentTopic = target.chatId === effectiveOriginChatId
+        && Boolean(latestTicket.originRootMessageId)
+        && latestTicket.originRootMessageId !== targetRoot;
+      if (!finalOnlyOrigin && (target.chatId !== effectiveOriginChatId || adoptSameChatDifferentTopic)) {
         try {
           const fallbackText = `🔗 已中途桥接至已有工作会话（${adoptedLabel}）：**${latestTicket.ticketId} · ${latestTicket.title}**\n后续直接引用本消息或发送 \`#${latestTicket.ticketId} ...\` 即可零延迟直通。`;
           const cardJson = buildSuperAgentReceiptCard({
@@ -1333,7 +1451,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
             brand: brand(),
             adoptedLabel,
           });
-          receiptMessageId = await sendCardWithTextFallback(effectiveOriginChatId, cardJson, fallbackText);
+          receiptMessageId = await sendOrReplyOriginCard(effectiveOriginChatId, latestTicket.originRootMessageId, cardJson, fallbackText);
           if (receiptMessageId) {
             db.subscribe(deps.larkAppId, latestTicket.ticketId, 'anchor_msg', effectiveOriginChatId, receiptMessageId, now());
           }
@@ -1419,19 +1537,48 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         );
       }
 
-      // 1. 先在目标承载群发一条子线程种子消息，获得稳定的 threadRootId（并尝试读取飞书 omt_ 话题 ID）
+      // 1. 先预占工单号再发文本种子根：飞书话题标题取首行，必须带【T-N】。
+      //    预占是原子事务，并发 route 不会撞号。随后原子建单复用同一编号。
+      const reservedTicketId = db.reserveTicketId(deps.larkAppId);
+      const originChatName = await tryResolveChatName(effectiveOriginChatId);
       const briefPreview = truncateField(brief, 300);
       const seedText = [
-        `🧵 [Super-Agent 子任务] ${title}`,
+        `🧵 【${reservedTicketId}】[Super-Agent 子任务] ${title}`,
         ...(briefPreview ? [briefPreview] : []),
-        `来源入口：${effectiveOriginChatId}`,
+        `来源入口：${originChatName ?? effectiveOriginChatId}`,
       ].join('\n');
       const threadRoot = await deps.sendText(workerChatId, seedText);
+
+      // 卡片只作为文本根的话题内增强回复，不能取代根消息：卡片根在飞书话题群
+      // 只会得到通用 [Card Message] 标题。文本根已经保留完整旧版摘要与来源；
+      // 任何卡片构建/拟合/回复失败均不得阻断后续建单与 Worker 投递。
+      try {
+        const cardBrief = truncateMarkdown(brief, SUPERAGENT_LIMITS.maxRelayContentChars);
+        const renderSeedCard = (content: string): string => buildSuperAgentSeedCard({
+          ticketId: reservedTicketId,
+          title,
+          brief: content,
+          originChatId: effectiveOriginChatId,
+          ...(originChatName ? { originChatName } : {}),
+          brand: brand(),
+        });
+        const fittedBrief = fitMarkdownToCardWire({
+          content: cardBrief,
+          renderCard: renderSeedCard,
+          chatId: workerChatId,
+        });
+        await replyCardWithTextFallback(threadRoot, renderSeedCard(fittedBrief), seedText, true);
+      } catch (err) {
+        log('warn', `seed card reply for ${reservedTicketId} failed; keeping text root: ${err instanceof Error ? err.message : String(err)}`);
+      }
       const workerThreadId = await tryResolveThreadId(threadRoot);
+      const sameChatDifferentOriginTopic = workerChatId === effectiveOriginChatId
+        && Boolean(routeOriginRootMessageId)
+        && routeOriginRootMessageId !== threadRoot;
       const initialSubs: Array<{ kind: 'thread' | 'anchor_msg' | 'external'; chatId: string; refId: string }> = [
         { kind: 'thread', chatId: workerChatId, refId: threadRoot },
       ];
-      if (workerChatId === effectiveOriginChatId && !finalOnlyOrigin) {
+      if (workerChatId === effectiveOriginChatId && !finalOnlyOrigin && !sameChatDifferentOriginTopic) {
         initialSubs.push({ kind: 'anchor_msg', chatId: effectiveOriginChatId, refId: threadRoot });
       }
       if (req.externalChatId?.trim() && req.externalRefId?.trim()) {
@@ -1445,11 +1592,13 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       // 2. 原子建单 + 写初始订阅；external 全链路复用账本中的稳定 Worker token。
       const created = db.createTicketWithExternalBinding({
         routerAppId: deps.larkAppId,
+        reservedTicketId,
         title,
         summary: truncateField(brief, SUPERAGENT_LIMITS.maxSummaryChars),
         status: 'running',
         originChatId: effectiveOriginChatId,
         ...(routeSourceMessageId ? { originMessageId: routeSourceMessageId } : {}),
+        ...(routeOriginRootMessageId ? { originRootMessageId: routeOriginRootMessageId } : {}),
         ownerOpenId: caller.ownerOpenId,
         workerAppId,
         workerChatId,
@@ -1531,8 +1680,16 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           }) ?? latestTicket;
         }
       }
-      let receiptMessageId: string | undefined = !finalOnlyOrigin && workerChatId === effectiveOriginChatId ? threadRoot : undefined;
-      if (workerChatId !== effectiveOriginChatId && !finalOnlyOrigin) {
+      const originRootMessageId = latestTicket.originRootMessageId;
+      const receiptSameChatDifferentTopic = workerChatId === effectiveOriginChatId
+        && Boolean(originRootMessageId)
+        && originRootMessageId !== threadRoot;
+      let receiptMessageId: string | undefined = !finalOnlyOrigin
+        && workerChatId === effectiveOriginChatId
+        && !receiptSameChatDifferentTopic
+        ? threadRoot
+        : undefined;
+      if (!finalOnlyOrigin && (workerChatId !== effectiveOriginChatId || receiptSameChatDifferentTopic)) {
         try {
           const fallbackText = createdGroup
             ? `🆕 已新建跟进群「${createdGroupName ?? latestTicket.title}」并路由工单 **${latestTicket.ticketId}** · ${latestTicket.title}\n后续直接**引用本消息**或发送 \`#${latestTicket.ticketId} ...\` 即可零延迟直通该子线程。`
@@ -1545,7 +1702,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
             createdGroup,
             groupName: createdGroupName,
           });
-          receiptMessageId = await sendCardWithTextFallback(effectiveOriginChatId, cardJson, fallbackText);
+          receiptMessageId = await sendOrReplyOriginCard(effectiveOriginChatId, originRootMessageId, cardJson, fallbackText);
           db.subscribe(deps.larkAppId, latestTicket.ticketId, 'anchor_msg', effectiveOriginChatId, receiptMessageId, now());
         } catch (err) {
           const receiptWarn = `receipt_post_failed: ${err instanceof Error ? err.message : String(err)}`;
@@ -1643,9 +1800,20 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       ...(req.ownerEditDocumentId ? { ownerEditDocumentId: req.ownerEditDocumentId } : {}),
     });
 
+    const continuationOriginRootMessageId = callerContinuationOriginRootMessageId
+      ?? turnBoundRouteOriginRootMessageId;
+    const nextOriginRootMessageId = explicitOriginChatId
+      ? (continuationOriginRootMessageId
+        ?? (ticket.originChatId === explicitOriginChatId
+          ? ticket.originRootMessageId
+          : stateRouteOriginRootMessageId ?? null))
+      : (ticketOriginChatId === effectiveOriginChatId && continuationOriginRootMessageId
+          ? continuationOriginRootMessageId
+          : undefined);
     const updated = db.markRoutedIfActive(deps.larkAppId, ticket.ticketId, {
       ...(res.sessionId ? { workerSessionId: res.sessionId } : {}),
       ...(explicitOriginChatId ? { originChatId: explicitOriginChatId } : {}),
+      ...(nextOriginRootMessageId !== undefined ? { originRootMessageId: nextOriginRootMessageId } : {}),
       // 未显式改来源时回写工单自身的 originMessageId（等值 no-op），绝不用 unified
       // lastOrigin 的消息 id 污染本工单；显式改来源时才写新来源消息。
       ...(ticketOriginMessageId ? { sourceMessageId: ticketOriginMessageId } : {}),
@@ -1676,7 +1844,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           brief: message,
           brand: brand(),
         });
-        receiptMessageId = await sendCardWithTextFallback(ticketOriginChatId, cardJson, fallbackText);
+        receiptMessageId = await sendOrReplyOriginCard(ticketOriginChatId, updated.originRootMessageId, cardJson, fallbackText);
         db.subscribe(deps.larkAppId, updated.ticketId, 'anchor_msg', ticketOriginChatId, receiptMessageId, now());
       } catch { /* best-effort receipt */ }
     }
@@ -1929,6 +2097,16 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       }),
     });
 
+    const relayOriginRoot = isValidMessageId(updated.originRootMessageId)
+      ? updated.originRootMessageId.trim()
+      : undefined;
+    const mirrorDistinctFromOrigin = Boolean(
+      updated.workerThreadRoot
+      && updated.workerChatId
+      && (updated.workerChatId !== updated.originChatId
+        || (relayOriginRoot && relayOriginRoot !== updated.workerThreadRoot)),
+    );
+
     const sendVisibleRelayCard = async (): Promise<string> => {
       const fallbackText = [
         `[${updated.ticketId} · ${updated.title}] ${statusBadge}`,
@@ -1944,7 +2122,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         autoRelay: req.autoRelay === true,
         stale: staleTurn,
       });
-      return sendCardWithTextFallback(updated.originChatId, cardJson, fallbackText, relayUuid);
+      return sendOrReplyOriginCard(updated.originChatId, relayOriginRoot, cardJson, fallbackText, relayUuid);
     };
 
     if (finalOnly && updated.status === 'closed') {
@@ -1962,7 +2140,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         ? stableSuperAgentUuid(['late-close-mirror', deps.larkAppId, relaySessionId, relayTurnId])
         : undefined;
       let mirrorMessageId: string | undefined;
-      if (!req.autoRelay && updated.workerThreadRoot && updated.workerChatId && updated.workerChatId !== updated.originChatId) {
+      if (!req.autoRelay && mirrorDistinctFromOrigin && updated.workerThreadRoot) {
         const mirrorCardJson = buildSuperAgentRelayMirrorCard({
           ticket: updated,
           status: req.status,
@@ -2194,9 +2372,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     // 闭环关键：回传消息立即登记为 anchor_msg（抑制态不登记假 id），并按精确 Worker turn 结算 external 请求。
     completeRelayDelivery(updated, answerText, globalMessageId, relayTurnId, ts);
 
-    // 双向可见性：子话题在不同群且非宿主自动兜底（Worker 自己已在子话题发过 final 正文）时，同步在子话题内镜像展示完整回传卡
+    // 双向可见性：子话题在不同群（或同话题群的不同话题）且非宿主自动兜底时，同步在子话题内镜像展示完整回传卡
     let mirrorMessageId: string | undefined;
-    if (!req.autoRelay && updated.workerThreadRoot && updated.workerChatId && updated.workerChatId !== updated.originChatId) {
+    if (!req.autoRelay && mirrorDistinctFromOrigin && updated.workerThreadRoot) {
       const mirrorCardJson = buildSuperAgentRelayMirrorCard({
         ticket: updated,
         status: req.status,
@@ -2316,7 +2494,12 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     if (unified) {
       db.upsertRouterState(
         deps.larkAppId,
-        { homeChatId: handbackTargetChatId, lastOriginChatId: ticket.originChatId, lastOriginMessageId: sourceMessageId },
+        {
+          homeChatId: handbackTargetChatId,
+          lastOriginChatId: ticket.originChatId,
+          lastOriginMessageId: sourceMessageId,
+          lastOriginRootMessageId: ticket.originRootMessageId ?? null,
+        },
         ts,
       );
     }

@@ -1,8 +1,14 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { locateExecutable } from '../../utils/executable.js';
+import {
+  isExecutablePathReference,
+  resolveExecutableForInspection,
+  type ExecutableInspectionOptions,
+} from './executable-inspection.js';
+export { isExecutablePathReference } from './executable-inspection.js';
 import type { CliAdapter, CliId, StructuredBridgeSpec } from './types.js';
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 export { cliSupportsConfigDir };
@@ -52,6 +58,7 @@ import { createAtomcodeAdapter } from './atomcode.js';
 import { createQodercliAdapter } from './qodercli.js';
 import { createOnlyLoopsAdapter } from './onlyloops.js';
 import { createLinboAdapter } from './linbo.js';
+import { createArkLoopAdapter } from './arkloop.js';
 import { retiredCli, retiredCliNotice } from './retired-cli.js';
 
 /**
@@ -124,6 +131,8 @@ const RAW_CLI_EXECUTABLES: Readonly<Record<CliId, string | undefined>> = {
   onlyloops: 'onlyloops',
   // Linbo CLI — NDJSON print mode (`linbo -p - --json`), wrapped by linbo-runner.
   linbo: 'linbo',
+  // ArkLoop CLI (`@byted/arkloop`) — standard ACP v1 stdio server (`arkloop acp`), wrapped by arkloop-runner.
+  arkloop: 'arkloop',
 };
 
 /**
@@ -200,6 +209,7 @@ const CLI_SHORT_ALIASES: Readonly<Record<CliId, readonly string[]>> = {
   qodercli: ['qoder'],
   onlyloops: [],
   linbo: ['lb'],
+  arkloop: [],
 };
 
 /** Every non-id name of each CLI: its program name, then its short aliases. */
@@ -264,13 +274,6 @@ export function macOSBundledCodexCandidates(userHome = homedir()): string[] {
     join('/Applications', appName, 'Contents', 'Resources', 'codex'),
     join(userHome, 'Applications', appName, 'Contents', 'Resources', 'codex'),
   ]);
-}
-
-/** Absolute paths and relative launchers containing a path separator are already
- * direct executable references. `command -v` cannot turn them into an absolute
- * PATH result; probing them only repeats work and returns the original string. */
-export function isExecutablePathReference(cmd: string): boolean {
-  return isAbsolute(cmd) || cmd.includes('/') || cmd.includes('\\');
 }
 
 /** Resolve a command name to its absolute path via a login/interactive shell.
@@ -380,11 +383,13 @@ export async function resolveCommandAsync(
 }
 
 /** Canonical filesystem identity for install inspection and security checks.
- * Do not use as a spawn target: dispatchers can depend on the entry name or
- * directory. Launch via resolveCommandEntry; sandboxes must expose its links. */
-export function resolveCommandReal(cmd: string): string {
+ * Relative PATH entries are searched at `options.cwd`, which must match the
+ * eventual spawn cwd. Do not use as a spawn target: dispatchers can depend on
+ * the entry name or directory. Launch via resolveCommandEntry; sandboxes must
+ * expose its links. */
+export function resolveCommandReal(cmd: string, options: ExecutableInspectionOptions = {}): string {
   const resolved = resolveCommand(cmd);
-  try { return realpathSync(resolved); } catch { return resolved; }
+  return resolveExecutableForInspection(resolved, options) ?? resolved;
 }
 
 /** Executable entry for spawning/probing, retaining symlinks and argv[0]. */
@@ -418,6 +423,9 @@ export interface CliAdapterOptions {
    * 不支持配置目录的 CLI 忽略此项，见 cliSupportsConfigDir。
    */
   readonly configDir?: string;
+  /** Executable installation metadata context for adapters that inspect bare
+   * PATH entries. Launch entries remain unresolved; only metadata uses it. */
+  readonly inspection?: ExecutableInspectionOptions;
 }
 
 export { createClaudeCodeAdapter, createSeedAdapter, createRelayAdapter, createAidenAdapter, createCocoAdapter, createCodexAdapter, createCodexAppAdapter, createCursorAdapter, createGeniusAdapter, createOpenCodeAdapter, createOpenCode2Adapter, createMiMoCodeAdapter, createAntigravityAdapter, createMtrAdapter, createHermesAdapter, createMiraAdapter, createMirAdapter, createTraexAdapter, createPiAdapter, createCopilotAdapter, createOhMyPiAdapter, createEbsdAdapter, createKimiAdapter, createCodemAdapter, createGrokAdapter, createKiroCliAdapter, createRiffAdapter, createReasonixAdapter, createDshAdapter, createDshWebAdapter, createDshTuiAdapter, createMojoAdapter, createMinimaxAdapter, createRemoteRunnerAdapter, createZcodeAdapter, createDoubaoAdapter, createDoubaoAcpAdapter, createNcaAdapter, createAtomcodeAdapter, createCodebuddyAdapter, createQodercliAdapter, createLinboAdapter };
@@ -486,7 +494,7 @@ export function isDshOfficialRunnerCliId(
 export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: CliAdapterOptions): CliAdapter {
   switch (id.toLowerCase() as CliId) {
     case 'claude-code': return createClaudeCodeAdapter(pathOverride, opts?.configDir || undefined);
-    case 'seed': return createSeedAdapter(pathOverride);
+    case 'seed': return createSeedAdapter(pathOverride, opts?.inspection);
     case 'relay': return createRelayAdapter(pathOverride);
     case 'aiden': return createAidenAdapter(pathOverride);
     case 'coco': return createCocoAdapter(pathOverride);
@@ -529,6 +537,7 @@ export function createCliAdapterSync(id: CliId, pathOverride?: string, opts?: Cl
     case 'qodercli': return createQodercliAdapter(pathOverride);
     case 'onlyloops': return createOnlyLoopsAdapter(pathOverride);
     case 'linbo': return createLinboAdapter(pathOverride);
+    case 'arkloop': return createArkLoopAdapter(pathOverride);
     default:
       // A session persisted on a removed CLI (e.g. switched with `/cli gemini`)
       // fails with the migration notice, not a bare "unknown adapter".

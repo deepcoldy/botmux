@@ -146,6 +146,24 @@ function abortableConnect<T>(connect: Promise<T>, signal: AbortSignal | undefine
   });
 }
 
+/**
+ * Marker carried by a close rejection after the owned BrowserServer kill
+ * succeeded: graceful close failed, but the owned Chromium was reaped, so no
+ * process is left behind. A rejection without it means forced recovery failed.
+ */
+const OWNED_PROCESS_REAPED = Symbol.for('botmux.e2e.owned-process-reaped');
+
+function markOwnedProcessReaped(error: unknown): void {
+  if (error && typeof error === 'object') {
+    (error as Record<symbol, boolean>)[OWNED_PROCESS_REAPED] = true;
+  }
+}
+
+export function ownedProcessWasReaped(error: unknown): boolean {
+  return !!error && typeof error === 'object'
+    && (error as Record<symbol, boolean>)[OWNED_PROCESS_REAPED] === true;
+}
+
 export async function createBrowser(headless = true, retainOnSuccess = false): Promise<Browser> {
   scenarioSignal()?.throwIfAborted();
   // launchServer keeps a public handle to the exact Chromium this case owns.
@@ -185,6 +203,9 @@ export async function createBrowser(headless = true, retainOnSuccess = false): P
         }
         // Preserve the existing cleanup-failure result, but never leave the
         // owned process alive merely because graceful close rejected early.
+        // Mark it reaped so callers that only need to signal a leaked process
+        // can treat the rejected close as recovered.
+        markOwnedProcessReaped(error);
         throw error;
       }
       if (outcome === 'closed') return;
@@ -289,8 +310,9 @@ export function createAgent(page: Page): PlaywrightAgent {
 // but bound both the queue wait and each load so one stalled page cannot hold
 // every lane until its 30-minute case timeout. The execution bound must exceed
 // loadMessenger's own worst case (generous cold wait + in-context reload +
-// classification, ~120s) so a real classified result wins over the queue
-// backstop; the wait bound stays above one full execution.
+// final hydration wait + bounded classification/diagnosis, ~155s) so a real
+// classified result wins over the queue backstop; the wait bound stays above
+// one full execution.
 const messengerLoadQueue = new BoundedSerialQueue(200_000, 160_000);
 
 /**
@@ -482,10 +504,12 @@ export async function navigateToMessenger(page: Page, url = getMessengerUrl()): 
 // First cold boot gets a deliberately generous window: the tenant account
 // accumulates thousands of unread topics and the first sync is the expensive
 // one. The second attempt reloads inside the SAME context so its IndexedDB
-// cache is retained. Worst case (two bounded navigations + classification) is
-// ~120s, under the queue's 160s execution bound above.
+// cache is retained. Worst case (two bounded navigations + final hydration wait
+// + classification and diagnosis) is ~155s, under the queue's 160s execution
+// bound above.
 const MESSENGER_FIRST_LOAD_WAIT_MS = 45_000;
 const MESSENGER_RELOAD_WAIT_MS = 30_000;
+const MESSENGER_FINAL_HYDRATION_WAIT_MS = 30_000;
 const MESSENGER_GOTO_TIMEOUT_MS = 15_000;
 const MESSENGER_RELOAD_TIMEOUT_MS = 15_000;
 const MESSENGER_CLASSIFY_TIMEOUT_MS = 5_000;
@@ -650,11 +674,22 @@ async function loadMessenger(page: Page, url: string, signal?: AbortSignal): Pro
   }
   if ((await waitForMessengerShell(page, url, signal, MESSENGER_RELOAD_WAIT_MS)) === 'ready') return;
 
+  // Final wait in the same document: CI recordings show the sidebar still
+  // hydrating at this point. Let a slow live renderer finish without another
+  // navigation resetting it; keep this bounded so the queue can still retry.
+  if ((await waitForMessengerShell(page, url, signal, MESSENGER_FINAL_HYDRATION_WAIT_MS)) === 'ready') return;
+
   // Terminal classification: destroy/rebuild ONLY for a dead page, a login
   // redirect, or a confirmed hard white screen. A skeleton/loading state means
   // the account is still syncing — keep the warm context for the next case.
   const classification = await classifyStuckMessenger(page);
-  const title = await page.title().catch(() => '(page closed)');
+  // Diagnostics must not consume the queue's final headroom: an unbounded title
+  // read can turn a classified slow-loading result into a context-closing queue
+  // timeout. Preserve the old error fallback while bounding the protocol call.
+  const title = await settleWithin(
+    () => page.title().catch(() => '(page closed)'),
+    MESSENGER_CLASSIFY_TIMEOUT_MS,
+  ) ?? '(title unavailable)';
   const finalUrl = page.url?.() ?? '(unknown)';
   const diagnosis = `URL: ${finalUrl}, title: ${title}`;
   if (classification.closed || page.isClosed?.()) {
@@ -1232,6 +1267,63 @@ export async function openNativeTopicWith(deps: NativeTopicDeps, tag: string, at
   throw new Error(`Could not open the native topic of ${tag} after ${attempts} attempts`);
 }
 
+/**
+ * Open the native topic of a message already visible in the main conversation.
+ * Used when a virtualized topic list has not caught up with that same message.
+ */
+export async function openNativeTopicForMessage(
+  agent: PlaywrightAgent,
+  page: Page,
+  msg: string,
+): Promise<void> {
+  const tag = messageTag(msg);
+  const bubble = page.getByText(tag, { exact: false }).last();
+  await openNativeTopicWith(
+    {
+      hover: async () => {
+        try {
+          await bubble.hover({ timeout: 15_000 });
+          return true;
+        } catch (error) {
+          console.warn(`[e2e] Hovering ${tag} failed: ${(error as Error).message.split('\n')[0]}`);
+          await scrollConversation(page);
+          return false;
+        }
+      },
+      findIcon: async () => {
+        const box = await bubble.boundingBox().catch(() => null);
+        return box ? findTopicIcon(page, box) : null;
+      },
+      click: (icon) => page.mouse.click(icon.x + icon.width / 2, icon.y + icon.height / 2),
+      askVision: async () => {
+        await agent.aiAct(
+          `鼠标正悬停在我发出的、正文以"${tag}"开头的那条群消息上，它右上方浮出一排小图标：` +
+            '点赞、对话气泡（引用回复）、箭头（转发）、方框卡片形状的话题图标、"⋯"。' +
+            '点击第 4 个、即"转发"箭头与"⋯"之间的话题图标（悬停提示为"回复话题"或"话题回复"）。' +
+            '只点这条消息的图标，不要点机器人卡片上的图标，不要点对话气泡或转发箭头。',
+        );
+      },
+      forwardDialogOpen: () => page.getByText('创建群组并转发').isVisible().catch(() => false),
+      dismiss: async () => {
+        await page.keyboard.press('Escape');
+        await page.waitForTimeout(800);
+      },
+      topicPanelOpen: () =>
+        agent
+          .aiWaitFor(
+            `页面上打开了正文以"${tag}"开头那条消息的话题面板：面板标题为"话题"，`
+              + '底部输入框的提示文字为"回复话题"；不是转发对话框，也不是群聊主输入框上方出现的引用回复条',
+            { timeoutMs: 15_000, checkIntervalMs: 2_000 },
+          )
+          .then(() => true, () => false),
+      now: () => Date.now(),
+      sleep: (ms) => page.waitForTimeout(ms),
+      log: (message) => console.warn(`[e2e] ${message}`),
+    },
+    tag,
+  );
+}
+
 /** One line on what the page held when the list never offered the bot. */
 async function describeMentionList(page: Page, name: string): Promise<string> {
   const list = await mentionList(page, name).catch(() => null);
@@ -1527,8 +1619,8 @@ export function focusBudgets(first = TOPIC_REPLY_WAIT_MS, retry = TOPIC_REPLY_RE
   };
 }
 
-/** A focus for one topic send (see focusBudgets). */
-function topicReplyFocus(page: Page, agent: PlaywrightAgent): () => Promise<void> {
+/** A focus for one topic send, or for status polling to recover the same composer. */
+export function topicReplyFocus(page: Page, agent: PlaywrightAgent): () => Promise<void> {
   const budget = focusBudgets();
   return () => focusOrAsk(page, agent, 'topic', TOPIC_REPLY_BOX_PROMPT, budget());
 }
@@ -2025,9 +2117,18 @@ export async function openTopicFromList(deps: TopicListDeps, budgetMs: number): 
       reloaded = true;
       await deps.reload();
       lastScroll = Number.NEGATIVE_INFINITY;
-      // navigateToMessenger has its own recovery budget. If that consumed the
-      // list's whole allotment, do not poll, scroll or sleep once more.
-      if (deps.now() >= deadline) return false;
+      // navigateToMessenger has its own recovery budget and may finish after
+      // this list's deadline. Give that completed reload one final read/click:
+      // otherwise its cost is pure downside and the outer filter gets no time.
+      // This does not re-arm a polling loop or add another reload.
+      if (deps.now() >= deadline) {
+        const texts = await deps.tagTexts();
+        const entry = pickTopicEntry(texts, deps.viewport);
+        if (!entry) return topicRootInMain(await deps.headers(), texts, deps.viewport);
+        await deps.click(entry);
+        await deps.sleep(1_500);
+        return topicOpenInMain(await deps.headers(), await deps.tagTexts(), deps.viewport);
+      }
     }
     const texts = await deps.tagTexts();
     const entry = pickTopicEntry(texts, deps.viewport);
@@ -2222,7 +2323,8 @@ export async function openThreadForMessage(
   // the shared deadline; subtract it instead of handing the list a fresh full
   // static budget that would stack on top and overrun the total.
   const listBudget = Math.max(0, staticListBudget - (Date.now() - readinessStarted));
-  if (!(page && (await openTopicFromList(topicListDeps(page, tag), listBudget)))) {
+  const openedFromList = page ? await openTopicFromList(topicListDeps(page, tag), listBudget) : false;
+  if (!openedFromList) {
     const remainingMs = Math.max(deadline - Date.now(), 0);
     if (page && remainingMs === 0) {
       throw new Error(`openThreadForMessage: couldn't find topic entry containing "${tag}" within ${timeoutMs}ms`);
@@ -2238,22 +2340,40 @@ export async function openThreadForMessage(
   // to "主内容区正在显示的测试话题".
   const confirmationMs = Math.min(35_000, Math.max(deadline - Date.now(), 0));
   if (confirmationMs === 0) {
-    throw new Error(`openThreadForMessage: topic "${tag}" did not finish opening within ${timeoutMs}ms`);
+    // A late reload may have consumed the outer deadline too. The list path's
+    // exact DOM checks already proved this topic open, so do not convert that
+    // success into a zero-time AI timeout. Without that proof, preserve the
+    // original failure instead of accepting an unopened page.
+    if (!openedFromList) {
+      throw new Error(`openThreadForMessage: topic "${tag}" did not finish opening within ${timeoutMs}ms`);
+    }
+    // The shared budget is exhausted; do not start a fresh unbounded AI scroll
+    // after accepting the DOM-confirmed open either.
+    return;
+  } else {
+    await agent.aiWaitFor(
+      `页面右侧主内容区（宽版，占据页面大部分空间，不是那一条窄的侧栏）已经打开包含"${tag}"的测试话题；` +
+        '区域内可见该测试消息，以及下方的机器人相关内容（普通文本气泡、"项目仓库管理"卡、"直接开启会话"按钮或流式卡片之一）',
+      { timeoutMs: confirmationMs, checkIntervalMs: Math.min(3_000, confirmationMs) },
+    );
   }
-  await agent.aiWaitFor(
-    `页面右侧主内容区（宽版，占据页面大部分空间，不是那一条窄的侧栏）已经打开包含"${tag}"的测试话题；` +
-      '区域内可见该测试消息，以及下方的机器人相关内容（普通文本气泡、"项目仓库管理"卡、"直接开启会话"按钮或流式卡片之一）',
-    { timeoutMs: confirmationMs, checkIntervalMs: 3_000 },
-  );
 
   await scrollThreadToBottom(agent);
+}
+
+/** The area used by Codex helpers; native fallback may open only a side panel. */
+function codexTopicArea(allowNativePanel: boolean): string {
+  return allowNativePanel
+    ? '当前正在显示的测试话题（可能在宽版主内容区，也可能在右侧窄话题面板；若窄面板已打开，必须操作该面板，不要操作背景会话）'
+    : '主内容区正在显示的测试话题';
 }
 
 export async function clickDirectStartIfPresent(
   agent: PlaywrightAgent,
   page?: Page,
-  opts?: { expectMs?: number },
+  opts?: { expectMs?: number; allowNativePanel?: boolean },
 ): Promise<void> {
+  const topicArea = codexTopicArea(opts?.allowNativePanel ?? false);
   if (page) await revealNewMessages(page);
   if (page && opts?.expectMs) {
     // The bot always posts a repo card first (Codex): wait for it rather than
@@ -2291,12 +2411,12 @@ export async function clickDirectStartIfPresent(
   // The "项目仓库管理" card may take a moment to load. Try twice with scrolling.
   for (let attempt = 0; attempt < 2; attempt++) {
     const hasSkipButton = await agent.aiBoolean(
-      '主内容区正在显示的测试话题中可以看到"直接开启会话"或"▶️ 直接开启会话"按钮',
+      `${topicArea}中可以看到"直接开启会话"或"▶️ 直接开启会话"按钮`,
     );
     if (hasSkipButton) {
       try {
         await agent.aiAct(
-          '点击主内容区正在显示的测试话题中的"直接开启会话"按钮（可能带有▶️图标）',
+          `点击${topicArea}中的"直接开启会话"按钮（可能带有▶️图标）`,
         );
       } catch {
         // This button is optional and can disappear if the session has already
@@ -2305,7 +2425,7 @@ export async function clickDirectStartIfPresent(
       break;
     }
     if (attempt === 0) {
-      await scrollThreadToBottom(agent);
+      await scrollThreadToBottom(agent, { allowNativePanel: opts?.allowNativePanel });
     }
   }
 }
@@ -2514,11 +2634,12 @@ export async function assertActualBotTextReply(
 
 export async function waitForCodexSideResponse(
   agent: PlaywrightAgent,
-  opts?: { marker?: string; timeoutMs?: number },
+  opts?: { marker?: string; timeoutMs?: number; allowNativePanel?: boolean },
 ): Promise<void> {
+  const topicArea = codexTopicArea(opts?.allowNativePanel ?? false);
   if (opts?.marker) {
     await agent.aiWaitFor(
-      `主内容区正在显示的测试话题里出现一条来自 Codex 或机器人的独立文本气泡（不是流式卡片、不是仓库选择卡、绝对不是用户自己发出的提问消息），` +
+      `${topicArea}里出现一条来自 Codex 或机器人的独立文本气泡（不是流式卡片、不是仓库选择卡、绝对不是用户自己发出的提问消息），` +
         `气泡正文中必须同时包含"【MOCK-REPLY】"和"${opts.marker}"（"【MOCK-REPLY】"是模型回复专用的固定前缀，用户提问中绝无此标记），` +
         '不要把流式卡片标题或用户提问误认为回复',
       { timeoutMs: opts?.timeoutMs ?? 180_000, checkIntervalMs: 5_000 },
@@ -2526,7 +2647,7 @@ export async function waitForCodexSideResponse(
     return;
   }
   await agent.aiWaitFor(
-    '主内容区正在显示的测试话题中，当前测试话题已经收到 Codex 侧响应：' +
+    `${topicArea}中，当前测试话题已经收到 Codex 侧响应：` +
       '要么来自 Codex 的独立文本气泡回复，' +
       '要么来自 Codex 的回复或流式卡片正文明确包含 usage limit、rate limit、Approaching rate limits、Switch to gpt-5.4-mini 或 lower credit usage 这类额度/限流/模型切换提示；' +
       '同时当前测试话题中没有出现"没能确认提交"或"可能卡在输入框里"的 botmux 提交失败警告',
@@ -2833,15 +2954,23 @@ export async function waitForReplyLine(
       (await anyVisible(page.getByText(DIRECT_START_LABEL)))
     ) {
       visionClicked = true;
+      const visionAbort = new AbortController();
+      const visionTimer = setTimeout(() => {
+        visionAbort.abort(new Error('Vision click reached the shared reply deadline'));
+      }, Math.max(0, deadline - Date.now()));
       try {
         await opts.agent.aiAct(
           '点击当前打开的话题（或会话）里「项目仓库管理」卡片上的"▶️ 直接开启会话"按钮；只点这一张卡片上的按钮',
+          { abortSignal: visionAbort.signal },
         );
         clicks += 1;
         lastClick = Date.now();
       } catch (error) {
-        // The DOM loop keeps trying.
+        // The DOM loop keeps trying. Midscene's planning fallback otherwise has
+        // no deadline of its own and can outlive this wait by several minutes.
         console.warn(`[e2e] Vision click on 直接开启会话 failed: ${(error as Error).message.split('\n')[0]}`);
+      } finally {
+        clearTimeout(visionTimer);
       }
     }
     // A click that did not register leaves the button in place; a started
@@ -2912,13 +3041,17 @@ export interface CommandReplyDeps {
  * quick reload already has enough time in the main loop, and a failed reload
  * keeps the original deadline and one final nudge/read. CI saw a mode restore
  * fail while the bot had answered within a second because the view had stopped
- * rendering new messages — the answers were all there after a reload.
+ * rendering new messages — the answers were all there after a reload. The
+ * default matcher is replyAfterCommand; exact-id waits can inject a matcher
+ * without forking the reopen, hydration and closed-page protections.
  */
 export async function awaitCommandReply(
   deps: CommandReplyDeps,
   command: string,
   pattern: RegExp,
   timeoutMs: number,
+  matchReply: (text: string) => RegExpMatchArray | null =
+    (text) => replyAfterCommand(text, command, pattern),
 ): Promise<RegExpMatchArray | null> {
   const started = deps.now();
   const deadline = started + timeoutMs;
@@ -2926,7 +3059,7 @@ export async function awaitCommandReply(
   let reopened = false;
   let reopenCompletedAt: number | null = null;
   while (deps.now() < deadline) {
-    const match = replyAfterCommand(await deps.read(), command, pattern);
+    const match = matchReply(await deps.read());
     if (match) return match;
     if (deps.reopen && !reopened && deps.now() - started > timeoutMs / 2) {
       reopened = true;
@@ -2971,7 +3104,7 @@ export async function awaitCommandReply(
     await deps.nudge();
     const text = await deps.read();
     assertPageOpen();
-    return replyAfterCommand(text, command, pattern);
+    return matchReply(text);
   }
   // Reopening only mounts the chat shell; the conversation may hydrate a few
   // seconds later. Keep polling for a short, separate grace period instead of
@@ -2986,7 +3119,7 @@ export async function awaitCommandReply(
     // Check before parsing and before either return path: a matching reply read
     // from a page that just closed is stale evidence, not a successful answer.
     assertPageOpen();
-    const match = replyAfterCommand(text, command, pattern);
+    const match = matchReply(text);
     if (match) return match;
     if (deps.now() >= graceDeadline) return null;
     await deps.sleep(2_000);
@@ -3116,10 +3249,12 @@ export async function expectNoReplyLine(page: Page, line: string, waitMs = 45_00
  */
 export async function scrollThreadToBottom(
   agent: PlaywrightAgent,
+  opts?: { allowNativePanel?: boolean },
 ): Promise<void> {
-  await agent.aiAct(
-    '滚动主内容区（页面右侧大块、宽版非窄侧栏）当前正在显示的测试话题到底部，显示最新回复和回复输入框',
-  );
+  const topicArea = opts?.allowNativePanel
+    ? '当前正在显示的测试话题（宽版主内容区或右侧窄话题面板；如果窄面板已打开，滚动窄面板本身，绝不滚动背景会话）'
+    : '主内容区（页面右侧大块、宽版非窄侧栏）当前正在显示的测试话题';
+  await agent.aiAct(`滚动${topicArea}到底部，显示最新回复和回复输入框`);
 }
 
 /**

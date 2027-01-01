@@ -59,7 +59,7 @@ prompt 是到点时会被执行的内容，就像用户新开一个话题向你�
 非静默 \`--new-topic\` / \`task\` 的 \`--topic-title\` 支持触发时模板：\`{{date}}\` 是定时任务时区的自然日，\`{{date:-1d}}\` / \`{{date:+2d}}\` 按自然日偏移，\`{{owner}}\` 是任务创建人的真实飞书 mention。模板仅在每次触发时渲染，保存的任务配置保持不变；silent 延迟建根仅支持静态标题，动态模板会在创建或更新时被拒绝。
 可选 \`--silent\`：**静默执行**——到点不发「🕐 定时任务执行中」提示，也不发流卡片；由执行会话的模型自行判断，只有满足 prompt 里描述的报警/通知条件才 \`botmux send\`，否则整轮完全静默（适合"每30分钟检查服务，挂了才报警，没事别打扰我"这类监控任务；prompt 里务必写清报警条件）。斜杠命令里可在 prompt 前加"静默"关键字，如 \`/schedule 每30分钟 静默 检查服务状态，挂了才报警\`。
 执行位置是任务级可选项：**常规报告默认群顶层；同群真实话题创建的 --until-done 默认原话题，跨群不会继承**；显式执行位置优先。其他当前话题跟进、轮询或提醒请传 \`--topic\`（可自动推断当前话题锚点）；\`--top-level\` 从群消息顶层触发，\`--topic --root-msg-id <om_...>\` 固定在指定话题下执行，\`--new-topic [--topic-title <标题>]\` 每次使用一个全新话题和独立会话；\`--follow-active\` 三级回退：上次落点的话题没关（还有活的会话）就投那里；关了就投本群里**人**最近说话的话题（跨 bot 判定、只按真人消息不按 bot 消息）；一个都没有就新开一个顶层话题并把它记成新落点，起点是当前话题或 \`--root-msg-id\`。群顶层触发后是否平铺、共享话题或新开独立话题，由 Bot/群级「普通群会话模式」决定；显式 \`--new-topic\` 不受该模式影响。\`--silent --new-topic\` 会先启动独立隐藏会话，无需通知时自动关闭；首次 \`botmux send\` 才创建并绑定新话题。
-可选 \`--model <id>\` / \`--reasoning-effort <low|medium|high|xhigh|max|ultra>\`：**只给这一个任务**换模型/思考强度，不动 Bot 配置（同一个 Bot 下高频哨兵用便宜模型、每日深度任务用最强模型）。仅 Codex / Claude Code / Grok / TraeX 支持。注意模型是 CLI **进程启动参数**：只有新建会话的那次触发能应用，所以 \`--new-topic\` 每次生效，\`--topic\`/\`--top-level\` 只在首次创建会话那次生效、之后复用会话时沿用旧模型。模型不支持所选强度、或 Bot 换了 CLI 时，触发会丢掉该项照常执行并记 warn，不会跳过执行。
+可选 \`--model <id>\` / \`--reasoning-effort <low|medium|high|xhigh|max|ultra>\`：**只给这一个任务**换模型/思考强度，不动 Bot 配置（同一个 Bot 下高频哨兵用便宜模型、每日深度任务用最强模型）。支持 Codex / Codex App / Claude Code / Grok / TraeX / Antigravity / Kimi / ZCode / Remote Runner。注意模型是 CLI **进程启动参数**：只有新建会话的那次触发能应用，所以 \`--new-topic\` 每次生效，\`--topic\`/\`--top-level\` 只在首次创建会话那次生效、之后复用会话时沿用旧模型。模型不支持所选强度、或 Bot 换了 CLI 时，触发会丢掉该项照常执行并记 warn，不会跳过执行。
 
 ### 查看
 
@@ -240,10 +240,12 @@ botmux session rename "排障｜支付链路超时"
 
 const HISTORY_SKILL = `---
 name: botmux-history
-description: 当前任务的前文不足时，按需回查当前 Agent 会话的飞书和可用的 Dashboard 记录。话题会话的飞书范围是当前话题；普通群 chat-scope 会话的飞书范围是整群。在 thread 内需要 thread 外的群聊上下文时，用 --scope ambient。在 CLI 会话内自动推断 session-id。
+description: 用户询问最近更新了哪些话题或最近做过什么时，按时间列出本机话题；当前任务前文不足时，按需回查当前 Agent 会话的飞书和可用的 Dashboard 记录。话题会话的飞书范围是当前话题；普通群 chat-scope 会话的飞书范围是整群。在 thread 内需要 thread 外的群聊上下文时，用 --scope ambient。在 CLI 会话内自动推断 session-id。
 ---
 
 # botmux-history — 读取会话消息历史
+
+用户问最近有哪些话题更新、最近做过什么又没有关键词时，运行 \`botmux topic recent --format text\`，按最近的收到消息或机器人回复列出本机记录。默认 30 条，按要求用 \`--limit 50\` 等调整；用户指定时间范围时按用户所在时区计算并传入带时区的完整 ISO 时间（例如 \`--since 2026-12-29T00:00:00+08:00\`、\`--until 2027-01-01T12:00:00+08:00\`）；要求排除定时任务时加 \`--exclude-scheduled\`。群会话默认只查当前群，只有用户要求全部群时才加 \`--all-chats\`；私聊默认隐藏，只有用户要求时才加 \`--include-p2p\`。转述时带上覆盖提示，不把无记录当成没有活动。
 
 用已有上下文直接续聊。缺少能影响当前答复或工作的前文时，用本命令按需回查（默认最近 50 条，按时间正序返回，用 \`--limit\` 调节）。**话题群和普通群都支持**：默认飞书范围是当前话题或 chat-scope 整群。普通群通过 \`/t\` 或 per-bot 的普通群开话题回复配置启动时，也会是 thread 会话。
 
@@ -1011,12 +1013,17 @@ botmux bots list
 
 \`\`\`bash
 botmux create-group --name "群名" --bot <name|larkAppId> [--bot ...] \\
-  [--kickoff-bot <open_id> --kickoff-prompt "开场说明"] --json-status
+  [--kickoff-bot <name|open_id|larkAppId> --kickoff-prompt "开场说明"] --json-status
+
+# 管家原生派单：单 Bot 群 + 隔离 worktree + UTF-8 长任务文件 + owner 唤醒
+botmux create-group --bot <接活Bot> --name "<任务>" --worktree <仓库> \\
+  --kickoff-prompt-file <任务文件> --kickoff-as-owner --json-status
 \`\`\`
 
 - \`--bot\` 用本机 bot 的显示名或 larkAppId，**不需要先查 open_id**；第一个 \`--bot\` 是建群身份（creator），群主自动转给 creator 的 owner 并 @ 通知。
-- 要群里一开场就有人干活：\`--kickoff-bot\` 填 creator **以外**的某个 bot 的 open_id（从 creator 视角，建群后可用 \`botmux bots list\` 在新群里取），creator 会 @ 它发 \`--kickoff-prompt\`。也可以建完群后在群里自己发开场消息 @ 各 bot。
-- stdout 第一行就是 chatId。**只要拿到了 chatId，就不要重建群**——后续步骤失败只在 stderr 告警，去补那一步即可。
+- 要群里一开场就有人干活：\`--kickoff-bot\` 与 \`--bot\` 一样支持显示名 / cliId / open_id / larkAppId；只有一个本机 Bot 时可省略。普通多 Bot 群由 creator @ 目标发 \`--kickoff-prompt\`。creator 就是目标时必须加 \`--kickoff-as-owner\`，由当前管家以 owner 身份发送；预检不通过会在建群前失败，不能降级成 creator 自发。
+- \`--kickoff-prompt-file <path|->\` 读 UTF-8 长任务正文，\`-\` 为 stdin，与 \`--kickoff-prompt\` 互斥。\`--worktree <repo>\` 新建并登记隔离 worktree，只绑定 kickoff 目标（无 kickoff 时为 creator），与 \`--working-dir/--cwd/--dir\` 互斥；可选 \`--worktree-branch\` / \`--worktree-base\`。未产生 chatId 的建群失败会回滚干净 worktree，已有 chatId 则保留。
+- stdout 第一行就是 chatId。**只要拿到了 chatId，就不要重建群**——后续步骤失败只在 stderr 告警，去补那一步即可。使用 \`--worktree\` 时 \`--json-status\` 另给 \`worktreePath\` / \`worktreeBranch\`，否则字段缺省。
 - stderr 出现"邀请都返回成功，但回读群里只有 N 个 bot"时：用 \`botmux bots list\` 在新群里核对缺了谁，再在群里用 \`/invite\` 补，不要重建。
 - \`--bot\` 先查本机 bots.json，查不到再查团队 / 联邦名册（别的机器上的 bot 也能直接写名字拉进新群）；建群者必须是本机 bot。
 

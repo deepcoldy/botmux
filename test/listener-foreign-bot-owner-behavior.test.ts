@@ -22,14 +22,18 @@
  * Run:  pnpm vitest run test/listener-foreign-bot-owner-behavior.test.ts
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { rmSync } from 'node:fs';
+import { join } from 'node:path';
 
 const mocks = vi.hoisted(() => {
-  process.env.SESSION_DATA_DIR = `${process.env.TMPDIR ?? '/tmp'}/botmux-listener-owner-behavior-${process.pid}`;
+  const dataDir = `${process.env.TMPDIR ?? '/tmp'}/botmux-listener-owner-behavior-${process.pid}`;
+  process.env.SESSION_DATA_DIR = dataDir;
   delete process.env.BOTMUX_SESSION_ID;
   delete process.env.BOTMUX_LARK_APP_ID;
   let seq = 0;
   const created: any[] = [];
   return {
+    dataDir,
     created,
     replyMessage: vi.fn(async () => 'om_reply'),
     sendMessage: vi.fn(async () => 'om_top'),
@@ -90,6 +94,9 @@ vi.mock('../src/core/worker-pool.js', async () => {
 });
 
 import { registerBot } from '../src/bot-registry.js';
+import { createSecretaryV2Deps } from '../src/secretary-v2/daemon-wiring.js';
+import { BOT_REPORT_RULES, handleSecretaryBindingCommand } from '../src/secretary-v2/host.js';
+import { getBinding } from '../src/secretary-v2/bindings.js';
 import { sessionKey } from '../src/core/types.js';
 import {
   __testOnly_activeSessions as activeSessions,
@@ -197,5 +204,29 @@ describe('handleNewTopic — foreign-bot sender never owns the session (review P
     expect(session.ownerOpenId).toBe(OWNER);
     expect(session.creatorOpenId).toBe(OWNER);
     expect(session.quoteTargetSenderIsBot).toBe(false);
+  });
+
+  it('keeps secretary bot-report rules out of an operator-authored listener turn', async () => {
+    const deps = createSecretaryV2Deps(APP, mocks.dataDir);
+    handleSecretaryBindingCommand(deps, {
+      action: 'on', chatType: 'p2p', chatId: 'oc_listener_owner_dm',
+      senderType: 'user', senderOpenId: OWNER, senderUnionId: `on_${OWNER}`,
+    });
+    expect(getBinding(mocks.dataDir, APP)?.status).toBe('on');
+    try {
+      const event = makeEventData('om_alert_secretary', ALERT_BOT, 'app');
+      event.message.chat_type = 'group';
+      await handleNewTopic(
+        event,
+        makeCtx('om_alert_secretary', 'om_alert_secretary'),
+      );
+      expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+      const opening = JSON.stringify(mocks.forkWorker.mock.calls[0]?.[1]);
+      expect(opening).toContain('analyze this alert');
+      expect(opening).not.toContain('<secretary_rules>');
+      for (const rule of BOT_REPORT_RULES) expect(opening).not.toContain(rule);
+    } finally {
+      rmSync(join(mocks.dataDir, 'secretary-v2'), { recursive: true, force: true });
+    }
   });
 });

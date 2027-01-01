@@ -43,11 +43,13 @@ export async function sendJson<T = any>(
   url: string,
   body?: unknown,
   extraHeaders: Record<string, string> = {},
+  signal?: AbortSignal,
 ): Promise<DashboardJsonResponse<T>> {
   const response = await fetch(url, {
     method,
     headers: { 'content-type': 'application/json', ...extraHeaders },
     body: body === undefined ? undefined : JSON.stringify(body),
+    ...(signal ? { signal } : {}),
   });
   const parsed = await readJson<any>(response);
   return { ok: response.ok && parsed?.ok !== false, status: response.status, body: parsed };

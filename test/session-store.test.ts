@@ -18,6 +18,7 @@ import { dirname, join, resolve } from 'path';
 import { tmpdir } from 'os';
 import { readCodexModelLaunchReceipt, recordCodexModelLaunch, refreshCodexModelSelection, spawnWithCodexModelLaunch } from '../src/services/codex-model-selection.js';
 import { resolveSessionLaunchModel } from '../src/core/session-model.js';
+import { getBot, registerBot } from '../src/bot-registry.js';
 import { inheritSessionLaunchConfiguration } from '../src/core/session-launch-inheritance.js';
 import { buildFollowUpCliInput } from '../src/core/session-manager.js';
 
@@ -110,6 +111,7 @@ import {
   findActiveSessionsByRoot,
   findActiveSessionsByWorkingDirStrict,
   findActiveSessionsByChatStrict,
+  findClosedSessionsByChatStrict,
   SessionStoreUnmigratedError,
   repairMissingChatScope,
   loadAllSessionsSnapshot,
@@ -134,6 +136,7 @@ import {
   recordMessageProvenance,
   readTrustedMessageProvenance,
 } from '../src/services/session-store.js';
+import { lanePrincipalKey } from '../src/core/principal-lane-routing.js';
 import { settlePrincipalLaneOutboundProvenance } from '../src/core/principal-lane-outbound-provenance.js';
 import { topicResumeBlockReason } from '../src/core/topic-session-continuity.js';
 import { recordBridgeReplyMarker } from '../src/services/bridge-reply-marker.js';
@@ -185,6 +188,29 @@ describe('shared new topic persistence', () => {
     const expected = { cliId: 'traex', entryAgent: template };
     expect(composeRowFromPersistedActive(restored, { includeTokenUsage: false })).toMatchObject(expected);
     expect(composeRowFromClosed({ ...restored, status: 'closed' }, { includeTokenUsage: false })).toMatchObject(expected);
+  });
+
+  it('persists silent recheck pending and terminal state across store reloads', () => {
+    init('silent-recheck-state');
+    const sourceTurnId = 'om_recheck_source';
+    const continuation = `bmx-silent-recheck:${sourceTurnId}`;
+    const session = createSession('oc_recheck', sourceTurnId, 'recheck', 'group', 'thread');
+    session.silentRecheckTurns = {
+      [continuation]: { sourceTurnId, state: 'pending', at: 100 },
+    };
+    updateSession(session);
+
+    init('silent-recheck-state');
+    expect(getSession(session.sessionId)?.silentRecheckTurns?.[continuation])
+      .toMatchObject({ sourceTurnId, state: 'pending', at: 100 });
+
+    session.silentRecheckTurns = {
+      [continuation]: { sourceTurnId, state: 'silent', at: 200 },
+    };
+    updateSession(session);
+    init('silent-recheck-state');
+    expect(getSession(session.sessionId)?.silentRecheckTurns?.[continuation])
+      .toMatchObject({ sourceTurnId, state: 'silent', at: 200 });
   });
 
   it('keeps creation attribution across stale writes, bot config changes and restart, and excludes copied sessions', async () => {
@@ -963,7 +989,12 @@ describe('principal lane durable store', () => {
     source.model = 'gpt-5';
     source.reasoningEffort = 'high';
     source.cliConfigDir = '~/.claude-api';
-    source.sandbox = true;
+    source.sandbox = 'readonly';
+    source.readOnlySessionLane = 'read-only';
+    source.substituteReadOnly = { schemaVersion: 1, external: false, trust: 'internal' };
+    source.substituteTranscriptDelivery = true;
+    source.readOnlyTools = { workspaceCode: false, chatHistory: false, larkRead: false, ghRead: false, extensionsRead: false, webRead: false };
+    source.readOnlyExtensions = [{ name: 'reader', executable: '/opt/reader', commands: { lookup: ['lookup'] } }];
     source.sandboxPaths = { readWrite: [tempDir], readOnly: ['/tmp/read-only'] };
     source.mojoIdentity = { controlPlane: 'host', endpoint: 'https://runtime.example' } as any;
     source.persistentBackendTarget = { type: 'tmux', name: 'source-pane' } as any;
@@ -1019,7 +1050,12 @@ describe('principal lane durable store', () => {
         model: 'gpt-5',
         reasoningEffort: 'high',
         cliConfigDir: '~/.claude-api',
-        sandbox: true,
+        sandbox: 'readonly',
+        readOnlySessionLane: 'read-only',
+        substituteReadOnly: { schemaVersion: 1, external: false, trust: 'internal' },
+        substituteTranscriptDelivery: true,
+        readOnlyTools: { workspaceCode: false, chatHistory: false, larkRead: false, ghRead: false, extensionsRead: false, webRead: false },
+        readOnlyExtensions: [{ name: 'reader', executable: '/opt/reader', commands: { lookup: ['lookup'] } }],
         mojoIdentity: { controlPlane: 'host', endpoint: 'https://runtime.example' },
       },
     });
@@ -1037,6 +1073,18 @@ describe('principal lane durable store', () => {
     expect(first.session.xpiSharedCwdAdmissionGroupId).toBeUndefined();
     expect((first.session as any).liveCardMessageId).toBeUndefined();
     expect((first.session as any).schedule).toBeUndefined();
+    source.readOnlyTools!.workspaceCode = true;
+    source.readOnlyExtensions![0]!.commands.lookup = ['rewritten'];
+    source.substituteReadOnly!.external = true;
+    expect(first.session.readOnlyTools!.workspaceCode).toBe(false);
+    expect(first.session.readOnlyExtensions![0]!.commands.lookup).toEqual(['lookup']);
+    expect(first.session.substituteReadOnly!.external).toBe(false);
+    expect(getSessionFresh(first.session.sessionId)).toMatchObject({
+      readOnlySessionLane: 'read-only',
+      readOnlyTools: { workspaceCode: false },
+      readOnlyExtensions: [{ commands: { lookup: ['lookup'] } }],
+      substituteReadOnly: { external: false },
+    });
 
     const second = ensureShadowPrincipalLane({
       sourceSessionId: source.sessionId,
@@ -1063,6 +1111,166 @@ describe('principal lane durable store', () => {
         'SELECT COUNT(*) AS n FROM principal_workspace_members WHERE source_session_id = ?',
       ).get(source.sessionId) as { n: number }).n).toBe(2);
     } finally { db.close(); }
+  });
+
+  it('derives a shadow’s readonly lane from the target principal, not the source owner', () => {
+    const source = sourceSession('root-shadow-target', 'on_source', 'ou_source');
+    source.sandbox = 'readonly';
+    source.readOnlySessionLane = 'unrestricted';
+    source.readOnlyTools = { workspaceCode: false, chatHistory: false, larkRead: false, ghRead: false, extensionsRead: false, webRead: false };
+    source.readOnlyExtensions = [];
+    updateSession(source);
+    expect(ensurePrincipalLaneSource({
+      sourceSessionId: source.sessionId,
+      caller: { senderType: 'user', kind: 'union', unionId: 'on_source' },
+      now,
+    }).status).toBe('ready');
+    const created = ensureShadowPrincipalLane({
+      sourceSessionId: source.sessionId,
+      identity: { larkAppId: appId, unionId: 'on_member', openId: 'ou_member' },
+      now: '2026-09-19T08:03:00.000Z',
+    });
+    expect(created).toMatchObject({
+      status: 'ready',
+      session: {
+        readOnlySessionLane: 'read-only',
+        substituteReadOnly: { schemaVersion: 1, external: false, trust: 'internal' },
+        substituteTranscriptDelivery: true,
+        readOnlyTools: { workspaceCode: false },
+        readOnlyExtensions: [],
+      },
+    });
+  });
+
+  it('keeps a raw historical tiered source readonly through shadow create, reuse and hydration', async () => {
+    const source = sourceSession('root-shadow-historical-tiered', 'on_source', 'ou_source');
+    source.sandbox = false;
+    Object.assign(source, { guestToolPolicy: 'tiered' });
+    source.readOnlySessionLane = 'unrestricted';
+    delete source.substituteReadOnly;
+    delete source.substituteTranscriptDelivery;
+    updateSession(source);
+    expect(ensurePrincipalLaneSource({
+      sourceSessionId: source.sessionId,
+      caller: { senderType: 'user', kind: 'union', unionId: 'on_source' },
+      now,
+    }).status).toBe('ready');
+    const identity = { larkAppId: appId, unionId: 'on_member', openId: 'ou_member' };
+    const materialization = worktreeMaterialization({
+      sourceSessionId: source.sessionId, principalKey: 'user:union:on_member', suffix: 'historical-tiered',
+    });
+    const created = ensureShadowPrincipalLane({
+      sourceSessionId: source.sessionId, identity, worktree: materialization, now: '2026-09-19T08:03:30.000Z',
+    });
+    if (created.status !== 'ready') throw new Error(`historical tiered creation failed: ${JSON.stringify(created)}`);
+    expect(created).toMatchObject({
+      status: 'ready', created: true,
+      session: {
+        readOnlySessionLane: 'read-only',
+        substituteReadOnly: { schemaVersion: 1, external: false, trust: 'internal' },
+        substituteTranscriptDelivery: true,
+      },
+    });
+
+    // Rehydrate the real SQLite rows before both reuse and ingress hydration.
+    init(appId);
+    const reused = ensureShadowPrincipalLane({
+      sourceSessionId: source.sessionId, identity,
+      worktree: { ...materialization, baseRef: materialization.branch }, now: '2026-09-19T08:03:45.000Z',
+    });
+    if (reused.status !== 'ready') throw new Error(`historical tiered reuse failed: ${JSON.stringify(reused)}`);
+    expect(reused).toMatchObject({
+      status: 'ready', created: false,
+      session: { sessionId: created.session.sessionId, readOnlySessionLane: 'read-only' },
+    });
+    await expect(hydratePrincipalLaneForIngress(source.sessionId, created.lane.laneId)).resolves
+      .toMatchObject({
+        status: 'ready',
+        session: {
+          sessionId: created.session.sessionId,
+          readOnlySessionLane: 'read-only',
+          substituteReadOnly: { schemaVersion: 1, external: false, trust: 'internal' },
+        },
+      });
+  });
+
+  it('keeps a union+open owner shadow unrestricted through create, reuse and hydration', async () => {
+    registerBot({
+      larkAppId: appId, larkAppSecret: 'fixture-only', cliId: 'claude-code', sandbox: 'readonly',
+      allowedUsers: ['ou_owner'], ownerOpenId: 'ou_owner', ownerUnionId: 'on_owner',
+    } as any);
+    getBot(appId).resolvedAllowedUsers = ['ou_owner'];
+    getBot(appId).rawAllowedUserResolution.set('on_owner', 'ou_owner');
+    getBot(appId).rawAllowedUserResolution.set('ou_owner', 'ou_owner');
+    const source = sourceSession('root-shadow-owner', 'on_owner', 'ou_owner');
+    source.sandbox = 'readonly';
+    source.readOnlySessionLane = 'unrestricted';
+    delete source.substituteReadOnly;
+    delete source.substituteTranscriptDelivery;
+    updateSession(source);
+    expect(ensurePrincipalLaneSource({
+      sourceSessionId: source.sessionId,
+      caller: { senderType: 'user', kind: 'union', unionId: 'on_owner' },
+      now,
+    }).status).toBe('ready');
+    const identity = { larkAppId: appId, unionId: 'on_owner', openId: 'ou_owner' };
+    const created = ensureShadowPrincipalLane({ sourceSessionId: source.sessionId, identity, now: '2026-09-19T08:04:00.000Z' });
+    expect(created).toMatchObject({
+      status: 'ready',
+      session: { ownerOpenId: 'ou_owner', readOnlySessionLane: 'unrestricted' },
+    });
+    if (created.status !== 'ready') throw new Error('expected owner shadow');
+    expect(created.session).not.toHaveProperty('substituteReadOnly');
+    expect(ensureShadowPrincipalLane({ sourceSessionId: source.sessionId, identity, now: '2026-09-19T08:05:00.000Z' }))
+      .toMatchObject({ status: 'ready', created: false, session: { readOnlySessionLane: 'unrestricted' } });
+    await expect(hydratePrincipalLaneForIngress(source.sessionId, 'source')).resolves
+      .toMatchObject({ status: 'ready', session: { ownerOpenId: 'ou_owner', readOnlySessionLane: 'unrestricted' } });
+    const aliasDb = new DatabaseSync(join(tempDir, 'session-stores', appId, 'sessions.db'));
+    try {
+      aliasDb.prepare('DELETE FROM principal_lane_aliases WHERE source_session_id = ? AND lane_id = ? AND alias_key = ?')
+        .run(source.sessionId, 'source', lanePrincipalKey({ senderType: 'user', kind: 'app_open', larkAppId: appId, openId: 'ou_owner' }));
+    } finally { aliasDb.close(); }
+    expect(ensurePrincipalLaneSource({
+      sourceSessionId: source.sessionId,
+      caller: { senderType: 'user', kind: 'union', unionId: 'on_owner' },
+      now: '2026-09-19T08:06:00.000Z',
+    }).status).toBe('ready');
+    await expect(hydratePrincipalLaneForIngress(source.sessionId, 'source')).resolves
+      .toMatchObject({ status: 'ready', session: { ownerOpenId: 'ou_owner', readOnlySessionLane: 'unrestricted' } });
+    await expect(hydratePrincipalLaneForIngress(source.sessionId, created.lane.laneId)).resolves
+      .toMatchObject({ status: 'ready', session: { readOnlySessionLane: 'unrestricted' } });
+  });
+
+  it('quarantines a legacy readonly shadow instead of reusing or hydrating it without policy', async () => {
+    const source = sourceSession('root-shadow-legacy', 'on_source', 'ou_source');
+    source.sandbox = 'readonly';
+    updateSession(source);
+    expect(ensurePrincipalLaneSource({
+      sourceSessionId: source.sessionId,
+      caller: { senderType: 'user', kind: 'union', unionId: 'on_source' },
+      now,
+    }).status).toBe('ready');
+    const created = ensureShadowPrincipalLane({
+      sourceSessionId: source.sessionId,
+      identity: { larkAppId: appId, unionId: 'on_member', openId: 'ou_member' },
+      now: '2026-09-19T08:04:00.000Z',
+    });
+    if (created.status !== 'ready') throw new Error('expected initial shadow');
+    const legacy = created.session;
+    delete legacy.readOnlySessionLane;
+    delete legacy.substituteReadOnly;
+    delete legacy.substituteTranscriptDelivery;
+    delete legacy.readOnlyTools;
+    delete legacy.readOnlyExtensions;
+    updateSession(legacy);
+
+    await expect(hydratePrincipalLaneForIngress(source.sessionId, created.lane.laneId)).resolves
+      .toMatchObject({ status: 'quarantined', reason: 'lane_readonly_policy_mismatch' });
+    expect(ensureShadowPrincipalLane({
+      sourceSessionId: source.sessionId,
+      identity: { larkAppId: appId, unionId: 'on_member', openId: 'ou_member' },
+      now: '2026-09-19T08:05:00.000Z',
+    })).toMatchObject({ status: 'quarantined', reason: 'lane_readonly_policy_mismatch' });
   });
 
   it('freezes network and protected egress policies in shadow lanes and restores them without the XPI ingress flag', () => {
@@ -1790,7 +1998,7 @@ describe('principal lane durable store', () => {
     try {
       expect((verify.prepare('SELECT COUNT(*) AS n FROM sessions').get() as { n: number }).n).toBe(1);
       expect((verify.prepare('SELECT COUNT(*) AS n FROM principal_lanes').get() as { n: number }).n).toBe(1);
-      expect((verify.prepare('SELECT COUNT(*) AS n FROM principal_lane_aliases').get() as { n: number }).n).toBe(1);
+      expect((verify.prepare('SELECT COUNT(*) AS n FROM principal_lane_aliases').get() as { n: number }).n).toBe(2);
       expect((verify.prepare('SELECT COUNT(*) AS n FROM principal_workspace_members')
         .get() as { n: number }).n).toBe(1);
       verify.exec('DROP TRIGGER fail_shadow_lane;');
@@ -1810,7 +2018,7 @@ describe('principal lane durable store', () => {
     try {
       expect((verify.prepare('SELECT COUNT(*) AS n FROM sessions').get() as { n: number }).n).toBe(1);
       expect((verify.prepare('SELECT COUNT(*) AS n FROM principal_lanes').get() as { n: number }).n).toBe(1);
-      expect((verify.prepare('SELECT COUNT(*) AS n FROM principal_lane_aliases').get() as { n: number }).n).toBe(1);
+      expect((verify.prepare('SELECT COUNT(*) AS n FROM principal_lane_aliases').get() as { n: number }).n).toBe(2);
       expect((verify.prepare('SELECT COUNT(*) AS n FROM principal_workspace_members')
         .get() as { n: number }).n).toBe(1);
       expect((verify.prepare(
@@ -1960,7 +2168,7 @@ describe('principal lane durable store', () => {
     try {
       expect((db.prepare('SELECT COUNT(*) AS n FROM sessions').get() as { n: number }).n).toBe(1);
       expect((db.prepare('SELECT COUNT(*) AS n FROM principal_lanes').get() as { n: number }).n).toBe(1);
-      expect((db.prepare('SELECT COUNT(*) AS n FROM principal_lane_aliases').get() as { n: number }).n).toBe(1);
+      expect((db.prepare('SELECT COUNT(*) AS n FROM principal_lane_aliases').get() as { n: number }).n).toBe(2);
       expect((db.prepare(
         'SELECT phase FROM principal_lane_sources WHERE source_session_id = ?',
       ).get(source.sessionId) as { phase: string }).phase).toBe('active');
@@ -2027,7 +2235,7 @@ describe('principal lane durable store', () => {
     try {
       expect((db.prepare('SELECT COUNT(*) AS n FROM sessions').get() as { n: number }).n).toBe(1);
       expect((db.prepare('SELECT COUNT(*) AS n FROM principal_lanes').get() as { n: number }).n).toBe(1);
-      expect((db.prepare('SELECT COUNT(*) AS n FROM principal_lane_aliases').get() as { n: number }).n).toBe(1);
+      expect((db.prepare('SELECT COUNT(*) AS n FROM principal_lane_aliases').get() as { n: number }).n).toBe(2);
       expect((db.prepare(
         'SELECT phase FROM principal_lane_sources WHERE source_session_id = ?',
       ).get(source.sessionId) as { phase: string }).phase).toBe('active');
@@ -2069,7 +2277,7 @@ describe('principal lane durable store', () => {
     try {
       expect((db.prepare('SELECT COUNT(*) AS n FROM sessions').get() as { n: number }).n).toBe(1);
       expect((db.prepare('SELECT COUNT(*) AS n FROM principal_lanes').get() as { n: number }).n).toBe(1);
-      expect((db.prepare('SELECT COUNT(*) AS n FROM principal_lane_aliases').get() as { n: number }).n).toBe(1);
+      expect((db.prepare('SELECT COUNT(*) AS n FROM principal_lane_aliases').get() as { n: number }).n).toBe(2);
     } finally { db.close(); }
   });
 
@@ -4324,6 +4532,41 @@ describe('findActiveSessionsByChatStrict()', () => {
       if (saved === undefined) delete process.env.BOTS_CONFIG;
       else process.env.BOTS_CONFIG = saved;
     }
+  });
+});
+
+describe('findClosedSessionsByChatStrict()', () => {
+  it('returns only durable closed rows in the target chat across bots', () => {
+    init('app-A');
+    const own = createSession('oc_target', 'om_own', 'Own closed', 'group', 'thread');
+    closeSession(own.sessionId);
+    createSession('oc_target', 'om_active', 'Own active', 'group', 'thread');
+    const otherChat = createSession('oc_other', 'om_other', 'Other chat', 'group', 'thread');
+    closeSession(otherChat.sessionId);
+
+    init('app-B');
+    const peer = createSession('oc_target', 'om_peer', 'Peer closed', 'group', 'thread');
+    closeSession(peer.sessionId);
+    expect(findClosedSessionsByChatStrict('oc_target').map(s => [s.larkAppId, s.sessionId]).sort()).toEqual([
+      ['app-A', own.sessionId], ['app-B', peer.sessionId],
+    ].sort());
+  });
+
+  it('retains the store owner for legacy rows and refuses incomplete enumeration', () => {
+    init('app-A');
+    const own = createSession('oc_target', 'om_legacy', 'Legacy closed', 'group', 'thread');
+    closeSession(own.sessionId);
+    init('app-B');
+    const db = new DatabaseSync(join(tempDir, 'session-stores', 'app-A', 'sessions.db'));
+    try {
+      const { larkAppId: _appId, ...legacy } = own;
+      db.prepare('UPDATE sessions SET row = ? WHERE session_id = ?').run(JSON.stringify(legacy), own.sessionId);
+    } finally { db.close(); }
+    expect(findClosedSessionsByChatStrict('oc_target')).toEqual([
+      expect.objectContaining({ sessionId: own.sessionId, larkAppId: 'app-A', status: 'closed' }),
+    ]);
+    fsControl.failReaddir = true;
+    expect(() => findClosedSessionsByChatStrict('oc_target')).toThrow(/simulated readdir denial/);
   });
 });
 

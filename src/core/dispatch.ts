@@ -45,6 +45,7 @@ export type ProjectDispatchSyncStatus = 'pending' | 'in_progress' | 'blocked' | 
 
 export interface ProjectDispatchSyncAction {
   action: 'dispatch';
+  directPhase?: 'start';
   dispatchRoot: string;
   title: string;
   purpose: string;
@@ -81,6 +82,99 @@ export function buildProjectDispatchSyncAction(input: {
 }
 
 const DISPATCH_ROOT_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
+const VALID_DISPATCH_RESULT_DELIVERIES = new Set<DispatchResultDelivery>([
+  'relay',
+  'publish',
+  'publish-and-relay',
+  'reply',
+]);
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f\x80-\x9f]/;
+const INVALID_MENTION_OPEN_ID_RE = /[\s\x00-\x1f\x7f\x80-\x9f"'<>&]/;
+const VALID_MENTION_OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{1,128}$/;
+const INVALID_REPO_PATH_RE = /[\x00-\x1f\x7f\x80-\x9f\u2028\u2029<>]/;
+const MAX_MENTION_OPEN_ID_LENGTH = 128;
+export const MAX_DISPATCH_INPUT_RECEIPTS = 64;
+const PROTOTYPE_RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+const NON_WHITESPACE_CONTROL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]/g;
+
+function assertValidDispatchResultDelivery(delivery: unknown): DispatchResultDelivery {
+  if (typeof delivery !== 'string' || !VALID_DISPATCH_RESULT_DELIVERIES.has(delivery as DispatchResultDelivery)) {
+    throw new Error('invalid dispatch result delivery');
+  }
+  return delivery as DispatchResultDelivery;
+}
+
+function assertValidMentionOpenId(raw: unknown, label: string): string {
+  if (typeof raw !== 'string' || CONTROL_CHAR_RE.test(raw)) {
+    throw new Error(`invalid ${label}`);
+  }
+  const openId = raw.trim();
+  if (
+    !openId
+    || openId.length > MAX_MENTION_OPEN_ID_LENGTH
+    || INVALID_MENTION_OPEN_ID_RE.test(openId)
+    || !VALID_MENTION_OPEN_ID_RE.test(openId)
+  ) {
+    throw new Error(`invalid ${label}`);
+  }
+  return openId;
+}
+
+function isPrototypeReservedKey(key: string): boolean {
+  return PROTOTYPE_RESERVED_KEYS.has(key);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Whether two display names are equivalent under the same case-fold matching
+ *  used by the prose mention scanner (`i` flag). NFKC/toLowerCase alone miss
+ *  pairs such as s/ſ, σ/ς and µ/μ. */
+function isSameMentionName(left: string, right: string): boolean {
+  if (left === right) return true;
+  try {
+    return new RegExp(`^${escapeRegExp(left)}$`, 'iu').test(right)
+      || new RegExp(`^${escapeRegExp(right)}$`, 'iu').test(left);
+  } catch {
+    return false;
+  }
+}
+
+function readOwnNonEmptyString(record: unknown, key: string): string | undefined {
+  if (!record || typeof record !== 'object' || !Object.hasOwn(record, key)) return undefined;
+  const value = (record as Record<string, unknown>)[key];
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function readOwnValidMentionOpenId(record: unknown, key: string): string | undefined {
+  const value = readOwnNonEmptyString(record, key);
+  if (!value) return undefined;
+  try {
+    return assertValidMentionOpenId(value, `cross-ref ${key}`);
+  } catch {
+    return undefined;
+  }
+}
+
+export function neutralizeDispatchAtTags(value: string): string {
+  return value
+    .replace(/<at(?=\s|>)/gi, '＜at')
+    .replace(/<\/at\s*>/gi, match => `＜${match.slice(1, -1)}＞`);
+}
+
+function sanitizeSingleLineFailureText(value: unknown, maxChars: number): string {
+  if (typeof value !== 'string') return '';
+  const cleaned = value
+    .replace(ANSI_ESCAPE_RE, '')
+    .replace(NON_WHITESPACE_CONTROL_RE, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return Array.from(cleaned).slice(0, maxChars).join('');
+}
 
 /**
  * Compatibility protocol for legacy/cross-machine `--bot` dispatches.
@@ -115,19 +209,26 @@ export function appendDispatchReportProtocolWithDelivery(
   delivery: DispatchResultDelivery,
   kickoffId?: string,
 ): string {
-  const root = dispatchRootId.trim();
+  const validDelivery = assertValidDispatchResultDelivery(delivery);
+  const root = typeof dispatchRootId === 'string' ? dispatchRootId.trim() : '';
   if (!DISPATCH_ROOT_ID_RE.test(root)) throw new Error('dispatch report protocol requires a valid om_ root id');
-  if (kickoffId !== undefined && !DISPATCH_ROOT_ID_RE.test(kickoffId)) throw new Error('invalid dispatch kickoff id');
-  const kickoffFlag = kickoffId ? ` --dispatch-kickoff ${kickoffId}` : '';
-  const deliveryFlag = delivery === 'reply' ? ' --status completed' : delivery === 'relay' ? '' : ` --delivery ${delivery}`;
+  let validKickoffId: string | undefined;
+  if (kickoffId !== undefined) {
+    if (typeof kickoffId !== 'string' || kickoffId !== kickoffId.trim() || !DISPATCH_ROOT_ID_RE.test(kickoffId)) {
+      throw new Error('invalid dispatch kickoff id');
+    }
+    validKickoffId = kickoffId;
+  }
+  const kickoffFlag = validKickoffId ? ` --dispatch-kickoff ${validKickoffId}` : '';
+  const deliveryFlag = validDelivery === 'reply' ? ' --status completed' : validDelivery === 'relay' ? '' : ` --delivery ${validDelivery}`;
   return brief.trimEnd()
     + '\n\n— 完成回报 —\n'
     + `干完后运行 \`botmux report --dispatch-root ${root}${kickoffFlag}${deliveryFlag} "子项目完成 + 产出位置/摘要"\`。`
-    + (delivery === 'reply'
+    + (validDelivery === 'reply'
       ? '最终结果由运行层原样投递到派单来源话题，不启动来源 Bot 的模型。仅最终完成才用 completed；澄清或阻碍用 --status blocked，进度用 --status in_progress，仍沿原会话回传。'
-      : delivery === 'relay'
+      : validDelivery === 'relay'
       ? '结果将回传到派单来源会话；不要在本话题 @ 来源 bot（那会另起一个没有上下文的新会话）。'
-      : delivery === 'publish'
+      : validDelivery === 'publish'
         ? '结果内容将保持 Markdown 结构发布到当前派单话题，不再回传来源会话。'
         : '结果内容将保持 Markdown 结构发布到当前派单话题，并同时回传来源会话。')
     + '\n多行、表格或代码块必须通过 stdin 或 `--content-file` 传入，不得把字面量 `\\n` 拼进位置参数。';
@@ -150,7 +251,7 @@ export function buildDispatchCompletionBrief(input: {
   resultDelivery?: DispatchResultDelivery;
   kickoffId?: string;
 }): string {
-  const resultDelivery = input.resultDelivery ?? 'relay';
+  const resultDelivery = assertValidDispatchResultDelivery(input.resultDelivery ?? 'relay');
   const withReport = input.exactReportRootEnabled || resultDelivery !== 'relay'
     ? appendDispatchReportProtocolWithDelivery(input.brief, input.dispatchRootId, resultDelivery, input.kickoffId)
     : appendLegacyDispatchReportProtocol(input.brief);
@@ -194,7 +295,7 @@ export function buildDispatchKickoffDelivery(input: {
   sameTopicSendEnabled: boolean;
   resultDelivery?: DispatchResultDelivery;
 }): DispatchKickoffDelivery {
-  const resultDelivery = input.resultDelivery ?? 'relay';
+  const resultDelivery = assertValidDispatchResultDelivery(input.resultDelivery ?? 'relay');
   const post = (brief: string): string => JSON.stringify({ zh_cn: { title: '',
     content: buildDispatchMessages({ title: input.title, brief, bots: input.bots }).threadContent } });
   const content = post(buildDispatchCompletionBrief({ ...input, resultDelivery }));
@@ -215,10 +316,16 @@ export function buildDispatchKickoffDelivery(input: {
  * dispatch binding. Never strip user-authored XML or arbitrary instructions. */
 export function stripDispatchCompletionProtocol(content: string, dispatchRoot: string): string {
   const trimmed = content.trimEnd();
-  for (const resultDelivery of ['relay', 'publish', 'publish-and-relay', 'reply'] as const) {
-    for (const exactReportRootEnabled of [true, false]) {
+  const normalizedRoot = typeof dispatchRoot === 'string' ? dispatchRoot.trim() : '';
+  const hasValidRoot = DISPATCH_ROOT_ID_RE.test(normalizedRoot);
+  const deliveries: readonly DispatchResultDelivery[] = hasValidRoot
+    ? ['relay', 'publish', 'publish-and-relay', 'reply']
+    : ['relay'];
+  const exactFlags: readonly boolean[] = hasValidRoot ? [true, false] : [false];
+  for (const resultDelivery of deliveries) {
+    for (const exactReportRootEnabled of exactFlags) {
       for (const sameTopicSendEnabled of [true, false]) {
-        const suffix = buildDispatchCompletionBrief({ brief: '', dispatchRootId: dispatchRoot,
+        const suffix = buildDispatchCompletionBrief({ brief: '', dispatchRootId: normalizedRoot,
           exactReportRootEnabled, sameTopicSendEnabled, resultDelivery });
         // Rich-post parsing drops empty paragraphs and trims each line. Accept
         // that exact representation too; an optional role footer is task data.
@@ -246,8 +353,9 @@ export function parseDispatchBotSpec(raw: string): DispatchBot {
   const trimmed = raw.trim();
   if (!trimmed) throw new Error('empty --bot spec');
   const parts = trimmed.split(':');
-  const openId = parts[0]?.trim();
-  if (!openId) throw new Error(`invalid --bot spec: ${JSON.stringify(raw)}`);
+  const rawOpenId = parts[0];
+  if (!rawOpenId?.trim()) throw new Error(`invalid --bot spec: ${JSON.stringify(raw)}`);
+  const openId = assertValidMentionOpenId(rawOpenId, '--bot open_id');
   const bot: DispatchBot = { openId };
   const name = parts[1]?.trim();
   const role = parts[2]?.trim();
@@ -265,9 +373,14 @@ export function buildDispatchMessages(input: {
   brief: string;
   bots: DispatchBot[];
 }): DispatchMessages {
-  const title = input.title.trim();
+  const title = neutralizeDispatchAtTags(input.title.trim());
   if (!title) throw new Error('dispatch requires a title');
   if (input.bots.length === 0) throw new Error('dispatch requires at least one bot');
+
+  const normalizedBots = input.bots.map(b => ({
+    ...b,
+    openId: assertValidMentionOpenId(b?.openId, 'bot open_id'),
+  }));
 
   const seedText = `📋 子项目：${title}`;
 
@@ -275,7 +388,7 @@ export function buildDispatchMessages(input: {
 
   // Line 1: @ every assigned bot (role suffix inline) so each gets triggered.
   const atLine: PostNode[] = [];
-  input.bots.forEach((b, i) => {
+  normalizedBots.forEach((b, i) => {
     if (i > 0) atLine.push({ tag: 'text', text: ' ' });
     atLine.push({ tag: 'at', user_id: b.openId });
     if (b.role) atLine.push({ tag: 'text', text: `（${b.role}）` });
@@ -290,10 +403,10 @@ export function buildDispatchMessages(input: {
   }
 
   // Division of labour, when any role was given.
-  if (input.bots.some(b => b.role)) {
+  if (normalizedBots.some(b => b.role)) {
     content.push([{ tag: 'text', text: '' }]);
     content.push([{ tag: 'text', text: '分工：' }]);
-    for (const b of input.bots) {
+    for (const b of normalizedBots) {
       const label = b.name || b.openId;
       content.push([{ tag: 'text', text: `· ${label}：${b.role ?? '执行'}` }]);
     }
@@ -302,7 +415,7 @@ export function buildDispatchMessages(input: {
   return {
     seedText,
     threadContent: content,
-    mentionedOpenIds: input.bots.map(b => b.openId),
+    mentionedOpenIds: normalizedBots.map(b => b.openId),
   };
 }
 
@@ -325,12 +438,16 @@ export function buildRepoPrimeText(input: {
   path: string;
   bots: DispatchBot[];
 }): { text: string; mentionedOpenIds: string[] } {
+  if (typeof input.path !== 'string' || INVALID_REPO_PATH_RE.test(input.path)) {
+    throw new Error('repo prime path must not contain control or tag characters');
+  }
   const path = input.path.trim();
   if (!path) throw new Error('repo prime requires a path');
   if (input.bots.length === 0) throw new Error('repo prime requires at least one bot');
 
-  const ats = input.bots.map(b => `<at user_id="${b.openId}"></at>`).join(' ');
-  return { text: `${ats} /repo ${path}`, mentionedOpenIds: input.bots.map(b => b.openId) };
+  const openIds = input.bots.map(b => assertValidMentionOpenId(b?.openId, 'bot open_id'));
+  const ats = openIds.map(openId => `<at user_id="${openId}"></at>`).join(' ');
+  return { text: `${ats} /repo ${path}`, mentionedOpenIds: openIds };
 }
 
 /**
@@ -351,8 +468,7 @@ export function buildReportContent(input: {
   orchOpenId: string;
   content: string;
 }): PostParagraph[] {
-  const openId = input.orchOpenId.trim();
-  if (!openId) throw new Error('report requires the orchestrator open_id');
+  const openId = assertValidMentionOpenId(input.orchOpenId, 'orchestrator open_id');
   const text = input.content.trim();
   if (!text) throw new Error('report requires content');
 
@@ -385,12 +501,15 @@ export function findSubBotTopic(input: {
   registry: Record<string, { orchChatId?: string; bots?: string[] }>;
   activeSeeds: Set<string>;
 }): string | null {
+  const mentionOpenId = typeof input.mentionOpenId === 'string' ? input.mentionOpenId.trim() : '';
+  if (!mentionOpenId || !input.registry || typeof input.registry !== 'object') return null;
   // Newest-first: a bot dispatched into several topics over time is, right now,
   // working in the most-recent one — point there, not at a stale earlier topic.
   for (const [seed, entry] of Object.entries(input.registry).reverse()) {
+    if (!entry || typeof entry !== 'object') continue;
     if (entry.orchChatId && entry.orchChatId !== input.chatId) continue;
     if (!input.activeSeeds.has(seed)) continue;
-    if ((entry.bots ?? []).includes(input.mentionOpenId)) return seed;
+    if (Array.isArray(entry.bots) && entry.bots.includes(mentionOpenId)) return seed;
   }
   return null;
 }
@@ -503,14 +622,15 @@ export function activeConversationBotOpenIds(input: {
     : {};
   for (const entry of entries) {
     if (!entry.botName || !activeAppIds.has(entry.larkAppId)) continue;
+    const botName = entry.botName;
     // crossRef is keyed by display name. When several apps share that name,
     // the value cannot prove which app it represents; fail closed and retain
     // the old-topic hint instead of silencing it for the wrong bot.
     const sameNameEntries = entries.filter(candidate =>
-      candidate.botName?.toLowerCase() === entry.botName!.toLowerCase());
+      candidate.botName && isSameMentionName(candidate.botName, botName));
     if (sameNameEntries.length !== 1) continue;
-    const openId = crossRef[entry.botName];
-    if (typeof openId === 'string' && openId) openIds.add(openId);
+    const openId = readOwnValidMentionOpenId(crossRef, botName);
+    if (openId) openIds.add(openId);
   }
   return openIds;
 }
@@ -553,10 +673,11 @@ export function resolveReportRecipientForSession(input: {
     if (!/^om_[A-Za-z0-9_-]{1,128}$/.test(input.recipientRoot)) {
       throw new Error('--recipient-root 必须是有效的 om_ 消息 id。');
     }
+    const currentSessionId = typeof current.sessionId === 'string' ? current.sessionId.trim() : '';
     const currentCreatedAt = Date.parse(current.createdAt ?? '');
     if ((current.scope ?? 'thread') !== 'thread'
       || current.status !== 'active'
-      || !current.sessionId
+      || !currentSessionId
       || !current.larkAppId
       || !current.chatId
       || !Number.isFinite(currentCreatedAt)) {
@@ -564,8 +685,10 @@ export function resolveReportRecipientForSession(input: {
     }
     // Count structural matches before checking peer identity so a peer+human ambiguity fails closed.
     const candidates = input.sessions.filter(candidate => {
+      const candidateSessionId = typeof candidate.sessionId === 'string' ? candidate.sessionId.trim() : '';
       const candidateCreatedAt = Date.parse(candidate.createdAt ?? '');
-      return candidate.sessionId !== current.sessionId
+      return candidateSessionId.length > 0
+        && candidateSessionId !== currentSessionId
         && candidate.status === 'active'
         && candidate.scope === 'chat'
         && candidate.larkAppId === current.larkAppId
@@ -587,7 +710,7 @@ export function resolveReportRecipientForSession(input: {
     return {
       openId: candidateCreator,
       source: 'recipient-root-chat-creator',
-      sourceSessionId: candidates[0].sessionId,
+      sourceSessionId: candidates[0].sessionId!.trim(),
     };
   }
 
@@ -631,9 +754,10 @@ export function resolveReportPlacement(input: {
   replyTargetQuoteOnly?: boolean;
   currentTurnId?: string;
 }): { target: SessionReplyTarget; source: ReportPlacementSource } {
-  if (input.into) {
+  const into = typeof input.into === 'string' ? input.into.trim() : '';
+  if (into) {
     return {
-      target: { mode: 'thread', rootMessageId: input.into },
+      target: { mode: 'thread', rootMessageId: into },
       source: 'explicit-into',
     };
   }
@@ -697,7 +821,80 @@ export interface DispatchAcceptanceSession {
   }>;
 }
 
-const MAX_DISPATCH_INPUT_RECEIPTS = 64;
+function shouldRejectReceiptUpdate(
+  existing: { committedAt?: string; dispatchAttempt?: number } | undefined,
+  committedAtMs: number,
+  dispatchAttempt?: number,
+): boolean {
+  if (!existing || typeof existing !== 'object') return false;
+  const existingAttempt = Number.isSafeInteger(existing.dispatchAttempt)
+    ? existing.dispatchAttempt
+    : undefined;
+  if (existingAttempt !== undefined) {
+    // Attempt is the transport's total-order signal. A late ACK can carry a
+    // newer receive timestamp, and an attemptless duplicate must not erase a
+    // proven attempt. A higher attempt may arrive after clock rollback.
+    if (dispatchAttempt === undefined || dispatchAttempt < existingAttempt) return true;
+    if (dispatchAttempt > existingAttempt) return false;
+  } else if (dispatchAttempt !== undefined) {
+    // Upgrade an earlier attemptless observation to a proven attempt.
+    return false;
+  }
+
+  const existingMs = typeof existing.committedAt === 'string' ? Date.parse(existing.committedAt) : Number.NaN;
+  if (!Number.isFinite(existingMs)) return false;
+  return existingMs > committedAtMs;
+}
+
+function monotonicReceiptCommittedAt(
+  existing: { committedAt?: string } | undefined,
+  incomingCommittedAt: string,
+  committedAtMs: number,
+): string {
+  const existingMs = typeof existing?.committedAt === 'string'
+    ? Date.parse(existing.committedAt)
+    : Number.NaN;
+  // A higher attempt can arrive after clock rollback. Keep the acceptance
+  // watermark monotonic by retaining the later valid observation time.
+  if (Number.isFinite(existingMs) && existingMs > committedAtMs && typeof existing?.committedAt === 'string') {
+    return existing.committedAt;
+  }
+  return incomingCommittedAt;
+}
+
+function compareReceiptEntries<T extends { committedAt?: string }>(
+  a: [string, T],
+  b: [string, T],
+  currentTurnId: string,
+): number {
+  const aMs = typeof a[1]?.committedAt === 'string' ? Date.parse(a[1].committedAt) : Number.NaN;
+  const bMs = typeof b[1]?.committedAt === 'string' ? Date.parse(b[1].committedAt) : Number.NaN;
+  const aValid = Number.isFinite(aMs);
+  const bValid = Number.isFinite(bMs);
+  if (aValid !== bValid) return aValid ? -1 : 1;
+  if (aValid && bValid && aMs !== bMs) return bMs > aMs ? 1 : -1;
+  const aCurrent = a[0] === currentTurnId;
+  const bCurrent = b[0] === currentTurnId;
+  if (aCurrent !== bCurrent) return aCurrent ? -1 : 1;
+  return 0;
+}
+
+function buildBoundedReceiptMap<T extends { committedAt?: string }>(
+  existing: Record<string, T> | undefined,
+  turnId: string,
+  entry: T,
+): Record<string, T> {
+  const entries: Array<[string, T]> = [];
+  if (existing && typeof existing === 'object') {
+    for (const [key, value] of Object.entries(existing)) {
+      if (key === turnId || isPrototypeReservedKey(key) || !value || typeof value !== 'object') continue;
+      entries.push([key, value]);
+    }
+  }
+  entries.push([turnId, entry]);
+  entries.sort((a, b) => compareReceiptEntries(a, b, turnId));
+  return Object.fromEntries(entries.slice(0, MAX_DISPATCH_INPUT_RECEIPTS));
+}
 
 /**
  * Persist the worker's exact input-queue commit against the immutable inbound
@@ -711,49 +908,88 @@ export function recordDispatchInputCommit(
   committedAt = new Date().toISOString(),
   dispatchAttempt?: number,
 ): boolean {
-  const exactTurnId = turnId.trim();
-  if (!exactTurnId) return false;
+  const exactTurnId = typeof turnId === 'string' ? turnId.trim() : '';
+  if (!exactTurnId || isPrototypeReservedKey(exactTurnId)) return false;
   if (
     !Number.isSafeInteger(workerGeneration)
     || workerGeneration <= 0
     || session.workerGeneration !== workerGeneration
   ) return false;
-  const rootMessageId = session.replyTargets?.[exactTurnId]?.rootMessageId
+  if (
+    dispatchAttempt !== undefined
+    && (typeof dispatchAttempt !== 'number' || !Number.isSafeInteger(dispatchAttempt) || dispatchAttempt < 0)
+  ) return false;
+  const committedAtMs = typeof committedAt === 'string' ? Date.parse(committedAt) : Number.NaN;
+  if (!Number.isFinite(committedAtMs)) return false;
+
+  const replyTargetEntry = session.replyTargets
+    && typeof session.replyTargets === 'object'
+    && Object.hasOwn(session.replyTargets, exactTurnId)
+    ? session.replyTargets[exactTurnId]
+    : undefined;
+  const rawRootMessageId = replyTargetEntry?.rootMessageId
     ?? (session.currentReplyTarget?.turnId === exactTurnId
       ? session.currentReplyTarget.rootMessageId
       : undefined)
     ?? (session.scope !== 'chat' ? session.rootMessageId : undefined);
-  const committedAtMs = Date.parse(committedAt);
-  if (!Number.isFinite(committedAtMs)) return false;
+  const rootMessageId = typeof rawRootMessageId === 'string' ? rawRootMessageId.trim() : '';
   if (!rootMessageId) {
     // 普通 om_* 仍必须 fail closed，禁止回退到陈旧 root。Super-Agent 的 rootless
     // chat-scope adopt 则用独立 sessionId+turnId 收据证明 Worker 已提交输入。
-    if (!exactTurnId.startsWith('sa-') || !session.sessionId) return false;
-    const receipts = { ...(session.superAgentInputReceipts ?? {}) };
-    receipts[exactTurnId] = {
-      committedAt,
-      workerGeneration,
-      ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
-    };
-    const ordered = Object.entries(receipts)
-      .sort((a, b) => Date.parse(b[1].committedAt) - Date.parse(a[1].committedAt))
-      .slice(0, MAX_DISPATCH_INPUT_RECEIPTS);
-    session.superAgentInputReceipts = Object.fromEntries(ordered);
+    if (!exactTurnId.startsWith('sa-') || typeof session.sessionId !== 'string' || !session.sessionId.trim()) {
+      return false;
+    }
+    const existingSuperAgent = session.superAgentInputReceipts
+      && typeof session.superAgentInputReceipts === 'object'
+      && Object.hasOwn(session.superAgentInputReceipts, exactTurnId)
+      ? session.superAgentInputReceipts[exactTurnId]
+      : undefined;
+    if (
+      existingSuperAgent?.workerGeneration === workerGeneration
+      && shouldRejectReceiptUpdate(existingSuperAgent, committedAtMs, dispatchAttempt)
+    ) {
+      return false;
+    }
+    const effectiveCommittedAt = monotonicReceiptCommittedAt(
+      existingSuperAgent, committedAt, committedAtMs,
+    );
+    session.superAgentInputReceipts = buildBoundedReceiptMap(
+      session.superAgentInputReceipts,
+      exactTurnId,
+      {
+        committedAt: effectiveCommittedAt,
+        workerGeneration,
+        ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+      },
+    );
     return true;
   }
 
-  const receipts = { ...(session.dispatchInputReceipts ?? {}) };
-  receipts[exactTurnId] = { rootMessageId, committedAt, workerGeneration,
-    ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}) };
-  const ordered = Object.entries(receipts)
-    .sort((a, b) => {
-      const aMs = Date.parse(a[1].committedAt ?? '');
-      const bMs = Date.parse(b[1].committedAt ?? '');
-      return (Number.isFinite(bMs) ? bMs : Number.NEGATIVE_INFINITY)
-        - (Number.isFinite(aMs) ? aMs : Number.NEGATIVE_INFINITY);
-    })
-    .slice(0, MAX_DISPATCH_INPUT_RECEIPTS);
-  session.dispatchInputReceipts = Object.fromEntries(ordered);
+  const existingReceipt = session.dispatchInputReceipts
+    && typeof session.dispatchInputReceipts === 'object'
+    && Object.hasOwn(session.dispatchInputReceipts, exactTurnId)
+    ? session.dispatchInputReceipts[exactTurnId]
+    : undefined;
+  if (
+    existingReceipt?.workerGeneration === workerGeneration
+    && existingReceipt?.rootMessageId === rootMessageId
+    && shouldRejectReceiptUpdate(existingReceipt, committedAtMs, dispatchAttempt)
+  ) {
+    return false;
+  }
+  const effectiveCommittedAt = monotonicReceiptCommittedAt(
+    existingReceipt, committedAt, committedAtMs,
+  );
+  session.dispatchInputReceipts = buildBoundedReceiptMap(
+    session.dispatchInputReceipts,
+    exactTurnId,
+    {
+      rootMessageId,
+      committedAt: effectiveCommittedAt,
+      workerGeneration,
+      ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+    },
+  );
   return true;
 }
 
@@ -794,23 +1030,42 @@ export function acceptedDispatchBotAppIds(input: {
   clockSkewMs?: number;
 }): string[] {
   const targets = [...new Set(input.targetAppIds.filter(Boolean))];
+  if (targets.length === 0) return [];
+  const chatId = typeof input.chatId === 'string' ? input.chatId.trim() : '';
+  const threadRootId = typeof input.threadRootId === 'string' ? input.threadRootId.trim() : '';
+  const turnId = typeof input.turnId === 'string' ? input.turnId.trim() : '';
+  if (!chatId || !threadRootId || !turnId || isPrototypeReservedKey(turnId)) return [];
+  if (!Number.isFinite(input.notBeforeMs) || input.notBeforeMs < 0) return [];
+  const clockSkewMs = input.clockSkewMs ?? 2_000;
+  if (!Number.isFinite(clockSkewMs) || clockSkewMs < 0) return [];
+  const threshold = input.notBeforeMs - clockSkewMs;
+  if (!Number.isFinite(threshold)) return [];
+
+  const targetSet = new Set(targets);
   const accepted = new Set<string>();
-  const threshold = input.notBeforeMs - (input.clockSkewMs ?? 2_000);
   for (const session of input.sessions) {
     const appId = session.larkAppId;
-    if (!appId || !targets.includes(appId) || accepted.has(appId)) continue;
-    if (session.status === 'closed' || session.queued === true || session.chatId !== input.chatId) continue;
+    if (!appId || !targetSet.has(appId) || accepted.has(appId)) continue;
+    if (session.status !== 'active' || session.queued === true || session.chatId !== chatId) continue;
     const workerPid = session.pid;
     if (
       typeof workerPid !== 'number'
       || !Number.isSafeInteger(workerPid)
       || workerPid <= 0
-      || !input.isWorkerAlive(workerPid)
     ) continue;
+    let workerAlive = false;
+    try {
+      workerAlive = input.isWorkerAlive(workerPid) === true;
+    } catch {
+      workerAlive = false;
+    }
+    if (!workerAlive) continue;
     const workerGeneration = session.workerGeneration;
     if (!Number.isSafeInteger(workerGeneration) || (workerGeneration ?? 0) <= 0) continue;
-    const receipt = session.dispatchInputReceipts?.[input.turnId];
-    if (!receipt || receipt.rootMessageId !== input.threadRootId) continue;
+    const receipts = session.dispatchInputReceipts;
+    if (!receipts || typeof receipts !== 'object' || !Object.hasOwn(receipts, turnId)) continue;
+    const receipt = receipts[turnId];
+    if (!receipt || typeof receipt !== 'object' || receipt.rootMessageId !== threadRootId) continue;
     if (receipt.workerGeneration !== workerGeneration) continue;
     const committedAtMs = Date.parse(receipt.committedAt ?? '');
     if (!Number.isFinite(committedAtMs) || committedAtMs < threshold) continue;
@@ -915,42 +1170,103 @@ export function resolveProseBotMentions(input: {
   alreadyMentioned?: Iterable<string>;
 }): { mentions: Array<Required<OutgoingMention>>; unresolved: string[] } {
   const textForBotScan = stripCodeSpans(input.text);
-  const sortedEntries = [...input.botEntries].sort(
-    (a, b) => (b.botName?.length ?? 0) - (a.botName?.length ?? 0),
-  );
+  const validEntries = Array.isArray(input.botEntries)
+    ? input.botEntries.filter((entry): entry is BotMentionEntry => !!entry && typeof entry === 'object')
+    : [];
   const selfAliases = new Set(
-    input.botEntries
+    validEntries
       .filter(entry => entry.larkAppId === input.selfAppId)
       .flatMap(entry => [entry.botName, entry.cliId])
       .filter((name): name is string => !!name)
       .map(name => name.toLowerCase()),
   );
+  type MentionCandidate = {
+    start: number;
+    end: number;
+    matchName: string;
+    entry: BotMentionEntry;
+    appKey: string;
+    isSelf: boolean;
+  };
+  const candidates: MentionCandidate[] = [];
+  validEntries.forEach((entry, index) => {
+    if (!entry.botName) return;
+    const isSelf = entry.larkAppId === input.selfAppId;
+    // Self never emits, but its display name still participates in ambiguity
+    // at the same text position (e.g. Unicode-equivalent self/peer names).
+    const names = isSelf
+      ? [entry.botName]
+      : eligibleAutoMentionAliases({
+          botName: entry.botName,
+          cliId: entry.cliId ?? undefined,
+          larkAppId: entry.larkAppId ?? undefined,
+          selfAliases,
+          convoBotAppIds: input.convoBotAppIds,
+        });
+    const appKey = entry.larkAppId ? `app:${entry.larkAppId}` : `anon:${index}`;
+    for (const name of names) {
+      const pattern = new RegExp(`(?<![A-Za-z0-9_])@${escapeRegExp(name)}(?![\\p{L}\\p{N}_])`, 'giu');
+      for (const match of textForBotScan.matchAll(pattern)) {
+        const start = match.index ?? 0;
+        candidates.push({
+          start,
+          end: start + match[0].length,
+          matchName: name,
+          entry,
+          appKey,
+          isSelf,
+        });
+      }
+    }
+  });
+
+  const groups = new Map<number, MentionCandidate[]>();
+  for (const candidate of candidates) {
+    const group = groups.get(candidate.start);
+    if (group) group.push(candidate);
+    else groups.set(candidate.start, [candidate]);
+  }
+
   const mentioned = new Set(input.alreadyMentioned);
   const mentions: Array<Required<OutgoingMention>> = [];
   const unresolved: string[] = [];
-  for (const entry of sortedEntries) {
-    if (!entry.botName || entry.larkAppId === input.selfAppId) continue;
-    const names = eligibleAutoMentionAliases({
-      botName: entry.botName,
-      cliId: entry.cliId ?? undefined,
-      larkAppId: entry.larkAppId ?? undefined,
-      selfAliases,
-      convoBotAppIds: input.convoBotAppIds,
-    });
-    for (const name of names) {
-      const escName = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const re = new RegExp(`(?<![A-Za-z0-9_])@${escName}(?![\\p{L}\\p{N}_])`, 'iu');
-      if (!re.test(textForBotScan)) continue;
-      const senderScopedId = input.crossRef[entry.botName];
-      if (!senderScopedId) {
-        unresolved.push(entry.botName);
-        break;
+  const unresolvedSet = new Set<string>();
+  for (const start of [...groups.keys()].sort((a, b) => a - b)) {
+    const group = groups.get(start)!;
+    // A shorter prefix can match before a longer name (`@Claude-Code` also
+    // matches `@Claude`). Keep only the longest alias at this position; an
+    // ambiguous longest match must not fall back to that short prefix.
+    const maxEnd = Math.max(...group.map(candidate => candidate.end));
+    const longest = group.filter(candidate => candidate.end === maxEnd);
+    const appIds = new Set(longest.map(candidate => candidate.appKey));
+    if (appIds.size > 1) {
+      // Ambiguity is local to this mention position. Another position can
+      // name the same app by a unique alias and must still resolve.
+      for (const candidate of longest) {
+        if (candidate.isSelf) continue;
+        const name = candidate.matchName;
+        if (!unresolvedSet.has(name)) {
+          unresolvedSet.add(name);
+          unresolved.push(name);
+        }
       }
-      if (mentioned.has(senderScopedId)) break;
-      mentions.push({ open_id: senderScopedId, name: entry.botName });
-      mentioned.add(senderScopedId);
-      break;
+      continue;
     }
+
+    const chosen = longest[0]!;
+    if (chosen.isSelf) continue;
+    const senderScopedId = readOwnValidMentionOpenId(input.crossRef, chosen.entry.botName!);
+    if (!senderScopedId) {
+      const name = chosen.matchName;
+      if (!unresolvedSet.has(name)) {
+        unresolvedSet.add(name);
+        unresolved.push(name);
+      }
+      continue;
+    }
+    if (mentioned.has(senderScopedId)) continue;
+    mentions.push({ open_id: senderScopedId, name: chosen.entry.botName! });
+    mentioned.add(senderScopedId);
   }
   return { mentions, unresolved };
 }
@@ -958,8 +1274,8 @@ export function resolveProseBotMentions(input: {
 /** 派发落帖失败时给调用方看的一行原因：错误码之外带上 daemon 回传的 detail，
  *  否则 `dispatch_delivery_failed` 这类兜底码看不出真实原因。 */
 export function dispatchDeliveryFailure(result: unknown, status: number): string {
-  const body = (result ?? {}) as { error?: unknown; detail?: unknown };
-  const code = typeof body.error === 'string' && body.error ? body.error : String(status);
-  const detail = typeof body.detail === 'string' ? Array.from(body.detail.replace(/\s+/g, ' ').trim()).slice(0, 300).join('') : '';
+  const body = (result && typeof result === 'object' ? result : {}) as { error?: unknown; detail?: unknown };
+  const code = sanitizeSingleLineFailureText(body.error, 120) || String(status);
+  const detail = sanitizeSingleLineFailureText(body.detail, 300);
   return `dispatch delivery failed: ${code}${detail && detail !== code ? ` (${detail})` : ''}`;
 }

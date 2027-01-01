@@ -1,5 +1,6 @@
 import type { TurnSpeaker } from './turn-speakers.js';
 import { personalSubstituteSessionRoutingAnchor } from './personal-substitute-session-lane.js';
+import { botReadOnlySessionRoutingAnchor } from './bot-read-only-admission.js';
 import type { TypeAheadDeliveryReceipt } from './session-wait-state.js';
 import type { ChildProcess } from 'node:child_process';
 import type {
@@ -52,6 +53,8 @@ export interface FrozenCard {
   /** 冻结时的 idle 卡头标签：'silent' = 判定无需回复；'completed' = transcript
    *  模式下最终回复卡已投递。新写入以此为准，`silentIdle` 仅为读旧盘保留。 */
   idleLabel?: 'silent' | 'completed' | 'failed';
+  /** Exact owner-authored delivery outcome captured when this card was frozen. */
+  ownerDelivery?: { status: 'delivered' | 'failed'; reason?: string };
 }
 
 /** Resolve effective display mode for a frozen card.
@@ -204,6 +207,9 @@ export interface DaemonSession {
   cascadeDeferred?: Array<{ data: unknown; ctx: unknown; parsed?: unknown; resources?: unknown; botSteerRequested?: boolean }>;
   workerPort: number | null;     // HTTP port for xterm.js
   workerToken: string | null;    // write token for xterm.js
+  /** Most recent successful deliberate suspend reason. In-memory only: restored
+   * sessions intentionally show the common-possibilities page after a restart. */
+  lastSuspendReason?: string;
   /** Independent read-only xterm capability. Optional for hydrated/legacy
    * sessions; live workers publish it with their ready event. */
   workerViewToken?: string | null;
@@ -250,6 +256,9 @@ export interface DaemonSession {
     workerGeneration?: number;
     /** Last applied private IPC observation; deferred startup frames may replay later. */
     ipcSequence?: number;
+    /** This exact worker generation rejects ownerless native wakes before any
+     * readiness/hold/direct-submit side effect when its own authority is live. */
+    nativeWakeOwnerlessFence?: true;
   };
   /** Per-worker-generation HMAC key for the protected local-service proxy.
    * It exists only in daemon/worker memory and crosses only their private IPC. */
@@ -331,6 +340,10 @@ export interface DaemonSession {
    *  across parked prompt_ready recovery; only an untouched receipt may restore
    *  the previous state. A worker exit/refork makes this generation stale. */
   inPlaceRestartTurnTerminalPending?: { workerGeneration: number | undefined; attemptId: string };
+  /** 当前会话进程还没报 ready 时，先记下这期间的重启和停止。 */
+  startingWorker?: import('./starting-worker-controls.js').StartingWorkerControls;
+  /** 会话进程新起的 CLI 还没画出第一个输入框（接回还活着的、接管外面在跑的都不算）。 */
+  firstPromptPending?: boolean;
   /** Last confirmed TraeX home of the running CLI generation (memory-only,
    *  never persisted). Updated only on confirmed spawn (`ready`) or correlated
    *  `restart_result: succeeded`, never optimistically on restart IPC send. */
@@ -767,7 +780,7 @@ export interface DaemonSession {
    *  bare force flag could otherwise miss a turn whose thinking already
    *  ended). Cleared on turn_terminal: a bubble created after its turn
    *  settled would never receive RUN_FINISHED and spin forever. */
-  lastThinkingUpdate?: { entries: CotEntry[]; turnId: string; dispatchAttempt?: number; workerGeneration?: number };
+  lastThinkingUpdate?: { entries: CotEntry[]; turnId: string; dispatchAttempt?: number; cotSegment?: number; cotWorkerGeneration?: number; workerGeneration?: number };
   /** Ephemeral native gateway projection; never promotes an old worker/turn snapshot. */
   lastNativeGatewayGoal?: { goal: import('../services/native-goal-state.js').NativeGoalState | null; turnId: string; dispatchAttempt?: number; workerGeneration: number };
   /** Bounded per-turn admission times for reply timing and Codex task progress. */
@@ -815,7 +828,19 @@ export interface DaemonSession {
     pendingReactionId?: Promise<string | undefined>;
     owns?: () => boolean;
     turnId?: string;
+    /** Frozen private-Bot owner reaction policy snapshot so settlement/cleanup
+     *  never falls back to Bot identity even if replyTargets evicts the turn. */
+    nativePolicy?: { openId: string; unionId?: string; emojiType: string; doneEmojiType: string | null };
   }>;
+  /** In-memory proof of confirmed owner-final delivery for native personal-substitute
+   *  turns (non-failed, non-cancelled, non-empty). Used to prevent screen-only
+   *  idle edges from adding a DONE reaction without a delivered reply. */
+  deliveredNativeOwnerTurns?: Set<string>;
+  /** Originating turns that yielded with `outputDisposition: 'scheduled_wait'`
+   *  and no explicit final yet, mapped to their `dispatchAttempt`. Consumed once
+   *  when the anchored `scheduled-*` wakeup (or an explicit final) delivers so
+   *  TurnResult and outcome-based reactions close cleanly and never double-fire. */
+  scheduledWaitTurns?: Map<string, number | undefined>;
   /** Card body display mode. Default 'hidden'. When user clicks 显示输出, defaults to 'screenshot'. */
   displayMode?: DisplayMode;
   /** Latest uploaded screenshot image_key for the streaming card. */
@@ -890,6 +915,17 @@ export interface DaemonSession {
    *  streamCardLabel) and a suspend guard (idle-worker-sweeper: the tasks die
    *  with the CLI). In-memory only. */
   backgroundTaskCount?: number;
+  /** Live Antigravity one-shot `schedule(DurationSeconds)` timer count reported
+   *  by `antigravity_oneshot_timers_sync`. Strictly display-only for the idle
+   *  streaming card header (see streamCardLabel); never blocks execution
+   *  capacity, idle suspend, or close-busy checks. In-memory only. */
+  activeOneShotTimerCount?: number;
+  /** In-memory latch set while a one-shot timer count is live and the card may
+   *  show the timer-wait header. Survives settleBackgroundStateOnCliLoss
+   *  clearing the count during a clean claude_exit, so the worker-exit /
+   *  retirement generation that follows can still repaint the card. Cleared
+   *  on a zero-count sync or after the teardown repaint is scheduled. */
+  oneShotTimerLossPaintPending?: boolean;
   /** 主回合已结束且无新托管回合或终端直连/自唤醒续跑，仅剩后台任务维持忙碌态（内存态，随 SSE 补丁同步）。 */
   backgroundOnly?: boolean;
   /** In-memory timestamp (ms) of the latest meaningful execution activity
@@ -913,6 +949,10 @@ export interface DaemonSession {
     dispatchAttempt?: number;
     workerGeneration: number;
   };
+  /** Last raw screen frame's cotHoldForBackground, used to avoid releasing a
+   * background-reaction deferral at new-turn admission while a Monitor hold is
+   * still being reported. Transient presentation state. */
+  lastScreenCotHoldForBackground?: boolean;
   /** answerRequired turns need two independent settlement facts. A map avoids
    * a newer terminal evicting an older turn whose durable reply is still due. */
   requiredReplyCotHolds?: Map<string, {
@@ -1034,6 +1074,16 @@ export interface DaemonSession {
    *  Read at turn_terminal to decide whether a deliberately-silent turn owes an
    *  auto receipt. In-memory only: a daemon restart mid-turn skips the receipt. */
   turnExplicitMentions?: Set<string>;
+  /** Turns a person addressed to this bot directly: an @, or a DM with it.
+   *  An un-@'d topic message does not count: several bots in that topic may
+   *  all receive it. Written next to turnExplicitMentions, so
+   *  only model turns of inbound IM messages are in it; a stop drops it. Read
+   *  by silentTurnRecheck (core/silent-turn-recheck.ts). In-memory only. */
+  directlyAddressedTurns?: Set<string>;
+  /** The session's latest silent-turn recheck (silentTurnRecheck). Until its turn
+   *  is submitted, `cancel` drops it; once `abandoned`, its identity preparation
+   *  must not publish. In-memory only. */
+  silentRecheck?: { turnId: string; abandoned: () => boolean; cancel: () => void };
   /** Set when the LAST completed turn ended as deliberate silence (worker
    *  terminal outputDisposition 'nothing_to_send'). Drives the idle-card label
    *  「已处理 · 判定无需回复」 instead of 「等待输入」 so users can tell "chose
@@ -1044,6 +1094,16 @@ export interface DaemonSession {
    *  idle 时卡头显示「已完成」而非「等待输入」。清理点与 `silentIdleTurnId`
    *  完全一致（每个新轮次入口）。内存态，不落盘。 */
   completedIdleTurnId?: string;
+  /** Exact personal-owner delivery outcome for the current owner-DM live card.
+   * Set only after the owner-authored final send settles, never from CLI idle. */
+  personalOwnerDmDelivery?: {
+    turnId: string;
+    status: 'delivered' | 'failed';
+    reason?: string;
+    ownerOpenId: string;
+    cardId?: string;
+    cardNonce?: string;
+  };
   failedIdleTurnId?: string;
   /** Last user-visible output carrier observed for each in-flight turn. The
    *  worker reconstructs explicit-send entries from the durable turn-sends
@@ -1627,6 +1687,13 @@ export interface DaemonSession {
      * these old descendants; the long-lived CLI root itself is the exception. */
     preexistingProcessIdentities?: string[];
   };
+  /** Daemon-local successor epoch, advanced only by a distinct turn-bearing
+   * execution publication. Anonymous rotations/revokes do not change it. */
+  managedTurnEpoch?: import('./managed-turn-epoch.js').ManagedTurnEpoch;
+  /** Authenticated managed-origin events between ingest and actual delivery
+   * (including deferred replay). Keyed by contract eventId when available and
+   * pruned whenever the worker generation changes. */
+  managedTurnOriginPending?: Map<unknown, import('./managed-turn-epoch.js').ManagedTurnPending>;
   /** Bounded per-worker-generation tombstone set of revoked managed-origin
    *  capabilities. Prevents an async-delayed `managed_turn_origin` from
    *  reinstalling a capability whose `managed_turn_origin_revoked` already
@@ -1905,9 +1972,10 @@ export function storedSessionAnchorId(
  * and validated before it can be installed on DaemonSession.
  * This function never returns a visible Lark destination for a personal lane. */
 export function storedRuntimeSessionAnchorId(
-  session: Pick<Session, 'scope' | 'chatId' | 'rootMessageId' | 'deferredScheduleRun' | 'personalSubstituteSessionLane'>,
+  session: Pick<Session, 'scope' | 'chatId' | 'rootMessageId' | 'deferredScheduleRun' | 'personalSubstituteSessionLane' | 'readOnlySessionLane'>,
 ): string {
   const visibleAnchor = storedSessionAnchorId(session);
+  if (session.readOnlySessionLane) return botReadOnlySessionRoutingAnchor(visibleAnchor, session.readOnlySessionLane);
   return session.personalSubstituteSessionLane
     ? personalSubstituteSessionRoutingAnchor(visibleAnchor, session.personalSubstituteSessionLane)
     : visibleAnchor;
@@ -1930,9 +1998,11 @@ export function runtimeSessionAnchorId(
   ds: Pick<DaemonSession, 'runtimeRoutingAnchor' | 'session' | 'scope' | 'chatId'>,
 ): string {
   const visibleAnchor = sessionAnchorId(ds);
-  return ds.runtimeRoutingAnchor ?? (ds.session.personalSubstituteSessionLane
-    ? personalSubstituteSessionRoutingAnchor(visibleAnchor, ds.session.personalSubstituteSessionLane)
-    : visibleAnchor);
+  return ds.runtimeRoutingAnchor ?? (ds.session.readOnlySessionLane
+    ? botReadOnlySessionRoutingAnchor(visibleAnchor, ds.session.readOnlySessionLane)
+    : ds.session.personalSubstituteSessionLane
+      ? personalSubstituteSessionRoutingAnchor(visibleAnchor, ds.session.personalSubstituteSessionLane)
+      : visibleAnchor);
 }
 
 /** Storage key for the daemon-owned activeSessions map. A validated principal

@@ -1,4 +1,7 @@
 import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter, normalizeReplyFooterTemplate, type ReplyFooterPreferences } from './reply-footer.js';
+import { normalizeReactionEventTriggerConfig, type ReactionEventTriggerConfig } from '../im/lark/reaction-event.js';
+import { normalizeReplyFooterCost } from './reply-turn-cost.js';
+import { normalizeDocCommentDefaultChatId } from '../core/doc-comment-routing.js';
 /**
  * Per-bot card-behaviour preferences. Mirrors the brand-store / oncall-store
  * pattern: cross-process file lock + atomic write of bots.json, plus an
@@ -19,6 +22,9 @@ import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter, normali
  *                                  the trigger message in card-off sessions, and
  *                                  suppress Codex App steer acknowledgement
  *                                  messages in any card mode
+ *   • silentTurnReceipt         — drop the explicit-@ 「已处理完毕」 text receipt
+ *                                  when a turn ends with nothing_to_send; the
+ *                                  required-reply-missing warning still sends
  *   • suppressResumeSuccessNotice — omit the ordinary "session resumed" text
  *                                  receipt from the resume button, /resume,
  *                                  /adopt <id> and Dashboard resume; card
@@ -55,6 +61,7 @@ import {
   normalizeUsageDisplay,
   normalizeCostDisplay,
   normalizeCotEnabled,
+  resolveCotConfig,
   DEFAULT_USAGE_DISPLAY,
   DEFAULT_COST_DISPLAY,
   type ChatReplyMode,
@@ -106,10 +113,21 @@ export interface BotCardPrefs extends ReplyFooterPreferences, MermaidSettings {
   claudeAdvisorButton: boolean;
   /** Prefer manual or CLI auto-summarized session title in streaming card headers. Default false; only true persists. */
   streamingCardAutoTitle: boolean;
+  /** Opt-in: asynchronously summarize each new topic in shared sessions via one-shot CLI call. Default false; only true persists. */
+  streamingCardSharedTopicAiTitle: boolean;
   pinStreamingCard: boolean;
   silentTurnReactions: boolean;
+  /** Explicit-@ turns ending with BOTMUX_NOTHING_TO_SEND still post the
+   * 「已处理完毕」 text receipt. Default true; only an explicit false persists.
+   *  The required-reply-missing warning is unaffected. */
+  silentTurnReceipt: boolean;
+  /** Person-addressed turns ending in deliberate silence trigger one recheck
+   *  turn. Default false; only an explicit true persists. */
+  silentTurnRecheck: boolean;
   receivedReactionEmoji: string | null;
   doneReactionEmoji: string | null;
+  /** Feishu reaction-event wake-up trigger; absent/off means no event routing. */
+  reactionEventTrigger?: ReactionEventTriggerConfig | null;
   /** Suppress the ordinary Feishu "session resumed" success receipt.
    *  Card updates, recovery progress, failures and the fresh-history warning
    *  are unaffected. Default false; only an explicit true persists. */
@@ -136,6 +154,8 @@ export interface BotCardPrefs extends ReplyFooterPreferences, MermaidSettings {
   /** Fold intermediate waiting updates while watching background tasks. Default TRUE; only explicit false persists. */
   foldBackgroundUpdates: boolean;
   privateCard: boolean;
+  /** Opt in to model-selected Feishu bubbles for ordinary replies. */
+  adaptiveReplies: boolean;
   /** Compact overflow menu (terminal/model/close) on ordinary reply cards.
    *  Default false; only an explicit true enables it. */
   replyCardActions: boolean;
@@ -157,7 +177,7 @@ export interface BotCardPrefs extends ReplyFooterPreferences, MermaidSettings {
    *  false = allow foreign-bot messages into the busy-input/steer path. */
   botToBotSerialInput: boolean | null;
   /** In-card activity in unified replies, native CoT in legacy replies.
-   *  Default TRUE (absent = on; only explicit false persists). Per-chat
+   *  Defaults off for adaptive replies, on otherwise. Per-chat
    *  opt-out lives in noCotChats (`/cot off`), not here. */
   cotEnabled: boolean;
   /** Whether CoT messages and unified reply card activity include internal
@@ -218,6 +238,7 @@ export interface BotCardPrefs extends ReplyFooterPreferences, MermaidSettings {
   regularGroupMentionMode: 'always' | 'topic' | 'never' | 'ambient';
   /** 文档订阅新订阅默认评论触发范围（default 'mention-only'）。 */
   docSubscribeDefaultMode: 'mention-only' | 'all';
+  docCommentDefaultChatId: string;
   /** Explicit /summary records a project-local summary.md when enabled. */
   summaryMemory: boolean;
   /** Target path for summary memory. Relative paths resolve against the current project root. */
@@ -246,10 +267,14 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       claudeEffortApplyNow: c.claudeEffortApplyNow === true,
       claudeAdvisorButton: c.claudeAdvisorButton === true,
       streamingCardAutoTitle: c.streamingCardAutoTitle === true,
+      streamingCardSharedTopicAiTitle: c.streamingCardSharedTopicAiTitle === true,
       pinStreamingCard: c.pinStreamingCard === true,
       silentTurnReactions: c.silentTurnReactions === true,
+      silentTurnReceipt: c.silentTurnReceipt !== false,
+      silentTurnRecheck: c.silentTurnRecheck === true,
       receivedReactionEmoji: readReactionEmoji(c.receivedReactionEmoji),
       doneReactionEmoji: readReactionEmoji(c.doneReactionEmoji),
+      reactionEventTrigger: normalizeReactionEventTriggerConfig(c.reactionEventTrigger) ?? null,
       suppressResumeSuccessNotice: c.suppressResumeSuccessNotice === true,
       hideClosedCardWorkingDir: c.hideClosedCardWorkingDir === true,
       hideClosedCardResumeCommand: c.hideClosedCardResumeCommand === true,
@@ -267,6 +292,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       followUpReply: c.followUpReply === true,
       foldBackgroundUpdates: c.foldBackgroundUpdates !== false,
       privateCard: c.privateCard === true,
+      adaptiveReplies: c.adaptiveReplies === true,
       replyCardActions: c.replyCardActions === true,
       replyCardNextStep: c.replyCardNextStep !== false,
       replyCardRecap: resolveReplyCardRecap(c),
@@ -301,6 +327,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       regularGroupMentionMode: c.regularGroupMentionMode === 'topic' || c.regularGroupMentionMode === 'never' || c.regularGroupMentionMode === 'ambient'
         ? c.regularGroupMentionMode : 'always',
       docSubscribeDefaultMode: c.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only',
+      docCommentDefaultChatId: c.docCommentDefaultChatId ?? '',
       summaryMemory: c.summaryMemory === true,
       summaryMemoryPath: typeof c.summaryMemoryPath === 'string' && c.summaryMemoryPath.trim() ? c.summaryMemoryPath.trim() : 'summary.md',
     };
@@ -319,10 +346,14 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       claudeEffortApplyNow: false,
       claudeAdvisorButton: false,
       streamingCardAutoTitle: false,
+      streamingCardSharedTopicAiTitle: false,
       pinStreamingCard: false,
       silentTurnReactions: false,
+      silentTurnReceipt: true,
+      silentTurnRecheck: false,
       receivedReactionEmoji: null,
       doneReactionEmoji: null,
+      reactionEventTrigger: null,
       suppressResumeSuccessNotice: false,
       hideClosedCardWorkingDir: false,
       hideClosedCardResumeCommand: false,
@@ -340,6 +371,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       followUpReply: false,
       foldBackgroundUpdates: true,
       privateCard: false,
+      adaptiveReplies: false,
       replyCardActions: false,
       replyCardNextStep: true,
       replyCardRecap: true,
@@ -369,6 +401,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       regularGroupReplyMode: 'chat-topic',
       regularGroupMentionMode: 'always',
       docSubscribeDefaultMode: 'mention-only',
+      docCommentDefaultChatId: '',
       summaryMemory: false,
       summaryMemoryPath: 'summary.md',
     };
@@ -414,6 +447,11 @@ async function updateBotCardPrefsInternal(
   // Validate the whole submitted pair before entering the write transaction.
   // Omitted fields never clear existing (including legacy/custom) values.
   patch = { ...patch };
+  if (patch.docCommentDefaultChatId !== undefined) {
+    const chatId = normalizeDocCommentDefaultChatId(patch.docCommentDefaultChatId);
+    if (!chatId && patch.docCommentDefaultChatId !== '') return { ok: false, reason: 'invalid_doc_comment_default_chat_id' };
+    patch.docCommentDefaultChatId = chatId ?? '';
+  }
   const diagrams = mermaidPatch(patch);
   if (!diagrams) return { ok: false, reason: 'invalid_mermaid_settings' };
   if (patch.groupJoinStatusCardBody !== undefined) patch.groupJoinStatusCardBody = patch.groupJoinStatusCardBody.trim();
@@ -422,6 +460,15 @@ async function updateBotCardPrefsInternal(
     const parsed = parseReactionEmoji(patch[key]);
     if (!parsed.ok) return { ok: false, reason: `invalid_${key}` };
     patch[key] = parsed.value;
+  }
+  if (patch.reactionEventTrigger !== undefined) {
+    if (patch.reactionEventTrigger === null) {
+      patch.reactionEventTrigger = null;
+    } else {
+      const normalizedTrigger = normalizeReactionEventTriggerConfig(patch.reactionEventTrigger);
+      if (!normalizedTrigger) return { ok: false, reason: 'invalid_reaction_event_trigger' };
+      patch.reactionEventTrigger = normalizedTrigger;
+    }
   }
   const previousPinStreamingCard = bot.config.pinStreamingCard === true;
   let savedBrowser: CodexBrowserConfig | undefined = bot.config.codexBrowser;
@@ -484,6 +531,17 @@ async function updateBotCardPrefsInternal(
     if (normalized) entry.replyFooterTemplate = normalized;
     else delete entry.replyFooterTemplate;
   };
+  // 本轮费用摘要默认关闭；与默认值完全一致的配置删键，保持 bots.json 稀疏。
+  const applyReplyCost = (entry: any, val: ReplyFooterPreferences['replyFooterCost'] | undefined) => {
+    if (val === undefined) return;
+    const normalized = normalizeReplyFooterCost(val);
+    if (!normalized || (!normalized.enabled && normalized.mode === 'compact'
+      && normalized.currency === 'usd' && !normalized.showSessionTotal)) {
+      delete entry.replyFooterCost;
+    } else {
+      entry.replyFooterCost = normalized;
+    }
+  };
   const applyHiddenButtons = (entry: any, val: StreamingCardButtonId[] | undefined) => {
     if (val === undefined) return;
     const normalized = normalizeHiddenStreamingCardButtons(val);
@@ -493,8 +551,15 @@ async function updateBotCardPrefsInternal(
 
   let committedMermaid: MermaidSettings | undefined;
   let committedReactionEmojis: Record<ReactionEmojiKey, string | null> | undefined;
+  let committedReactionEventTrigger: ReactionEventTriggerConfig | undefined;
+  let committedDisplay: Pick<import('../bot-registry.js').BotConfig, 'adaptiveReplies' | 'replyCardMode' | 'cotEnabled'> | undefined;
   let committedClosedCardPrivacy: Pick<BotCardPrefs, 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand'> | undefined;
   let committedTopicStartConfirm: boolean | undefined;
+  let committedReplyCost: ReplyFooterPreferences['replyFooterCost'];
+  let committedSilentTurnReceipt: boolean | undefined;
+  // Default-off opt-in: only an explicit true is persisted; publish the
+  // committed value in onCommitted for cross-entry (/botconfig) commit order.
+  let committedSilentTurnRecheck: boolean | undefined;
   const r = await rmwBotEntry<BotCardPrefs>(larkAppId, (entry) => {
     Object.assign(entry, diagrams);
     if (diagrams.replyCardMermaid === false) delete entry.replyCardMermaid;
@@ -507,6 +572,8 @@ async function updateBotCardPrefsInternal(
       (REPLY_FOOTER_DEFAULTS[key] ? applyDefaultTrue : apply)(entry, key, patch[key]);
     }
     applyFooterTemplate(entry, patch.replyFooterTemplate);
+    applyReplyCost(entry, patch.replyFooterCost);
+    committedReplyCost = normalizeReplyFooter(entry).replyFooterCost;
     apply(entry, 'showReplyTiming', patch.showReplyTiming);
     applyUsageDisplay(entry, 'usageDisplay', patch.usageDisplay);
     applyDefaultTrue(entry, 'showUsageQuota', patch.showUsageQuota);
@@ -521,13 +588,25 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'claudeEffortApplyNow', patch.claudeEffortApplyNow);
     apply(entry, 'claudeAdvisorButton', patch.claudeAdvisorButton);
     apply(entry, 'streamingCardAutoTitle', patch.streamingCardAutoTitle);
+    apply(entry, 'streamingCardSharedTopicAiTitle', patch.streamingCardSharedTopicAiTitle);
     apply(entry, 'pinStreamingCard', patch.pinStreamingCard);
     apply(entry, 'silentTurnReactions', patch.silentTurnReactions);
+    applyDefaultTrue(entry, 'silentTurnReceipt', patch.silentTurnReceipt);
+    apply(entry, 'silentTurnRecheck', patch.silentTurnRecheck);
+    committedSilentTurnRecheck = entry.silentTurnRecheck === true ? true : undefined;
+    // Capture the actual committed value for ordered memory publication in
+    // onCommitted; a delayed older continuation must not resurrect false.
+    committedSilentTurnReceipt = entry.silentTurnReceipt === false ? false : undefined;
     for (const key of REACTION_EMOJI_KEYS) {
       if (patch[key] === undefined) continue;
       if (patch[key] === null) delete entry[key];
       else entry[key] = patch[key];
     }
+    if (patch.reactionEventTrigger !== undefined) {
+      if (patch.reactionEventTrigger === null) delete entry.reactionEventTrigger;
+      else entry.reactionEventTrigger = patch.reactionEventTrigger;
+    }
+    committedReactionEventTrigger = entry.reactionEventTrigger ?? undefined;
     apply(entry, 'suppressResumeSuccessNotice', patch.suppressResumeSuccessNotice);
     apply(entry, 'hideClosedCardWorkingDir', patch.hideClosedCardWorkingDir);
     apply(entry, 'hideClosedCardResumeCommand', patch.hideClosedCardResumeCommand);
@@ -553,6 +632,7 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'followUpReply', patch.followUpReply);
     applyDefaultTrue(entry, 'foldBackgroundUpdates', patch.foldBackgroundUpdates);
     apply(entry, 'privateCard', patch.privateCard);
+    apply(entry, 'adaptiveReplies', patch.adaptiveReplies);
     apply(entry, 'replyCardActions', patch.replyCardActions);
     // Next step is default-TRUE: false persists, true/absent clears the key.
     applyDefaultTrue(entry, 'replyCardNextStep', patch.replyCardNextStep);
@@ -586,7 +666,8 @@ async function updateBotCardPrefsInternal(
     }
     // [legacy-thinkingCard] 显式拨开关时清旧名（懒迁移）；随 normalizeCotEnabled 一并移除（不早于 v3.33.0）。
     if (patch.cotEnabled !== undefined) delete entry.thinkingCard;
-    applyDefaultTrue(entry, 'cotEnabled', patch.cotEnabled);
+    if (entry.adaptiveReplies === true && patch.cotEnabled !== undefined) entry.cotEnabled = patch.cotEnabled;
+    else applyDefaultTrue(entry, 'cotEnabled', patch.cotEnabled);
     applyDefaultTrue(entry, 'senderTag', patch.senderTag);
     apply(entry, 'senderTagHideEmail', patch.senderTagHideEmail);
     apply(entry, 'hideLocalAddresses', patch.hideLocalAddresses);
@@ -614,12 +695,20 @@ async function updateBotCardPrefsInternal(
     applyMode(entry, 'regularGroupReplyMode', patch.regularGroupReplyMode);
     applyMention(entry, 'regularGroupMentionMode', patch.regularGroupMentionMode);
     applyDocMode(entry, 'docSubscribeDefaultMode', patch.docSubscribeDefaultMode);
+    applyStr(entry, 'docCommentDefaultChatId', patch.docCommentDefaultChatId);
     apply(entry, 'summaryMemory', patch.summaryMemory);
     applyStr(entry, 'summaryMemoryPath', patch.summaryMemoryPath);
     committedReactionEmojis = {
       receivedReactionEmoji: readReactionEmoji(entry.receivedReactionEmoji),
       doneReactionEmoji: readReactionEmoji(entry.doneReactionEmoji),
     };
+    if (patch.cotEnabled !== undefined || patch.adaptiveReplies !== undefined || patch.replyCardMode !== undefined) {
+      committedDisplay = {
+        adaptiveReplies: entry.adaptiveReplies === true || undefined,
+        replyCardMode: entry.replyCardMode === 'unified' ? 'unified' : undefined,
+        cotEnabled: resolveCotConfig(entry),
+      };
+    }
     committedClosedCardPrivacy = {
       hideClosedCardWorkingDir: entry.hideClosedCardWorkingDir === true,
       hideClosedCardResumeCommand: entry.hideClosedCardResumeCommand === true,
@@ -641,10 +730,14 @@ async function updateBotCardPrefsInternal(
         claudeEffortApplyNow: entry.claudeEffortApplyNow === true,
         claudeAdvisorButton: entry.claudeAdvisorButton === true,
         streamingCardAutoTitle: entry.streamingCardAutoTitle === true,
+        streamingCardSharedTopicAiTitle: entry.streamingCardSharedTopicAiTitle === true,
         pinStreamingCard: entry.pinStreamingCard === true,
         silentTurnReactions: entry.silentTurnReactions === true,
+        silentTurnReceipt: entry.silentTurnReceipt !== false,
+        silentTurnRecheck: entry.silentTurnRecheck === true,
         receivedReactionEmoji: readReactionEmoji(entry.receivedReactionEmoji),
         doneReactionEmoji: readReactionEmoji(entry.doneReactionEmoji),
+        reactionEventTrigger: entry.reactionEventTrigger ?? null,
         suppressResumeSuccessNotice: entry.suppressResumeSuccessNotice === true,
         hideClosedCardWorkingDir: entry.hideClosedCardWorkingDir === true,
         hideClosedCardResumeCommand: entry.hideClosedCardResumeCommand === true,
@@ -662,6 +755,7 @@ async function updateBotCardPrefsInternal(
         followUpReply: entry.followUpReply === true,
         foldBackgroundUpdates: entry.foldBackgroundUpdates !== false,
         privateCard: entry.privateCard === true,
+        adaptiveReplies: entry.adaptiveReplies === true,
         replyCardActions: entry.replyCardActions === true,
         replyCardNextStep: entry.replyCardNextStep !== false,
         replyCardRecap: resolveReplyCardRecap(entry),
@@ -701,6 +795,7 @@ async function updateBotCardPrefsInternal(
           ? entry.regularGroupMentionMode
           : 'always',
         docSubscribeDefaultMode: entry.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only',
+        docCommentDefaultChatId: normalizeDocCommentDefaultChatId(entry.docCommentDefaultChatId) ?? '',
         summaryMemory: entry.summaryMemory === true,
         summaryMemoryPath: typeof entry.summaryMemoryPath === 'string' && entry.summaryMemoryPath.trim() ? entry.summaryMemoryPath.trim() : 'summary.md',
       },
@@ -710,14 +805,18 @@ async function updateBotCardPrefsInternal(
     // and before the durable coordinator's post-write bookkeeping. A registry
     // reload during the await must update the current bot, not the old object.
     const currentBot = getBot(larkAppId);
-    Object.assign(currentBot.config, committedMermaid);
+    Object.assign(currentBot.config, committedMermaid, committedDisplay);
     if (!committedMermaid?.replyCardMermaid) delete currentBot.config.replyCardMermaid;
     for (const key of REACTION_EMOJI_KEYS) currentBot.config[key] = committedReactionEmojis![key] ?? undefined;
+    currentBot.config.reactionEventTrigger = committedReactionEventTrigger;
     // A committed privacy choice must already govern card rendering even if
     // post-write bookkeeping fails. Publish only here, never after unlocking.
     currentBot.config.hideClosedCardWorkingDir = committedClosedCardPrivacy!.hideClosedCardWorkingDir || undefined;
     currentBot.config.hideClosedCardResumeCommand = committedClosedCardPrivacy!.hideClosedCardResumeCommand || undefined;
     currentBot.config.topicStartConfirm = committedTopicStartConfirm;
+    currentBot.config.replyFooterCost = committedReplyCost;
+    currentBot.config.silentTurnReceipt = committedSilentTurnReceipt;
+    currentBot.config.silentTurnRecheck = committedSilentTurnRecheck;
   } }).catch(error => {
     if (error instanceof BrowserBridgeDisabledError) return { ok: false as const, reason: 'codex_browser_not_enabled' };
     throw error;
@@ -753,9 +852,6 @@ async function updateBotCardPrefsInternal(
   if (patch.disableStreamingCard !== undefined) {
     bot.config.disableStreamingCard = patch.disableStreamingCard || undefined;
   }
-  if (patch.replyCardMode !== undefined) {
-    bot.config.replyCardMode = patch.replyCardMode === 'legacy' ? undefined : patch.replyCardMode;
-  }
   if (patch.hiddenStreamingCardButtons !== undefined) {
     bot.config.hiddenStreamingCardButtons = normalizeHiddenStreamingCardButtons(patch.hiddenStreamingCardButtons);
   }
@@ -771,12 +867,21 @@ async function updateBotCardPrefsInternal(
   if (patch.streamingCardAutoTitle !== undefined) {
     bot.config.streamingCardAutoTitle = patch.streamingCardAutoTitle || undefined;
   }
+  if (patch.streamingCardSharedTopicAiTitle !== undefined) {
+    bot.config.streamingCardSharedTopicAiTitle = patch.streamingCardSharedTopicAiTitle || undefined;
+  }
   if (patch.pinStreamingCard !== undefined) {
     bot.config.pinStreamingCard = patch.pinStreamingCard || undefined;
   }
   if (patch.silentTurnReactions !== undefined) {
     bot.config.silentTurnReactions = patch.silentTurnReactions || undefined;
   }
+  // silentTurnRecheck is published in onCommitted in lock/commit order (same
+  // cross-entry overlap as silentTurnReceipt); a post-lock assignment here could
+  // resurrect a value a newer /botconfig commit already removed.
+  // silentTurnReceipt is published in onCommitted in lock/commit order; writing
+  // it here after unlock could let a delayed older card-prefs request overwrite
+  // a newer /botconfig (or card-prefs) commit (cross-entry overlap regression).
   if (patch.suppressResumeSuccessNotice !== undefined) {
     bot.config.suppressResumeSuccessNotice = patch.suppressResumeSuccessNotice || undefined;
   }
@@ -845,10 +950,6 @@ async function updateBotCardPrefsInternal(
   if (patch.replyCardShowTools !== undefined) {
     // Default true: store false explicitly, clear (→ default show) when true.
     bot.config.replyCardShowTools = patch.replyCardShowTools === false ? false : undefined;
-  }
-  if (patch.cotEnabled !== undefined) {
-    // Default true: store false explicitly, clear (→ default on) when true.
-    bot.config.cotEnabled = patch.cotEnabled === false ? false : undefined;
   }
   if (patch.senderTagHideEmail !== undefined) {
     bot.config.senderTagHideEmail = patch.senderTagHideEmail || undefined;
@@ -923,6 +1024,9 @@ async function updateBotCardPrefsInternal(
   if (patch.docSubscribeDefaultMode !== undefined) {
     bot.config.docSubscribeDefaultMode = patch.docSubscribeDefaultMode === 'all' ? 'all' : undefined;
   }
+  if (patch.docCommentDefaultChatId !== undefined) {
+    bot.config.docCommentDefaultChatId = patch.docCommentDefaultChatId || undefined;
+  }
   if (patch.summaryMemory !== undefined) {
     bot.config.summaryMemory = patch.summaryMemory || undefined;
   }
@@ -947,8 +1051,10 @@ async function updateBotCardPrefsInternal(
     `disableStreamingCard=${r.result.disableStreamingCard} ` +
     `hiddenStreamingCardButtons=${r.result.hiddenStreamingCardButtons.join(',') || '-'} ` +
     `streamingCardAutoTitle=${r.result.streamingCardAutoTitle} ` +
+    `streamingCardSharedTopicAiTitle=${r.result.streamingCardSharedTopicAiTitle} ` +
     `pinStreamingCard=${r.result.pinStreamingCard} ` +
     `silentTurnReactions=${r.result.silentTurnReactions} ` +
+    `silentTurnReceipt=${r.result.silentTurnReceipt} ` +
     `codexAppCleanInput=${r.result.codexAppCleanInput} ` +
     `codexBrowser=${r.result.codexBrowser} ` +
     `writableTerminalLinkInCard=${r.result.writableTerminalLinkInCard} goalStatusCard=${r.result.goalStatusCard} followUpReply=${r.result.followUpReply} foldBackgroundUpdates=${r.result.foldBackgroundUpdates} privateCard=${r.result.privateCard} ` +

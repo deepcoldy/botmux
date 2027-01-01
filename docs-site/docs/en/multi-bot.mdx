@@ -56,7 +56,7 @@ A plain `/group` or the Dashboard "New group" flow creates an ordinary group ins
 
 ## Let bots know how many messages they missed
 
-**Group context sharing** is off by default. When enabled, a bot gets a count and the earliest timestamp on its next mention, not the text of earlier messages.
+**Missed-message hints (group context sharing)** are off by default. When enabled, a bot gets a count and the earliest timestamp on its next mention, not the text of earlier messages.
 
 The owner or a human in `allowedUsers` @-mentions the bot to configure in the group and sends:
 
@@ -73,7 +73,7 @@ The owner or a human in `allowedUsers` @-mentions the bot to configure in the gr
 - A verified zero suppresses the hint but still advances progress on delivery confirmation. For new messages, the hint shows only the scope, count, earliest time and whether lookup is allowed.
 - Without a baseline, including on a new machine, the first hint is unverified. Confirmation establishes the baseline. After a restart the bot recounts. Timeouts, missing pages or missing boundaries never turn an unknown count into zero. If a boundary cannot be recovered, toggling off and on resets this bot's progress in the group.
 - With on-demand reads, the bot can check the recent session index for missing context and use `botmux quoted MESSAGE_ID --no-download` for relevant messages. Explicit quotes can skip the index. No messages are injected automatically, but the client may retain lookup results.
-- Reply-card footers and the live status card show this bot's status in the group: "Context sharing: on", "on (strict)" or "off". To hide it, turn off the context sharing item in the Dashboard footer settings.
+- Reply-card footers and the live status card show this bot's status in the group only while enabled: "Missed-msg hint: on" or "Missed-msg hint: on (no history)". When the feature is off, nothing is shown. You can also turn off the "Missed-message hint & history lookup status" item in the Dashboard reply-card footer settings.
 - Strict mode blocks `botmux history` and `botmux quoted`, including attachment downloads. This does not restrict the current request or independent tools.
 
 ![History and quoted reads in on-demand and strict modes with simulated Feishu data](/img/group-context-progress-cli.png)
@@ -134,6 +134,22 @@ The member who registered it vouches for it: it is removed when that member leav
 | Lark in-group `/invite` | Add a same-tenant bot to the **current group** |
 
 To create a group with only your local bots, use `botmux create-group --bot <name>` or [One-click session group](/en/group).
+
+### Create a task group, isolated worktree, and opening brief in one command
+
+In a steward session with owner-send capability, write the long task brief as UTF-8 and run:
+
+```bash
+botmux create-group --bot <worker> --name "<task>" \
+  --worktree <repo> --kickoff-prompt-file <task-file> \
+  --kickoff-as-owner --json-status
+```
+
+- The command creates an isolated worktree from the remote default branch. Use `--worktree-branch <name>` for an explicit branch and `--worktree-base <ref>` for a new branch's base. Without a branch name it derives a safe `wt/...` name from the task title/brief. `--worktree` is mutually exclusive with `--working-dir` / `--cwd` / `--dir`.
+- With one local bot, omit `--kickoff-bot`; after a one-bot readback confirms the topology, the owner message wakes it without a redundant `@`. Select a target in a multi-bot group with `--kickoff-bot <display-name>`. Multiple or uncertain bot membership uses a structured mention with the live `/bot/v3/info` name fetched through the target app's own credentials. The `bots-info.json` cache is only a discovery hint; a subsequent rename aborts the send instead of guessing the old name.
+- `--kickoff-prompt-file -` reads stdin. Empty, non-UTF-8, and oversized briefs fail before group creation. You can instead use `--kickoff-prompt "<text>"`; the two prompt inputs are mutually exclusive. Preflight measures the real Lark request after nested JSON escaping.
+- `--kickoff-as-owner` uses the real credential grant to check the steward session, `im:message.send_as_user`, and the `im:chat.members:read` scope needed for a safe bot mention **before** creating a group or worktree. It also normalizes the authenticated session owner's union_id into the creator app's open_id up front; sending requires that owner to join and receive group ownership. Failure closes the operation instead of sending an ineffective creator self-message.
+- If group creation fails before a `chatId` exists, the fresh clean worktree is removed automatically. Registration failure also fails and rolls back before chat creation. The ownership record durably journals each rollback claim phase. Rollback atomically claims the directory, verifies the pinned descriptor, directory identity and branch, and can recover a crash between move and delete. If the claim disappears during `deleting`, a missed post-rmdir write and a plain human `mv` are indistinguishable: rollback preserves the journal and registration for explicit review (use `git worktree repair <saved>` after a human move) instead of guessing success. Once a `chatId` is printed, retain and reuse that group after later failures. A required binding failure or a human unbind before send suppresses kickoff and returns `success:false` with non-zero exit. `--json-status` includes `worktreePath`, `worktreeBranch`, `worktreeBound` and `worktreeBindingError`; all remain absent without `--worktree`.
 
 ## Related
 

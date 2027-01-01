@@ -1,3 +1,4 @@
+import { normalizeReplyFooterCost, type ReplyFooterCost } from './reply-turn-cost.js';
 import type { CardUsageSnapshot } from '../im/lark/md-card.js';
 
 /** 各项默认值也决定 Dashboard 排序和 bots.json 的稀疏存储。 */
@@ -9,6 +10,8 @@ export const REPLY_FOOTER_DEFAULTS = {
   replyFooterEffortSource: true,
   replyFooterUsage: true,
   replyFooterTokens: false,
+  replyFooterQuotaRemaining: false,
+  replyFooterQuotaReset: false,
   replyFooterRecipients: true,
   replyFooterSession: false,
   replyFooterContextSharing: true,
@@ -29,10 +32,18 @@ export const REPLY_FOOTER_EXTRA_MAX_CHARS = 128;
 export const REPLY_FOOTER_TEMPLATE_PLACEHOLDERS = [
   'brand',
   'console',
+  'trace',
   'model',
   'usage',
   'context',
   'quota',
+  'quotaRemaining',
+  'quota5hPct',
+  'quota5hRemainingPct',
+  'quota5hReset',
+  'quota7dPct',
+  'quota7dRemainingPct',
+  'quota7dReset',
   'credits',
   'cost',
   'tokens',
@@ -110,7 +121,10 @@ export function replyFooterTemplateRequirements(template: string | undefined): R
     }
   }
   return {
-    needsContext: found.has('context') || found.has('quota') || found.has('usage'),
+    needsContext: found.has('context') || found.has('quota') || found.has('quotaRemaining')
+      || found.has('quota5hPct') || found.has('quota5hRemainingPct') || found.has('quota5hReset')
+      || found.has('quota7dPct') || found.has('quota7dRemainingPct') || found.has('quota7dReset')
+      || found.has('usage'),
     needsTokens: found.has('tokens') || found.has('tokensRaw') || found.has('inputTokens')
       || found.has('outputTokens') || found.has('cacheHit') || found.has('cacheHitPct'),
     needsCost: found.has('cost') || found.has('usage'),
@@ -189,6 +203,7 @@ export function renderReplyFooterTemplate(
 
 export type ReplyFooterPreferences = Partial<Record<ReplyFooterKey, boolean>> & {
   replyFooterTemplate?: string;
+  replyFooterCost?: ReplyFooterCost;
 };
 
 /** Only explicit booleans and sanitized templates are accepted; unknown keys never cross IPC/env boundaries. */
@@ -199,6 +214,8 @@ export function normalizeReplyFooter(value: unknown): ReplyFooterPreferences {
     typeof raw[key] === 'boolean' ? [[key, raw[key]]] : []));
   const template = normalizeReplyFooterTemplate(raw.replyFooterTemplate);
   if (template) prefs.replyFooterTemplate = template;
+  const cost = normalizeReplyFooterCost(raw.replyFooterCost);
+  if (cost) prefs.replyFooterCost = cost;
   return prefs;
 }
 
@@ -216,9 +233,9 @@ export function parseReplyFooterEnv(value: string | undefined): ReplyFooterPrefe
  * `botmux send` offline fallback so the two paths cannot diverge.
  */
 export function selectFooterUsageFields(
-  full: Pick<CardUsageSnapshot, 'tokens' | 'cost' | 'credits' | 'extensionSegments'>,
+  full: Pick<CardUsageSnapshot, 'tokens' | 'replyCost' | 'cost' | 'credits' | 'extensionSegments'>,
   opts: { includeTokens?: boolean; includeCost?: boolean; includeExtras?: boolean },
-): Pick<CardUsageSnapshot, 'context' | 'quota' | 'tokens' | 'cost' | 'credits' | 'extensionSegments'> {
+): Pick<CardUsageSnapshot, 'context' | 'quota' | 'tokens' | 'replyCost' | 'cost' | 'credits' | 'extensionSegments'> {
   return {
     // Selective reply-footers never carry context occupancy or account quota;
     // explicit undefined keys also neutralize the same fields when this projection
@@ -226,6 +243,7 @@ export function selectFooterUsageFields(
     context: null,
     quota: undefined,
     tokens: opts.includeTokens ? full.tokens : null,
+    ...(full.replyCost ? { replyCost: full.replyCost } : {}),
     cost: opts.includeCost && full.cost ? full.cost : undefined,
     credits: opts.includeExtras && typeof full.credits === 'number' ? full.credits : undefined,
     extensionSegments: opts.includeExtras && Array.isArray(full.extensionSegments) && full.extensionSegments.length > 0
@@ -275,6 +293,8 @@ export function resolveReplyFooterPolicy(preferences: ReplyFooterPreferences = {
     effortSource: preferences.replyFooterEffortSource !== false,
     usage,
     tokens: usage && (preferences.replyFooterTokens === true || templateReqs.needsTokens),
+    quotaRemaining: usage && preferences.replyFooterQuotaRemaining === true,
+    quotaReset: usage && preferences.replyFooterQuotaReset === true,
     recipients: enabled && preferences.replyFooterRecipients !== false,
     session: enabled && (preferences.replyFooterSession === true || templateReqs.needsSession),
     contextSharing: enabled && preferences.replyFooterContextSharing !== false,

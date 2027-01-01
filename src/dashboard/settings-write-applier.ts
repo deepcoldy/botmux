@@ -10,6 +10,7 @@
  * funnelled through `deps`, so tests don't touch `~/.botmux`.
  */
 
+import { loosensGuestAccess, widensPersonalSubstituteAudience } from '../core/guest-tool-policy.js';
 import type {
   DashboardGlobalConfig,
   GlobalConfig,
@@ -20,7 +21,10 @@ import type {
 import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isSessionTitleMode, type SessionTitleMode } from '../core/session-title-mode.js';
-import { getLoadedConfigPath } from '../bot-registry.js';
+import { parseSidebarLinkDomains } from '../im/lark/lark-hosts.js';
+import { isValidEnterLoadRatio, isValidEnterMemUsedFrac } from '../core/host-overload-alert.js';
+import { getLoadedConfigPath, loadBotConfigs, type SubstituteTarget } from '../bot-registry.js';
+import { resolveGuestToolPolicy, type GuestToolPolicy, type ResolvedGuestToolPolicy } from '../core/guest-tool-policy.js';
 import { config } from '../config.js';
 import { resolveBotsConfigFile } from '../core/config-dir.js';
 import {
@@ -72,6 +76,11 @@ import { isValidTimeZone } from '../utils/timezone.js';
 import { isValidSessionTmpIdleMaxDays, validateSessionTmpRootWrite } from '../core/session-temp-config.js';
 import {
   normalizePersonalSubstituteConfig,
+  nextPersonalSubstituteNativeP2pEpoch,
+  nextPersonalSubstituteNativeGroupEpoch,
+  personalSubstituteNativeP2pActive,
+  personalSubstituteNativeGroupActive,
+  personalSubstituteNativeP2pOwner,
   PERSONAL_SUBSTITUTE_CONFIG_KEYS,
   type PersonalSubstituteGlobalConfig,
 } from '../core/personal-substitute-config.js';
@@ -103,6 +112,7 @@ export interface ResolvedDashboardSettingsView {
   /** Default-OFF switch: local TCP peers auto-resolve as legacy owner. */
   trustLocalPeer: boolean;
   openTerminalInFeishu: boolean;
+  sidebarLinkDomains?: string[];
   taskProgressInCard: boolean;
   taskProgressMinSteps: number;
   enableLocalCliOpen: boolean;
@@ -326,6 +336,11 @@ export interface SettingsWriteApplierDeps {
     appId: string,
     config: import('../global-config.js').PersonalSubstituteGlobalConfig,
   ) => Promise<{ ok: true } | { ok: false; error: string }>;
+  /** Resolve the current target Bot policy for the access-expansion gate. */
+  resolveGuestToolPolicy?: (
+    appId: string,
+    config: PersonalSubstituteGlobalConfig,
+  ) => GuestToolPolicy | ResolvedGuestToolPolicy | undefined;
   /** Live fail-closed probe used only when enabling the central platform transport. */
   validatePersonalSubstitutePlatform?: (
     config: import('../global-config.js').PersonalSubstituteGlobalConfig,
@@ -364,6 +379,10 @@ export function defaultSettingsWriteApplierDeps(
     isLocalDevInstall,
     isAutoUpdateSupportedInstall,
     resolveDashboardSettings,
+    resolveGuestToolPolicy: (appId, personal) => {
+      const bot = loadBotConfigs().find(candidate => candidate.larkAppId === appId);
+      return bot ? resolveGuestToolPolicy(bot, personal) : undefined;
+    },
     isLocale,
     reloadLocaleOnAllDaemons,
     disableCrossPrincipalInterruptionOnAllDaemons,
@@ -394,6 +413,7 @@ export type ApplySettingsWriteError =
   | 'invalid_publicReadOnly'
   | 'invalid_trustLocalPeer'
   | 'invalid_openTerminalInFeishu'
+  | 'invalid_sidebarLinkDomains'
   | 'invalid_taskProgressInCard'
   | 'invalid_taskProgressMinSteps'
   | 'invalid_enableLocalCliOpen'
@@ -414,6 +434,12 @@ export type ApplySettingsWriteError =
   | 'invalid_codexNotifier'
   | `personalSubstitute_${string}`
   | 'invalid_personalSubstitute'
+  | 'invalid_personalSubstitute_dmReplyMode'
+  | 'invalid_personalSubstitute_replyFormat'
+  | 'invalid_personalSubstitute_nativeP2pReactionEmoji'
+  | 'invalid_personalSubstitute_nativeP2pDoneReactionEmoji'
+  | 'personalSubstitute_self_chat_signature_required'
+  | 'personalSubstitute_unprefixed_internal_required'
   | 'invalid_codexNotifier_enabled'
   | 'invalid_codexNotifier_targetBotAppId'
   | 'invalid_codexNotifier_notifyWhen'
@@ -839,6 +865,13 @@ export async function applySettingsWrite(
     }
     patch.openTerminalInFeishu = obj.openTerminalInFeishu;
   }
+  if ('sidebarLinkDomains' in obj) {
+    const domains = parseSidebarLinkDomains(obj.sidebarLinkDomains);
+    if (!domains) {
+      return { ok: false, error: 'invalid_sidebarLinkDomains' };
+    }
+    patch.sidebarLinkDomains = domains.length > 0 ? domains : undefined;
+  }
   if ('taskProgressInCard' in obj) {
     if (typeof obj.taskProgressInCard !== 'boolean') {
       return { ok: false, error: 'invalid_taskProgressInCard' };
@@ -1034,14 +1067,13 @@ export async function applySettingsWrite(
     if ('enterLoadRatio' in incoming
       && incoming.enterLoadRatio !== null
       && incoming.enterLoadRatio !== undefined
-      && !(typeof incoming.enterLoadRatio === 'number' && Number.isFinite(incoming.enterLoadRatio) && incoming.enterLoadRatio > 0)) {
+      && !(typeof incoming.enterLoadRatio === 'number' && isValidEnterLoadRatio(incoming.enterLoadRatio))) {
       return { ok: false, error: 'invalid_hostOverloadAlert_enterLoadRatio' };
     }
     if ('enterMemUsedFrac' in incoming
       && incoming.enterMemUsedFrac !== null
       && incoming.enterMemUsedFrac !== undefined
-      && !(typeof incoming.enterMemUsedFrac === 'number' && Number.isFinite(incoming.enterMemUsedFrac)
-        && incoming.enterMemUsedFrac > 0 && incoming.enterMemUsedFrac <= 1)) {
+      && !(typeof incoming.enterMemUsedFrac === 'number' && isValidEnterMemUsedFrac(incoming.enterMemUsedFrac))) {
       return { ok: false, error: 'invalid_hostOverloadAlert_enterMemUsedFrac' };
     }
     if (!('enabled' in incoming) && !('targetBotAppId' in incoming)
@@ -1090,25 +1122,92 @@ export async function applySettingsWrite(
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       return { ok: false, error: 'invalid_personalSubstitute' };
     }
-    const { revision, ...incoming } = raw as Record<string, unknown>;
+    const { revision, confirmAccessExpansion, ...incoming } = raw as Record<string, unknown>;
+    // Runtime-only policy is never client authority. Only the server-side Bot
+    // resolver below may recreate it for the expansion comparison.
+    delete incoming.effectiveGuestToolPolicy;
     // Deleting a window silently opens automatic replies all day. Require an explicit switch.
     if (incoming.activeHours === null) return { ok: false, error: 'invalid_personalSubstitute' };
+    if (incoming.replyFormat === null) return { ok: false, error: 'invalid_personalSubstitute_replyFormat' };
     // Preserve the legacy merge/default/delete rules, but reapply them to the
     // latest raw block in the write lock. Unknown keys from the REQUEST are
     // still dropped by strict normalization; unknown keys already on disk survive.
     const apply = (current: unknown): Record<string, unknown> => {
       checkPersonalSubstituteRevision(current, revision, incoming);
       const currentBlock = mutableConfigBlock(current);
+      // A raw/competing write cannot smuggle runtime-only authority into the
+      // locked comparison either; it is stripped again before normalization.
+      delete currentBlock.effectiveGuestToolPolicy;
       const merged: Record<string, unknown> = {
         ...currentBlock,
         ...incoming,
         enabled: (incoming.enabled as boolean | undefined) ?? currentBlock.enabled ?? false,
       };
+      const nativeOwner = (value: unknown): string | undefined => {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+        const block = value as Record<string, unknown>;
+        const targets = Array.isArray(block.targets)
+          ? block.targets.filter((target): target is SubstituteTarget => !!target && typeof target === 'object' && !Array.isArray(target))
+          : [];
+        return personalSubstituteNativeP2pOwner({ targets })?.openId;
+      };
+      const nativeAuthorityChanged = currentBlock.targetBotAppId !== merged.targetBotAppId
+        || nativeOwner(currentBlock) !== nativeOwner(merged);
+      // This is server-managed activation authority. Ignore a stale browser value,
+      // then increment on an actual activation edge or active Bot/owner transition.
+      if (currentBlock.nativeP2pEpoch !== undefined) merged.nativeP2pEpoch = currentBlock.nativeP2pEpoch;
+      else delete merged.nativeP2pEpoch;
+      const nativeActive = (block: Record<string, unknown>): boolean =>
+        personalSubstituteNativeP2pActive(block as unknown as PersonalSubstituteGlobalConfig);
+      const wasNativeActive = nativeActive(currentBlock);
+      const isNativeActive = nativeActive(merged);
+      // Both edges are authority transitions. Advancing on disable makes an
+      // interrupted write/old cursor unusable before a later re-enable; an
+      // unchanged active generation survives unrelated edits and restarts.
+      if (isNativeActive !== wasNativeActive || (isNativeActive && nativeAuthorityChanged)) {
+        merged.nativeP2pEpoch = nextPersonalSubstituteNativeP2pEpoch(currentBlock.nativeP2pEpoch);
+      }
+      if (currentBlock.nativeGroupEpoch !== undefined) merged.nativeGroupEpoch = currentBlock.nativeGroupEpoch;
+      else delete merged.nativeGroupEpoch;
+      const wasNativeGroupActive = personalSubstituteNativeGroupActive(currentBlock as unknown as PersonalSubstituteGlobalConfig);
+      const isNativeGroupActive = personalSubstituteNativeGroupActive(merged as unknown as PersonalSubstituteGlobalConfig);
+      if (isNativeGroupActive !== wasNativeGroupActive || (isNativeGroupActive && nativeAuthorityChanged)) {
+        merged.nativeGroupEpoch = nextPersonalSubstituteNativeGroupEpoch(currentBlock.nativeGroupEpoch);
+      }
       for (const [key, value] of Object.entries(incoming)) {
-        if (value === null || ((key === 'pauseCommand' || key === 'resumeCommand'
-            || key === 'customPrompt') && value === '')) {
+        // Managed activation generations are restored/advanced above from the
+        // latest locked block. A form null is not authority to reset cursors.
+        if (key === 'nativeP2pEpoch' || key === 'nativeGroupEpoch') continue;
+        if (value === null || (key === 'customPrompt' && value === '')) {
           delete merged[key];
         }
+      }
+      // Legacy unique-owner evidence is server-managed migration authority, not
+      // a browser preference. Ignore incoming null/false/true and restore the
+      // latest locked value (including derivation from a raw retired block).
+      if (currentBlock.legacyUniqueOwnerRequired === true || currentBlock.tieredAccessEnabled === true) {
+        merged.legacyUniqueOwnerRequired = true;
+      } else if (currentBlock.legacyUniqueOwnerRequired === false) {
+        merged.legacyUniqueOwnerRequired = false;
+      } else {
+        delete merged.legacyUniqueOwnerRequired;
+      }
+      const withTargetPolicy = (block: Record<string, unknown>): Record<string, unknown> => {
+        const appId = typeof block.targetBotAppId === 'string' ? block.targetBotAppId : '';
+        const resolved = appId && deps.resolveGuestToolPolicy
+          ? deps.resolveGuestToolPolicy(appId, block as unknown as PersonalSubstituteGlobalConfig) : undefined;
+        const mode = typeof resolved === 'string' ? resolved
+          : resolved?.source === 'configured' ? resolved.mode : undefined;
+        // Only an explicit Bot policy overrides the legacy read-only preference.
+        return mode ? {
+          ...block,
+          effectiveGuestToolPolicy: mode,
+          readOnlyTools: mode !== 'off',
+        } : block;
+      };
+      if ((loosensGuestAccess(withTargetPolicy(currentBlock), withTargetPolicy(merged))
+          || widensPersonalSubstituteAudience(currentBlock, merged)) && confirmAccessExpansion !== true) {
+        throw new Error('personalSubstitute_confirm_access_expansion');
       }
       if (incoming.targetBotAppId === null || incoming.targetBotAppId === '') delete merged.targetBotAppId;
       return merged;

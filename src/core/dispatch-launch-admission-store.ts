@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
+import { logger } from '../utils/logger.js';
 import {
   DISPATCH_LAUNCH_ID_RE,
   parseDispatchLaunchAdmissionReceipt,
@@ -72,7 +73,7 @@ export class DispatchLaunchAdmissionConflictError extends Error {
 
 export interface DispatchLaunchAdmissionStore {
   get(dispatchId: string): DispatchLaunchAdmissionReceiptV1 | undefined;
-  authorize(receipt: DispatchLaunchAdmissionReceiptV1): { created: boolean; receipt: DispatchLaunchAdmissionReceiptV1 };
+  authorize(receipt: DispatchLaunchAdmissionReceiptV1, directProtocol?: 'v1'): { created: boolean; receipt: DispatchLaunchAdmissionReceiptV1 };
   commit(dispatchId: string, committedAt: string): DispatchLaunchAdmissionReceiptV1;
   release(dispatchId: string, releasedAt: string): DispatchLaunchAdmissionReceiptV1;
   listAuthorized(): DispatchLaunchAdmissionReceiptV1[];
@@ -86,9 +87,14 @@ export function createDispatchLaunchAdmissionStore(input: {
   const directory = ownerDirectory(input.dataDir, input.targetLarkAppId);
   const legacyPath = (id: string) => receiptPath(input.dataDir, input.targetLarkAppId, id);
   const defaultsDirectory = join(directory, 'target-defaults');
-  const pathFor = (dispatchId: string, targetDefaults = false): string => {
+  // Older recovery sweeps release a receipt if its corresponding operation is
+  // absent. Keep direct receipts out of that sweep along with their operations.
+  const directDirectory = join(directory, 'direct-orchestration');
+  const pathFor = (dispatchId: string, targetDefaults = false, directProtocol?: 'v1'): string => {
     const ordinary = legacyPath(dispatchId);
     const defaults = join(defaultsDirectory, `${dispatchId}.json`);
+    const direct = join(directDirectory, `${dispatchId}.json`);
+    if (directProtocol || existsSync(direct)) return direct;
     return !existsSync(ordinary) && (targetDefaults || existsSync(defaults)) ? defaults : ordinary;
   };
   const assertOwner = (receipt: DispatchLaunchAdmissionReceiptV1): void => {
@@ -123,13 +129,13 @@ export function createDispatchLaunchAdmissionStore(input: {
       if (receipt) assertOwner(receipt);
       return receipt;
     },
-    authorize(rawReceipt) {
+    authorize(rawReceipt, directProtocol) {
       const receipt = parseDispatchLaunchAdmissionReceipt(rawReceipt);
       assertOwner(receipt);
       if (receipt.state !== 'authorized') {
         throw new DispatchLaunchAdmissionConflictError('new admission receipt must be authorized');
       }
-      const path = pathFor(receipt.dispatchId, receipt.effectiveOverride === null);
+      const path = pathFor(receipt.dispatchId, receipt.effectiveOverride === null, directProtocol);
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       return withFileLockSync(path, () => {
         const existing = readReceipt(path);
@@ -155,12 +161,21 @@ export function createDispatchLaunchAdmissionStore(input: {
     listAuthorized() {
       if (!existsSync(directory)) return [];
       const receipts: DispatchLaunchAdmissionReceiptV1[] = [];
-      for (const path of [directory, defaultsDirectory].flatMap(dir => existsSync(dir)
+      for (const path of [directory, defaultsDirectory, directDirectory].flatMap(dir => existsSync(dir)
         ? readdirSync(dir).sort().map(name => join(dir, name)) : [])) {
         if (!path.endsWith('.json')) continue;
-        const receipt = readReceipt(path);
-        if (!receipt) continue;
-        assertOwner(receipt);
+        let receipt: DispatchLaunchAdmissionReceiptV1 | undefined;
+        try {
+          receipt = readReceipt(path);
+          if (!receipt) continue;
+          assertOwner(receipt);
+        } catch (error) {
+          logger.warn(
+            `[dispatch-launch-admission] skipping corrupt/unreadable receipt ${path}: `
+            + `${error instanceof Error ? error.message : String(error)}`,
+          );
+          continue;
+        }
         if (receipt.state === 'authorized') receipts.push(receipt);
       }
       return receipts;

@@ -1,17 +1,16 @@
 import { describe, expect, it } from 'vitest';
 
+import { t } from '../src/i18n/index.js';
 import {
   COT_REDACTED_PLACEHOLDER,
   COT_TOOL_LABEL_MAX_CHARS,
   classifyToolDisplayCategory,
-  extractExplicitToolSummary,
   extractShellCommandFromArgs,
   formatToolDisplayTitle,
-  humanizeToolName,
   parseToolName,
   redactSensitiveToolFragments,
+  resolveToolDisplayMeta,
   sanitizeToolSubject,
-  shortenHomePathFragments,
   simplifyMcpToolName,
   truncateDisplayText,
 } from '../src/services/cot-tool-display.js';
@@ -20,6 +19,9 @@ import {
   isToolActivity,
   toolActivityLabel,
 } from '../src/services/task-progress-activity.js';
+
+const zhLabel = (labelKey: string, displayName: string): string => t(labelKey, { name: displayName }, 'zh');
+const enLabel = (labelKey: string, displayName: string): string => t(labelKey, { name: displayName }, 'en');
 
 describe('parseToolName & simplifyMcpToolName', () => {
   it('strips runtime namespace prefixes before parsing', () => {
@@ -69,57 +71,113 @@ describe('parseToolName & simplifyMcpToolName', () => {
   });
 });
 
-describe('humanizeToolName & classifyToolDisplayCategory', () => {
+describe('resolveToolDisplayMeta & classifyToolDisplayCategory', () => {
   it.each([
-    ['default_api:run_command', 'shell', '执行命令', 'Run command'],
-    ['Bash', 'shell', '执行命令', 'Run command'],
-    ['functions.exec_command', 'shell', '执行命令', 'Run command'],
-    ['read_file', 'read', '读取文件', 'Read file'],
-    ['view_file', 'read', '读取文件', 'Read file'],
-    ['write_file', 'write', '写入文件', 'Write file'],
-    ['edit_file', 'edit', '编辑文件', 'Edit file'],
-    ['MultiEdit', 'edit', '编辑文件', 'Edit file'],
-    ['apply_patch', 'edit', '编辑文件', 'Edit file'],
-    ['grep_search', 'search_code', '搜索代码', 'Search code'],
-    ['find_by_name', 'find_files', '查找文件', 'Find files'],
-    ['WebSearch', 'web_search', '搜索网页', 'Web search'],
-    ['WebFetch', 'web_fetch', '获取网页', 'Fetch URL'],
-    ['invoke_subagent', 'task', '任务处理', 'Task'],
-    ['skill', 'skill', '调用技能', 'Skill'],
-  ] as const)('maps %s to category %s (%s / %s)', (raw, category, zh, en) => {
+    ['default_api:run_command', 'shell', 'bash', 'cot.tool.bash', '执行命令', 'Run command'],
+    ['Bash', 'shell', 'bash', 'cot.tool.bash', '执行命令', 'Run command'],
+    ['functions.exec_command', 'shell', 'bash', 'cot.tool.bash', '执行命令', 'Run command'],
+    ['read_file', 'read', 'read', 'cot.tool.read', '读取文件', 'Read file'],
+    ['view_file', 'read', 'read', 'cot.tool.read', '读取文件', 'Read file'],
+    ['write_file', 'write', 'write', 'cot.tool.write', '编辑文件', 'Edit file'],
+    ['edit_file', 'edit', 'write', 'cot.tool.write', '编辑文件', 'Edit file'],
+    ['MultiEdit', 'edit', 'write', 'cot.tool.write', '编辑文件', 'Edit file'],
+    ['apply_patch', 'edit', 'write', 'cot.tool.write', '编辑文件', 'Edit file'],
+    ['grep_search', 'search_code', 'search', 'cot.tool.search', '搜索', 'Search'],
+    ['find_by_name', 'find_files', 'search', 'cot.tool.search', '搜索', 'Search'],
+    ['WebSearch', 'web_search', 'search', 'cot.tool.search', '搜索', 'Search'],
+    ['WebFetch', 'web_fetch', 'search', 'cot.tool.search', '搜索', 'Search'],
+    ['invoke_subagent', 'subagent', 'task', 'cot.tool.subagent', '子代理', 'Subagent'],
+    ['swarm', 'swarm', 'task', 'cot.tool.swarm', 'Swarm 协作', 'Swarm'],
+    ['TaskCreate', 'task', 'task', 'cot.tool.task', '任务管理', 'Manage tasks'],
+    ['skill', 'skill', 'default', 'cot.tool.skill', '调用技能', 'Skill'],
+  ] as const)('maps %s -> category %s, icon %s, key %s', (raw, category, icon, labelKey, zh, en) => {
     expect(classifyToolDisplayCategory(raw)).toBe(category);
-    expect(humanizeToolName(raw, { locale: 'zh' })).toBe(zh);
-    expect(humanizeToolName(raw, { locale: 'en' })).toBe(en);
+    const meta = resolveToolDisplayMeta(raw);
+    expect(meta.icon).toBe(icon);
+    expect(meta.labelKey).toBe(labelKey);
+    expect(meta.isMcp).toBe(false);
+    expect(formatToolDisplayTitle({ name: raw, subject: '', meta, resolveLabel: zhLabel })).toBe(zh);
+    expect(formatToolDisplayTitle({ name: raw, subject: '', meta, resolveLabel: enLabel })).toBe(en);
   });
 
-  it('keeps simplified server/tool display for MCP tools while preserving semantic category', () => {
-    expect(humanizeToolName('mcp_serena_find_symbol')).toBe('serena/find_symbol');
+  it('keeps simplified server/tool display for MCP tools while preserving semantic icon & category', () => {
+    const serena = resolveToolDisplayMeta('mcp_serena_find_symbol');
+    expect(serena).toMatchObject({ icon: 'search', displayName: 'serena/find_symbol', isMcp: true, category: 'search_code' });
     expect(classifyToolDisplayCategory('mcp_serena_find_symbol')).toBe('search_code');
-    expect(humanizeToolName('mcp_dataworks_dataworks_query')).toBe('dataworks/query');
+
+    const dw = resolveToolDisplayMeta('mcp_dataworks_dataworks_query');
+    expect(dw).toMatchObject({ icon: 'default', displayName: 'dataworks/query', isMcp: true, category: 'mcp' });
     expect(classifyToolDisplayCategory('mcp_dataworks_dataworks_query')).toBe('mcp');
   });
 
+  it('does not throw on Object.prototype property names such as constructor / toString / __proto__', () => {
+    for (const protoName of ['constructor', 'toString', '__proto__', 'valueOf', 'hasOwnProperty']) {
+      expect(classifyToolDisplayCategory(protoName)).toBe('other');
+      const meta = resolveToolDisplayMeta(protoName);
+      expect(meta).toMatchObject({ icon: 'default', labelKey: 'cot.tool.default', isMcp: false });
+      expect(formatToolDisplayTitle({ name: protoName, subject: 'ok', meta, resolveLabel: zhLabel }))
+        .toBe(`调用 ${meta.displayName} · ok`);
+    }
+  });
+
   it('falls back to stripped custom tool name bounded by maxChars', () => {
-    expect(humanizeToolName('default_api:custom_deploy')).toBe('custom_deploy');
+    const custom = resolveToolDisplayMeta('default_api:custom_deploy');
+    expect(custom).toMatchObject({ icon: 'default', labelKey: 'cot.tool.default', displayName: 'custom_deploy', isMcp: false });
+    expect(formatToolDisplayTitle({ name: 'default_api:custom_deploy', subject: 'prod', meta: custom, resolveLabel: zhLabel }))
+      .toBe('调用 custom_deploy · prod');
+
     const longCustom = `tools.${'deploy_step_'.repeat(8)}`;
-    const out = humanizeToolName(longCustom);
-    expect(out.length).toBe(COT_TOOL_LABEL_MAX_CHARS + 1);
-    expect(out.endsWith('…')).toBe(true);
-    expect(humanizeToolName('   ')).toBe('');
+    const longMeta = resolveToolDisplayMeta(longCustom);
+    expect(longMeta.displayName.length).toBe(COT_TOOL_LABEL_MAX_CHARS + 1);
+    expect(longMeta.displayName.endsWith('…')).toBe(true);
+    expect(resolveToolDisplayMeta('   ').displayName).toBe('');
   });
 });
 
-describe('extractExplicitToolSummary', () => {
-  it('extracts and collapses toolSummary from objects, valid JSON, and truncated JSON', () => {
-    expect(extractExplicitToolSummary({ CommandLine: 'git status', toolSummary: ' 检查\n 仓库状态 ' })).toBe('检查 仓库状态');
-    expect(extractExplicitToolSummary('{"CommandLine":"ls","toolSummary":"列目录"}')).toBe('列目录');
-    expect(extractExplicitToolSummary('{"toolSummary":"运行单测","CommandLine":"bun test aaaaa')).toBe('运行单测');
-    expect(extractExplicitToolSummary({ toolSummary: '   ', CommandLine: 'ls' })).toBe('');
-    expect(extractExplicitToolSummary('plain text')).toBe('');
+describe('formatToolDisplayTitle (normal & compact)', () => {
+  it('renders friendly i18n labels, MCP server/tool prefixes, and compact titles consistently', () => {
+    expect(formatToolDisplayTitle({
+      name: 'mcp_dataworks_dataworks_query',
+      subject: 'SELECT 1',
+      resolveLabel: zhLabel,
+    })).toBe('dataworks/query · SELECT 1');
+
+    expect(formatToolDisplayTitle({
+      name: 'mcp_dataworks_dataworks_query',
+      subject: 'SELECT 1',
+      compact: true,
+      resolveLabel: zhLabel,
+    })).toBe('dataworks/query SELECT 1');
+
+    expect(formatToolDisplayTitle({
+      name: 'default_api:run_command',
+      subject: '运行单元测试',
+      resolveLabel: zhLabel,
+    })).toBe('执行命令 · 运行单元测试');
+
+    expect(formatToolDisplayTitle({
+      name: 'default_api:read_file',
+      subject: '读取文件',
+      resolveLabel: zhLabel,
+    })).toBe('读取文件');
+
+    expect(formatToolDisplayTitle({
+      name: 'shell',
+      subject: '构建',
+      compact: true,
+      resolveLabel: zhLabel,
+    })).toBe('构建');
+
+    expect(formatToolDisplayTitle({
+      name: 'apply_patch',
+      subject: 'view.ts',
+      compact: true,
+      resolveLabel: zhLabel,
+    })).toBe('编辑文件 · view.ts');
   });
 });
 
-describe('redaction, path shortening, and surrogate-safe truncation', () => {
+describe('redaction and surrogate-safe truncation', () => {
   it('redacts sensitive tokens, flags, env assignments, and URL credentials without harming plain inputs', () => {
     expect(redactSensitiveToolFragments('git status --short')).toBe('git status --short');
     expect(redactSensitiveToolFragments('https://example.com/docs?page=2&lang=zh')).toBe(
@@ -141,13 +199,6 @@ describe('redaction, path shortening, and surrogate-safe truncation', () => {
     expect(redactSensitiveToolFragments('TOKEN=$MY_TOKEN bun test')).toBe('TOKEN=$MY_TOKEN bun test');
   });
 
-  it('shortens local user home directories without touching URL path segments', () => {
-    expect(shortenHomePathFragments('/Users/alice/workspace/src/app.ts')).toBe('~/workspace/src/app.ts');
-    expect(shortenHomePathFragments('cat /home/bob/.config/app.json')).toBe('cat ~/.config/app.json');
-    expect(shortenHomePathFragments('C:\\Users\\alice\\repo\\index.ts')).toBe('~\\repo\\index.ts');
-    expect(shortenHomePathFragments('https://example.com/home/page?q=1')).toBe('https://example.com/home/page?q=1');
-  });
-
   it('drops raw truncated JSON skeleton fragments and truncates without splitting UTF-16 surrogate pairs', () => {
     expect(sanitizeToolSubject('{"command":')).toBe('');
     expect(sanitizeToolSubject('{"file_path":"')).toBe('');
@@ -157,35 +208,6 @@ describe('redaction, path shortening, and surrogate-safe truncation', () => {
     expect(cut).toBe(`${'a'.repeat(9)}…`);
     const beforeEllipsis = cut.charCodeAt(cut.length - 2);
     expect(beforeEllipsis >= 0xD800 && beforeEllipsis <= 0xDBFF).toBe(false);
-  });
-});
-
-describe('formatToolDisplayTitle', () => {
-  it('prefers explicit toolSummary, simplifies MCP prefix, redacts secrets, and bounds output', () => {
-    expect(formatToolDisplayTitle('default_api:run_command', {
-      CommandLine: 'OPENAI_API_KEY=sk-1234567890abcdef bun test',
-      toolSummary: '运行单元测试',
-    })).toBe('执行命令 · 运行单元测试');
-
-    expect(formatToolDisplayTitle('mcp_dataworks_dataworks_query', {
-      query: 'SELECT * FROM orders',
-      toolSummary: '查询离线对账表',
-    })).toBe('dataworks/query · 查询离线对账表');
-
-    expect(formatToolDisplayTitle('mcp__playwright__playwright_navigate', {
-      url: 'https://example.com/app?token=secret123&tab=1',
-    })).toBe(`playwright/navigate · https://example.com/app?token=${COT_REDACTED_PLACEHOLDER}&tab=1`);
-
-    expect(formatToolDisplayTitle('read_file', {
-      file_path: '/Users/alice/projects/botmux/src/app.ts',
-    })).toBe('读取文件 · ~/projects/botmux/src/app.ts');
-
-    expect(formatToolDisplayTitle('default_api:grep_search', {
-      pattern: 'TODO',
-      path: '/Users/alice/repo/src',
-    }, { locale: 'en' })).toBe('Search code · ~/repo/src');
-
-    expect(formatToolDisplayTitle('default_api:read_file', { toolSummary: '读取文件' })).toBe('读取文件');
   });
 });
 

@@ -86,6 +86,84 @@ describe('CodexAppCotCollector', () => {
     }
   });
 
+  it('keeps a token like MR !36014 intact when streaming commentary and reasoning', () => {
+    const commentary = new CodexAppCotCollector();
+    commentary.observe('item/started', { item: { id: 'm1', type: 'agentMessage', phase: 'commentary' } });
+    const send = (delta: string) => commentary.observe('item/agentMessage/delta', { itemId: 'm1', delta });
+    const first = '我会关闭 Android MR !36014 中已评估的评论，再拉取最新的 `unstable/develop`，合入当前功能分支。';
+    const second = '先确认工作区状态，避免碰到现有的本地改动。';
+    expect(send('我会关闭 Android MR !')).toEqual([]);
+    expect(send('36014 中已评估的评论，再拉取最新的 `unstable/develop`，合入当前功能分支。')).toEqual([
+      { kind: 'text', text: first },
+    ]);
+    expect(send('先确认工作区状态，避免碰到现有的本地改动。')).toEqual([
+      { kind: 'text', text: second },
+    ]);
+    expect(commentary.observe('item/completed', {
+      item: { id: 'm1', type: 'agentMessage', phase: 'commentary', text: first + second },
+    })).toEqual([]);
+
+    const reasoning = new CodexAppCotCollector();
+    const sendReasoning = (delta: string) => reasoning.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta });
+    expect(sendReasoning('我会关闭 Android MR !')).toEqual([]);
+    expect(sendReasoning('36014 中已评估的评论。')).toEqual([
+      { kind: 'thinking', text: '我会关闭 Android MR !36014 中已评估的评论。' },
+    ]);
+    expect(reasoning.observe('item/completed', {
+      item: { type: 'reasoning', id: 'r', summary: ['我会关闭 Android MR !36014 中已评估的评论。'] },
+    })).toEqual([]);
+  });
+
+  it.each([
+    ['MR!36014', '我会关闭 Android MR!36014 中已评估的评论。'],
+    ['a != b', '确认 a != b 后再继续。'],
+    ['https://example.com/search?q=1', '打开 https://example.com/search?q=1 看一下当前状态。'],
+    ['!important', '样式里需要 !important 才能生效。'],
+  ])('does not split at ASCII punctuation inside %s across delta boundaries', (token, text) => {
+    const punctuation = token.includes('!') ? '!' : '?';
+    const at = text.indexOf(punctuation);
+    for (const splitAt of [at + 1, at + 2]) {
+      const collector = new CodexAppCotCollector();
+      const send = (delta: string) => collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta });
+      const entries = [...send(text.slice(0, splitAt)), ...send(text.slice(splitAt))];
+      expect(entries).toEqual([{ kind: 'thinking', text }]);
+    }
+  });
+
+  it('still splits at sentence-ending ASCII punctuation followed by whitespace or CJK text', () => {
+    const english = new CodexAppCotCollector();
+    const sendEnglish = (delta: string) => english.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta });
+    expect(sendEnglish('Done!')).toEqual([]);
+    expect(sendEnglish(' Next')).toEqual([{ kind: 'thinking', text: 'Done!' }]);
+
+    const cjk = new CodexAppCotCollector();
+    const sendCjk = (delta: string) => cjk.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta });
+    expect(sendCjk('完成!下一步')).toEqual([{ kind: 'thinking', text: '完成!' }]);
+  });
+
+  it.each(['reasoning', 'commentary'] as const)('drains a deferred %s sentence once and isolates the next stream', mode => {
+    const collector = new CodexAppCotCollector();
+    const id = 'item';
+    if (mode === 'commentary') {
+      collector.observe('item/started', { item: { id, type: 'agentMessage', phase: 'commentary' } });
+    }
+    const send = (delta: string) => collector.observe(
+      mode === 'reasoning' ? 'item/reasoning/summaryTextDelta' : 'item/agentMessage/delta',
+      { itemId: id, delta },
+    );
+    const kind = mode === 'reasoning' ? 'thinking' : 'text';
+
+    expect(send('Working!')).toEqual([]);
+    expect(collector.drain()).toEqual([{ kind, text: 'Working!' }]);
+    expect(collector.drain()).toEqual([]);
+
+    if (mode === 'commentary') {
+      collector.observe('item/started', { item: { id, type: 'agentMessage', phase: 'commentary' } });
+    }
+    expect(send('Next?')).toEqual([]);
+    expect(collector.drain()).toEqual([{ kind, text: 'Next?' }]);
+  });
+
   it('streams complete sentences and flushes a final numeric period exactly once', () => {
     const collector = new CodexAppCotCollector();
     const send = (delta: string) => collector.observe('item/reasoning/summaryTextDelta', { itemId: 'r', delta });

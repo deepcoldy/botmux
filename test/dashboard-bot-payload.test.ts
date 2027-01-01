@@ -89,6 +89,14 @@ describe('dashboard bot payload helpers', () => {
       .toMatchObject({ receivedReactionEmoji: null, doneReactionEmoji: 'THANKS' });
   });
 
+  it('preserves reactionEventTrigger in online and offline rows and normalizes malformed values to off', () => {
+    const enabled = { enabled: true, emojis: ['OK'] };
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { reactionEventTrigger: enabled }).reactionEventTrigger).toEqual(enabled);
+    expect(sparseOverridesFromRawBotConfig({ reactionEventTrigger: enabled }).reactionEventTrigger).toEqual(enabled);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { reactionEventTrigger: 'OK' }).reactionEventTrigger).toBeNull();
+    expect(sparseOverridesFromRawBotConfig({ reactionEventTrigger: { enabled: false } }).reactionEventTrigger).toBeNull();
+  });
+
   it('preserves valid owner reminders for offline bots and degrades missing or malformed values to null', () => {
     const saved = { ...DEFAULT_SESSION_OWNER_REMINDER, enabled: true };
     expect(sparseOverridesFromRawBotConfig({ sessionOwnerReminder: saved }).sessionOwnerReminder).toEqual(saved);
@@ -128,6 +136,28 @@ describe('dashboard bot payload helpers', () => {
     expect(botDefaultsPayload({ larkAppId: 'app' }, {}).suppressResumeSuccessNotice).toBe(false);
   });
 
+  it('preserves explicit silentTurnReceipt false in offline sparse recovery and defaults on', () => {
+    const explicitOff = sparseOverridesFromRawBotConfig({ silentTurnReceipt: false });
+    expect(explicitOff.silentTurnReceipt).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, explicitOff).silentTurnReceipt).toBe(false);
+
+    const explicitOn = sparseOverridesFromRawBotConfig({ silentTurnReceipt: true });
+    expect(explicitOn.silentTurnReceipt).toBe(true);
+
+    expect(sparseOverridesFromRawBotConfig({}).silentTurnReceipt).toBeUndefined();
+    expect(botDefaultsPayload({ larkAppId: 'app' }, {}).silentTurnReceipt).toBe(true);
+  });
+
+  it('preserves explicit silentTurnRecheck true in offline sparse recovery and defaults off', () => {
+    const explicitOn = sparseOverridesFromRawBotConfig({ silentTurnRecheck: true });
+    expect(explicitOn.silentTurnRecheck).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, explicitOn).silentTurnRecheck).toBe(true);
+
+    expect(sparseOverridesFromRawBotConfig({ silentTurnRecheck: false }).silentTurnRecheck).toBe(false);
+    expect(sparseOverridesFromRawBotConfig({}).silentTurnRecheck).toBeUndefined();
+    expect(botDefaultsPayload({ larkAppId: 'app' }, {}).silentTurnRecheck).toBe(false);
+  });
+
   it('exposes folded layout as default-on and preserves explicit classic layout', () => {
     expect(botDefaultsPayload({ larkAppId: 'app' }, {}).streamingCardFoldedLayout).toBe(true);
     expect(botDefaultsPayload({ larkAppId: 'app' }, { streamingCardFoldedLayout: false }).streamingCardFoldedLayout).toBe(false);
@@ -136,6 +166,25 @@ describe('dashboard bot payload helpers', () => {
     expect(botDefaultsPayload({ larkAppId: 'app' }, { thinkingCard: false }).cotEnabled).toBe(false);
     expect(botDefaultsPayload({ larkAppId: 'app' }, { thinkingCard: false, cotEnabled: true }).cotEnabled).toBe(true);
     expect(botDefaultsPayload({ larkAppId: 'app' }, { thinkingCard: true, cotEnabled: false }).cotEnabled).toBe(false);
+  });
+
+  it('preserves explicit CoT choices through offline adaptive sparse recovery', () => {
+    for (const raw of [
+      { adaptiveReplies: true, cotEnabled: true },
+      { adaptiveReplies: true, thinkingCard: true },
+      { adaptiveReplies: true, thinkingCard: true, cotEnabled: false },
+      { adaptiveReplies: true },
+      { cotEnabled: false },
+      { thinkingCard: false },
+    ]) {
+      const direct = botDefaultsPayload({ larkAppId: 'app' }, raw).cotEnabled;
+      const offline = botDefaultsPayload({ larkAppId: 'app' }, sparseOverridesFromRawBotConfig(raw)).cotEnabled;
+      expect(offline).toBe(direct);
+    }
+    expect(botDefaultsPayload({ larkAppId: 'app' }, sparseOverridesFromRawBotConfig({ adaptiveReplies: true, cotEnabled: true })).cotEnabled).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, sparseOverridesFromRawBotConfig({ adaptiveReplies: true, thinkingCard: true })).cotEnabled).toBe(true);
+    expect(sparseOverridesFromRawBotConfig({}).cotEnabled).toBeUndefined();
+    expect(sparseOverridesFromRawBotConfig({}).thinkingCard).toBeUndefined();
   });
 
   it('passes the daemon\'s scratch capability probe through, and null for an older daemon without one', () => {
@@ -209,7 +258,7 @@ describe('dashboard bot payload helpers', () => {
       'groupJoinCommandEnabled', 'groupJoinCommand',
       'autoStartOnNewTopic', 'topicStartConfirm',
       'summaryRange', 'summaryMemory', 'summaryMemoryPath',
-      'regularGroupReplyMode', 'regularGroupMentionMode', 'docSubscribeDefaultMode',
+      'regularGroupReplyMode', 'regularGroupMentionMode', 'docSubscribeDefaultMode', 'docCommentDefaultChatId',
       'substituteMode', 'feedback', 'replyStyle', 'askOptionLayout',
       'restrictGrantCommands', 'autoGrantRequestCards', 'p2pOpen', 'scheduleCreateByTalkers', 'workflowAutoApproveHumanGates', 'autoApprovePermissionRequests', 'grantRequestToOwnerDm',
       'grantDefaultDurationMs', 'messageQuotaDefaultLimit', 'p2pMode',
@@ -569,6 +618,14 @@ describe('dashboard bot payload helpers', () => {
     });
   });
 
+  it('preserves the default doc comment group online and offline', () => {
+    const bot = { larkAppId: 'app' };
+    const raw = { docCommentDefaultChatId: 'oc_team' };
+    expect(botDefaultsPayload(bot, raw).docCommentDefaultChatId).toBe('oc_team');
+    expect(botDefaultsPayload(bot, sparseOverridesFromRawBotConfig(raw)).docCommentDefaultChatId).toBe('oc_team');
+    expect(botDefaultsPayload(bot, { docCommentDefaultChatId: 'om_topic' }).docCommentDefaultChatId).toBe('');
+  });
+
   it('projects docSubscribeDefaultMode so the dashboard preserves it after refresh', () => {
     const daemon = { larkAppId: 'app_doc', botName: 'BotDoc', cliId: 'claude-code' };
     expect(botDefaultsPayload(daemon, { docSubscribeDefaultMode: 'all' })).toMatchObject({
@@ -759,7 +816,8 @@ describe('dashboard bot payload helpers', () => {
 
   it('defaults owner-DM request forwarding off and preserves explicit on', () => {
     const daemon = { larkAppId: 'app_a', botName: 'BotA', cliId: 'codex' };
-    expect(botDefaultsPayload(daemon, {})).toMatchObject({ grantRequestToOwnerDm: false });
+    expect(botDefaultsPayload(daemon, {})).toMatchObject({ grantRequestToOwnerDm: false, p2pDeniedReply: null });
+    expect(botDefaultsPayload(daemon, { p2pDeniedReply: '去群里找我' })).toMatchObject({ p2pDeniedReply: '去群里找我' });
     expect(botDefaultsPayload(daemon, { grantRequestToOwnerDm: true })).toMatchObject({
       grantRequestToOwnerDm: true,
     });

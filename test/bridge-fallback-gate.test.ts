@@ -1070,6 +1070,8 @@ describe('mixed turn-identity rolling-upgrade fallback', () => {
     turnId: 'turn-source',
     dispatchAttempt: 4,
     deliveryKind: 'current_session_send',
+    targetChatId: 'oc_source',
+    targetRootMessageId: 'om_source_root',
     responseKind: 'final',
     contentLength: finalText.length,
     previewText: finalText,
@@ -1181,6 +1183,7 @@ describe('shouldSuppressBridgeEmit', () => {
       responseKind: 'final',
       deliveryKind: 'current_session_send',
       targetChatId: 'oc_source',
+      targetRootMessageId: 'om_source_root',
       contentLength: 42,
     };
     const folded = (finalText: string) => ({
@@ -1218,6 +1221,7 @@ describe('shouldSuppressBridgeEmit', () => {
       responseKind: 'final',
       deliveryKind: 'current_session_send',
       targetChatId: 'oc_source',
+      targetRootMessageId: 'om_source_root',
       contentLength: 42,
     };
     const queuedTurn = {
@@ -1231,6 +1235,19 @@ describe('shouldSuppressBridgeEmit', () => {
       finalText: '已通过 botmux 发出最终结论，并已把只读 DB 查询部分交接给 Celebi。',
     };
     expect(shouldSuppressBridgeEmit(queuedTurn, undefined, [marker], false)).toBe(true);
+    // Rootless or chat-top-level (`oc_*`) predecessor current_session_send must NOT be borrowed by a rooted topic.
+    expect(shouldSuppressBridgeEmit(
+      queuedTurn,
+      undefined,
+      [{ ...marker, targetRootMessageId: undefined }],
+      false,
+    )).toBe(false);
+    expect(shouldSuppressBridgeEmit(
+      queuedTurn,
+      undefined,
+      [{ ...marker, targetRootMessageId: 'oc_source' }],
+      false,
+    )).toBe(false);
 
     // No proven folding relation → the text must be delivered (no timestamp borrowing).
     expect(shouldSuppressBridgeEmit(
@@ -1338,6 +1355,7 @@ describe('shouldSuppressBridgeEmit', () => {
       responseKind: 'final',
       deliveryKind: 'current_session_send',
       targetChatId: 'oc_source',
+      targetRootMessageId: 'om_source_root',
       contentLength: 42,
     };
     const queuedTurn = {
@@ -1377,6 +1395,7 @@ describe('shouldSuppressBridgeEmit', () => {
       responseKind: 'final',
       deliveryKind: 'current_session_send',
       targetChatId: 'oc_1',
+      targetRootMessageId: 'om_root',
       contentLength: 42,
     };
     const queuedTurn = {
@@ -1625,6 +1644,52 @@ describe('shouldSuppressBridgeEmit', () => {
       false,
       'send',
     )).toBe(true);
+  });
+
+  describe('full-body duplicate evidence', () => {
+    const prefix = 'Detailed verification results. '.repeat(200);
+    const progress = prefix + 'Result: pending';
+    const answer = prefix + 'Result: success';
+    const content = buildBridgeSendMarkerContent(progress)!;
+    const marker: BridgeSendMarker = { sentAtMs: 150, responseKind: 'progress', ...content };
+
+    it.each([
+      ['send', 'progress'], ['send', 'auxiliary'],
+      ['transcript', 'progress'], ['transcript', 'auxiliary'],
+    ] as const)('delivers different conclusions after the same preview (%s, %s)', (mode, responseKind) => {
+      const previous = { ...marker, responseKind };
+      const final = buildBridgeSendMarkerContent(answer)!;
+      expect(final.previewText).toBe(previous.previewText);
+      expect(final.contentLength).toBe(previous.contentLength);
+      expect(shouldSuppressBridgeEmit(
+        { ...turn(100), finalText: answer }, 200, [previous], false, mode,
+      )).toBe(false);
+      // A later matching receipt still explains the reply, including formatting-only differences.
+      expect(shouldSuppressBridgeEmit(
+        { ...turn(100), finalText: answer.replace('Result: ', 'Result:\n') },
+        200, [previous, { ...previous, sentAtMs: 170, ...final }], false, mode,
+      )).toBe(true);
+    });
+
+    it.each(['send', 'transcript'] as const)('checks the full body even without a preview (%s)', mode => {
+      const noPreview = { ...marker, previewText: undefined };
+      expect(shouldSuppressBridgeEmit(
+        { ...turn(100), finalText: answer }, 200, [noPreview], false, mode,
+      )).toBe(false);
+      expect(shouldSuppressBridgeEmit(
+        { ...turn(100), finalText: progress }, 200, [noPreview], false, mode,
+      )).toBe(true);
+    });
+
+    it('uses the old preview rule only when a legacy receipt lacks a digest', () => {
+      const legacy = { ...marker, contentHash: undefined };
+      const input = { ...turn(100), finalText: answer };
+      expect(shouldSuppressBridgeEmit(input, 200, [legacy], false, 'send')).toBe(true);
+      expect(shouldSuppressBridgeEmit(input, 200, [{ ...legacy, previewText: 'unrelated' }], false, 'send')).toBe(false);
+      const unclassified = { ...marker, responseKind: undefined };
+      expect(shouldSuppressBridgeEmit(input, 200, [unclassified], false, 'send')).toBe(true);
+      expect(shouldSuppressBridgeEmit(input, 200, [unclassified], false, 'transcript')).toBe(false);
+    });
   });
 
   it('never lets a terminal-independent outbound message replace the turn final', () => {

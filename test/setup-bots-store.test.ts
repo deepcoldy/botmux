@@ -29,6 +29,20 @@ afterEach(() => {
   rmSync(tmpDir, { recursive: true, force: true });
 });
 
+describe('readOnlyTools setup validation', () => {
+  const entry = { larkAppId: 'cli_readonly', larkAppSecret: 'synthetic', cliId: 'claude-code', sandbox: 'readonly' };
+  it('accepts an explicit all-off preset', () => {
+    expect(validateBotConfigEntries([{ ...entry, readOnlyTools: {
+      workspaceCode: false, chatHistory: false, larkRead: false,
+      ghRead: false, extensionsRead: false, webRead: false,
+    } }])).toEqual({ ok: true, count: 1 });
+  });
+  it('rejects unknown keys and non-boolean values instead of silently widening the preset', () => {
+    expect(validateBotConfigEntries([{ ...entry, readOnlyTools: { bash: true } }])).toMatchObject({ ok: false });
+    expect(validateBotConfigEntries([{ ...entry, readOnlyTools: { webRead: 'yes' } }])).toMatchObject({ ok: false });
+  });
+});
+
 describe('protectedResultTools setup validation', () => {
   const entry = { larkAppId: 'cli_protected', larkAppSecret: 'synthetic', sandbox: true, protectedResults: true };
   it('accepts the same explicit tool map as the daemon parser', () => {
@@ -124,6 +138,24 @@ describe('worktree fail-closed and inactivity timeout validation', () => {
     { turnInactivityTimeoutMs: 2_147_483_648 },
   ])('rejects invalid values before daemon startup: %j', change => {
     expect(validateBotConfigEntries([{ ...entry, ...change }])).toMatchObject({ ok: false });
+  });
+});
+
+describe('VC listener chat policy setup validation', () => {
+  const entry = { larkAppId: 'cli_vc_policy', larkAppSecret: 'synthetic' };
+
+  it('accepts a valid policy', () => {
+    expect(validateBotConfigEntries([{
+      ...entry,
+      vcMeetingAgent: { listenerChatPolicy: { invitees: ['inviter'], ownerMode: 'none' } },
+    }])).toEqual({ ok: true, count: 1 });
+  });
+
+  it('rejects invalid roles before setup writes the config', () => {
+    expect(validateBotConfigEntries([{
+      ...entry,
+      vcMeetingAgent: { listenerChatPolicy: { invitees: ['meeting_members'] } },
+    }])).toMatchObject({ ok: false });
   });
 });
 

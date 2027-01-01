@@ -6,12 +6,16 @@ import {
   canSubmitSchedule,
   checkSchedule,
   countScheduleRunHistory,
+  describeScheduleRule,
+  filterBatchRunnableSchedules,
   filterSchedules,
   formatScheduleRepeat,
   formatScheduleRunDuration,
   fmtScheduleDate,
   isSchedulePreconditionAbsolutePath,
   isSchedulePreconditionPathWithinTrustedRoot,
+  partitionSelectedSchedules,
+  runWithConcurrency,
   schedulePreconditionFileExamplePath,
   scheduleInputHasInstant,
   scheduleRunTargetResults,
@@ -602,5 +606,143 @@ describe('dashboard schedules React page helpers', () => {
     expect(formatScheduleRunDuration(1_250)).toBe('1.3 s');
     expect(formatScheduleRunDuration(12_400)).toBe('12 s');
     expect(formatScheduleRunDuration(61_000)).toBe('1 min 1 s');
+  });
+
+  it.each([
+    ['* * * * *', '每分钟', 'Every minute'],
+    ['*/1 * * * *', '每分钟', 'Every minute'],
+    ['*/5 * * * *', '每 5 分钟', 'Every 5 minutes'],
+    ['*/60 * * * *', '每小时', 'Every hour'],
+    ['0 * * * *', '每小时', 'Every hour'],
+    ['15 * * * *', '每小时第 15 分', 'Every hour at :15'],
+    ['0 */2 * * *', '每 2 小时', 'Every 2 hours'],
+    ['30 */4 * * *', '每 4 小时第 30 分', 'Every 4 hours at :30'],
+    ['0 9 * * *', '每天 09:00', 'Daily at 09:00'],
+    ['30 9,18 * * *', '每天 09:30、18:30', 'Daily at 09:30, 18:30'],
+    ['0 9 * * 1-5', '工作日 09:00', 'Weekdays at 09:00'],
+    ['0 9 * * 1,2,3,4,5', '工作日 09:00', 'Weekdays at 09:00'],
+    ['0 9 * * MON-FRI', '工作日 09:00', 'Weekdays at 09:00'],
+    ['0 9 * * MON-SUN', '每天 09:00', 'Daily at 09:00'],
+    ['0 9 * * FRI-SUN', '每周五、六、日 09:00', 'Every Fri, Sat, Sun at 09:00'],
+    ['0 10 * * 0,6', '周末 10:00', 'Weekends at 10:00'],
+    ['0 10 * * 6-7', '周末 10:00', 'Weekends at 10:00'],
+    ['0 9 * * 1', '每周一 09:00', 'Every Monday at 09:00'],
+    ['0 9 * * 0', '每周日 09:00', 'Every Sunday at 09:00'],
+    ['0 9 * * 7', '每周日 09:00', 'Every Sunday at 09:00'],
+    ['0 10 * * 1,3,5', '每周一、三、五 10:00', 'Every Mon, Wed, Fri at 10:00'],
+    ['0 8 * * 1-3', '每周一、二、三 08:00', 'Every Mon, Tue, Wed at 08:00'],
+    ['0 9 1 * *', '每月 1 号 09:00', 'Monthly on the 1st at 09:00'],
+    ['0 9 2 * *', '每月 2 号 09:00', 'Monthly on the 2nd at 09:00'],
+    ['0 9 3 * *', '每月 3 号 09:00', 'Monthly on the 3rd at 09:00'],
+    ['0 9 11 * *', '每月 11 号 09:00', 'Monthly on the 11th at 09:00'],
+    ['0 9 15 * *', '每月 15 号 09:00', 'Monthly on the 15th at 09:00'],
+    ['0 9 21 * *', '每月 21 号 09:00', 'Monthly on the 21st at 09:00'],
+    ['0 9 1,15 * *', '每月 1、15 号 09:00', 'Monthly on days 1, 15 at 09:00'],
+    ['0 9 1 1 *', '每年 1 月 1 日 09:00', 'Yearly on Jan 1 at 09:00'],
+    ['every 1m', '每 1 分钟', 'Every minute'],
+    ['every 15m', '每 15 分钟', 'Every 15 minutes'],
+    ['every 1h', '每 1 小时', 'Every hour'],
+    ['every 2 hours', '每 2 小时', 'Every 2 hours'],
+    ['every 1d', '每 1 天', 'Every day'],
+    ['every 3 days', '每 3 天', 'Every 3 days'],
+    ['每日 9点30分', '每天 09:30', 'Daily at 09:30'],
+    ['weekdays at 9am', '工作日 09:00', 'Weekdays at 09:00'],
+  ])('describes schedule rule %s in both zh and en', (expr, expectedZh, expectedEn) => {
+    expect(describeScheduleRule(expr, 'zh')).toBe(expectedZh);
+    expect(describeScheduleRule(expr, 'en')).toBe(expectedEn);
+  });
+
+  it.each([
+    '',
+    '   ',
+    null,
+    undefined,
+    'every 0m',
+    '*/0 * * * *',
+    '*/7 * * * *',
+    '*/61 * * * *',
+    '0 */0 * * *',
+    '0 */5 * * *',
+    '0 */25 * * *',
+    '60 9 * * *',
+    '0 24 * * *',
+    '0 9 32 * *',
+    '0 9 * * 5-1',
+    '0 9 * * 1-5/2',
+    'not a rule',
+  ])('returns null from describeScheduleRule for unsupported or invalid input %s', input => {
+    expect(describeScheduleRule(input as any, 'zh')).toBeNull();
+    expect(describeScheduleRule(input as any, 'en')).toBeNull();
+  });
+
+  it('partitions selected schedules into visible vs hidden without mutating the input set', () => {
+    const selected = new Set(['s1', 's2', 's3']);
+    const result = partitionSelectedSchedules(selected, ['s2', 's4']);
+    expect(result).toEqual({
+      visibleSelectedIds: ['s2'],
+      hiddenSelectedIds: ['s1', 's3'],
+      visibleSelectedCount: 1,
+      hiddenSelectedCount: 2,
+      totalSelectedCount: 3,
+    });
+    expect([...selected]).toEqual(['s1', 's2', 's3']);
+    expect(partitionSelectedSchedules(new Set(), ['s1'])).toEqual({
+      visibleSelectedIds: [],
+      hiddenSelectedIds: [],
+      visibleSelectedCount: 0,
+      hiddenSelectedCount: 0,
+      totalSelectedCount: 0,
+    });
+  });
+
+  it('filters out running, completed one-shot, and delivery-uncertain rows from batch run', () => {
+    const now = Date.parse('2026-12-07T08:00:00.000Z');
+    const rows = [
+      { id: 'ok-cron', enabled: true, lastStatus: 'ok' as const, parsed: { kind: 'cron' } },
+      { id: 'paused-cron', enabled: false, lastStatus: 'ok' as const, parsed: { kind: 'cron' } },
+      { id: 'future-once', enabled: true, parsed: { kind: 'once', runAt: '2026-12-08T08:00:00.000Z' } },
+      { id: 'running-row', enabled: true, lastStatus: 'running' as const, parsed: { kind: 'cron' } },
+      { id: 'uncertain-wecom', enabled: true, lastError: 'wecom_schedule_delivery_uncertain', parsed: { kind: 'cron' } },
+      { id: 'uncertain-generic', enabled: true, lastError: 'delivery_uncertain', parsed: { kind: 'cron' } },
+      { id: 'done-once-lark', enabled: false, disabledReason: 'once_completed', parsed: { kind: 'once' } },
+      { id: 'done-once-legacy', enabled: false, lastRunAt: '2026-12-06T08:00:00.000Z', lastStatus: 'ok' as const, parsed: { kind: 'once' } },
+      { id: 'done-once-wecom-flag', enabled: false, onceFinished: true, parsed: { kind: 'once' } },
+      {
+        id: 'done-once-wecom-expired',
+        enabled: true,
+        wecom: { connectionId: 'c1', taskId: 't1', timeZone: 'Asia/Shanghai', revision: 'r1' },
+        parsed: { kind: 'once', runAt: '2026-12-06T08:00:00.000Z' },
+      },
+    ];
+
+    const partitioned = filterBatchRunnableSchedules(rows, now);
+    expect(partitioned.runnable.map(r => r.id)).toEqual(['ok-cron', 'paused-cron', 'future-once']);
+    expect(partitioned.skipped.map(entry => ({ id: entry.schedule.id, reason: entry.reason }))).toEqual([
+      { id: 'running-row', reason: 'running' },
+      { id: 'uncertain-wecom', reason: 'delivery_uncertain' },
+      { id: 'uncertain-generic', reason: 'delivery_uncertain' },
+      { id: 'done-once-lark', reason: 'once_finished' },
+      { id: 'done-once-legacy', reason: 'once_finished' },
+      { id: 'done-once-wecom-flag', reason: 'once_finished' },
+      { id: 'done-once-wecom-expired', reason: 'once_finished' },
+    ]);
+  });
+
+  it('bounds concurrent async execution while preserving result ordering', async () => {
+    let active = 0;
+    let peak = 0;
+    const delays = [30, 5, 25, 10, 15, 5];
+    const results = await runWithConcurrency(delays, 2, async (ms, index) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise(resolve => setTimeout(resolve, ms));
+      active -= 1;
+      return `item-${index}:${ms}`;
+    });
+
+    expect(peak).toBeLessThanOrEqual(2);
+    expect(peak).toBe(2);
+    expect(results).toEqual(['item-0:30', 'item-1:5', 'item-2:25', 'item-3:10', 'item-4:15', 'item-5:5']);
+    expect(await runWithConcurrency([], 3, async x => x)).toEqual([]);
   });
 });

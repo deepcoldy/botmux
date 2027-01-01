@@ -5,7 +5,7 @@ import type { DurableInboxPrimaryDispatchResult } from './durable-inbox-primary-
 import type { DurableLarkMessageClaim } from './durable-inbox-shadow.js';
 import type { DurableCoordinationStore, DurableSessionRecord } from './durable-coordination.js';
 import { parseDurablePrimarySessionRecord } from './durable-session-primary.js';
-import { personalSubstituteSessionRoutingAnchor } from '../core/personal-substitute-session-lane.js';
+import { PERSONAL_SUBSTITUTE_SESSION_LANES, personalSubstituteSessionRoutingAnchor } from '../core/personal-substitute-session-lane.js';
 import type { DurableInboxAdmissionEvidence } from './durable-inbox-admission-evidence.js';
 import { durableLarkOutboxMessage } from './durable-lark-outbox.js';
 
@@ -92,12 +92,11 @@ export async function durableInboxCanonicalInputCommitEvidence(
   let unknown = false;
   for (const anchor of anchors) {
     // Retry exhaustion can happen after the local Session mirror is gone, so
-    // no persisted lane marker remains here. Probe both process-isolation keys
+    // no persisted lane marker remains here. Probe the process-isolation keys
     // as well as the legacy visible key before inviting the user to rerun.
     for (const runtimeAnchor of [
       anchor,
-      personalSubstituteSessionRoutingAnchor(anchor, 'unrestricted'),
-      personalSubstituteSessionRoutingAnchor(anchor, 'read-only'),
+      ...PERSONAL_SUBSTITUTE_SESSION_LANES.map(lane => personalSubstituteSessionRoutingAnchor(anchor, lane)),
     ]) {
       let record: DurableSessionRecord | undefined;
       try {

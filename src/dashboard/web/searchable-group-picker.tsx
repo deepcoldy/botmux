@@ -174,7 +174,7 @@ export function SearchableGroupPicker(props: {
                 const showId = Boolean(group.name) && !isSyntheticGroupSentinel(group.chatId);
                 const secondary = disabledReason
                   ? (showId ? `${group.chatId} · ${disabledReason}` : disabledReason)
-                  : (group.name ? group.chatId : null);
+                  : (showId ? group.chatId : null);
                 return (
                   <Combobox.Item
                     key={group.chatId}

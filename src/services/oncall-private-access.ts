@@ -43,7 +43,8 @@ export async function evaluatePrivateOncallAccess(
   if (!groupTalk.allowed) return { allowed: false, reason: 'group_talk' };
   const dmTalk = deps.evaluateTalk(source.appId, source.chatId, subject.openId, undefined, subject.unionId, 'p2p');
   const needsMembership = !dmTalk.allowed || groupTalk.reason === 'allowedChatGroup'
-    || groupTalk.reason === 'oncall' || groupTalk.reason === 'chatGrant';
+    || groupTalk.reason === 'oncall' || groupTalk.reason === 'chatGrant'
+    || groupTalk.reason === 'groupFreeTalk';
   if (!needsMembership) return { allowed: true };
   try {
     const members = await deps.findCurrentChatUserMembers(source.appId, group, [subject.openId]);

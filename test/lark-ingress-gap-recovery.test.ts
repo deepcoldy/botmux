@@ -99,7 +99,7 @@ import {
   __resetEventClaimsForTest,
   type EventHandlers,
 } from '../src/im/lark/event-dispatcher.js';
-import { classifyIngressGapMessages, readIngressGapCheckpoint, writeIngressGapCheckpoint, planIngressGapWindow, INGRESS_GAP_MAX_WINDOW_MS, INGRESS_GAP_THRESHOLD_MS, ingressGapApplicationContext } from '../src/im/lark/ingress-gap-recovery.js';
+import { classifyIngressGapMessages, readIngressGapCheckpoint, writeIngressGapCheckpoint, planIngressGapWindow, INGRESS_GAP_MAX_WINDOW_MS, INGRESS_GAP_NARROW_WINDOW_MS, INGRESS_GAP_THRESHOLD_MS, IngressGapRecoveryTimeoutError, ingressGapApplicationContext, isIngressGapWindowOverflowError, narrowIngressGapWindowOnFailure, primaryIngressRecoveryWatchdogStage } from '../src/im/lark/ingress-gap-recovery.js';
 import { getLarkConnectionHealth, registerLarkConnectionHealth } from '../src/im/lark/transport/connection-health.js';
 import { isLarkFrequencyLimited } from '../src/im/lark/primary-recovery-pacer.js';
 import { deliverHostedLarkEnvelope, updateHostedLarkTunnelState } from '../src/im/lark/transport/hosted-connection.js';
@@ -2018,6 +2018,27 @@ describe('断线、重试、关闭与在途补收交叠', () => {
     expect(checkpoint(bot).outageFrom).toBeUndefined();
   });
 
+  it('native 分身会话由 user-token poller 补收，启动 backfill 不发 Bot 身份历史请求', async () => {
+    const nativeGroup = 'oc_gap_native_group';
+    const nativeP2p = 'oc_gap_native_p2p';
+    const ordinary = 'oc_gap_native_control';
+    const bot = newBot({
+      extraHandlers: {
+        listKnownP2pChats: () => [nativeP2p],
+        excludedIngressGapChatIds: () => new Set([nativeGroup, nativeP2p]),
+      },
+    });
+    net.chats.set(bot.appId, [{ chatId: nativeGroup }, { chatId: ordinary }]);
+    await online(bot);
+    disconnect(bot, T0 + 30_000);
+    net.history.set(nativeGroup, [row({ id: 'om_gap_native_group', chatId: nativeGroup, at: T0 + HOUR, mentions: [bot.openId] })]);
+    net.history.set(nativeP2p, [{ ...row({ id: 'om_gap_native_p2p', chatId: nativeP2p, at: T0 + HOUR }), chat_type: 'p2p' }]);
+    net.history.set(ordinary, [row({ id: 'om_gap_native_control', chatId: ordinary, at: T0 + HOUR, mentions: [bot.openId] })]);
+    await reconnect(bot, T0 + 7 * HOUR);
+    expect(turnIds(bot)).toEqual(['om_gap_native_control']);
+    expect(net.historyCalls.some(call => call.chatId === nativeGroup || call.chatId === nativeP2p)).toBe(false);
+  });
+
   it('会话库暂时读不到时私聊没覆盖：断点保留，恢复后重试补上私聊', async () => {
     let sessionsLocked = true;
     const p2p = 'oc_gap_p2p';
@@ -3114,5 +3135,310 @@ describe('补收窗口阈值边界', () => {
     const now = 1_000_000_000_000;
     expect(planIngressGapWindow(now - INGRESS_GAP_THRESHOLD_MS, now)).toBeUndefined();
     expect(planIngressGapWindow(now - INGRESS_GAP_THRESHOLD_MS - 1, now)).toBeDefined();
+  });
+
+  it('仅对历史扫描的超时和扫描上限错误判定为窗口溢出错误', () => {
+    expect(isIngressGapWindowOverflowError(new Error('primary ingress recovery timed out after 120000ms'))).toBe(false);
+    expect(isIngressGapWindowOverflowError(new IngressGapRecoveryTimeoutError(
+      'primary ingress recovery timed out after 120000ms', 'scan',
+    ))).toBe(true);
+    expect(isIngressGapWindowOverflowError(new IngressGapRecoveryTimeoutError(
+      'primary ingress recovery timed out after 120000ms', 'postprocess',
+    ))).toBe(false);
+    expect(isIngressGapWindowOverflowError(new Error('1 of 1 chat(s) failed: oc_demo: primary ingress recover chat oc_demo timed out after 15000ms'))).toBe(true);
+    expect(isIngressGapWindowOverflowError(new Error('history scan limit reached in 1 chat(s): oc_demo; oldest messages remain unscanned'))).toBe(true);
+    expect(isIngressGapWindowOverflowError(new Error('network ECONNRESET'))).toBe(false);
+    expect(isIngressGapWindowOverflowError(new Error('known p2p chats unavailable'))).toBe(false);
+    // 列群、消息详情等其他阶段的超时与窗口宽度无关，不能触发缩窄。
+    expect(isIngressGapWindowOverflowError(new Error('ingress gap list chats timed out after 120000ms'))).toBe(false);
+    expect(isIngressGapWindowOverflowError(new Error('primary ingress hydrate message om_demo timed out after 15000ms'))).toBe(false);
+  });
+
+  it('整遍看门狗只在活跃 worker 全部处于历史读取时提供 scan 证据', () => {
+    expect(primaryIngressRecoveryWatchdogStage(['scan'])).toBe('scan');
+    expect(primaryIngressRecoveryWatchdogStage(['scan', 'scan'])).toBe('scan');
+    expect(primaryIngressRecoveryWatchdogStage(['scan', 'postprocess'])).toBe('postprocess');
+    expect(primaryIngressRecoveryWatchdogStage(['postprocess'])).toBe('postprocess');
+    expect(primaryIngressRecoveryWatchdogStage([])).toBe('postprocess');
+  });
+
+  it('连续超时或扫描上限后自动将超宽窗口缩窄到最近 15 分钟，已不大于 15 分钟时不重复缩窄', () => {
+    const now = 1_000_000_000_000;
+    const wide = planIngressGapWindow(now - 2 * HOUR, now)!;
+    const narrowed = narrowIngressGapWindowOnFailure(wide, now);
+    expect(narrowed).toBeDefined();
+    expect(narrowed!.since).toBe(now - INGRESS_GAP_NARROW_WINDOW_MS);
+    expect(narrowed!.outageFrom).toBe(now - INGRESS_GAP_NARROW_WINDOW_MS);
+    expect(narrowed!.capped).toBe(true);
+    expect(narrowed!.narrowed).toBe(true);
+    expect(narrowIngressGapWindowOnFailure(narrowed!, now)).toBeUndefined();
+  });
+
+  it('连续 3 次超时失败后自动缩窄大窗口到最近 15 分钟并成功收口', async () => {
+    const bot = newBot();
+    const chatId = 'oc_overflow_narrow';
+    net.chats.set(bot.appId, [{ chatId }]);
+    start(bot);
+    const disconnectAt = T0;
+    const reconnectAt = T0 + 2 * HOUR;
+    vi.setSystemTime(disconnectAt);
+    net.transports.get(bot.appId)!.lifecycle.onReconnecting(disconnectAt);
+    net.historyFailure.set(chatId, new Error(`primary ingress recover chat ${chatId} timed out after 15000ms`));
+    vi.setSystemTime(reconnectAt);
+    net.transports.get(bot.appId)!.lifecycle.onReconnected();
+    await drain();
+    // 第 1 次超时后仍是原始 ~2h 窗口
+    expect(net.historyCalls.at(-1)?.startTimeMs).toBeLessThan(reconnectAt - HOUR);
+
+    // 第 2 次超时
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain();
+    expect(net.historyCalls.at(-1)?.startTimeMs).toBeLessThan(reconnectAt - HOUR);
+
+    // 第 3 次超时后触发缩窄到最近 15 分钟
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain();
+    expect(checkpoint(bot).outageFrom).toBeGreaterThanOrEqual(Date.now() - INGRESS_GAP_NARROW_WINDOW_MS - 1_000);
+
+    // 第 4 次重试清掉故障，按缩窄后的 15 分钟窗口成功补拉最近热消息并清掉 outageFrom
+    net.historyFailure.delete(chatId);
+    const hotMsgAt = Date.now() - 5 * MIN;
+    net.history.set(chatId, [row({ id: 'om_hot_after_narrow', chatId, at: hotMsgAt, mentions: [bot.openId] })]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain();
+    expect(checkpoint(bot).outageFrom).toBeUndefined();
+    expect(turnIds(bot)).toEqual(['om_hot_after_narrow']);
+  });
+
+  it('普通瞬时网络错误连续 3 次不误触发窗口缩窄', async () => {
+    const bot = newBot();
+    const chatId = 'oc_transient_no_narrow';
+    net.chats.set(bot.appId, [{ chatId }]);
+    start(bot);
+    const disconnectAt = T0;
+    const reconnectAt = T0 + 2 * HOUR;
+    vi.setSystemTime(disconnectAt);
+    net.transports.get(bot.appId)!.lifecycle.onReconnecting(disconnectAt);
+    net.historyFailure.set(chatId, new Error('network ECONNRESET'));
+    vi.setSystemTime(reconnectAt);
+    net.transports.get(bot.appId)!.lifecycle.onReconnected();
+    await drain();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain();
+    // 普通网络错误不应把 2 小时断线起点缩窄到最近 15 分钟
+    expect(checkpoint(bot).outageFrom).toBe(disconnectAt);
+  });
+
+  it('列群阶段连续超时与窗口宽度无关，不触发缩窄', async () => {
+    const bot = newBot();
+    const chatId = 'oc_list_timeout';
+    net.chats.set(bot.appId, [{ chatId }]);
+    start(bot);
+    const disconnectAt = T0;
+    const reconnectAt = T0 + 2 * HOUR;
+    vi.setSystemTime(disconnectAt);
+    lifecycle(bot).onReconnecting(disconnectAt);
+    // 列群（/im/v1/chats 翻页）看门狗超时，错误标签不含扫描阶段名。
+    const originalChats = net.chats;
+    net.chats = { get: () => { throw new Error('ingress gap list chats timed out after 120000ms'); } } as any;
+    vi.setSystemTime(reconnectAt);
+    lifecycle(bot).onReconnected();
+    await drain();
+    for (let i = 0; i < 3; i += 1) {
+      await vi.advanceTimersByTimeAsync(60_000);
+      await drain();
+    }
+    net.chats = originalChats;
+    expect(checkpoint(bot).outageFrom).toBe(disconnectAt);
+  });
+
+  it('两次扫描超时后遇到普通网络错误会重置连续计数，再连续 3 次超时才缩窄', async () => {
+    const bot = newBot();
+    const chatId = 'oc_mixed_reset';
+    net.chats.set(bot.appId, [{ chatId }]);
+    start(bot);
+    const disconnectAt = T0;
+    const reconnectAt = T0 + 2 * HOUR;
+    vi.setSystemTime(disconnectAt);
+    lifecycle(bot).onReconnecting(disconnectAt);
+    const overflow = new Error(`primary ingress recover chat ${chatId} timed out after 15000ms`);
+    const transient = new Error('network ECONNRESET');
+    net.historyFailure.set(chatId, overflow);
+    vi.setSystemTime(reconnectAt);
+    lifecycle(bot).onReconnected();
+    await drain(); // 第 1 次超时：计数 1
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain(); // 第 2 次超时：计数 2
+    net.historyFailure.set(chatId, transient);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain(); // 普通网络错误：计数重置
+    net.historyFailure.set(chatId, overflow);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain(); // 计数 1
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain(); // 计数 2，尚未缩窄
+    expect(checkpoint(bot).outageFrom).toBe(disconnectAt);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain(); // 计数 3，触发缩窄
+    expect(checkpoint(bot).outageFrom).toBeGreaterThanOrEqual(Date.now() - INGRESS_GAP_NARROW_WINDOW_MS - 10_000);
+  });
+
+  it('补收重试期间连接再次断开会重置连续失败计数，新一段断线重新计 3 次', async () => {
+    const bot = newBot();
+    const chatId = 'oc_flap_reset';
+    net.chats.set(bot.appId, [{ chatId }]);
+    start(bot);
+    const disconnectAt = T0;
+    const reconnectAt = T0 + 2 * HOUR;
+    vi.setSystemTime(disconnectAt);
+    lifecycle(bot).onReconnecting(disconnectAt);
+    net.historyFailure.set(chatId, new Error(`primary ingress recover chat ${chatId} timed out after 15000ms`));
+    vi.setSystemTime(reconnectAt);
+    lifecycle(bot).onReconnected();
+    await drain(); // 计数 1
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain(); // 计数 2
+
+    // 重试期间连接再次断开又恢复：这是新的一段，旧计数不应延续。
+    const flapAt = reconnectAt + 2 * 60_000;
+    vi.setSystemTime(flapAt);
+    lifecycle(bot).onReconnecting(flapAt);
+    lifecycle(bot).onReconnected();
+    await drain(); // 新一段计数 1
+    expect(checkpoint(bot).outageFrom).toBe(disconnectAt);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain(); // 计数 2
+    expect(checkpoint(bot).outageFrom).toBe(disconnectAt);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain(); // 计数 3，才缩窄
+    expect(checkpoint(bot).outageFrom).toBeGreaterThanOrEqual(Date.now() - INGRESS_GAP_NARROW_WINDOW_MS - 10_000);
+  });
+});
+
+describe('补收缩窄的持久化与阶段隔离', () => {
+  async function thirdTimeoutNarrows(bot: Bot, chatId: string, reconnectAt: number): Promise<number> {
+    net.historyFailure.set(chatId, new Error(`primary ingress recover chat ${chatId} timed out after 15000ms`));
+    vi.setSystemTime(reconnectAt);
+    lifecycle(bot).onReconnected();
+    await drain();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain();
+    const outageFrom = checkpoint(bot).outageFrom;
+    expect(outageFrom).toBeGreaterThanOrEqual(Date.now() - INGRESS_GAP_NARROW_WINDOW_MS - 10_000);
+    return outageFrom!;
+  }
+
+  it('分页成功但 union 查询连续触发整遍看门狗时不缩窄，恢复后原窗口消息仍补回', async () => {
+    const bot = newBot();
+    const chatId = 'oc_union_overall_timeout';
+    net.chats.set(bot.appId, [{ chatId }]);
+    start(bot);
+    bot.link.lastInboundAt = T0;
+    vi.setSystemTime(T0);
+    lifecycle(bot).onReconnecting();
+    const reconnectAt = T0 + 2 * HOUR;
+    net.history.set(chatId, [row({
+      id: 'om_union_stall', chatId, at: reconnectAt - 30 * MIN, mentions: [bot.openId],
+    })]);
+    net.unionLookup.mockImplementation(() => new Promise<any>(() => {}));
+
+    vi.setSystemTime(reconnectAt);
+    lifecycle(bot).onReconnected();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await drain(5);
+      expect(net.unionLookup).toHaveBeenCalledTimes(attempt + 1);
+      await vi.advanceTimersByTimeAsync(120_000);
+      await drain();
+      if (attempt < 2) await vi.advanceTimersByTimeAsync(60_000);
+    }
+    expect(checkpoint(bot).outageFrom).toBe(T0);
+
+    net.unionLookup.mockResolvedValue({ status: 'unavailable' });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_union_stall']);
+    expect(checkpoint(bot).outageFrom).toBeUndefined();
+  });
+
+  it('缩窄落盘后重启不恢复原宽窗口', async () => {
+    const bot = newBot();
+    const chatId = 'oc_restart_narrowed';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const first = start(bot);
+    bot.link.lastInboundAt = T0;
+    vi.setSystemTime(T0);
+    lifecycle(bot).onReconnecting();
+    const persisted = await thirdTimeoutNarrows(bot, chatId, T0 + 2 * HOUR);
+    first.close();
+
+    restartProcess();
+    net.historyFailure.clear();
+    const restartAt = Date.now() + 1_000;
+    vi.setSystemTime(restartAt);
+    net.history.set(chatId, [
+      row({ id: 'om_cold_before_narrow', chatId, at: T0 + 30 * MIN, mentions: [bot.openId] }),
+      row({ id: 'om_hot_after_restart', chatId, at: restartAt - 5 * MIN, mentions: [bot.openId] }),
+    ]);
+    start(bot);
+    lifecycle(bot).onReconnected();
+    await drain();
+
+    expect(net.historyCalls.at(-1)!.startTimeMs).toBeGreaterThanOrEqual(persisted - 2 * MIN - 1_000);
+    expect(turnIds(bot)).toEqual(['om_hot_after_restart']);
+    expect(checkpoint(bot).outageFrom).toBeUndefined();
+  });
+
+  it('缩窄时推进 until，覆盖重连后三次失败期间的热消息', async () => {
+    const bot = newBot();
+    const chatId = 'oc_narrowed_until';
+    net.chats.set(bot.appId, [{ chatId }]);
+    start(bot);
+    bot.link.lastInboundAt = T0;
+    vi.setSystemTime(T0);
+    lifecycle(bot).onReconnecting();
+    const reconnectAt = T0 + 2 * HOUR;
+    await thirdTimeoutNarrows(bot, chatId, reconnectAt);
+
+    net.historyFailure.clear();
+    net.history.set(chatId, [row({
+      id: 'om_between_until_and_narrow', chatId,
+      at: reconnectAt + 90_000, mentions: [bot.openId],
+    })]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain();
+
+    expect(net.historyCalls.at(-1)!.endTimeMs).toBeGreaterThan(reconnectAt);
+    expect(turnIds(bot)).toEqual(['om_between_until_and_narrow']);
+    expect(checkpoint(bot).outageFrom).toBeUndefined();
+  });
+
+  it('缩窄清空 doneChats，已补完群在旧 until 内的新消息不会被跳过', async () => {
+    const bot = newBot();
+    const good = 'oc_done_good';
+    const bad = 'oc_done_bad';
+    net.chats.set(bot.appId, [{ chatId: good }, { chatId: bad }]);
+    start(bot);
+    bot.link.lastInboundAt = T0;
+    vi.setSystemTime(T0);
+    lifecycle(bot).onReconnecting();
+    const reconnectAt = T0 + 2 * HOUR;
+    await thirdTimeoutNarrows(bot, bad, reconnectAt);
+
+    net.historyFailure.clear();
+    net.history.set(good, [row({
+      id: 'om_good_hot_after_done', chatId: good,
+      at: reconnectAt - 5 * MIN, mentions: [bot.openId],
+    })]);
+    const callsBefore = net.historyCalls.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain();
+
+    expect(net.historyCalls.slice(callsBefore).map(call => call.chatId)).toContain(good);
+    expect(turnIds(bot)).toEqual(['om_good_hot_after_done']);
+    expect(checkpoint(bot).outageFrom).toBeUndefined();
   });
 });

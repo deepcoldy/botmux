@@ -273,12 +273,13 @@ describe('Codex-compatible runtime editor', () => {
     ttadkModelSuggestions: [],
   };
 
-  function renderAgent(bot: Record<string, any>, patchBot = vi.fn()) {
+  function renderAgent(bot: Record<string, any>, patchBot = vi.fn(), showAdoptHistoryDir = false) {
     stubAgentAuxiliaryReads();
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => {
       renderer = TestRenderer.create(React.createElement(BotAgentSection, {
         bot: { larkAppId: 'cli_runtime', model: '', ...bot },
+        showAdoptHistoryDir,
         sessionFallback: 'codex',
         cliState,
         patchBot,
@@ -286,6 +287,30 @@ describe('Codex-compatible runtime editor', () => {
     });
     return { renderer, root: renderer.root, patchBot };
   }
+
+  it('renders the opt-in Codex adopt history field below the launch home and saves or clears only that override', async () => {
+    const puts: Record<string, unknown>[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method !== 'PUT') return Response.json({ models: [], source: 'static' });
+      const body = JSON.parse(String(init.body));
+      puts.push(body);
+      return Response.json({ ok: true, cliId: 'codex', selectionKey: 'codex', ...body });
+    }));
+    for (const [cli, saved, draft] of [['codex', '', '/desktop'], ['codex', '/desktop', ''], ['claude-code', '', '']]) {
+      const { root, renderer } = renderAgent({ cliId: cli, cliConfigDir: '/launch', codexAdoptHistoryDir: saved }, vi.fn(), true);
+      const fields = root.findAllByType('input');
+      const field = fields.find(node => node.props['data-input'] === 'codexAdoptHistoryDir');
+      if (cli === 'codex') {
+        expect(field?.props.value).toBe(saved);
+        expect(fields[fields.indexOf(field!) - 1].props['data-input']).toBe('agentCliConfigDir');
+        act(() => field!.props.onChange({ currentTarget: { value: draft } }));
+        await act(async () => root.findByProps({ 'data-action': 'save-agent' }).props.onClick());
+        expect(puts.at(-1)).toMatchObject({ codexAdoptHistoryDir: draft || null });
+        expect(puts.at(-1)).not.toHaveProperty('cliConfigDir');
+      } else expect(field).toBeUndefined();
+      act(() => renderer.unmount());
+    }
+  });
 
   it('edits a local launcher, preserves it on failure and explicitly clears it', async () => {
     const puts: any[] = [];
@@ -2819,6 +2844,23 @@ describe('Codex App history switch', () => {
     expect(putCardPref).toHaveBeenCalledWith({ codexBrowser: true });
     expect(renderer.root.findByProps({ 'data-action': 'toggle-codex-browser' }).props.checked).toBe(true);
   });
+});
+
+it('lets a Lark bot opt into adaptive replies without changing streaming preferences', async () => {
+  const putCardPref = vi.fn(async (patch: Record<string, boolean>) => ({
+    ok: true, status: 200, body: { ok: true, ...patch },
+  }));
+  let renderer!: TestRenderer.ReactTestRenderer;
+  act(() => {
+    renderer = TestRenderer.create(React.createElement(CardBehaviorSection, {
+      bot: { larkAppId: 'cli_adaptive' }, putCardPref,
+    }));
+  });
+  const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-adaptive-replies' });
+  expect(toggle().props.checked).toBe(false);
+  await act(async () => { toggle().props.onChange({ currentTarget: { checked: true } }); });
+  expect(putCardPref).toHaveBeenCalledWith({ adaptiveReplies: true });
+  expect(toggle().props.checked).toBe(true);
 });
 
 describe('reply-card usage display mode', () => {

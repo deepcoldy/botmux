@@ -1,4 +1,4 @@
-import { getBot, type GroupMessageListenerOverride, type MessageListenerConfig } from '../bot-registry.js';
+import { getBot, type BotConfig, type GroupMessageListenerOverride, type MessageListenerConfig } from '../bot-registry.js';
 import { rmwBotEntry } from './config-store.js';
 import { normalizeListenerContentPolicy } from './message-listener-content-policy.js';
 import { listenerPreflightProblem, normalizeListenerPreflight, supportsListenerPreflight } from './message-listener-preflight-config.js';
@@ -147,6 +147,19 @@ export function validateMessageListenerUpdate(update: MessageListenerUpdate | un
 export function getMessageListenerConfig(larkAppId: string, chatId: string): MessageListenerConfig | null {
   try {
     const override = getBot(larkAppId).config.groupMessageListenerOverrides?.[chatId];
+    return override?.mode === 'custom' ? override.listener : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Project a custom listener from a request-scoped Bot snapshot. */
+export function getMessageListenerConfigFromConfig(
+  config: Pick<BotConfig, 'groupMessageListenerOverrides'> | undefined,
+  chatId: string,
+): MessageListenerConfig | null {
+  try {
+    const override = config?.groupMessageListenerOverrides?.[chatId];
     return override?.mode === 'custom' ? override.listener : null;
   } catch {
     return null;

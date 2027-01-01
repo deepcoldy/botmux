@@ -54,6 +54,7 @@ export const SEND_FLAG_SPECS: readonly SendFlagSpec[] = [
   { names: ['--mention'], kind: 'value' },
   { names: ['--expected-link'], kind: 'value' },
   { names: ['--layout'], kind: 'value' },
+  { names: ['--reply-format'], kind: 'value' },
   { names: ['--response-kind'], kind: 'value' },
   { names: ['--secretary-public'], kind: 'value' },
   { names: ['--image-mode'], kind: 'value' },
@@ -328,6 +329,10 @@ export function validateClientSendInvocation(
   const imageMode = invocation.flags['--image-mode']?.[0];
   if (imageMode !== undefined && !['fit_horizontal', 'medium', 'small', 'tiny'].includes(imageMode)) {
     return { ok: false, message: 'botmux send: --image-mode 仅支持 fit_horizontal|medium|small|tiny。' };
+  }
+  const formats = invocation.flags['--reply-format'];
+  if (formats && (formats.length !== 1 || !['text', 'post', 'card'].includes(formats[0]))) {
+    return { ok: false, message: 'botmux send: --reply-format 仅支持 text|post|card，且只能指定一次。' };
   }
   const responseKind = invocation.flags['--response-kind']?.[0];
   if (responseKind !== undefined && !['progress', 'final', 'auxiliary'].includes(responseKind)) {

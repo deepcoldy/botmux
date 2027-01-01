@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { runStewardCommand, STEWARD_IPC_TIMEOUT_MS, type StewardCommandDeps } from '../src/cli/steward-command.js';
+import { runStewardCommand, STEWARD_IPC_TIMEOUT_MS, STEWARD_ACK_CLI_HEADROOM_MS, type StewardCommandDeps } from '../src/cli/steward-command.js';
 import { OWNER_PLATFORM_SEND_TOTAL_TIMEOUT_MS } from '../src/core/owner-platform-send.js';
 
 function fixture(response: { status?: number; body: Record<string, unknown> } = { body: { ok: true, messageId: 'om_sent' } }) {
@@ -49,6 +49,20 @@ describe('botmux steward CLI', () => {
         { botName: 'CI:Alert', name: 'CI:Alert' },
       ],
     });
+  });
+
+  it('forwards the explicit plain-text opt-out and documents the Markdown default', async () => {
+    const f = fixture();
+    expect(await runStewardCommand([
+      'send-as-owner', '--chat-id', 'oc_target', '--text', '**literal**', '--plain',
+    ], f.deps)).toBe(0);
+    expect(f.post.mock.calls[0]![2]).toMatchObject({ text: '**literal**', plain: true });
+
+    const help = fixture();
+    expect(await runStewardCommand(['send-as-owner', '--help'], help.deps)).toBe(0);
+    expect(help.stdout()).toContain('Markdown');
+    expect(help.stdout()).toContain('--plain');
+    expect(help.resolveSession).not.toHaveBeenCalled();
   });
 
   it('rejects bot mentions on replies before touching IPC', async () => {
@@ -128,10 +142,49 @@ describe('botmux steward CLI', () => {
     });
   });
 
+  it('parses snapshot filters and maps digest to the same action with defaults', async () => {
+    const f = fixture({ body: { ok: true } });
+    expect(await runStewardCommand([
+      'snapshot', '--view', 'waiting', '--stale-hours=24', '--all-machines', '--include-pr',
+      '--message-preview-chars', '80', '--json',
+    ], f.deps)).toBe(0);
+    expect(f.post.mock.calls[0]![2]).toEqual({
+      action: 'snapshot', view: 'waiting', staleHours: 24, allMachines: true, includePr: true, messagePreviewChars: 80,
+    });
+
+    const alias = fixture({ body: { ok: true } });
+    expect(await runStewardCommand(['digest', '--json'], alias.deps)).toBe(0);
+    expect(alias.post.mock.calls[0]![2]).toEqual({
+      action: 'snapshot', view: 'all', staleHours: 72, allMachines: false, includePr: false, messagePreviewChars: 160,
+    });
+  });
+
+  it('renders a compact bounded snapshot and keeps degradation visible without duplicate warnings', async () => {
+    const f = fixture({ body: {
+      ok: true, kind: 'steward_task_snapshot', schemaVersion: 1, generatedAt: 0,
+      view: 'all', staleHours: 72, scope: 'all-machines', partial: true, degraded: 'platform_endpoint_unsupported',
+      overview: { total: 1, decide: 0, accept: 0, active: 1, waiting: 0, pendingDecisions: 0, overdueChecks: 0, staleItems: 1 },
+      items: [{
+        seq: 2, title: '调研\n报告', state: 'active', overdue: false, stale: true, idleHours: 80, pendingDecisions: 0,
+        sessions: [{ sessionId: 'sess_research', botName: 'Research', turnState: 'idle', messagePreview: {
+          messageId: 'om_1', text: '结论已交付', truncated: false,
+        } }],
+      }],
+      truncated: { items: 0, sessions: 0, messagePreviews: 0, prLookups: 0 },
+    } });
+    expect(await runStewardCommand(['snapshot'], f.deps)).toBe(0);
+    expect(f.stdout()).toContain('#2 [active] 调研 报告');
+    expect(f.stdout()).toContain('最新: 结论已交付');
+    expect(f.stdout()).toContain('已降级为本机');
+    expect(f.stderr()).toBe('');
+  });
   it('rejects malformed arguments before resolving a session', async () => {
     for (const argv of [
       ['unknown'], ['sessions', '--all-machines', '--machine', 'm'], ['send-as-owner', '--text', 'a', '--content-file', 'f'],
       ['session-messages', '--limit', '10'], ['send-as-owner', '--chat-id', 'oc_a', '--wat'],
+      ['send-as-owner', '--chat-id', 'oc_a', '--text', 'a', '--plain=yes'], ['sessions', '--plain'],
+      ['snapshot', '--view', 'done'], ['snapshot', '--stale-hours', '-1'], ['snapshot', '--stale-hours', '1.5'],
+      ['snapshot', '--message-preview-chars', '2001'], ['snapshot', '--include-pr=true'], ['sessions', '--include-pr'],
     ]) {
       const f = fixture();
       expect(await runStewardCommand(argv, f.deps)).toBe(2);
@@ -219,9 +272,85 @@ describe('botmux steward CLI', () => {
     const f = fixture();
     expect(await runStewardCommand(['--help'], f.deps)).toBe(0);
     expect(f.stdout()).toContain('send-as-owner');
+    expect(f.stdout()).toContain('steward snapshot');
+    expect(f.stdout()).toContain('--include-pr');
     expect(f.stdout()).toContain('user_id');
     expect(f.stdout()).toContain('union_id');
     expect(f.stdout()).toContain('open_id');
+    expect(f.stdout()).toContain('--wait-ack');
     expect(f.resolveSession).not.toHaveBeenCalled();
+  });
+
+  it('sends wait-ack flags and extends the IPC deadline by the ack budget', async () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+    const f = fixture();
+    expect(await runStewardCommand([
+      'send-as-owner', '--chat-id', 'oc_target', '--text', 'hello',
+      '--wait-ack', '--wait-ack-timeout', '5000', '--json',
+    ], f.deps)).toBe(0);
+    expect(f.post.mock.calls[0]![2]).toMatchObject({ waitAck: true, waitAckTimeoutMs: 5000 });
+    expect(timeoutSpy).toHaveBeenCalledWith(STEWARD_IPC_TIMEOUT_MS + 5000 + STEWARD_ACK_CLI_HEADROOM_MS);
+    timeoutSpy.mockRestore();
+  });
+
+  it('uses the default ack timeout when only --wait-ack is given', async () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+    const f = fixture();
+    expect(await runStewardCommand([
+      'send-as-owner', '--chat-id', 'oc_target', '--text', 'hello', '--wait-ack',
+    ], f.deps)).toBe(0);
+    expect(f.post.mock.calls[0]![2]).toMatchObject({ waitAck: true });
+    expect(f.post.mock.calls[0]![2]).not.toHaveProperty('waitAckTimeoutMs');
+    expect(timeoutSpy).toHaveBeenCalledWith(STEWARD_IPC_TIMEOUT_MS + 10_000 + STEWARD_ACK_CLI_HEADROOM_MS);
+    timeoutSpy.mockRestore();
+  });
+
+  it('rejects invalid wait-ack timeout values before IPC', async () => {
+    for (const argv of [
+      ['send-as-owner', '--chat-id', 'oc_target', '--text', 'a', '--wait-ack', '--wait-ack-timeout', '0'],
+      ['send-as-owner', '--chat-id', 'oc_target', '--text', 'a', '--wait-ack', '--wait-ack-timeout', '499'],
+      ['send-as-owner', '--chat-id', 'oc_target', '--text', 'a', '--wait-ack', '--wait-ack-timeout', '30001'],
+      ['send-as-owner', '--chat-id', 'oc_target', '--text', 'a', '--wait-ack', '--wait-ack-timeout', '1.5'],
+      ['send-as-owner', '--chat-id', 'oc_target', '--text', 'a', '--wait-ack', '--wait-ack-timeout', 'abc'],
+      ['send-as-owner', '--chat-id', 'oc_target', '--text', 'a', '--wait-ack-timeout', '1000'],
+    ]) {
+      const f = fixture();
+      expect(await runStewardCommand(argv, f.deps)).toBe(2);
+      expect(f.resolveSession).not.toHaveBeenCalled();
+      expect(f.post).not.toHaveBeenCalled();
+      expect(f.stderr()).toContain('--wait-ack-timeout');
+    }
+  });
+
+  it('renders the ack receipt in human output without changing the send verdict', async () => {
+    const buffered = fixture({
+      body: {
+        ok: true, messageId: 'om_sent', replayed: false,
+        ack: {
+          status: 'buffered', reason: 'queued_activation_ack', botAppId: 'cli_target',
+          sessionId: 'sess_t', waitedMs: 1234, checkedDaemons: 1,
+        },
+      },
+    });
+    expect(await runStewardCommand([
+      'send-as-owner', '--chat-id', 'oc_target', '--text', 'hello', '--wait-ack',
+    ], buffered.deps)).toBe(0);
+    expect(buffered.stdout()).toContain('已以 owner 身份发送：om_sent');
+    expect(buffered.stdout()).toContain('buffered');
+    expect(buffered.stdout()).toContain('queued_activation_ack');
+    expect(buffered.stdout()).toContain('请勿重发');
+
+    const timeout = fixture({
+      body: {
+        ok: true, messageId: 'om_sent',
+        ack: { status: 'unconfirmed_timeout', waitedMs: 10000, checkedDaemons: 3 },
+      },
+    });
+    expect(await runStewardCommand([
+      'send-as-owner', '--chat-id', 'oc_target', '--text', 'hello', '--wait-ack', '--json',
+    ], timeout.deps)).toBe(0);
+    expect(JSON.parse(timeout.stdout()).ack).toMatchObject({
+      status: 'unconfirmed_timeout', checkedDaemons: 3,
+    });
   });
 });

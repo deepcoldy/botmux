@@ -15,12 +15,16 @@ import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from './turn-rep
 import { markGroupContextCardPurpose } from './group-context-card.js';
 import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
 import { protectCardMarkdownUrls } from './card-markdown-urls.js';
+import { readGlobalConfigBestEffort } from '../../global-config.js';
+import { normalizeBrand, type Brand } from './lark-hosts.js';
 import { buildNextStepElement, NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
-import { buildRecapElement } from './turn-recap-card.js';
-import { buildCodexSummaryElements, buildTaskProgressElements, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
+import { stripFeedbackElements } from './skill-feedback-card.js';
+import { buildRecapElement, TURN_RECAP_ELEMENT_ID } from './turn-recap-card.js';
+import { buildCurrentActivityElements, buildTaskProgressElements, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
 import { isTaskProgressElementId } from './task-progress-element-id.js';
 import { isTaskProgressSettled, type SessionTaskProgressSnapshot } from '../../services/session-task-progress.js';
 import { getAskSnapshot } from '../../core/ask-broker.js';
+import { neutralizeLarkAtTags } from '../../services/send-policy.js';
 
 export interface TurnReplyCardPresentation {
   executionLine?: string;
@@ -40,6 +44,7 @@ export interface TurnReplyCardPresentation {
   /** An unconnected `botmux send` process may retain the last host-rendered Ask
    *  footer instead of dropping its live-only owner hint. Recovery never opts in. */
   preserveStoredAskFooter?: boolean;
+  larkBrand?: Brand;
 }
 
 /** Extract tools without mixing provider-supplied reasoning into tool output. */
@@ -114,10 +119,14 @@ function publicText(text: string): string {
 /** Model narration is markdown prose rendered by Feishu, like the reply body:
  * apply the same strong-emphasis punctuation repair and URL protection
  * (tool output stays raw). */
-function narrationText(text: string): string {
+function narrationText(text: string, larkBrand?: Brand): string {
   const withoutMentions = text.replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, '[mention]');
+  const sidebarDomains = readGlobalConfigBestEffort().dashboard?.sidebarLinkDomains;
   return protectCardMarkdownUrls(
     repairCardStrongPunctuation(stripCardMarkdownImages(withoutMentions)),
+    sidebarDomains?.length
+      ? { domains: sidebarDomains, brand: normalizeBrand(larkBrand ?? process.env.BOTMUX_LARK_BRAND) }
+      : undefined,
   ).replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
@@ -345,20 +354,27 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
         content = stageText ?? (en ? 'Working on your request…' : '正在处理你的请求…');
       }
     }
-    // Structured task summary (#5586) replaces the legacy plain-text codex
-    // summary carrier. When summary rows (or a plan block) own the body, the
-    // raw progress is folded into the process panel; otherwise render content.
+    // Structured progress owns the plan block and current tool category; public
+    // updates are shown verbatim as the latest progress, with earlier updates
+    // kept in the process panel instead of inferring status labels from prose.
     const tool = presentation.showTools !== false && record.phase === 'working' ? presentation.toolActivity : undefined;
     const live = presentation.codexSummary && !terminal && presentation.showProcess;
-    const summarize = live && !presentation.taskProgress?.todos && (record.progress.length > 1 || tool);
-    const summary = summarize ? buildCodexSummaryElements(record.progress, en, TASK_PROGRESS_TURN_ELEMENT_ID, tool) : [];
-    if (summary.length || (live && presentation.taskProgress?.todos)) {
+    const hasPlan = !!(live && presentation.taskProgress?.todos);
+    const activity = live && !hasPlan
+      ? buildCurrentActivityElements(tool, en, TASK_PROGRESS_TURN_ELEMENT_ID) : [];
+    if (activity.length) {
       hasSummary = true;
-      card.body.elements.push(...summary);
-    } else if (content) {
-      // When only the latest update is shown, fold just the earlier ones.
-      if (summarize) inlineProgress = latest;
-      card.body.elements.push(...buildCardBodyElements(content, presentation.workingDir, 'disabled')
+      card.body.elements.push(...activity);
+    }
+    if (hasPlan) {
+      hasSummary = true;
+    } else if (content && (latest || !activity.length)) {
+      if (live && latest) inlineProgress = latest;
+      // Progress prose is model text rendered as card Markdown: neutralize
+      // native <at> mentions before the body renderer (same boundary as
+      // narrationText and plan rows). Static stage/receipt text has no tags.
+      const bodyContent = latest ? neutralizeLarkAtTags(content) : content;
+      card.body.elements.push(...buildCardBodyElements(bodyContent, presentation.workingDir, 'disabled', undefined, undefined, undefined, presentation.larkBrand)
         .map((element, index) => ({ ...element, element_id: element.element_id ?? `botmux_turn_progress_${index}` })));
     }
     if (!terminal && stageText && latest) {
@@ -398,7 +414,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     if (!terminal && !record.finalCard && !pendingAsks.length && latest?.kind === 'thinking') {
       // Compose first, then strip: the `💭 ` prefix shifts the first line and can
       // un-fence it, exposing image syntax that was inert in the bare text.
-      card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_thinking', content: stripCardMarkdownImages(`💭 ${narrationText(bounded(latest.text, 600))}`) });
+      card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_thinking', content: stripCardMarkdownImages(`💭 ${narrationText(bounded(latest.text, 600), presentation.larkBrand)}`) });
     }
     if (!hasSummary && !terminal && !record.finalCard && !pendingAsks.length && presentation.showTools !== false && record.tools.length) {
       card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_tools', content: stripCardMarkdownImages(record.tools.slice(-2).map(tool =>
@@ -418,12 +434,12 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
   for (const item of activity) {
     if (item === alreadyVisible) continue;
     if (item.kind === 'progress') {
-      if (hasSummary || terminal || record.finalCard || record.progress.length > 1 || pendingAsks.length) process.push({ kind: 'text', content: `💬 ${narrationText(item.text)}` });
+      if (hasSummary || terminal || record.finalCard || record.progress.length > 1 || pendingAsks.length) process.push({ kind: 'text', content: `💬 ${narrationText(item.text, presentation.larkBrand)}` });
     } else if (item.kind === 'ask') {
       const entry = displayAsks.find(entry => entry.ask.askId === item.id);
       if (entry?.result) process.push({ kind: 'text', content: turnReplyAskSummary(entry, presentation.locale) });
     } else if (presentation.showProcess && item.kind === 'thinking') {
-      process.push({ kind: 'text', content: `💭 ${narrationText(item.text)}` });
+      process.push({ kind: 'text', content: `💭 ${narrationText(item.text, presentation.larkBrand)}` });
     } else if (presentation.showProcess && presentation.showTools !== false && item.kind === 'tool') {
       const tool = record.tools.find(tool => tool.id === item.id);
       if (tool) {
@@ -535,7 +551,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
   }
   // Feedback becomes clickable after runtime settlement, avoiding a feedback
   // callback racing with the last status PATCH.
-  if (!terminal) card.body.elements = card.body.elements.filter(element => element.element_id !== 'botmux_feedback');
+  if (!terminal) card.body.elements = stripFeedbackElements(card.body.elements);
   // Stamp before sizing so the publisher budget includes the footer carrier.
   const purpose = record.finalCard || pendingAsks.length ? 'turn-message' : 'runtime';
   const serialize = () => markGroupContextCardPurpose(JSON.stringify(card), purpose);
@@ -691,6 +707,18 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
       }
     }
   }
+  // Actionable chrome (recap, next step) belongs directly under the answer;
+  // keep the collapsed activity log below it instead of between them.
+  const processIndex = card.body.elements.findIndex(element => element.element_id === 'botmux_turn_process');
+  const chromeIndex = card.body.elements.reduce((last, element, index) =>
+    element.element_id === NEXT_STEP_ELEMENT_ID || element.element_id === TURN_RECAP_ELEMENT_ID ? index : last, -1);
+  if (processIndex >= 0 && chromeIndex > processIndex) {
+    const [panel] = card.body.elements.splice(processIndex, 1);
+    const targetChrome = card.body.elements.reduce((last, element, index) =>
+      element.element_id === NEXT_STEP_ELEMENT_ID || element.element_id === TURN_RECAP_ELEMENT_ID ? index : last, -1);
+    card.body.elements.splice(targetChrome + 1, 0, panel);
+    serialized = serialize();
+  }
   return serialized;
 }
 
@@ -707,7 +735,11 @@ export function keepPublishedTaskProgress(rendered: string, published: string | 
     if (!progress.length) return rendered;
     // Same place as before: ahead of the first element that followed it and still exists.
     const followers = before.slice(before.indexOf(progress.at(-1)!) + 1).map(element => element.element_id).filter(Boolean);
-    const index = elements.findIndex(element => followers.includes(element.element_id));
+    // The unified card renders recap/next-step ahead of the collapsed activity
+    // panel, and a later render may add chrome the old snapshot lacked. Anchor
+    // the carried plan before that chrome too, or it would land below it.
+    const anchors = new Set([...followers, NEXT_STEP_ELEMENT_ID, TURN_RECAP_ELEMENT_ID]);
+    const index = elements.findIndex(element => element.element_id && anchors.has(element.element_id));
     elements.splice(index < 0 ? elements.length : index, 0, ...progress);
     return JSON.stringify(card);
   } catch {
@@ -717,9 +749,9 @@ export function keepPublishedTaskProgress(rendered: string, published: string | 
 
 export function replyCardPresentation(
   config: Pick<BotConfig, 'cotEnabled' | 'thinkingCardToolResult' | 'replyCardShowTools' | 'noCotChats'
-    | 'hiddenStreamingCardButtons' | 'replyFooterEnabled' | 'replyFooterModel' | 'replyFooterEffortSource'>,
+    | 'hiddenStreamingCardButtons' | 'replyFooterEnabled' | 'replyFooterModel' | 'replyFooterEffortSource' | 'brand'>,
   chatId: string,
-): Pick<TurnReplyCardPresentation, 'showProcess' | 'showTools' | 'showToolResults' | 'canStop' | 'showModelInfo' | 'showEffortSource'> {
+): Pick<TurnReplyCardPresentation, 'showProcess' | 'showTools' | 'showToolResults' | 'canStop' | 'showModelInfo' | 'showEffortSource' | 'larkBrand'> {
   return {
     showProcess: config.cotEnabled !== false && !config.noCotChats?.includes(chatId),
     showTools: config.replyCardShowTools !== false,
@@ -727,5 +759,6 @@ export function replyCardPresentation(
     canStop: !config.hiddenStreamingCardButtons?.includes('stop'),
     showModelInfo: resolveReplyFooterPolicy(config).model,
     showEffortSource: resolveReplyFooterPolicy(config).effortSource,
+    larkBrand: normalizeBrand(config.brand),
   };
 }

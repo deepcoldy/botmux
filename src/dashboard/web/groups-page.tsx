@@ -2,6 +2,7 @@ import { GroupMessageRecall } from './group-message-recall.js';
 import { GroupIdleCloseRow } from './group-idle-close.js';
 import { GroupCardModeRow } from './group-card-mode.js';
 import { GroupReplyModeRow, useGroupTopology } from './group-reply-mode.js';
+import { GroupChatPolicyRow } from './group-chat-policy-row.js';
 import { GroupSerialInputRow } from './group-serial-input.js';
 import { GroupDefaultModelsRow } from './group-default-models.js';
 import { describeCloseResidual } from '../../core/close-residual.js';
@@ -1534,6 +1535,7 @@ const MANAGE_TABS: Array<{ id: ManageTab; labelKey: string }> = [
 const SETTING_COLUMN_LABEL: Record<typeof BOT_SETTING_COLUMNS[number], string> = {
   role: 'groups.col.role',
   replyMode: 'groups.col.replyMode',
+  chatPolicy: 'groups.col.chatPolicy',
   oncall: 'groups.col.oncall',
   model: 'groups.col.model',
   serialInput: 'groups.col.serialInput',
@@ -1566,7 +1568,9 @@ function BotSettingsMatrix(props: {
   onOpenBot(botId: string): void;
 }) {
   const { tr } = props;
-  const columns = BOT_SETTING_COLUMNS.filter(column => column !== 'replyMode' || !props.chat.sessionGroup);
+  const columns = BOT_SETTING_COLUMNS.filter(
+    column => (column !== 'replyMode' && column !== 'chatPolicy') || !props.chat.sessionGroup,
+  );
   if (props.members.length === 0) return <p className="empty">{tr('groups.noBotsInChat')}</p>;
   return (
     <div className="g-matrix-wrap">
@@ -1640,6 +1644,13 @@ function BotSettingsPane(props: {
           />
         </SettingBlock>
       )}
+      <SettingBlock title={tr('groups.chatPolicy')} help={tr('groups.chatPolicyHelp')} attrs={{ 'data-group-chat-policy': '' }}>
+        <GroupChatPolicyRow
+          chatId={chat.chatId} appId={member.larkAppId} botName={botName}
+          state={member.groupChatPolicy} sessionGroup={chat.sessionGroup === true} disabled={props.disabled}
+          onSaved={props.onSaved}
+        />
+      </SettingBlock>
       <SettingBlock title={tr('groups.oncall')} help={tr('groups.oncallHelp')}>
         <OncallRow chat={chat} member={member} label={tr('groups.enable')} disabled={props.disabled} tr={tr} onSaved={props.onSaved} />
       </SettingBlock>
@@ -1654,8 +1665,8 @@ function BotSettingsPane(props: {
       </SettingBlock>
       <SettingBlock title={tr('groups.serialInput')} help={tr('groups.serialInputHelp')}>
         <GroupSerialInputRow
-          chatId={chat.chatId} appId={member.larkAppId} botName={botName} label={tr('groups.enable')}
-          enabled={member.serialInput === true} disabled={props.disabled}
+          chatId={chat.chatId} appId={member.larkAppId} botName={botName} label={tr('groups.serialInputMode')}
+          enabled={member.serialInput ?? false} disabled={props.disabled}
           onSaved={props.onSaved}
         />
       </SettingBlock>

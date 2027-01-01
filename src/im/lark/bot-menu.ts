@@ -48,6 +48,12 @@ export interface BotMenuRuntime {
   ) => boolean | Promise<boolean>;
   resolvePrivateChat: (openId: string) => Promise<BotMenuPrivateChat | undefined>;
   effectiveCliId: (chat: BotMenuPrivateChat | undefined) => string | undefined;
+  /**
+   * `/btw` capability of the active session's frozen launch/transport/backend.
+   * Return true when no active session exists so the normal session-policy
+   * guidance still applies. Busy/starting/restarting states do not belong here.
+   */
+  btwSessionSupported?: (chat: BotMenuPrivateChat | undefined) => boolean;
   cliDisplayName: (cliId: string | undefined) => string;
   canRunCommand: (
     command: string,
@@ -55,6 +61,13 @@ export interface BotMenuRuntime {
     unionId: string | undefined,
     chat: BotMenuPrivateChat | undefined,
   ) => boolean;
+  /**
+   * True when the daemon runs `BOTMUX_COORDINATION_MODE=primary`. Bare
+   * `/close` must then be queued through the durable session-control admission
+   * path, which menu events do not enter; the click keeps the typed-command
+   * guide until the menu can enqueue that control itself.
+   */
+  coordinationPrimary?: boolean;
   reply: (input: {
     openId: string;
     chat: BotMenuPrivateChat | undefined;
@@ -253,11 +266,17 @@ export async function handleBotMenuClick(event: BotMenuClickEvent, runtime: BotM
   const reply = (content: string) => runtime.reply({ openId: event.operatorOpenId, chat, content });
 
   const cliId = runtime.effectiveCliId(chat);
-  if (spec.cliId !== undefined && !commandCliIdMatches(spec.cliId, cliId)) {
-    await reply(t('private_chat_menu.cli_unsupported', {
-      cli: runtime.cliDisplayName(cliId),
-      cmd: command,
-    }, locale));
+  const supportedCliIds = item.supportedCliIds ?? spec.cliId;
+  const replyCliUnsupported = () => reply(t('private_chat_menu.cli_unsupported', {
+    cli: runtime.cliDisplayName(cliId),
+    cmd: command,
+  }, locale));
+  if (supportedCliIds !== undefined && !commandCliIdMatches(supportedCliIds, cliId)) {
+    await replyCliUnsupported();
+    return;
+  }
+  if (command === '/btw' && runtime.btwSessionSupported?.(chat) === false) {
+    await replyCliUnsupported();
     return;
   }
 
@@ -277,8 +296,16 @@ export async function handleBotMenuClick(event: BotMenuClickEvent, runtime: BotM
     return;
   }
 
-  if (item.guideKey) {
-    await reply(t(item.guideKey, { cmd: command }, locale));
+  // Durable-primary close control is enqueued only by the message admission
+  // layer (handleThreadReplyAdmitted); menu clicks call handleCommand directly
+  // and would hit its local-close refusal. Preserve the typed-command guide for
+  // /close in that topology until menu events enqueue the same control.
+  const primaryCloseGuideKey = runtime.coordinationPrimary && command === '/close'
+    ? 'private_chat_menu.confirm_in_chat'
+    : undefined;
+  const guideKey = item.guideKey ?? primaryCloseGuideKey;
+  if (guideKey) {
+    await reply(t(guideKey, { cmd: command }, locale));
     return;
   }
   if (hasActiveSession && item.activeSessionGuideKey) {

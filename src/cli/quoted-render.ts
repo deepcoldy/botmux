@@ -13,6 +13,7 @@ import {
   createImgNumberer,
   type MessageResource,
 } from '../im/lark/message-parser.js';
+import { buildHistoryMentionNames } from '../im/lark/history-mention-names.js';
 
 /** Which Lark representation the supplied `initialDetail` was fetched with.
  *  `'A'` = `userCardContent:false` (default simplified shape, carries root
@@ -55,6 +56,7 @@ export type ExpandMergeForwardFn = (
   numberer: ReturnType<typeof createImgNumberer>,
   initialDetail?: { items?: any[] },
   initialDetailFormat?: QuotedDetailFormat,
+  requestOptions?: { timeoutMs?: number; signal?: AbortSignal },
 ) => Promise<{ extraResources: MessageResource[] }>;
 
 /** Subset of resolveMergedCardContent used here (dependency-injected so tests
@@ -64,6 +66,7 @@ export type ResolveMergedCardFn = (
   larkAppId: string,
   messageId: string,
   numberer: ReturnType<typeof createImgNumberer>,
+  requestOptions?: { timeoutMs?: number; signal?: AbortSignal },
 ) => Promise<{ text: string; structuredContent: string; resources: MessageResource[] } | null>;
 
 export interface RenderedQuotedMessage extends LarkMessage {
@@ -103,7 +106,12 @@ export async function renderQuotedMessage(
   // first (it only consults the cache, doesn't create entries for resources
   // that haven't been declared yet via extractResources).
   const resources = extractResources(rawMessage.msg_type ?? '', rawMessage.body?.content ?? '', numberer);
-  const parsed = parseApiMessage(rawMessage, numberer);
+  const mentionNames = buildHistoryMentionNames(larkAppId, [rawMessage, ...(initialDetail?.items ?? [])]);
+  const parsed = parseApiMessage(rawMessage, numberer, {
+    resolveMentions: true,
+    larkAppId,
+    mentionNames,
+  });
   let delivery: ReplyDelivery | undefined;
   let deliveryError: 'unavailable' | undefined;
   if (typeof rawMessage.chat_id === 'string') {

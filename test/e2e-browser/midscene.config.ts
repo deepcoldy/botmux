@@ -1,9 +1,9 @@
-import { runWithScenarioLifecycle } from './scenario-lifecycle.js';
+import { LANE_CLEANUP_BUDGET_MS, runWithScenarioLifecycle } from './scenario-lifecycle.js';
 import { defineNode, z } from '@midscene/test';
 import { defineTestProject } from '@midscene/test/config';
 import { runWithE2EVideoLabel } from './e2e-video.js';
 import { runWithReportScope, type ReportScopeContext } from './report-scope.js';
-import { laneProject, laneStartOrder, selectedCaseFiles } from './lanes.js';
+import { laneProject, laneStartOrder, resolveLaneConcurrency, selectedCaseFiles } from './lanes.js';
 import { closeFeishuLane } from './feishu-session.js';
 import {
   FEISHU_PHASE_SCENARIOS,
@@ -90,10 +90,12 @@ const closeNode = defineNode({
 });
 
 // Every cases/*.yaml file is one lane: its own Midscene project. Midscene runs
-// projects concurrently (up to test.maxConcurrency) and the cases inside one
-// project serially, so a lane groups cases that must not overlap — e.g. the
-// group-chat routing cases assert that *no* bot answered — while lanes that
-// talk to different topics run side by side against the same daemon fleet.
+// projects concurrently (up to test.maxConcurrentProjects). test.maxConcurrentFiles
+// is a process-global cap on active files, so it must equal the project cap to
+// let one file per lane run side by side; projects[].maxConcurrentFiles = 1 keeps
+// the cases inside a lane serial. A lane groups cases that must not overlap —
+// e.g. the group-chat routing cases assert that *no* bot answered — while lanes
+// that talk to different topics run side by side against the same daemon fleet.
 //
 // Parallelism stays inside this one process on purpose: Feishu delivers each
 // app's events to only one of its WebSocket connections, so two CI jobs with
@@ -105,13 +107,27 @@ const closeNode = defineNode({
 // Each lane retains one Chromium context and at most two lanes run on the
 // 4-vCPU runner. Two concurrent WebM recorders leave CPU for daemon/CLI/tmux;
 // recording stays on because failed-case video is the primary live evidence.
-const concurrency = Number.parseInt(process.env.FEISHU_E2E_CONCURRENCY ?? '', 10);
+const concurrency = resolveLaneConcurrency();
 
 export default defineTestProject({
   test: {
-    maxConcurrency: Number.isInteger(concurrency) && concurrency > 0 ? concurrency : 2,
+    maxConcurrentProjects: concurrency,
+    // Global file semaphore; matching the project cap preserves one file per
+    // lane running concurrently. A lower value serializes every lane.
+    maxConcurrentFiles: concurrency,
+    // Midscene 1.21 quarantines a project whose teardown exceeds 30s and then
+    // blocks every queued file. Lane teardown may serially spend 30s closing
+    // its context, another 30s on graceful Chromium close and a short owned
+    // process kill; share the same budget constant as the case-level release.
+    teardownTimeout: LANE_CLEANUP_BUDGET_MS,
     // Mode cases may wait for a chat lease (chat-lease.ts) before they start.
     testTimeout: 30 * 60_000,
+  },
+  output: {
+    // Keep native screenshots as separate files. The 1.21 single-HTML report
+    // embedded hundreds of images and exceeded GitHub's 100 MB file ceiling;
+    // directory mode preserves the same evidence without an oversized push.
+    reportFormat: 'html-and-external-assets',
   },
   nodes: [
     runScenario,
@@ -125,6 +141,7 @@ export default defineTestProject({
   // longest lane, so it sets the job's length.
   projects: laneStartOrder(selectedCaseFiles(process.env.FEISHU_E2E_CASES)).map((file) => ({
     name: laneProject(file),
+    maxConcurrentFiles: 1,
     // Retain this lane's BrowserContext (cookies + IndexedDB) across cases;
     // each case still closes its own Page. This final hook runs on success,
     // failure and setup failure, so no shared Chromium survives the project.

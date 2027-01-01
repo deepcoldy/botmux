@@ -135,7 +135,7 @@ import {
 import { restorePendingRepoRuntime } from '../src/core/pending-repo-journal.js';
 import { lastRepoScan } from '../src/core/repo-scan-cache.js';
 import { publishTopicStartCard } from '../src/im/lark/topic-start-card.js';
-import { initWorkerPool, promoteQueuedActivationTail, __testOnly_setupWorkerHandlers } from '../src/core/worker-pool.js';
+import { initWorkerPool, promoteQueuedActivationTail, recordTurnExplicitMention, __testOnly_setupWorkerHandlers } from '../src/core/worker-pool.js';
 import { handleCardAction } from '../src/im/lark/card-handler.js';
 import { t as tr, localeForBot } from '../src/i18n/index.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
@@ -193,13 +193,14 @@ function newTopicCtx(messageId: string, extra: Record<string, unknown> = {}): an
   };
 }
 
-function silentTerminal(ds: DaemonSession, turnId: string): void {
+function silentTerminal(ds: DaemonSession, turnId: string, dispatchAttempt?: number): void {
   (ds.worker as any).emit('message', {
     type: 'turn_terminal',
     sessionId: ds.session.sessionId,
     turnId,
     status: 'completed',
     outputDisposition: 'nothing_to_send',
+    ...(dispatchAttempt === undefined ? {} : { dispatchAttempt }),
   });
 }
 
@@ -300,6 +301,18 @@ describe('new-topic first turn: explicit-@ silent receipt', () => {
     bot.botOpenId = BOT_OPEN_ID;
   });
 
+  it('skips the Bot roster request for a native P2P opening', async () => {
+    const id = 'om_native_p2p_roster';
+    const data = newTopicEvent(id, { mentionBot: false });
+    data.message.chat_type = 'p2p';
+    const ctx = newTopicCtx(id, {
+      chatType: 'p2p', scope: 'chat', anchor: CHAT,
+      nativeP2pSubstituteInbound: true, personalBridgeInbound: true,
+    });
+    await startFirstTurn(data, ctx);
+    expect(mocks.getAvailableBots).not.toHaveBeenCalled();
+  });
+
   it.each([BOT_OPEN_ID, 'ou_other'])('uses the actual inline @ in the opening post (%s)', async mentionId => {
     const id = 'om_inline_open';
     const { ds, turnId } = await startFirstTurn(inlinePost(id, mentionId), newTopicCtx(id, { replyAnchorMessageId: 'om_intro' }));
@@ -393,6 +406,80 @@ describe('new-topic first turn: explicit-@ silent receipt', () => {
     expect(receiptTurnIds()).toEqual([turnId]);
   });
 
+  it('posts no receipt when the bot config disables silentTurnReceipt', async () => {
+    getBot(APP).config.silentTurnReceipt = false;
+    try {
+      const { ds, turnId } = await startFirstTurn(
+        newTopicEvent('om_first_turn_silent_off', { mentionBot: true }),
+        newTopicCtx('om_first_turn_silent_off'),
+      );
+
+      // Processing-complete signal, not a fixed sleep: every processed
+      // terminal re-marks the silent-idle flag, so clear it before each emit
+      // and wait for the re-mark. The gate decision runs in the same block as
+      // the re-mark, so once the signal fires this emit can no longer send.
+      const silentTerminalProcessed = async (dispatchAttempt?: number): Promise<void> => {
+        ds.silentIdleTurnId = undefined;
+        silentTerminal(ds, turnId, dispatchAttempt);
+        await vi.waitFor(() => expect(ds.silentIdleTurnId).toBe(turnId));
+        // Standard settle of this file's negative assertions: give an
+        // in-flight receipt (if the gate were broken) the window the positive
+        // path needs to land, then require that none did.
+        await new Promise(r => setTimeout(r, 20));
+        expect(receiptTurnIds()).toEqual([]);
+        expect(sessionReplyMock).not.toHaveBeenCalled();
+      };
+
+      // First terminal, mention record armed: the config gate itself keeps
+      // the receipt unposted — the record is consumed, nothing is claimed.
+      await silentTerminalProcessed(1);
+
+      // Duplicate IPC of the same attempt: the record is gone, still nothing.
+      await silentTerminalProcessed(1);
+
+      // dispatchAttempt replay with the mention record re-armed — a
+      // re-dispatch re-runs the daemon's record step, so this terminal DOES
+      // re-enter the receipt publisher: the gate, not record consumption,
+      // must be what keeps the replay silent.
+      recordTurnExplicitMention(ds, turnId, true);
+      await silentTerminalProcessed(2);
+    } finally {
+      delete getBot(APP).config.silentTurnReceipt;
+    }
+  });
+
+  it('suppresses an in-flight receipt when the opt-out flips off before the write boundary', async () => {
+    // The entry gate only decides once; the config can change while the receipt
+    // routes through async delivery. beforeWrite must re-read live config.
+    delete getBot(APP).config.silentTurnReceipt;
+    let sent = 0;
+    sessionReplyMock.mockImplementation(async (...args: any[]) => {
+      const opts = args[5] as { beforeWrite?: () => void } | undefined;
+      getBot(APP).config.silentTurnReceipt = false; // flip after routing started
+      opts?.beforeWrite?.(); // must throw receiptSuppressedBeforeWrite
+      sent += 1; // reached only if the write boundary accepted the send
+      return 'om_sent';
+    });
+    try {
+      const { ds, turnId } = await startFirstTurn(
+        newTopicEvent('om_first_turn_live_off', { mentionBot: true }),
+        newTopicCtx('om_first_turn_live_off'),
+      );
+
+      silentTerminal(ds, turnId, 1);
+      await vi.waitFor(() => expect(ds.silentIdleTurnId).toBe(turnId));
+      await vi.waitFor(() => expect(sessionReplyMock).toHaveBeenCalled());
+      // Let the rejected write-boundary promise settle through its catch.
+      await new Promise(r => setTimeout(r, 20));
+
+      expect(sent).toBe(0);
+    } finally {
+      delete getBot(APP).config.silentTurnReceipt;
+      sessionReplyMock.mockReset();
+      sessionReplyMock.mockResolvedValue('om_receipt');
+    }
+  });
+
   it('keys the receipt on the forked turn id when it differs from the inbound message id', async () => {
     // Session-group birth re-enters with the in-group intro as the reply anchor:
     // the first turn runs as that id while messageId stays the original message.
@@ -474,6 +561,29 @@ describe('new-topic first turn: explicit-@ silent receipt', () => {
     await confirmTopicStartForReceipt(ds, id);
     expect(forks).toHaveLength(1);
     expect(ds.session.initialUserTurnPending).toBe(true);
+  });
+
+  it('skips the Bot roster when an idle native P2P session receives its first real input', async () => {
+    const bot = getBot(APP);
+    bot.config.cliId = 'codex-app';
+    bot.config.topicStartConfirm = true;
+    bot.config.workingDir = mocks.dataDir;
+    bot.config.customModels = ['choose-me'];
+    bot.config.customModelsOnly = true;
+    const id = 'om_native_idle_root';
+    const event = newTopicEvent(id, { mentionBot: false });
+    event.message.content = JSON.stringify({ text: '/t' });
+    await handleNewTopic(event, newTopicCtx(id));
+    const ds = activeSessions.get(sessionKey(id, APP))!;
+    await confirmTopicStartForReceipt(ds, id);
+    expect(ds.session.initialUserTurnPending).toBe(true);
+    mocks.getAvailableBots.mockClear();
+    const followup = newTopicEvent('om_native_idle_first_input', { mentionBot: false });
+    followup.message.root_id = id;
+    await handleThreadReply(followup, newTopicCtx('om_native_idle_first_input', {
+      anchor: id, nativeP2pSubstituteInbound: true, personalBridgeInbound: true,
+    }));
+    expect(mocks.getAvailableBots).not.toHaveBeenCalled();
   });
 
   it('numeric /repo follows the restored card after its in-memory scan cache is lost', async () => {

@@ -1343,8 +1343,9 @@ interface TrackedBackgroundTask extends BackgroundTaskInfo {
  *    Claude Code keeps reporting itself busy over OSC 7501 while background
  *    work runs, so no idle edge marks the turn's end.
  *  - `pendingTurnAgents()` — background agents dispatched since the latest
- *    genuine prompt: the original gate that keeps the card `working` while the
- *    dispatching turn awaits them.
+ *    genuine prompt. It no longer holds a Claude Code session out of idle or
+ *    blocks compaction; the structured-bridge missing-final guard still reads
+ *    it.
  *  A new prompt does NOT end the tasks themselves (Claude Code keeps them
  *  running and wakes the model when each stops). What bounds the set instead:
  *  every stop is recorded (see {@link backgroundTaskSettledIds}), a Monitor

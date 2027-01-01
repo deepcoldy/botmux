@@ -14,6 +14,7 @@ import { assertChangedBotConfigInvariants } from '../services/bot-config-invaria
 import { assertDurableConfigMutationAllowed } from '../services/durable-config-mutation.js';
 import { assertNextBotsGenerationContent, currentBotConfigInvariantContext } from '../services/config-store.js';
 import { validateBotConfigEntries } from './bots-config-validation.js';
+import { resolveDurableConfigMutationPath } from '../utils/durable-config-path.js';
 
 export interface BotsJsonMutation<T> {
   bots: any[];
@@ -71,6 +72,7 @@ export function mutateBotsJsonAtomic<T>(
   botsJsonPath: string,
   mutation: (previous: any[], context: BotsJsonMutationContext) => BotsJsonMutation<T>,
 ): T {
+  botsJsonPath = resolveDurableConfigMutationPath(botsJsonPath);
   assertDurableConfigMutationAllowed('bots');
   return withFileLockSync(botsJsonPath, () => {
     // Compare exact contents rather than mtime: atomic rename, coarse filesystem
@@ -135,14 +137,16 @@ export function writeBotsJsonAtomic(
 }
 
 export function readBotsJsonOrEmpty(botsJsonPath: string): any[] {
-  if (!existsSync(botsJsonPath)) return trackBotsJsonSnapshot([], botsJsonPath, null);
+  const snapshotPath = botsJsonPath;
+  botsJsonPath = resolveDurableConfigMutationPath(botsJsonPath);
+  if (!existsSync(botsJsonPath)) return trackBotsJsonSnapshot([], snapshotPath, null);
   try {
     const revision = readFileSync(botsJsonPath, 'utf8');
     const bots = JSON.parse(revision);
     // Only valid JSON arrays are usable by callers and trackable as whole-file
     // snapshot sources. Non-array JSON degrades to an untracked `[]` so read-only
     // callers never crash with TypeError, while any write attempt still fails closed.
-    return Array.isArray(bots) ? trackBotsJsonSnapshot(bots, botsJsonPath, revision) : [];
+    return Array.isArray(bots) ? trackBotsJsonSnapshot(bots, snapshotPath, revision) : [];
   } catch {
     return [];
   }
@@ -155,6 +159,7 @@ export function readBotsJsonOrEmpty(botsJsonPath: string): any[] {
  * - `null` when `bots.json` exists but is malformed, unreadable, or has invalid entries
  */
 export function readConfiguredBotCount(botsJsonPath: string): number | null {
+  botsJsonPath = resolveDurableConfigMutationPath(botsJsonPath);
   if (!existsSync(botsJsonPath)) return 0;
   try {
     const parsed = JSON.parse(readFileSync(botsJsonPath, 'utf8'));
@@ -174,6 +179,7 @@ export function readBotAutoApprovePermissionRequests(
   botsJsonPath: string,
   larkAppId: string,
 ): boolean {
+  botsJsonPath = resolveDurableConfigMutationPath(botsJsonPath);
   if (!botsJsonPath || !larkAppId) return false;
   try {
     if (!existsSync(botsJsonPath)) return false;

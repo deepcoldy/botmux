@@ -598,7 +598,7 @@ export class SessionController {
         // is worker-scoped and must outlive the released reservation.
         const failureReport = message.type === 'error' || message.type === 'worker_error' || (message.type === 'restart_result' && message.status !== 'succeeded');
         if (!runtime.identity && !failureReport && ['stopped', 'retiring'].includes(runtime.phase)) return { kind: 'reject', reason: 'runtime_reservation_abandoned' };
-        if (!runtime.identity && !failureReport && (waitsForBinding || !['ready', 'turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'managed_turn_origin_revoked', 'restart_result', 'session_ready_ack', 'persistent_backend_target', 'persistent_backend_target_ack', 'queued_activation_submitted'].includes(message.type))) {
+        if (!runtime.identity && !failureReport && (waitsForBinding || !['ready', 'turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'managed_turn_origin_revoked', 'restart_result', 'session_ready_ack', 'persistent_backend_target', 'persistent_backend_target_ack', 'queued_activation_submitted', 'queued_activation_local_rejection'].includes(message.type))) {
           this.store.deferEvent(this.ref, context.bindingId, context.eventId, context.sequence, message);
           return { kind: 'defer', bindingId: context.bindingId };
         }
@@ -736,9 +736,15 @@ export class SessionController {
     if (message.type === 'native_input_consumed' && runtime && execution) event = { type: 'execution_phase', runtime, execution, phase: 'accepted' };
     if (message.type === 'turn_terminal' && runtime && execution) {
       const code = typeof message.errorCode === 'string' ? message.errorCode : undefined;
+      const status = contractTerminalStatus(message.status, code);
       event = { type: 'execution_terminal', runtime, execution,
-        status: contractTerminalStatus(message.status, code),
-        evidence: continuationFailure ? 'continuation_abandoned' : code === 'preempted_by_user_message' ? 'caller_interrupt_boundary' : uncertainTerminal ? 'observer_loss' : 'native_terminal', ...(code ? { errorCode: code } : {}) };
+        status,
+        evidence: continuationFailure ? 'continuation_abandoned'
+          : code === 'preempted_by_user_message' ? 'caller_interrupt_boundary'
+          : uncertainTerminal ? 'observer_loss'
+          : status === 'succeeded' && message.outputDisposition === 'scheduled_wait' ? 'scheduled_wait'
+          : 'native_terminal',
+        ...(code ? { errorCode: code } : {}) };
     }
     if (message.type === 'final_output' && execution && !suppressOutputProjection) {
       event = { type: 'execution_output', execution, output: { availability: message.content ? 'available' : 'empty', ...(typeof message.content === 'string' ? { content: message.content } : {}), completeness: message.turnFailed ? 'partial' : 'final' } };

@@ -1,3 +1,4 @@
+import { routeModel } from './codex-model-route.js';
 import { modelPinView, cliMatchesBot, modelPinMatchesCli, type ModelPin } from './model-pin.js';
 import { isPinSuspendedForAdopt } from './shared-adopt.js';
 import { cliModelMayKeepReasoningEffort, reasoningEffortsForCliModel, type CodexReasoningEffort } from '../services/codex-reasoning-effort.js';
@@ -45,6 +46,45 @@ export function resolveSessionGroupSettings(ds: LaunchModelSession, cliId: strin
   const isTopic = ds.session.scope !== 'chat' && ds.session.chatType !== 'p2p' && !ds.session.adoptedFrom;
   return isTopic && isGroupModelCliId(cliId)
     ? groupModelSettings(ds.session.groupDefaultModels?.[cliId]) : {};
+}
+
+export type GroupAwareDefaultModelTarget = {
+  chatId?: string;
+  scope: 'thread' | 'chat';
+  chatType: 'group' | 'p2p';
+  /** Present = use the session's immutable creation snapshot; null = it had no
+   * group defaults. Absent = resolve the current bot config for preflight. */
+  groupDefaultModelsSnapshot?: GroupDefaultModels | null;
+};
+
+export function resolveGroupAwareDefaultSettings(
+  botCfg: { groupDefaultModels?: Record<string, GroupDefaultModels> } | undefined,
+  target: GroupAwareDefaultModelTarget,
+  cliId: CliId | undefined,
+): GroupModelSettings {
+  const groupDefaultModels = target.groupDefaultModelsSnapshot !== undefined
+    ? target.groupDefaultModelsSnapshot ?? undefined
+    : target.chatId ? botCfg?.groupDefaultModels?.[target.chatId] : undefined;
+  return resolveSessionGroupSettings({
+    session: {
+      cliId,
+      scope: target.scope,
+      chatType: target.chatType,
+      groupDefaultModels,
+    },
+  }, cliId);
+}
+
+/** Resolve the default model of a NEW session from the same group snapshot and
+ * scope rules used at launch. Callers handling an entry Agent must keep that
+ * Agent's higher-precedence default instead of calling this with a bot fallback. */
+export function resolveGroupAwareDefaultModel(
+  botCfg: { groupDefaultModels?: Record<string, GroupDefaultModels> } | undefined,
+  target: GroupAwareDefaultModelTarget,
+  cliId: CliId | undefined,
+  fallbackModel: string | undefined,
+): string | undefined {
+  return resolveGroupAwareDefaultSettings(botCfg, target, cliId).model ?? fallbackModel;
 }
 
 /** Minimal shape of the live bot config needed to resolve a launch model. */
@@ -141,7 +181,9 @@ export function resolveSessionLaunchModelChoice(
   }
 
   if (cliId !== 'traex' || logicalModel?.trim().toLowerCase() !== TRAEX_AUTO_MODEL_ID) {
-    return { model: logicalModel };
+    const route = cliId === 'codex' && !ds.session.dispatchLaunchSpec && !ds.spawnModelOverride
+      && ds.session.quotaFallback?.cliId !== cliId && !isPinSuspendedForAdopt(ds);
+    return { model: route ? routeModel(ds.session, logicalModel, resolveSessionGroupSettings(ds, cliId).model ?? botCfg?.model) : logicalModel };
   }
   const auto = botCfg?.traexAutoModel;
   if (!auto?.enabled) return {};

@@ -657,14 +657,15 @@ describe('SharedBotSandboxAdvice, RoleSection help, & OncallProfileChip', () => 
     vi.unstubAllGlobals();
 
     const html = render({ cliId: 'claude-code' });
-    expect(html).toContain('<p><strong>⚠️ 建议开启白名单隔离</strong></p>');
+    expect(html).toContain('<p><strong>⚠️ 建议开启只读工具</strong></p>');
     expect(html).toContain('<p>原因：开了 Oncall 值班模式、allowedUsers 有多人</p>');
     expect(html).toContain('<p>当前 CLI：Claude，已验证可用。</p>');
-    expect(html).toMatch(/<details><summary>已验证可用的 CLI（Linux 实测）<\/summary><p>Claude、Codex、Antigravity、OpenCode、Pi、Oh My Pi、Grok Build、Kimi<\/p><\/details>/);
+    expect(html).toMatch(/<details><summary>白名单隔离已验证可用的 CLI（Linux 实测）<\/summary><p>Claude、Codex、Antigravity、OpenCode、Pi、Oh My Pi、Grok Build、Kimi<\/p><\/details>/);
     expect(html).not.toMatch(/<details open/);
 
     expect(render({ oncallSharedChatCount: 0, allowedUsersCount: 1 })).toBe('');
     expect(render({ effectiveSandboxMode: 'oncall' } as Partial<BotDefaultsRow>)).toBe('');
+    expect(render({ effectiveSandboxMode: 'readonly' } as Partial<BotDefaultsRow>)).toBe('');
     expect(render({ oncallSharedChatCount: 0, allowedUsersCount: 1, allowedChatGroupsCount: 2 })).toContain('原因：allowedChatGroups 授权了整群发言');
 
     const wrapperHtml = render({ cliId: 'claude-code', wrapperCli: 'aiden --' });
@@ -679,8 +680,18 @@ describe('SharedBotSandboxAdvice, RoleSection help, & OncallProfileChip', () => 
     const blocked = render({ cliId: 'claude-code', sandboxCapable: false });
     expect(blocked).toContain('data-shared-sandbox-advice="blocked"');
     expect(blocked).toContain('当前会话后端不支持文件沙盒');
-    expect(blocked).not.toContain('在下方选');
+    expect(blocked).toContain('在下方选「只读工具」');
     expect(blocked).not.toContain('<details');
+
+    for (const cliId of ['codex', 'opencode']) {
+      const fallback = render({ cliId });
+      expect(fallback).toContain('建议开启白名单隔离');
+      expect(fallback).toContain('在下方选「白名单隔离」');
+      expect(fallback).not.toContain('在下方选「只读工具」');
+    }
+    const unknown = render({ cliId: 'unregistered-cli' });
+    expect(unknown).toContain('共享 Bot 需要隔离宿主机凭据');
+    expect(unknown).not.toContain('开启：在下方选');
   });
 
   it('SharedBotSandboxAdvice keeps credential-risk copy, enable guidance, and verified state for group-chat reasons', () => {

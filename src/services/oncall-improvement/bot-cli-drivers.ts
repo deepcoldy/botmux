@@ -337,7 +337,7 @@ function currentCodexAnalyzer(launch: ReviewLaunch, dataDir: string,
       if (process.platform === 'darwin') return macCodexReview(launch, dataDir, checkCurrent, system, input, signal);
       const { executable, sandbox } = currentCodexExecutable(launch);
       if (!isAbsolute(dataDir)) throw new Error('invalid_data_directory');
-      const scratch = await mkdtemp(join(tmpdir(), 'oncall-analyzer-'));
+      const scratch = realpathSync(await mkdtemp(join(tmpdir(), 'oncall-analyzer-')));
       try {
         signal.throwIfAborted();
         checkCurrent();
@@ -403,7 +403,7 @@ async function appServerReview(options: AppServerReviewInput): Promise<string> {
     model.experimental_supported_tools = [];
     model.tool_mode = 'direct';
   }
-  await writeFile(catalogHostPath, JSON.stringify(catalog), { mode: 0o600 });
+  await writeFile(catalogHostPath, JSON.stringify(catalog), { mode: 0o600, flag: 'wx' });
   signal.throwIfAborted();
   checkCurrent();
   const appServerLaunch = await launchArgs(catalogHostPath);
@@ -580,6 +580,25 @@ function hasHelpFlag(help: string, flag: string): boolean {
   });
 }
 
+export interface SandboxedLaunchSnapshot {
+  executable: string;
+  executableIdentity: readonly number[];
+  source: string;
+  profile: ReviewProfile;
+}
+
+export function assertSandboxedLaunchUnchanged(
+  initial: SandboxedLaunchSnapshot,
+  current: SandboxedLaunchSnapshot,
+): void {
+  if (current.executable !== initial.executable
+    || current.source !== initial.source
+    || !isDeepStrictEqual(initial.executableIdentity, current.executableIdentity)
+    || !isDeepStrictEqual(initial.profile, current.profile)) {
+    throw new Error('authority_changed');
+  }
+}
+
 function inspectSandboxedLaunch(driver: SandboxedDriver, launch: ReviewLaunch, dataDir: string) {
   const sandbox = systemBwrapPath();
   const executable = locateExecutable(launch.command, { PATH: launch.searchPath });
@@ -590,15 +609,16 @@ function inspectSandboxedLaunch(driver: SandboxedDriver, launch: ReviewLaunch, d
   return { sandbox, executable, executableIdentity, source, profile: readSandboxedProfile(driver, launch, source) };
 }
 
-function prepareReviewSandbox(command: string, profileSpec: ReviewCliDriver['profile'], launch: ReviewLaunch,
+export function prepareReviewSandbox(command: string, profileSpec: ReviewCliDriver['profile'], launch: ReviewLaunch,
   dataDir: string, scratch: string, work: string, executable: string, source: string, profile: ReviewProfile, sandbox: string) {
-  const home = resolve(launch.home);
-  const profilePath = source === canonicalReviewPath(home) ? join(home, profileSpec.dir) : resolve(launch.source);
+  const home = canonicalReviewPath(launch.home);
+  const profilePath = source === home ? join(home, profileSpec.dir) : source;
   const reviewSandbox = createReviewSandboxLauncher(sandbox);
   const extraExecutables = [...new Set([command, 'node', 'bun'])]
     .map(command => locateExecutable(command, { PATH: launch.searchPath }))
     .filter((path): path is string => !!path && isAbsolute(path));
-  const launchFor = async (name: string, files: ReviewProfile['files'], argv: string[], mountWork = work, stdinFile?: string) => {
+  const launchFor = async (name: string, files: ReviewProfile['files'], argv: string[], mountWork = work,
+    stdinFile?: string, catalog?: string) => {
     const profileCopy = join(scratch, name);
     await mkdir(profileCopy, { mode: 0o700 });
     for (const [file, contents] of files) {
@@ -608,7 +628,7 @@ function prepareReviewSandbox(command: string, profileSpec: ReviewCliDriver['pro
     }
     return reviewSandbox.launch({
       cliId: launch.cliId, executable, home, botmuxRoot: canonicalReviewPath(dirname(dataDir)), scratch,
-      profile: profilePath, profileCopy, work: mountWork, paths: launch.paths,
+      profile: profilePath, profileCopy, work: mountWork, paths: launch.paths, catalog,
       isolated: { profileSource: source, hostHome: canonicalReviewPath(homedir()), executables: extraExecutables,
         stdinFile },
     }, [executable, ...argv]);
@@ -693,8 +713,9 @@ function printDriver(driver: PrintDriver): ReviewCliDriver {
               }
             }, driver.answer);
           }
-          const { sandbox, executable, executableIdentity, source, profile } = inspectSandboxedLaunch(driver, launch, dataDir);
-          const scratch = await mkdtemp(join(tmpdir(), 'oncall-analyzer-'));
+          const initial = inspectSandboxedLaunch(driver, launch, dataDir);
+          const { sandbox, executable, source, profile } = initial;
+          const scratch = realpathSync(await mkdtemp(join(tmpdir(), 'oncall-analyzer-')));
           try {
             const work = join(scratch, 'work');
             const probeWork = join(scratch, 'probe-work');
@@ -713,11 +734,7 @@ function printDriver(driver: PrintDriver): ReviewCliDriver {
             signal.throwIfAborted();
             checkCurrent();
             const verifyProfile = () => {
-              const current = inspectSandboxedLaunch(driver, launch, dataDir);
-              if (current.executable !== executable || current.source !== source
-                || !isDeepStrictEqual(executableIdentity, current.executableIdentity) || !isDeepStrictEqual(profile, current.profile)) {
-                throw new Error('authority_changed');
-              }
+              assertSandboxedLaunchUnchanged(initial, inspectSandboxedLaunch(driver, launch, dataDir));
             };
             verifyProfile();
             const files = await resolveClaudeKey(profile, launch, signal);
@@ -1082,27 +1099,34 @@ const traex: ReviewCliDriver = {
       async analyze(system, input, signal) {
         checkCurrent();
         if (!isAbsolute(dataDir)) throw new Error('invalid_data_directory');
-        const { sandbox, executable, source, profile } = inspectSandboxedLaunch(traeProfile, launch, dataDir);
-        const scratch = await mkdtemp(join(tmpdir(), 'oncall-analyzer-'));
+        const initial = inspectSandboxedLaunch(traeProfile, launch, dataDir);
+        const { sandbox, executable, source, profile } = initial;
+        const scratch = realpathSync(await mkdtemp(join(tmpdir(), 'oncall-analyzer-')));
         try {
           const work = join(scratch, 'work');
+          const probeWork = join(scratch, 'probe-work');
+          const catalogWork = join(scratch, 'catalog-work');
           await mkdir(work, { mode: 0o700 });
+          await mkdir(probeWork, { mode: 0o700 });
+          await mkdir(catalogWork, { mode: 0o700 });
           const { launchFor, childEnv } = prepareReviewSandbox(traeProfile.command, traeProfile.profile, launch, dataDir,
             scratch, work, executable, source, profile, sandbox);
+          // TRAE hides experimental isolation fields in the default schema.
+          // Build the sandbox launch outside the probe catch so policy
+          // rejections (isolated_cli_unsupported) are not masked.
+          const protocolLaunch = await launchFor('protocol', new Map(),
+            ['app-server', 'generate-json-schema', '--experimental', '--out', '/work/protocol'], probeWork);
           // Codex-family forks can silently ignore unknown RPC fields. Require
           // the native protocol schema to advertise the no-environment and
           // no-capability-root controls before starting a thread.
           try {
-            // TRAE hides experimental isolation fields in the default schema.
-            const protocolLaunch = await launchFor('protocol', new Map(),
-              ['app-server', 'generate-json-schema', '--experimental', '--out', '/work/protocol']);
             await runNative(protocolLaunch.bin, protocolLaunch.args, '', signal,
-            undefined, { cwd: work, env: childEnv, seccompFilter: protocolLaunch.seccompFilter });
+              undefined, { cwd: probeWork, env: childEnv, seccompFilter: protocolLaunch.seccompFilter });
             for (const [request, fields] of [
               ['ThreadStartParams', ['ephemeral', 'environments', 'runtimeWorkspaceRoots', 'selectedCapabilityRoots']],
               ['TurnStartParams', ['environments', 'runtimeWorkspaceRoots']],
             ] as const) {
-              const schema = objectJson(readPinnedProfileFile(work, `protocol/v2/${request}.json`) ?? '');
+              const schema = objectJson(readPinnedProfileFile(probeWork, `protocol/v2/${request}.json`) ?? '');
               if (!schema.properties || fields.some(field => !Object.hasOwn(schema.properties as object, field))) {
                 throw new Error('isolated_cli_no_tool_mode_unverified');
               }
@@ -1111,11 +1135,24 @@ const traex: ReviewCliDriver = {
             signal.throwIfAborted();
             throw new Error('isolated_cli_no_tool_mode_unverified');
           }
-          checkCurrent();
+          signal.throwIfAborted();
+          const verify = () => {
+            checkCurrent();
+            assertSandboxedLaunchUnchanged(initial, inspectSandboxedLaunch(traeProfile, launch, dataDir));
+          };
+          verify();
+          const catalogPath = join(scratch, 'models.json');
           return await appServerReview({
             launch, source, work, cliWork: '/work', childEnv,
-            launchArgs: catalog => launchFor(catalog ? 'app-server' : 'model-catalog', profile.files, codexReviewOverrides),
-            catalogHostPath: join(work, 'models.json'), catalogPath: '/work/models.json', system, input, signal, checkCurrent,
+            launchArgs: catalog => launchFor(
+              catalog ? 'app-server' : 'model-catalog',
+              profile.files,
+              codexReviewOverrides,
+              catalog ? work : catalogWork,
+              undefined,
+              catalog,
+            ),
+            catalogHostPath: catalogPath, catalogPath, system, input, signal, checkCurrent: verify,
           });
         } finally { await rm(scratch, { recursive: true, force: true }); }
       },

@@ -4,9 +4,10 @@
  * is a signed card-click turn (services/card-click-turn.ts): the clicker's
  * permissions are checked and the text is sent to this session as their turn.
  *
- * The row sits directly above the signature footer row. Legacy reply cards get
- * it by a CardKit element insert (the answer body is never rewritten); unified
- * reply cards render it from their record.
+ * The row sits above the signature footer row (and the collapsed activity panel
+ * when present). Legacy reply cards get it by a CardKit element insert (the
+ * answer body is never rewritten); unified reply cards render it from their
+ * record.
  */
 import { CARD_CLICK_TURN_ACTION, CARD_CLICK_TURN_MAX_EDITED_PROMPT_CHARS } from '../../services/card-click-turn.js';
 import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';

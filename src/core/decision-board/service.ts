@@ -128,6 +128,7 @@ import {
   summarizeBoardSteps,
 } from './model.js';
 import { resolveBoardCardConfig } from './task-board-config.js';
+import type { StewardSnapshotBoardData, StewardSnapshotBoardQuery } from '../steward/snapshot.js';
 import { boardDraftContentFingerprint } from './fingerprint.js';
 import {
   TASK_BOARD_ACTION_INTERACT,
@@ -456,6 +457,30 @@ export class DecisionBoardService {
       }
     }
     return this.storeRef;
+  }
+
+  /** Narrow, read-only board input for `botmux steward snapshot`.
+   * Deliberately does not reconcile drafts, sweep hints, sync cards or deliver batches. */
+  snapshotForSteward(query: StewardSnapshotBoardQuery): StewardSnapshotBoardData {
+    this.requireSteward();
+    const snapshot = this.store().snapshotForSteward(this.appId, {
+      view: query.view,
+      staleHours: query.staleHours,
+      now: query.now,
+      limit: query.candidateLimit,
+    });
+    return {
+      items: snapshot.items,
+      // Global batch counting is already in the aggregate; never read every decision for a snapshot.
+      pendingDecisions: [],
+      overview: snapshot.overview,
+      omittedItems: snapshot.omittedItems,
+    };
+  }
+
+  /** Share the existing bounded/cached PR reader; the caller controls the explicit opt-in. */
+  async prStateForSteward(ref: string): Promise<PrMergeState | undefined> {
+    return this.deps.prState?.(ref);
   }
 
   close(): void {

@@ -42,7 +42,7 @@ Filtering rules:
 - **Only the bot's own CLI is listed**: a Pi bot won't list Codex or TRAE panes, so the CLI behind the bot never changes silently.
 - **Botmux's own sessions are hidden**: persistent `bmx-*` sessions and any session Botmux already manages (open or closed) are excluded. To bring back a Botmux session you closed, use "Resume session" on its session card.
 - **A running session never shows up again under History.**
-- **History lists at most the 20 most recent sessions.** Use search to narrow it down, or run `/adopt <session ID>` directly.
+- **History lists at most the 20 most recent sessions.** To resume an older Codex terminal session, send `/adopt <full session ID>`. Botmux looks in the current bot's Codex history directory. You can still confirm a selection on an existing card after newer sessions push it off the list.
 - **Only the person who summoned the card can use it.** Others should send their own `/adopt`.
 
 CLIs that support History: Claude Code, Codex, TRAE CLI, Grok, OpenCode / OpenCode 2, Antigravity, Genius. For other CLIs the card shows live sessions only.
@@ -81,6 +81,10 @@ If the ID belongs to a Botmux session:
 - In **another topic** → it isn't moved here. You're asked to tap "Resume session" in the original topic, or run `botmux resume <id>` locally.
 
 ## Notes for Codex users
+
+**Explicitly choose a Codex `/adopt` history directory.** For a Lark Codex CLI bot, open the Dashboard’s advanced model settings and set **/adopt history directory** (`codexAdoptHistoryDir`) to the Codex home containing `sessions`, not the `sessions` subdirectory. When the field is empty or cleared, existing launch-aware discovery is preserved: history is read from the directory in effect for the topic, falling back to the CLI’s default location when no launch directory is available.
+
+When set, this directory is the bot’s explicit `/adopt` history source. It does not change live terminals, the model, the account, or the topic’s launch configuration. An explicitly selected history home must match the topic’s effective Codex launch home before Botmux will resume a session; a mismatch is reported and refused without switching accounts or launch environments. If you change the configuration or directory while picking a session, run `/adopt` again.
 
 **Drafts are never overwritten.** If the adopted Codex terminal has an unsubmitted local draft, Botmux keeps the draft, doesn't append the Lark message, and asks you to submit or clear it in the terminal before resending. Orca terminals behave the same way, and Botmux also stops if it can't reach Orca to confirm the composer is empty.
 

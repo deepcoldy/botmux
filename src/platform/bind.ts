@@ -12,6 +12,8 @@ import {
   readPlatformBinding,
   readPlatformBindingSnapshot,
   readRetiredPlatformMachineIds,
+  readPendingPlatformOAuthCleanup,
+  clearPendingPlatformOAuthCleanup,
   rotatePendingPlatformMachineId,
   setPrimaryPlatformBinding,
   upsertPlatformBinding,
@@ -30,7 +32,7 @@ import { callDashboard, type DashboardResult } from '../cli/dashboard-endpoint.j
 import { formatDashboardSuccessLines } from '../cli/dashboard-command.js';
 import { readGlobalConfig, mergeGlobalConfig, updateGlobalConfig, type GlobalConfig } from '../global-config.js';
 import { isManagedAgentHostCommandContext } from './host-command-context.js';
-import { platformMachineBaseUrlForBinding } from './machine-url.js';
+import { normalizePlatformSubdomainSeparator, platformHistoricalMachineBaseUrlsForBinding, platformMachineBaseUrlForBinding } from './machine-url.js';
 import type { repairOpenPlatformRedirects } from '../setup/open-platform-redirect-repair.js';
 
 export const BIND_CREDENTIAL_MAX_BYTES = 64 * 1024;
@@ -391,6 +393,7 @@ function machineRemoteUrl(binding: PlatformBinding): string {
   return base;
 }
 
+
 /** 绑定已经提交后补齐本机所有自建飞书 Bot 的回调白名单。登录态缺失、超时或
  *  单 Bot 失败都只给下一步指引，绝不把已成功的 bind 改判为失败。 */
 async function repairRedirectsAfterBinding(deps: BindCommandDependencies): Promise<void> {
@@ -655,6 +658,7 @@ async function bindWithCredential(
     error?: string;
     viewerBaseUrl?: unknown;
     tunnelBaseUrl?: unknown;
+    subdomainSeparator?: unknown;
   };
   if (response.status < 200 || response.status >= 300 || !body.machineToken) {
     const reason = body.error || `HTTP ${response.status}`;
@@ -663,12 +667,14 @@ async function bindWithCredential(
   }
   assertBindResponseMachineIdentity(plan, body.machineId);
   const companionOrigins = companionOriginsFromBindResponse(plan, body);
+  const subdomainSeparator = normalizePlatformSubdomainSeparator(body.subdomainSeparator, platformUrl);
   await finishSuccessfulBinding({
     platformUrl,
     machineId: existing?.machineId || plan.aliasBinding?.machineId || body.machineId || machineId,
     machineToken: body.machineToken,
     name,
     ...(companionOrigins ? { companionOrigins } : {}),
+    ...(subdomainSeparator ? { subdomainSeparator } : {}),
   }, makePrimary, deps, snapshot, machineId, existing, plan.aliasBinding);
 }
 
@@ -822,6 +828,7 @@ async function bindWithUrlLogin(
           error?: string;
           viewerBaseUrl?: unknown;
           tunnelBaseUrl?: unknown;
+          subdomainSeparator?: unknown;
         };
         if (isMachineRetiredResponse(polled)) {
           rotateRetiredMachineId();
@@ -854,6 +861,7 @@ async function bindWithUrlLogin(
         if (approvedMachineId !== machineId && (echoedRetiredRequest || echoedReplacedCommitted)) {
           throw new BindFailure(`平台在新机器 ID 获批后仍返回已停用的旧机器 ID，未写入绑定；请执行 botmux bind ${platformUrl} --fresh 重试。`);
         }
+        const subdomainSeparator = normalizePlatformSubdomainSeparator(body.subdomainSeparator, platformUrl);
         await finishSuccessfulBinding({
           platformUrl,
           // Rotation must not be undone by the stale pre-request snapshot. A
@@ -863,6 +871,7 @@ async function bindWithUrlLogin(
           machineToken: body.machineToken,
           name,
           ...(companionOrigins ? { companionOrigins } : {}),
+          ...(subdomainSeparator ? { subdomainSeparator } : {}),
         }, makePrimary, deps, { ...snapshot, revision: bindingRevision }, machineId, existing, plan.aliasBinding);
         return;
       }
@@ -1044,11 +1053,29 @@ function machineRemoteUrlMatchesPlatform(configured: string, platformUrl: string
   try {
     const callback = new URL(configured);
     const platform = new URL(normalizePersistedPlatformUrl(platformUrl));
-    const machineLabel = callback.hostname.split('.')[0] ?? '';
-    return callback.protocol === platform.protocol
-      && callback.pathname === '/' && !callback.search && !callback.hash
-      && /^m-[a-z0-9-]+$/i.test(machineLabel)
-      && callback.host === `${machineLabel}.${platform.host}`;
+    if (callback.protocol !== platform.protocol
+      || callback.pathname !== '/' || callback.search || callback.hash) {
+      return false;
+    }
+    const host = callback.host;
+    const platformHost = platform.host;
+    const machineLabelLooksValid = (label: string): boolean => /^m-[a-z0-9-]+$/i.test(label);
+    // 嵌套形态：m-<id>.<platform-host>（分隔符 "."）。
+    const nestedSuffix = `.${platformHost}`;
+    if (host.endsWith(nestedSuffix)
+      && machineLabelLooksValid(host.slice(0, -nestedSuffix.length))) {
+      return true;
+    }
+    // 扁平形态：m-<id>-<platform-host>（平台下发 "-"）。仅在平台主机满足扁平
+    // 资格时接受，避免把 apex 等不可能生成扁平地址的主机上的误配回调判为本机地址。
+    if (normalizePlatformSubdomainSeparator('-', platform.href) === '-') {
+      const flatSuffix = `-${platformHost}`;
+      if (host.endsWith(flatSuffix)
+        && machineLabelLooksValid(host.slice(0, -flatSuffix.length))) {
+        return true;
+      }
+    }
+    return false;
   } catch {
     return false;
   }
@@ -1069,13 +1096,16 @@ export async function cmdUnbind(
     if (args.length > 1 || (args[0] === '--all' && args.length !== 1)) {
       throw new BindFailure('用法: botmux unbind [平台地址 | --all]');
     }
+    const current = (dependencies.readGlobalConfig ?? readGlobalConfig)();
+    const configured = typeof current.oauthRedirectBase === 'string' && current.oauthRedirectBase.trim()
+      ? current.oauthRedirectBase.trim().replace(/\/+$/, '') : undefined;
     // One locked operation收口 binding 删除 / pending 清理 / revision 推进，
     // 避免「读到空 → approval 提交 → 取消」之类的临界区交叠留下绑定或复活。
     const outcome = args[0] === '--all'
-      ? unbindPlatformAtomic({ mode: 'all' })
+      ? unbindPlatformAtomic({ mode: 'all' }, configured)
       : args[0]
-        ? unbindPlatformAtomic({ mode: 'url', url: args[0] })
-        : unbindPlatformAtomic({ mode: 'sole' });
+        ? unbindPlatformAtomic({ mode: 'url', url: args[0] }, configured)
+        : unbindPlatformAtomic({ mode: 'sole' }, configured);
 
     if (outcome.kind === 'multiple') {
       console.error('当前绑定了多个平台；为避免误删，请指定 <平台地址> 或 --all：');
@@ -1083,16 +1113,22 @@ export async function cmdUnbind(
       process.exitCode = 1;
       return;
     }
-    // Cleanup is deliberately before the empty/pending early returns: if the
-    // first attempt removed the binding but failed the config write, an explicit
-    // retry must still recognize and clear the persisted dead callback.
-    const current = (dependencies.readGlobalConfig ?? readGlobalConfig)();
-    if (typeof current.oauthRedirectBase === 'string' && current.oauthRedirectBase.trim()) {
-      const configured = current.oauthRedirectBase.trim().replace(/\/+$/, '');
-      let stale = (outcome.kind === 'removed' || outcome.kind === 'all' ? outcome.removed : [])
-        .some(binding => machineRemoteUrl(binding) === configured);
-      if (!stale && args[0] && args[0] !== '--all') {
-        stale = machineRemoteUrlMatchesPlatform(configured, args[0]);
+    // Cleanup is deliberately before the empty/pending early returns: exact
+    // identity/base records persisted before deletion make manual retries safe.
+    if (configured) {
+      const removed = outcome.kind === 'removed' || outcome.kind === 'all' ? outcome.removed : [];
+      const scopedUrl = args[0] && args[0] !== '--all'
+        ? normalizePersistedPlatformUrl(args[0]) : undefined;
+      const pending = readPendingPlatformOAuthCleanup();
+      let stale = removed.some(binding => platformHistoricalMachineBaseUrlsForBinding(binding).includes(configured))
+        || pending.some(item => item.configuredBase === configured
+          && (scopedUrl === undefined || item.platformUrl === scopedUrl));
+      // The generic matcher has no machine identity. Use it only when no removed
+      // row is available and provenance is automatic; never guess with a manual
+      // callback or override an exact identity mismatch from this unbind.
+      if (!stale && removed.length === 0 && scopedUrl
+        && current.oauthRedirectBaseSource === 'platform_auto') {
+        stale = machineRemoteUrlMatchesPlatform(configured, scopedUrl);
       }
       // An auto-provenance value on a completely empty sole binding store is
       // always safe to retire, including a no-argument retry.
@@ -1103,6 +1139,7 @@ export async function cmdUnbind(
         (dependencies.mergeGlobalConfig ?? mergeGlobalConfig)(automatic
           ? { oauthRedirectBase: undefined, oauthRedirectBaseSource: null }
           : { oauthRedirectBase: null });
+        clearPendingPlatformOAuthCleanup(configured, scopedUrl);
         console.log('  已清除解绑平台的 OAuth 回调基址，后续授权退回本机回环粘贴流程');
       }
     }

@@ -26,6 +26,9 @@ import {
 } from '../core/session-discovery.js';
 import { discoverAdoptableZellijSessions } from '../core/zellij-adopt-discovery.js';
 import { discoverAdoptableOrcaSessions } from '../core/orca-adopt-discovery.js';
+import { codexHome } from './codex-paths.js';
+import { findCodexRolloutSetByPid } from './codex-transcript.js';
+import { processOpenFilesDenial } from '../utils/process-open-files.js';
 import { enrichAdoptLiveSessions } from './adopt-live-enrich.js';
 
 export type LiveAdoptableSession = AdoptableSession | ZellijAdoptableSession | OrcaAdoptableSession;
@@ -52,6 +55,8 @@ export interface CollectAdoptCandidatesOptions {
 }
 
 export interface AdoptCandidates {
+  /** Invalidate old card pages immediately when the operator sets or clears the override. */
+  codexAdoptHistoryDir?: string | null;
   sessions: LiveAdoptableSession[];
   resumable: ResumableSession[];
   /** The resume cap applied, so the card can show a truncation hint. */
@@ -61,12 +66,88 @@ export interface AdoptCandidates {
    *  a running pane is not re-imported as history. The adopt-confirm card
    *  re-discovery borrows the same set from the cached snapshot. */
   liveSessionIds: Set<string>;
+  /** A live Codex pid's rollout table was unreadable during collection. The
+   *  cached exclusion set is then incomplete; a fresh snapshot must still
+   *  block resume confirmations (see card-handler) rather than fail open. */
+  liveEnumerationFailed?: boolean;
 }
 
-/** Build the live-pane exclusion set for disk-resume discovery. Shared by the
- *  initial collection and any later ID-precise re-query so the two cannot drift. */
+/** Result of building the live-pane exclusion set. */
+export interface LiveExclusionSet {
+  ids: Set<string>;
+  /** A Codex pane pid's open rollout table could not be proven readable
+   *  (fd enumeration unavailable or denied). An exact-ID resume must fail
+   *  closed rather than import a session that may still be live. */
+  codexEnumerationFailed: boolean;
+}
+
+/** Build the live-pane exclusion set for disk-resume discovery.
+ *
+ *  Codex exclusion is membership-based over EVERY rollout fd held by each
+ *  pane pid — top-level, internal/subagent, and ambiguous multi-top-level
+ *  tables alike — so it never depends on selecting a single top-level id
+ *  (which is undefined precisely in those ambiguous cases). Other CLIs use
+ *  their reported `sessionId`. Shared by the initial collection and any later
+ *  ID-precise re-query so the two cannot drift. */
+export function collectLiveExclusionSet(sessions: readonly LiveAdoptableSession[]): LiveExclusionSet {
+  const ids = new Set<string>();
+  let codexEnumerationFailed = false;
+  for (const session of sessions) {
+    if (session.sessionId) ids.add(session.sessionId);
+    if (session.cliId !== 'codex' || typeof session.cliPid !== 'number') continue;
+    const rolloutIds = findCodexRolloutSetByPid(session.cliPid);
+    if (rolloutIds === undefined || processOpenFilesDenial(session.cliPid)) {
+      codexEnumerationFailed = true;
+      continue;
+    }
+    for (const id of rolloutIds) ids.add(id);
+  }
+  return { ids, codexEnumerationFailed };
+}
+
+/** Back-compat id-only view; use {@link collectLiveExclusionSet} for targeted
+ *  lookups that must fail closed when Codex fd enumeration is unreadable. */
 export function collectLiveSessionIds(sessions: readonly LiveAdoptableSession[]): Set<string> {
-  return new Set(sessions.flatMap(s => (s.sessionId ? [s.sessionId] : [])));
+  return collectLiveExclusionSet(sessions).ids;
+}
+
+/** Enumerate this bot CLI's currently live adoptable panes (tmux/herdr,
+ *  zellij, orca), excluding herdr targets already owned by active botmux
+ *  sessions. Shared by first render and cache-miss confirm re-validation so
+ *  both build the same live-session exclusion set. */
+export async function collectLiveAdoptableSessions(
+  botCliId: string | undefined,
+  runtimeExecutable: string | undefined,
+  activeSessions: Map<string, DaemonSession>,
+): Promise<LiveAdoptableSession[]> {
+  const ownedHerdrTargets = [...activeSessions.values()].flatMap((active) => {
+    const target = active.session.persistentBackendTarget;
+    return active.session.status === 'active'
+      && !active.adoptedFrom
+      && target?.backendType === 'herdr'
+      && !!target.agentName
+      ? [{ sessionName: target.sessionName, agentName: target.agentName }]
+      : [];
+  });
+  // Only a structured cliRuntime asserts exact process identity. A legacy
+  // cliPathOverride may be a wrapper/router whose child is still stock Codex;
+  // preserving the one-argument path keeps those existing bots discoverable.
+  const tmuxAndHerdr = runtimeExecutable
+    ? discoverAdoptableSessions(botCliId as any, runtimeExecutable)
+    : discoverAdoptableSessions(botCliId as any);
+  const zellij = runtimeExecutable
+    ? discoverAdoptableZellijSessions(botCliId as any, runtimeExecutable)
+    : discoverAdoptableZellijSessions(botCliId as any);
+  const orca = await discoverAdoptableOrcaSessions(botCliId as any, runtimeExecutable);
+  orca.sort((a, b) => (b.lastOutputAt ?? 0) - (a.lastOutputAt ?? 0));
+  return [
+    ...excludeOwnedHerdrAdoptTargets(
+      tmuxAndHerdr,
+      ownedHerdrTargets,
+    ),
+    ...zellij,
+    ...orca,
+  ];
 }
 
 /**
@@ -95,38 +176,12 @@ export async function collectAdoptCandidates(
 ): Promise<AdoptCandidates> {
   // Only offer live panes for THIS bot's configured CLI (adopting another
   // CLI's pane would silently change the agent behind the bot).
-  const ownedHerdrTargets = [...activeSessions.values()].flatMap((active) => {
-    const target = active.session.persistentBackendTarget;
-    return active.session.status === 'active'
-      && !active.adoptedFrom
-      && target?.backendType === 'herdr'
-      && !!target.agentName
-      ? [{ sessionName: target.sessionName, agentName: target.agentName }]
-      : [];
-  });
-  // Only a structured cliRuntime asserts exact process identity. A legacy
-  // cliPathOverride may be a wrapper/router whose child is still stock Codex;
-  // preserving the one-argument path keeps those existing bots discoverable.
-  const tmuxAndHerdr = runtimeExecutable
-    ? discoverAdoptableSessions(botCliId as any, runtimeExecutable)
-    : discoverAdoptableSessions(botCliId as any);
-  const zellij = runtimeExecutable
-    ? discoverAdoptableZellijSessions(botCliId as any, runtimeExecutable)
-    : discoverAdoptableZellijSessions(botCliId as any);
-  const orca = await discoverAdoptableOrcaSessions(botCliId as any, runtimeExecutable);
-  orca.sort((a, b) => (b.lastOutputAt ?? 0) - (a.lastOutputAt ?? 0));
-  const sessions: LiveAdoptableSession[] = [
-    ...excludeOwnedHerdrAdoptTargets(
-      tmuxAndHerdr,
-      ownedHerdrTargets,
-    ),
-    ...zellij,
-    ...orca,
-  ];
+  const sessions = await collectLiveAdoptableSessions(botCliId, runtimeExecutable, activeSessions);
   // A session running in a pane is offered above as a live entry; don't list
   // its transcript again as history (resuming it would start a second CLI on
   // the same session). Excluded inside the adapter, before the resume cap.
-  const liveSessionIds = collectLiveSessionIds(sessions);
+  const liveExclusion = collectLiveExclusionSet(sessions);
+  const liveSessionIds = liveExclusion.ids;
   // Names for the live herdr entries are looked up alongside the history scan,
   // not after it, and on the final list (owned panes already excluded) so tab
   // counts match the card. It never rejects and never outlasts its budget.
@@ -135,15 +190,32 @@ export async function collectAdoptCandidates(
   // Resume needs the bot's own CLI binary, so only offer it when known.
   const resumable = botCliId
     ? options.targetId !== undefined
-      ? await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds, options.botEnv, options.targetId)
+      // Cannot prove the target is not live when a Codex fd table is unreadable:
+      // fail closed and let the caller reply not-found instead of duplicating.
+      ? liveExclusion.codexEnumerationFailed
+        ? []
+        : await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds, options.botEnv, options.targetId)
       : options.botEnv
         ? await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds, options.botEnv)
         : await discoverResumable(botCliId, cliPathOverride, activeSessions, resumeLimit, liveSessionIds)
     : [];
-  return { sessions: await enriched, resumable, resumeLimit, liveSessionIds };
+  return { sessions: await enriched, resumable, resumeLimit, liveSessionIds, liveEnumerationFailed: liveExclusion.codexEnumerationFailed };
 }
 
 // ─── Snapshot cache (keyed by card root message id) ─────────────────────────
+
+// A visible root can host more than one session. Keep Codex history and
+// live exclusions scoped to the account whose files were actually scanned.
+// This key is daemon-local and never becomes a card action value.
+export function adoptPickerCacheKey(
+  rootId: string,
+  cliId: string | undefined,
+  ds: DaemonSession | undefined,
+  botEnv: NodeJS.ProcessEnv | undefined,
+): string {
+  if (cliId !== 'codex') return rootId;
+  return JSON.stringify([rootId, ds?.larkAppId, ds?.session.sessionId, botEnv?.CODEX_HOME ?? codexHome()]);
+}
 
 interface CacheEntry {
   at: number;

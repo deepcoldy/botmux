@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 
-import type { BotConfig } from '../bot-registry.js';
+import { effectiveDefaultWorkingDir, type BotConfig } from '../bot-registry.js';
+import { parseWorkingDirList } from '../utils/working-dir.js';
 import { config } from '../config.js';
 import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import { canonicalJson } from '../utils/canonical-input-hash.js';
@@ -8,6 +9,8 @@ import { resolveCliRuntime, snapshotCliRuntime } from '../adapters/cli/runtime.j
 import { rawCliExecutable, createCliAdapterSync, resolveEffectiveCliId } from '../adapters/cli/registry.js';
 import { resolvePairedSpawnBackendType } from './persistent-backend.js';
 import { resolveEffectiveQoderPermissionMode } from '../services/qoder-permission-mode.js';
+import { botConfigSandboxMode } from '../adapters/cli/sandbox-mode.js';
+import { isGuestRestrictingPolicy } from './guest-tool-policy.js';
 import {
   DISPATCH_LAUNCH_BACKEND_TYPES,
   DISPATCH_LAUNCH_OVERRIDE_CLI_IDS,
@@ -29,10 +32,25 @@ function digest(value: unknown): string {
   return `sha256:${createHash('sha256').update(canonicalJson(value), 'utf8').digest('hex')}`;
 }
 
+// Use configured strings, never the resolving daemon's HOME or cwd. The
+// default is ordered, but the remaining selectable roots form a set.
+function workingDirIdentity(bot: BotConfig) {
+  const workingDir = effectiveDefaultWorkingDir(bot) ?? bot.workingDir ?? null;
+  const roots = new Set(parseWorkingDirList([bot.workingDir, bot.workingDirs]));
+  if (workingDir) roots.delete(workingDir);
+  return { workingDir, ...(roots.size ? { workingDirs: [...roots].sort() } : {}) };
+}
+
 /** Freeze exactly the target-controlled launch inputs supported by dispatch launch v1. */
 export function resolveDispatchLaunchIdentity(bot: BotConfig, targetDefaults = false): DispatchLaunchIdentityV1 {
   const policy = bot.dispatchLaunchPolicy;
   if (!targetDefaults && !policy?.enabled) throw new Error('dispatch launch policy is unavailable');
+  // Dispatch sessions are bot-triggered and have no per-turn owner evidence or
+  // restricted-lane birth transaction. Refuse the combination at prepare,
+  // start and the final pre-fork identity fence instead of launching unrestricted.
+  if (botConfigSandboxMode(bot) === 'readonly' || isGuestRestrictingPolicy(bot.guestToolPolicy)) {
+    throw new Error('dispatch launch does not support readonly or guarded guest tool policy sessions');
+  }
   const codexRpcInput = resolveBotCodexRpcInput(bot, config.codexRpcInputDefault);
   if (bot.existingAppServer !== undefined) {
     throw new Error(
@@ -87,7 +105,7 @@ export function resolveDispatchLaunchIdentity(bot: BotConfig, targetDefaults = f
       dshRuntime: bot.cliId === 'dsh' ? bot.dshRuntime ?? 'official' : null,
       modelBackendVariant: bot.modelBackendVariant ?? null,
       backendType, model: bot.model ?? null, reasoningEffort: bot.reasoningEffort ?? null,
-      workingDir: bot.defaultWorkingDir ?? bot.workingDir ?? null,
+      ...workingDirIdentity(bot),
       // Qoder's startup permission mode changes the emitted --permission-mode
       // argv, so the final identity fence must cover its effective value
       // (including the disableCliBypass ceiling); otherwise a default->yolo
@@ -149,7 +167,7 @@ export function dispatchLaunchBindingConfigDigest(bot: BotConfig): string {
     codexRpcInput: bot.codexRpcInput ?? null,
     model: bot.model ?? null,
     reasoningEffort: bot.reasoningEffort ?? null,
-    workingDir: bot.defaultWorkingDir ?? bot.workingDir ?? null,
+    ...workingDirIdentity(bot),
     ...(bot.cliId === 'qodercli'
       ? {
         qoderPermissionMode: bot.qoderPermissionMode ?? null,
@@ -201,6 +219,14 @@ export function validateDispatchLaunchBindingTarget(input: {
   expectedBindingConfigDigest?: string;
 }): { ok: true; policyDigest?: string; bindingConfigDigest?: string } | (DispatchLaunchFailure & { reason: string }) {
   const { targetBot } = input;
+  if (botConfigSandboxMode(targetBot) === 'readonly' || isGuestRestrictingPolicy(targetBot.guestToolPolicy)) {
+    return {
+      ok: false,
+      errorCode: 'UNSUPPORTED_HARNESS',
+      reason: 'launch_identity_unsupported',
+      message: 'dispatch launch does not support readonly or guarded guest tool policy sessions',
+    };
+  }
   const currentPolicy = targetBot.dispatchLaunchPolicy;
   if (input.expectedPolicyDigest !== undefined) {
     const currentDigest = currentPolicy ? dispatchLaunchPolicyDigest(currentPolicy) : undefined;

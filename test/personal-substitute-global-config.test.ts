@@ -8,6 +8,7 @@ import {
   writePersonalSubstituteMigrationConfig,
 } from '../src/global-config.js';
 import { composeEffectiveSubstituteMode } from '../src/core/personal-substitute-runtime.js';
+import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
 
 describe('personalSubstitute global persistence', () => {
   let dir: string;
@@ -26,22 +27,63 @@ describe('personalSubstitute global persistence', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('round-trips active hours and rejects malformed schedules without overwriting the last choice', () => {
+    const activeHours = { enabled: true, start: '21:00', end: '10:00', weekendAllDay: true };
+    writePersonalSubstituteConfig({ enabled: false, activeHours });
+    expect(readGlobalConfig({ fresh: true }).personalSubstitute?.activeHours).toEqual(activeHours);
+    for (const bad of [null, { ...activeHours, start: '24:00' }, { ...activeHours, additional: [null] }]) {
+      expect(() => writePersonalSubstituteConfig({
+        enabled: false,
+        activeHours: bad as PersonalSubstituteGlobalConfig['activeHours'],
+      })).toThrow('invalid_personalSubstitute_activeHours');
+      expect(readGlobalConfig({ fresh: true }).personalSubstitute?.activeHours).toEqual(activeHours);
+    }
+  });
+
   it('atomically replaces known fields while preserving future and unrelated keys', () => {
     const written = writePersonalSubstituteConfig({
       enabled: true,
       transport: 'platform',
       targetBotAppId: 'cli_target',
       targets: [{ openId: 'ou_owner' }],
+      ownerDmStreamingCard: false,
       triggerPrefixes: ['/ai', '!ai'],
       customPrompt: 'Brief answer',
       readOnlyTools: true,
     });
     expect(written).toMatchObject({ enabled: true, targetBotAppId: 'cli_target' });
-    expect(readGlobalConfig({ fresh: true }).personalSubstitute).toMatchObject({ enabled: true, targetBotAppId: 'cli_target' });
+    expect(readGlobalConfig({ fresh: true }).personalSubstitute).toMatchObject({
+      enabled: true, targetBotAppId: 'cli_target', ownerDmStreamingCard: false,
+    });
     const raw = JSON.parse(readFileSync(path, 'utf-8'));
     expect(raw.unknownTopLevel).toEqual({ keep: true });
     expect(raw.personalSubstitute.futureNested).toEqual({ keep: true });
     expect(raw.personalSubstitute.transport).toBe('platform');
+  });
+
+  it('strips residual retired keys on save while preserving future keys', () => {
+    const raw = JSON.parse(readFileSync(path, 'utf-8'));
+    Object.assign(raw.personalSubstitute, {
+      dutyMode: 'bad', ownerPresencePauseMinutes: 'bad', explicitPrefixBypassesPresencePause: 'bad',
+      pauseCommand: null, resumeCommand: [null], keywords: 'bad', progressReminderSec: -1,
+      chatScope: 'bad', chats: 'bad', excludedChats: [null], alwaysOnChats: 42,
+      dmScope: 'owner_self_only', ownerCommandEnabled: false, ownerCommandChats: ['oc_retired'],
+      ownerCommandPrefixes: ['!'], topicGroups: true, topicActiveSessionTrigger: false,
+    });
+    writeFileSync(path, JSON.stringify(raw));
+
+    expect(() => readGlobalConfig({ fresh: true, strict: true })).not.toThrow();
+    writePersonalSubstituteConfig({ enabled: false, customPrompt: 'Updated' });
+    const saved = JSON.parse(readFileSync(path, 'utf-8'));
+    expect(saved.personalSubstitute).toMatchObject({ enabled: false, customPrompt: 'Updated' });
+    expect(saved.personalSubstitute.futureNested).toEqual({ keep: true });
+    for (const key of [
+      'dutyMode', 'ownerPresencePauseMinutes', 'explicitPrefixBypassesPresencePause',
+      'pauseCommand', 'resumeCommand', 'keywords', 'progressReminderSec',
+      'chatScope', 'chats', 'excludedChats', 'alwaysOnChats',
+      'dmScope', 'ownerCommandEnabled', 'ownerCommandChats', 'ownerCommandPrefixes',
+      'topicGroups', 'topicActiveSessionTrigger',
+    ]) expect(saved.personalSubstitute).not.toHaveProperty(key);
   });
 
   it('retains the valid unique target when a later hand edit is semantically invalid', () => {

@@ -18,10 +18,14 @@ export const SECRETARY_V2_USAGE = [
   '  botmux secretary task <ref> [--status doing|waiting_you|delivered|done|failed|cancelled] [--title …] [--note … | --note-file -] [--artifact repo|branch|commit|deployed|url=<值>]',
   '  botmux secretary task <ref> --reopen [--note …]',
   '  botmux secretary inbox [--chat <oc_id>] [--only-unread] [--limit N]',
+  '  botmux secretary quoted <om_id>（只读本轮群消息实际引用的内容，不下载附件）',
+  '  botmux secretary deliver [--mention <ou_id|Bot名>]… [--confirm]（本轮主人私聊「告诉 群全名：原文」）',
+  '  botmux secretary deliver --chat <oc_id> [--mention <ou_id|Bot名>]… [--confirm] (--text … | --text-file -)',
+  '  仅按主人明确要求投送。内部群默认直发；敏感内容加 --confirm，外部或受众未知强制确认。通知执行 Bot 先 read 查名单，再用 --mention 触发，不能只写名字。',
   '  botmux secretary read (<ref|nodeId> | --chat <oc_id> [--topic <om_id>]) [--limit N] [--page-token <token>]',
   '  botmux secretary nudge <ref> [--mention <ou_id>]… (--text … | --text-file -)',
   '  botmux secretary find <关键词> [--week YYYY-Www] [--limit N]',
-  '所有写命令可加 --request-id <id>：同一回合内用同一个 id 重试不会重复记账或重复发送。',
+  'deliver 每条主人请求只允许一次投送，群内只投原群原话题；派活用 deliver --mention 写清分工，nudge 默认提醒任务执行者。其他写命令可加 --request-id <id> 避免重复记账或重复发送。',
 ].join('\n');
 
 const VALUE_FLAGS = new Set([
@@ -37,18 +41,18 @@ interface ParsedArgs {
   bools: Set<string>;
 }
 
-function parseArgs(argv: string[]): ParsedArgs {
+function parseArgs(argv: string[], delivery = false): ParsedArgs {
   const positionals: string[] = [];
   const flags = new Map<string, string[]>();
   const bools = new Set<string>();
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
-    if (BOOL_FLAGS.has(arg)) { bools.add(arg); continue; }
+    if (BOOL_FLAGS.has(arg) || (delivery && arg === '--confirm')) { bools.add(arg); continue; }
     const eq = arg.indexOf('=');
     const name = arg.startsWith('--') && eq > 0 ? arg.slice(0, eq) : arg;
     if (VALUE_FLAGS.has(name)) {
       const value = eq > 0 && arg.startsWith('--') ? arg.slice(eq + 1) : argv[++i];
-      if (value === undefined) throw new Error(`${name} 需要一个值`);
+      if (value === undefined || (delivery && eq < 0 && value.startsWith('--'))) throw new Error(`${name} 需要一个值`);
       const list = flags.get(name) ?? [];
       if (list.length > 0 && !REPEATABLE.has(name)) throw new Error(`${name} 只能写一次`);
       list.push(value);
@@ -95,6 +99,22 @@ function noExtra(p: ParsedArgs, max: number): void {
 export function parseSecretaryV2Args(argv: string[], readStdin: () => string): SecretaryV2Action {
   const [group, ...rest] = argv;
   if (!group) throw new Error(SECRETARY_V2_USAGE);
+  if (group === 'deliver') {
+    if (!rest.length) return { action: 'deliver' };
+    const parsed = parseArgs(rest, true);
+    if (parsed.positionals.length || [...parsed.bools].some(flag => flag !== '--confirm')
+      || [...parsed.flags.keys()].some(flag => !['--chat', '--text', '--text-file', '--mention'].includes(flag))) {
+      throw new Error('deliver 只接受 --chat、--text/--text-file、--mention 和 --confirm');
+    }
+    const chat = one(parsed, '--chat');
+    const text = body(parsed, '--text', '--text-file', readStdin);
+    return normalizeSecretaryV2Action({ action: 'deliver', mentions: parsed.flags.get('--mention'),
+      confirm: parsed.bools.has('--confirm') || undefined, proposal: chat === undefined && text === undefined ? undefined : { chat, text } });
+  }
+  if (group === 'quoted') {
+    if (rest.length !== 1) throw new Error('用法：botmux secretary quoted <om_id>');
+    return normalizeSecretaryV2Action({ action: 'quoted', messageId: rest[0] });
+  }
   if (group === 'node') {
     const [sub, ...tail] = rest;
     const p = parseArgs(tail);
@@ -241,7 +261,7 @@ export function normalizeSecretaryV2Action(raw: unknown): SecretaryV2Action {
   const strList = (k: string): string[] | undefined => {
     const v = r[k];
     if (v === undefined) return undefined;
-    if (!Array.isArray(v) || v.length > 20 || v.some(x => typeof x !== 'string' || x.length > 100)) throw new Error(`invalid_secretary_field:${k}`);
+    if (!Array.isArray(v) || v.length > 20 || v.some(x => typeof x !== 'string' || !x.trim() || x.length > 100)) throw new Error(`invalid_secretary_field:${k}`);
     return v as string[];
   };
   const opt = <T extends Record<string, unknown>>(o: T) =>
@@ -267,6 +287,25 @@ export function normalizeSecretaryV2Action(raw: unknown): SecretaryV2Action {
       });
     }
     case 'task.reopen': return opt({ action: 'task.reopen', ref: need('ref', 40), note: str('note') });
+    case 'deliver': {
+      if (Object.keys(r).some(key => !['action', 'proposal', 'mentions', 'confirm'].includes(key))) throw new Error('invalid_secretary_field:deliver');
+      const mentions = strList('mentions');
+      if (mentions?.some(name => !name.trim() || /[\p{C}<>\u2028\u2029]/u.test(name))) throw new Error('invalid_secretary_field:mentions');
+      const options = opt({ action: 'deliver' as const, mentions, confirm: bool('confirm') });
+      if (r.proposal === undefined) return options;
+      const proposal = r.proposal as Record<string, unknown>;
+      if (!proposal || Object.keys(proposal).some(key => key !== 'chat' && key !== 'text')
+        || typeof proposal.chat !== 'string' || !/^oc_[\w-]{1,97}$/.test(proposal.chat)
+        || typeof proposal.text !== 'string' || !proposal.text.trim() || proposal.text.length > 4000) {
+        throw new Error('投送草稿需要群 ID 和非空正文（最多 4000 字符）');
+      }
+      return { ...options, proposal: { chat: proposal.chat, text: proposal.text } };
+    }
+    case 'quoted': {
+      const messageId = need('messageId', 100);
+      if (!/^om_[\w-]+$/.test(messageId)) throw new Error('invalid_secretary_field:messageId');
+      return { action: 'quoted', messageId };
+    }
     case 'inbox': {
       const chat = str('chat', 100);
       if (chat !== undefined && !/^oc_[A-Za-z0-9_-]+$/.test(chat)) throw new Error('invalid_secretary_field:chat');

@@ -177,6 +177,814 @@ describe('diagnoseSubmitFailure 屏幕证据', () => {
   });
 });
 
+describe('Claude Code unknown slash command rejection', () => {
+  const claudeScreen = [
+    '● Previous turn completed.',
+    '────────────────────────────────────────',
+    '∷ Unknown command: /worktree',
+    '∷ Args from unknown skill: /root/example-repo',
+    '────────────────────────────────────────',
+    '❯ ',
+    '────────────────────────────────────────',
+    '  bypass permissions on',
+  ].join('\n');
+
+  it('matches the current command in the visible tail and reports its name', () => {
+    const d = diagnoseSubmitFailure({
+      screenText: claudeScreen,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d).toEqual({
+      reason: 'unknown_command',
+      evidence: 'screen',
+      matched: 'unknown_command:claude_code',
+      command: '/worktree',
+      rejectionKey: expect.any(String),
+    });
+  });
+
+  it('recognizes the live Claude 2.1 capture with a titled composer rule and context hint', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '',
+      '∷ Args from unknown skill: /some/path',
+      '                                                                     new task? /clear to save 436.7k tokens',
+      '─────────────────────────────────────────────────────────────────────────────── 会话标题文本 ─',
+      '❯',
+      '────────────────────────────────────────────────────────────────────────────────────────────',
+      '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      baselineScreen: '● Previous turn finished.\n────────────────────────────────────────\n❯ ',
+      currentViewportSize: { cols: 92, rows: 24 },
+      cliId: 'claude-code',
+      submittedInput: '/worktree /some/path',
+      nowMs: NOW,
+    });
+    expect(d).toMatchObject({ reason: 'unknown_command', command: '/worktree' });
+  });
+
+  it('accepts a wrapped unknown-skill argument and blank lines before a titled composer rule', () => {
+    const argumentRow = '∷ Args from unknown skill: /some/long/path/that/reaches/the/viewport/edge';
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '',
+      argumentRow,
+      '  and/then/continues/on/the/next/visual/row',
+      '',
+      ' '.repeat(24) + 'new task? /clear to save 1.2M tokens',
+      '━━━━━━ session title ━',
+      '❯',
+      '────────────────────────────────────────',
+      '  ? for shortcuts',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      baselineScreen: '● Previous turn finished.\n────────────────────────────────────────\n❯ ',
+      currentViewportSize: { cols: argumentRow.length, rows: 24 },
+      cliId: 'claude-code',
+      submittedInput: '/worktree /some/long/path/that/reaches/the/viewport/edge/and/then/continues/on/the/next/visual/row',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+  });
+
+  it('does not treat later assistant prose or a column-0 hint quotation as Claude chrome', () => {
+    for (const laterOutput of [
+      '● The assistant suggests new task? /clear to save 436.7k tokens in its explanation.',
+      'new task? /clear to save 436.7k tokens',
+    ]) {
+      const screenText = [
+        '∷ Unknown command: /worktree',
+        '∷ Args from unknown skill: /some/path',
+        laterOutput,
+        '──────────────────────── 会话标题文本 ─',
+        '❯',
+        '────────────────────────────────────────',
+        '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
+      ].join('\n');
+      const d = diagnoseSubmitFailure({
+        screenText,
+        baselineScreen: '● Previous turn finished.\n────────────────────────────────────────\n❯ ',
+        cliId: 'claude-code',
+        submittedInput: '/worktree /some/path',
+        nowMs: NOW,
+      });
+      expect(d.reason).toBe('unknown');
+    }
+  });
+
+  it('requires horizontal runs on both sides of a titled composer rule', () => {
+    for (const invalidRule of [
+      '──────────────────────── 会话标题文本',
+      '会话标题文本 ────────────────────────',
+      '── 会话标题文本 ─',
+    ]) {
+      const screenText = [
+        '∷ Unknown command: /worktree',
+        '∷ Args from unknown skill: /some/path',
+        ' '.repeat(24) + 'new task? /clear to save 436.7k tokens',
+        invalidRule,
+        '❯',
+        '────────────────────────────────────────',
+        '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
+      ].join('\n');
+      expect(diagnoseSubmitFailure({
+        screenText,
+        baselineScreen: '● Previous turn finished.\n────────────────────────────────────────\n❯ ',
+        cliId: 'claude-code',
+        submittedInput: '/worktree /some/path',
+        nowMs: NOW,
+      }).reason).toBe('unknown');
+    }
+  });
+
+  it('does not accept a chrome-shaped assistant row after the rejection block closes', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '  new task? /clear to save 436.7k tokens',
+      '──────────────────────── 会话标题文本 ─',
+      '❯',
+      '────────────────────────────────────────',
+      '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
+    ].join('\n');
+    expect(diagnoseSubmitFailure({
+      screenText,
+      baselineScreen: '● Previous turn finished.\n────────────────────────────────────────\n❯ ',
+      cliId: 'claude-code',
+      submittedInput: '/worktree /some/path',
+      nowMs: NOW,
+    }).reason).toBe('unknown');
+  });
+
+  it('does not let a changing context hint make a baseline rejection look new', () => {
+    const rejection = [
+      '∷ Unknown command: /worktree',
+      '∷ Args from unknown skill: /some/path',
+      '──────────────────────── 会话标题文本 ─',
+      '❯',
+      '────────────────────────────────────────',
+      '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
+    ];
+    const baselineScreen = [
+      rejection[0],
+      rejection[1],
+      ' '.repeat(24) + 'new task? /clear to save 400.1k tokens',
+      ...rejection.slice(2),
+    ].join('\n');
+    const screenText = [
+      rejection[0],
+      rejection[1],
+      ' '.repeat(24) + 'new task? /clear to save 436.7k tokens',
+      ...rejection.slice(2),
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      baselineScreen,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /some/path',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('accepts leading whitespace before the slash command', () => {
+    const d = diagnoseSubmitFailure({
+      screenText: claudeScreen,
+      cliId: 'claude-code',
+      submittedInput: '  /worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+    expect(d.command).toBe('/worktree');
+  });
+
+  it('ignores foreign-bot and quote metadata prefixes before the command', () => {
+    for (const prefix of [
+      '[来自 协作 Bot 的 @mention]\n@Claude\n',
+      '[用户引用了消息 用 botmux quoted om_example 查看]\n',
+    ]) {
+      const d = diagnoseSubmitFailure({
+        screenText: claudeScreen,
+        cliId: 'claude-code',
+        submittedInput: `${prefix}/worktree /root/example-repo`,
+        nowMs: NOW,
+      });
+      expect(d.reason).toBe('unknown_command');
+      expect(d.command).toBe('/worktree');
+    }
+  });
+
+  it('does not accept a slash command quoted later in ordinary prose', () => {
+    const d = diagnoseSubmitFailure({
+      screenText: claudeScreen,
+      cliId: 'claude-code',
+      submittedInput: 'please inspect /worktree later',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('does not use an older rejection when newer command output follows it', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '● Later command ran successfully',
+      '  workspace ready',
+      '────────────────────────────────────────',
+      '❯ ',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('does not match an old unknown command when the current input is plain text', () => {
+    const d = diagnoseSubmitFailure({
+      screenText: claudeScreen,
+      cliId: 'claude-code',
+      submittedInput: 'please summarize the result',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+    expect(d.command).toBeUndefined();
+  });
+
+  it('does not match an old command when the current slash command differs', () => {
+    const d = diagnoseSubmitFailure({
+      screenText: claudeScreen,
+      cliId: 'claude-code',
+      submittedInput: '/bar',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('does not match a rejection scrolled outside the visible tail', () => {
+    const history = Array.from({ length: 40 }, (_, i) => `older transcript line ${i}`);
+    const screenText = [
+      ...history,
+      'Unknown command: /old-command',
+      ...Array.from({ length: 25 }, (_, i) => `recent output line ${i}`),
+      '❯ ',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/old-command',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('ignores the Claude rule for other CLIs', () => {
+    const d = diagnoseSubmitFailure({
+      screenText: claudeScreen,
+      cliId: 'codex',
+      submittedInput: '/worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('prefers a draft still held by the composer over a historical rejection', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '❯ /worktree /root/example-repo',
+      '────────────────────────────────────────',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('draft_parked');
+  });
+
+  it('renders zh/en copy with command and preview', () => {
+    const zh = t('submitDiag.unknown_command', {
+      cliName: 'Claude Code',
+      command: '/worktree',
+      preview: '/worktree /root/example-repo',
+    }, 'zh');
+    const en = t('submitDiag.unknown_command', {
+      cliName: 'Claude Code',
+      command: '/worktree',
+      preview: '/worktree /root/example-repo',
+    }, 'en');
+    expect(zh).toContain('/worktree');
+    expect(zh).toContain('/help');
+    expect(en).toContain('/worktree');
+    expect(en).toContain('/help');
+    expect(en).not.toMatch(/[一-鿿]/);
+  });
+
+  it('does not match when a later submitted-command echo and output follow the rejection', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '❯ /doctor',
+      '● Done working',
+      '  workspace ready',
+      '────────────────────────────────────────',
+      '❯ ',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('does not match when a non-empty human draft sits in the composer', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '❯ /doctor draft text',
+      '  more draft',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('does not match a same-name rejection already present in the pre-write baseline', () => {
+    const postWriteScreen = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '❯ ',
+    ].join('\n');
+    const baselineScreen = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '❯ ',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText: postWriteScreen,
+      baselineScreen,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('does not use row movement alone to turn an old rejection into new evidence', () => {
+    const baselineScreen = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const postWriteScreen = [
+      'older output line 1',
+      'older output line 2',
+      'older output line 3',
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText: postWriteScreen,
+      baselineScreen,
+      baselineViewportSize: { cols: 80, rows: 24 },
+      currentViewportSize: { cols: 80, rows: 24 },
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('accepts an indented unmarked continuation of a long rejection argument', () => {
+    const screenText = [
+      '⎿  Unknown command: /btw how do I use this very long command',
+      '  and continue the argument on the next row',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      baselineScreen: '● Previous turn finished.\n────────────────────────────────────────\n❯ ',
+      currentViewportSize: { cols: 40, rows: 24 },
+      cliId: 'claude-code',
+      submittedInput: '/btw how do I use this very long command and continue the argument on the next row',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+    expect(d.command).toBe('/btw');
+  });
+
+  it('rejects indented ordinary output instead of treating it as a wrapped rejection', () => {
+    const screenText = [
+      '∷ Unknown command: /foo',
+      '  const answer = unrelatedLaterOutput();',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      baselineScreen: '● Previous turn finished.\n────────────────────────────────────────\n❯ ',
+      currentViewportSize: { cols: 40, rows: 24 },
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('accepts normal notification and status rows below the composer', () => {
+    const screenText = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '⚠ cache-keeper: cache-keeper stopped · cache not served',
+      'git:main',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      baselineScreen: '● Previous turn finished.\n────────────────────────────────────────\n❯ ',
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+  });
+
+  it('does not treat viewport reflow of the same rejection block as new evidence', () => {
+    const baselineScreen = [
+      '∷ Unknown command: /worktree',
+      '∷ Args from unknown skill: /a/very/long/path/that/was/',
+      'wrapped/by/the/narrow/viewport',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const postWriteScreen = baselineScreen.replace(
+      '/a/very/long/path/that/was/\nwrapped/by/the/narrow/viewport',
+      '/a/very/long/path/that/was/wrapped/by/the/narrow/viewport',
+    );
+    const d = diagnoseSubmitFailure({
+      screenText: postWriteScreen,
+      baselineScreen,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /a/very/long/path/that/was/wrapped/by/the/narrow/viewport',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('recognizes a changed rejection block even when the occurrence count is unchanged', () => {
+    const baselineScreen = [
+      '∷ Unknown command: /foo',
+      '∷ Args from unknown skill: old-arg',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const postWriteScreen = baselineScreen.replace('old-arg', 'new-arg');
+    const d = diagnoseSubmitFailure({
+      screenText: postWriteScreen,
+      baselineScreen,
+      cliId: 'claude-code',
+      submittedInput: '/foo new-arg',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+    expect(d.command).toBe('/foo');
+  });
+
+  it('matches a rejection absent from the pre-write baseline', () => {
+    const postWriteScreen = [
+      '● Earlier turn finished.',
+      '────────────────────────────────────────',
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText: postWriteScreen,
+      baselineScreen: '● Earlier turn finished.\n────────────────────────────────────────\n❯ ',
+      cliId: 'claude-code',
+      submittedInput: '/worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+  });
+
+  it('fails closed when the baseline could not be established', () => {
+    const d = diagnoseSubmitFailure({
+      screenText: claudeScreen,
+      baselineScreen: null,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('does not match when the composer prompt is absent from the capture', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '∷ Args from unknown skill: /tmp/x',
+      '────────────────────────────────────────',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /tmp/x',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('does not match when a draft continuation line follows an empty prompt', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '❯ ',
+      '  draft body line',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /tmp/x',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('matches a new /foo rejection even when the baseline contains /foobar', () => {
+    const current = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+    ].join('\n');
+    const baseline = [
+      '∷ Unknown command: /foobar',
+      '────────────────────────────────────────',
+      '❯ ',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText: current,
+      baselineScreen: baseline,
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+    expect(d.command).toBe('/foo');
+  });
+
+  it('rejects an indented assistant-style rejection row', () => {
+    const screenText = [
+      '  Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('requires the composer closing rule after the empty prompt', () => {
+    const screenText = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('allows a column-0 rejection row without the ∷ marker', () => {
+    const screenText = [
+      'Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+  });
+
+  it('accepts the real ⎿ marker with inline arguments', () => {
+    const screenText = [
+      '⎿  Unknown command: /btw extra-arg',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/btw extra-arg',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+    expect(d.command).toBe('/btw');
+  });
+
+  it('accepts the real indented ⎿ marker with inline arguments', () => {
+    // Mirrors test/claude-btw-overlay.test.ts capture, with the complete
+    // composer box (closing rule + footer) as in live worker screens.
+    const screenText = [
+      '  ⎿  Unknown command: /btw how do I use this',
+      '───────────',
+      '❯ ',
+      '───────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/btw how do I use this',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+    expect(d.command).toBe('/btw');
+  });
+
+  it('still rejects an indented bare Unknown command without a marker', () => {
+    const screenText = [
+      '  Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('rejects a draft rule line followed by the real composer rule and footer', () => {
+    const screenText = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  pasted separator inside draft',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('rejects two consecutive rules after the prompt (draft rule masquerading as boundary)', () => {
+    const screenText = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('allows the composer footer after an empty prompt', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
+      '  ? for shortcuts',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /tmp/x',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+  });
+
+  it('does not treat assistant prose quoting the error as a rejection row', () => {
+    const screenText = [
+      '● Earlier turn finished.',
+      '  The log said "Unknown command: /foo" in the old session.',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('rejects a footer-shaped draft line without the composer closing rule', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '❯ ',
+      '  bypass permissions on my files',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /tmp/x',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('rejects an exact footer-shaped continuation before the closing rule', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '❯ ',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /tmp/x',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('detects a command prefixed by a zero-width space', () => {
+    const d = diagnoseSubmitFailure({
+      screenText: claudeScreen,
+      cliId: 'claude-code',
+      submittedInput: '\u200B/worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+    expect(d.command).toBe('/worktree');
+  });
+});
+
 describe('diagnoseSubmitFailure still_active 活跃度', () => {
   it('19s 前有活动 → still_active（默认窗口 20s）', () => {
     const d = diagnoseSubmitFailure({
@@ -250,7 +1058,9 @@ const DIAG_KEYS = [
   'submitDiag.interactive_menu',
   'submitDiag.draft_parked',
   'submitDiag.draft_parked_held',
+  'submitDiag.draft_parked_activation',
   'submitDiag.session_locked',
+  'submitDiag.unknown_command',
 ] as const;
 
 describe('submitDiag i18n 文案接缝', () => {
@@ -555,6 +1365,12 @@ describe('shouldWaitThroughBusyTurn', () => {
   it('never extends over a recognised session writer lock', () => {
     expect(shouldWaitThroughBusyTurn({
       busy: true, diagnosisReason: 'session_locked', waitsSoFar: 0,
+    })).toBe(false);
+  });
+
+  it('never extends over a locally rejected unknown command', () => {
+    expect(shouldWaitThroughBusyTurn({
+      busy: true, diagnosisReason: 'unknown_command', waitsSoFar: 0,
     })).toBe(false);
   });
 

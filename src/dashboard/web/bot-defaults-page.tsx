@@ -1,14 +1,12 @@
+import { P2P_DENIED_REPLY_MAX_CHARS } from '../../services/p2p-denied-reply.js';
 import { useOncallWrite } from './oncall-request.js';
 import { TraceViewer, TraceSettings, recordingConfigured, traceSettingsRemountKey } from './oncall-traces.js';
 import { OncallWorkbench, OncallSheet, type OncallReviewPanel, type OncallWorkbenchPage } from './oncall-workbench.js';
 import { isCurrentBotCliFailure } from '../../services/oncall-improvement/cli-diagnostics.js';
 import type { OncallSelfImprovementConfig } from '../../services/oncall-improvement/policy.js';
 import { DEFAULT_ONCALL_REVIEW_PROMPT, MAX_ONCALL_REVIEW_PROMPT_CHARS } from '../../services/oncall-improvement/review-prompt.js';
-import type { AuthorizationDiagnostics } from '../../services/oncall-improvement/authorization-diagnostics.js';
 import { improvementCoverageGapReason } from '../../services/oncall-improvement/coverage.js';
 import type { ImprovementReadiness } from '../../services/oncall-improvement/runtime.js';
-import type { EvidenceRef, ImprovementCoverage, ImprovementProposal, ImprovementWikiNote, WikiInboxApplyResult } from '../../services/oncall-improvement/store.js';
-import type { WikiInboxNotePreview } from '../../services/oncall-improvement/apply.js';
 import { suggestOncallTraceDir } from '../../utils/oncall-trace-path.js';
 import type { AvailableBytedcliOperationPreset, PluginBytedcliOperationPresetsSnapshot } from '../../core/plugins/bytedcli-operation-presets-protocol.js';
 import { BYTEDCLI_OPERATION_CATALOG, BYTEDCLI_AUDITED_RELEASE, BYTEDCLI_OPERATION_CATALOG_VERSION } from '../../core/bytedcli-operation-catalog.js';
@@ -28,13 +26,11 @@ import { botCliDisplayOptions, BotProfileLayout, BotProfileIdentityFields, BotCl
 import {
   botProfileCapabilities,
   botProfileSectionProps,
-  botProfileTabs,
   cardButtonSupported,
   cardFieldSupported,
 } from './providers/profile.js';
 import { isWecomSource, providerBotKey, providerCopy, providerLabelKey, providerOf, providerProfile } from './providers/registry.js';
 import type { BotProfileCapabilities, CardBehaviorField, ProviderKind } from './providers/types.js';
-import { deploymentLacksProvider } from './provider-roster.js';
 import { DingtalkMigrationCard } from './dingtalk-migration-card.js';
 import { useWecomConnections } from './wecom-connections-section.js';
 import {
@@ -45,17 +41,20 @@ import {
 import {
   SUPERAGENT_GLOBAL_SCOPES,
   SUPERAGENT_LIMITS,
+  SUPERAGENT_ROUTER_PROMPT_MODES,
   SUPERAGENT_ROUTER_SESSION_MODES,
   type SuperAgentGlobalScope,
+  type SuperAgentRouterPromptMode,
   type SuperAgentRouterSessionMode,
 } from '../../core/superagent/model.js';
 import { DEFAULT_OWNER_REMINDER_QUIET_HOURS, normalizeOwnerReminderQuietHours } from '../../core/session-owner-reminder-quiet-hours.js';
-import { DEFAULT_SESSION_OWNER_REMINDER } from '../../core/session-owner-reminder-config.js';
 import type { OncallPresetOptions } from '../../services/oncall-preset-options.js';
 import { normalizePassthroughCommand, parseCustomPassthroughInput } from '../../core/passthrough-commands.js';
 import type { OncallGroupBusinessTarget } from '../../services/oncall-group-client.js';
-import type { OncallCustomFormMode, OncallFlowMode, OncallFormDisplay, OncallForwardMode, OncallGroupPolicy, OncallRouteOverrides, OncallRouteRule } from '../../services/oncall-group-policy.js';
+import type { OncallCustomFormMode, OncallFormDisplay, OncallForwardMode, OncallGroupPolicy, OncallRouteOverrides } from '../../services/oncall-group-policy.js';
 import { FeishuMentionAgentRow } from './entry-agent-field.js';
+import { GroupChatPolicyBotSection } from './group-chat-policy-bot-section.js';
+import { NativeOwnerSendBotSection } from './native-owner-send-bot-section.js';
 import { EntryAgentStats } from './entry-agent-stats.js';
 import { SessionGroupNamingRow } from './session-group-naming-row.js';
 import { SubstituteRoutesPanel } from './substitute-routes-panel.js';
@@ -69,7 +68,7 @@ import {
 import { formatWikiInboxMarkdown } from '../../core/wiki/inbox-format.js';
 import {
   DEFAULT_OWNER_GROUP_FOLLOW_ONCALL_MAX_MEMBERS, evaluateOwnerGroupFollowFilter, MAX_OWNER_GROUP_FOLLOW_RULES, validateOwnerGroupFollowRule,
-  type OwnerGroupFollowConfig, type OwnerGroupFollowMatchResult, type OwnerGroupFollowRule,
+  type OwnerGroupFollowConfig, type OwnerGroupFollowRule,
 } from '../../services/owner-group-follow-policy.js';
 import { OWNER_GROUP_FOLLOW_PRESETS, missingOwnerGroupFollowRules } from './owner-group-follow-rules.js';
 import { FeedbackExtensionPanel } from './feedback-extension-panel.js';
@@ -94,6 +93,7 @@ import { StreamingCardPinToggle } from './streaming-card-pin-toggle.js';
 import { BlockedUsersEditor } from './blocked-users-editor.js';
 import { GlobalGrantsEditor } from './global-grants-editor.js';
 import { QuietPresetSection } from './quiet-preset-section.js';
+import { GuestToolPolicySection } from './guest-tool-policy-section.js';
 import { PromptCacheEditor } from './prompt-cache-editor.js';
 import { WorkspaceAgentsDialogHost, WorkspaceAgentsEditor } from './workspace-agents-editor.js';
 import { ModalDialog } from './modal-dialog.js';
@@ -103,7 +103,7 @@ import { normalizeQoderPermissionMode, type QoderPermissionMode } from '../../se
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
 import { ExecutionConcurrencyEditor } from './execution-concurrency-editor.js';
 import type { ExecutionConcurrencyConfig } from '../../core/execution-capacity-policy.js';
-import { isProviderRecoveryCli, type ProviderRecoveryConfig } from '../../services/provider-recovery-policy.js';
+import type { ProviderRecoveryConfig } from '../../services/provider-recovery-policy.js';
 import {
   capabilitiesOf,
   credentialSourceOf,
@@ -148,21 +148,16 @@ import {
   type BotSubstituteTarget,
   type CliOptionsState,
   type SubstituteTargetResolution,
-  type BotDefaultsSection,
   type BotDefaultsTab,
   BOT_DEFAULTS_SECTIONS,
   botEffectiveSummary,
   botModifiedSectionIds,
+  botDefaultsHref,
   botDefaultsSectionDomId,
   codexArchiveInapplicableReason,
-  codexArchiveSectionVisible,
-  type CodexArchiveInapplicable,
   findBotDefaultsSection,
-  parseBotDefaultsTab,
   ONCALL_AUTOMATION_SECTION_IDS,
-  ONCALL_AUTOMATION_FALLBACK_SECTION_ID,
   isOncallAutomationField,
-  LEGACY_FIELD_SECTION_REDIRECTS,
 } from './bot-defaults.js';
 import { isLinboLocalModel } from '../../linbo-protocol.js';
 import {
@@ -175,18 +170,18 @@ import {
   type BotDescriptionDrafts,
   type BotDescriptionSnapshot,
 } from './bot-description.js';
-import { isRemoteCliId } from '../../core/remote-cli-ids.js';
 import { resolvePairedBackendId } from '../../core/remote-cli-ids.js';
 import type { HerdrBackendConfig } from '../../adapters/backend/types.js';
 import { SessionEnvEditor } from './session-env-editor.js';
-import { zeroPromptInjectionUnsupportedReason, type ZeroPromptUnsupportedReason } from '../../core/zero-prompt-support.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { confirm, promptText } from './confirm-modal.js';
 import { supportsUnifiedReplyCardCli } from '../../utils/unified-reply-card-cli.js';
 import { CardBehaviorExample } from './card-behavior-example.js';
 import { ReactionEmojiField } from './reaction-emoji-field.js';
-import { REACTION_EMOJI_KEYS, readReactionEmoji, type ReactionEmojiKey } from '../../core/reaction-emoji.js';
-import { useT } from './react-hooks.js';
+import { REACTION_EMOJI_KEYS, readReactionEmoji } from '../../core/reaction-emoji.js';
+import { feishuReactionDocsUrl } from '../../core/feishu-reaction-emojis.js';
+import { ReplyCostSettings } from './reply-cost-settings.js';
+import { useDashboardLocale, useT } from './react-hooks.js';
 import { MermaidSettingsGroup } from './mermaid-settings.js';
 import { mermaidPatch, type MermaidSettings } from '../../services/reply-mermaid-settings.js';
 import { DropdownField, ModelPickerField, type DropdownFieldOption } from './field-controls.js';
@@ -201,7 +196,7 @@ import {
 import { BotModelPinSummary } from './model-pin.js';
 import { store } from './store.js';
 import { toast } from './toast.js';
-import { requestJson, sendJson, type DashboardJsonResponse } from './dashboard-api.js';
+import { requestJson, sendJson } from './dashboard-api.js';
 import { cliAvailabilityRevision, useCliAvailability } from './cli-availability.js';
 import { caughtErrorText, configErrorText, responseErrorText, saveBotField, type StatusMessage } from './bot-defaults-save.js';
 import { sessionMutationBlockedText } from './session-mutation-blocked.js';
@@ -217,7 +212,7 @@ import {
   ToggleRow as BaseToggleRow,
   dropdownLabel,
 } from './dashboard-components.js';
-import { botAvatarHtml, larkConsoleUrl, loadNameMaps, overrideBotAvatar, ownLabel, ui } from './ui.js';
+import { botAvatarHtml, larkConsoleUrl, loadNameMaps, overrideBotAvatar, ui } from './ui.js';
 import { fetchGroupsSnapshot, type GroupChat } from './groups-api.js';
 import { SearchableGroupPicker } from './searchable-group-picker.js';
 import { buildGroupLabelMap, formatDisambiguatedGroupLabel } from './group-disambiguation.js';
@@ -226,12 +221,11 @@ import { SessionPromptInjectionBulk } from './session-prompt-injection.js';
 import {
   DEFAULT_GRANT_DURATION_MS,
   DEFAULT_GRANT_QUOTA,
-  GRANT_DURATION_OPTIONS,
   MAX_GRANT_QUOTA,
 } from '../../services/grant-policy.js';
 import { BOT_DESCRIPTION_MAX_CHARS, normalizeBotDescriptions } from '../../services/bot-description-schema.js';
-import { CODEX_COMMON_REASONING_EFFORTS, CODEX_REASONING_EFFORTS, isBackendVariantCliId, isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../../services/codex-reasoning-effort.js';
-import { lookupCliSelection, selectionKeyForBot } from '../../setup/cli-selection.js';
+import { CODEX_COMMON_REASONING_EFFORTS, CODEX_REASONING_EFFORTS, isBackendVariantCliId, isCodexReasoningEffort, reasoningEffortsForCliModel } from '../../services/codex-reasoning-effort.js';
+import { selectionKeyForBot } from '../../setup/cli-selection.js';
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 import { allowlistSandboxVerifiedClis, sharedBotSandboxAdvice } from '../../core/shared-bot-sandbox-advice.js';
 import { lookupCliDisplayName } from '../../adapters/cli/display-names.js';
@@ -243,7 +237,7 @@ import {
   autoModelDraftFromConfig, readAutoModelDraft, writeAutoModelDraft, clearAutoModelDraft,
   strongestTraexModelSettings, strongestTraexPreflightModelSettings, type TraexAutoModelDraft,
 } from './traex-auto-model-preferences.js';
-import { AGENT_SECTIONS, parseStartupCommands, type AgentStartupConfig } from '../agent-profiles-model.js';
+import { AGENT_SECTIONS } from '../agent-profiles-model.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
 import {
   BOT_DEFAULTS_HASH_PATH,
@@ -284,33 +278,6 @@ import {
   type StreamingCardButtonId,
 } from '../../im/lark/streaming-card-buttons.js';
 
-/** The reasoning-effort selector, its option list and the save payload must all
- *  agree on which CLIs are configurable — they were three separate inline
- *  predicates and drifted (claude-code reached the selector but the save path
- *  still blanked it out). Single source now.
- *
- *  The dropdown hands us a *selection key*, which for gateway entries is not a
- *  CliId: `aiden-x-claude`, `cjadk-x-claude` and `ttadk-x-claude` all resolve to
- *  `claude-code` (and the `-codex` family likewise). Matching on the raw key
- *  would hide the selector for every wrapped bot and blank its stored effort on
- *  save, even though the wrapper only replaces the binary — `stripWrapperUnsafeArgs`
- *  removes `--settings`, botmux's `-c` overrides and `--dangerously-bypass-hook-trust`,
- *  never `--effort`. So resolve the key first. */
-function selectedAgentCliId(cliKey: string): string {
-  const cliId = lookupCliSelection(cliKey)?.cliId ?? cliKey;
-  return cliId;
-}
-
-function reasoningCatalogKey(cliKey: string): string | undefined {
-  const cliId = selectedAgentCliId(cliKey);
-  // Share the write handler's capability gate: a second CLI list can hide the
-  // control and turn an otherwise unchanged save into an explicit clear.
-  return isConfigurableReasoningCliId(cliId) ? cliId : undefined;
-}
-
-function cliSupportsReasoningEffort(cliKey: string): boolean {
-  return reasoningCatalogKey(cliKey) !== undefined;
-}
 import {
   REPLY_HEADER_COLORS,
   REPLY_LAYOUT_TAG_MAX_CODEPOINTS,
@@ -318,7 +285,6 @@ import {
   REPLY_RECIPE_PROMPT_MAX_CODEPOINTS,
   REPLY_THEMES,
   type ReplyHeaderColor,
-  type ReplyLayout,
   type ReplyTheme,
 } from '../../im/lark/reply-card-style.js';
 import {
@@ -340,63 +306,223 @@ import {
   repairStatusText,
   type RedirectRepairItem,
 } from './open-platform-redirect-repair-ui.js';
+import {
+  ARCHIVE_CODEX_INAPPLICABLE_KEYS,
+  BACKEND_TYPE_OPTIONS,
+  BD_GRID_GAP_PX,
+  BD_GRID_ROW_PX,
+  BYTEDCLI_POLICY_FILTERS,
+  BYTEDCLI_POLICY_PAGE_SIZE,
+  CLI_IDENTITY_MODES,
+  DASHBOARD_MAX_TURN_TIMEOUT_MS,
+  DEFAULT_OWNER_REMINDER,
+  DOC_COMMENT_EDIT_POLICY_OPTIONS,
+  FEEDBACK_AUDIENCES,
+  GRANT_DURATION_VALUES,
+  HERDR_PLACEMENT_OPTIONS,
+  HERDR_SPLIT_DIRECTION_OPTIONS,
+  MAX_SG_TAG_NAME_LENGTH,
+  OWNER_GROUP_FOLLOW_RESULT_KEYS,
+  OWNER_GROUP_FOLLOW_RULE_FIELDS,
+  OWNER_REMINDER_STATE_OPTIONS,
+  REPLY_LAYOUT_LABEL_KEYS,
+  RIFF_AGENT_OPTIONS,
+  RIFF_MODEL_SUGGESTIONS_BY_AGENT,
+  RIFF_REASONING_EFFORT_OPTIONS,
+  RIFF_SANDBOX_CLUSTER_OPTIONS,
+  TASK_ROUTING_TIER_KEYS,
+  ZERO_PROMPT_UNSUPPORTED_COPY,
+  agentAdvancedModifiedCount,
+  archiveCodexChoice,
+  botDescriptionErrorText,
+  botSandboxBlocksReplyCard,
+  brandStateLabel,
+  carriesAgentSwitchCloseSummary,
+  cliSupportsReasoningEffort,
+  effectiveAccess,
+  herdrConfigVisible,
+  herdrPlacementFromConfig,
+  herdrSplitDirectionFromConfig,
+  isBotDescriptionSnapshot,
+  isBotListHash,
+  mentionMode,
+  nativePolicyModeFrom,
+  networkPolicyTemplate,
+  networkPolicyUnsupported,
+  nonNegativeInteger,
+  normTiers,
+  normalizeDeepLinkForBot,
+  normalizeP2pMode,
+  normalizeSettingsSearch,
+  normalizeSummaryMemoryPath,
+  ownerGroupFollowDraft,
+  parseAgentSwitchSummary,
+  parseTurnTimeoutMinInput,
+  positiveIntegerOrNull,
+  quotaFallbackChainDraft,
+  readBotDefaultsDeepLink,
+  readOnlyToolSupportForCli,
+  reasoningCatalogKey,
+  regularGroupMode,
+  residualIdText,
+  resolveBotDefaultsSectionVisibility,
+  runtimeDraftFromBot,
+  sandboxSelectionOverride,
+  selectedAgentCliId,
+  sessionCapStateLabel,
+  skillInjectionResolved,
+  startupCommandsAgentDrift,
+  statusClass,
+  summaryMemoryPath,
+  summaryRange,
+  textToTiers,
+  tiersEqual,
+  tiersToText,
+  turnTimeoutMinFromMs,
+  wecomDeepLinkStep,
+  wecomLinkSelection,
+  wecomRosterStateText,
+  zeroPromptSupportedFor,
+  zeroPromptUnsupportedReasonFor,
+  type AgentLockInfo,
+  type ArchiveCodexChoice,
+  type BotDefaultsDeepLink,
+  type BotDefaultsFilter,
+  type BotDefaultsSectionVisibility,
+  type BotProfileRoleState,
+  type CliPersistOutcome,
+  type CodexConfigInfo,
+  type CommandTriggerCheck,
+  type CommandTriggerRow,
+  type DocCommentEditPolicyOption,
+  type HerdrPlacementDraft,
+  type HerdrSplitDirectionDraft,
+  type LoopChoice,
+  type NativeEffort,
+  type NativePolicyErrors,
+  type NativePolicyMode,
+  type NativeSlashCommandRow,
+  type NativeSlashCommandState,
+  type OwnerReminderState,
+  type QuotaFallbackChainKind,
+  type QuotaFallbackChainNotice,
+  type QuotaFallbackChainStepDraft,
+  type QuotaFallbackKind,
+  type RuntimeDraft,
+  type RuntimeMode,
+  type SandboxMode,
+  type SandboxSelectionOverride,
+  type SandboxTier,
+  type SandboxTiers,
+  type WecomDeepLinkStep,
+} from './bot-defaults-model.js';
+import {
+  CARD_VISIBILITY_FIELDS,
+  SCHEDULE_MODE_KEY,
+  WEEKDAY_ORDER,
+  WORKDAYS,
+  buildPolicyFromRules,
+  buildSubstituteTarget,
+  buildWorkingDirSavePayload,
+  cardPrefRequestFields,
+  cleanRuleOverrides,
+  countRuleOverrides,
+  defaultOncallPolicy,
+  emptyOncallBasicDraft,
+  emptyOncallConnection,
+  emptyOncallIdentity,
+  formatImprovementProposal,
+  formatImprovementRunError,
+  formatImprovementRunStatus,
+  formatSubstituteChats,
+  hasReviewGrant,
+  hasRuleOverrides,
+  improvementReadinessLabels,
+  invalidDraftForPermission,
+  isLoopbackAuthUrl,
+  isWorkingDirDraftDirty,
+  isolatedCliRunErrors,
+  nextRuleId,
+  oncallConnectionDirty,
+  oncallConnectionValid,
+  oncallIdentityDirty,
+  oncallIdentityValid,
+  oncallSecretDirty,
+  oncallSecretStatusText,
+  oncallTargetDirty,
+  oncallTargetValid,
+  onlineReactionEmojis,
+  parseSubstituteChats,
+  patchCardPrefsFromBody,
+  rulesFromPolicy,
+  runningLabel,
+  sameOncallImprovementConfig,
+  sameReviewPrompt,
+  sameRunIdentity,
+  scheduleMode,
+  serializeCardPrefSave,
+  skillRegistryJson,
+  substituteTargetIdField,
+  substituteTargetIdFields,
+  toggleWeekday,
+  workingDirState,
+  type CardPrefPatch,
+  type CardVisibilitySaveState,
+  type CardVisibilityValues,
+  type ImprovementAuthorizationResponse,
+  type ImprovementView,
+  type JsonResponse,
+  type OncallBasicDraft,
+  type OncallConnectionDraft,
+  type OncallIdentityApp,
+  type OncallIdentityDraft,
+  type OncallRouteMeta,
+  type OncallRuleDraft,
+  type PatchBot,
+  type ReactionEmojiSaveState,
+  type ReactionEmojiValues,
+  type RosterRead,
+  type SaveCardVisibility,
+  type SaveReactionEmojis,
+  type SubstituteTargetDraft,
+  type SubstituteTargetIdField,
+  type WorkingDirMode,
+} from './bot-defaults-payload.js';
 
-/** 会话群标签名的输入上限，与服务端 `MAX_SESSION_TAG_NAME_CODEPOINTS`
- *  （services/feed-group-tagger.ts）保持一致。这里不 import 那个常量：该模块会连带
- *  拉进 bot-registry / node:fs，进不了浏览器 bundle。服务端仍会自己截断兜底。 */
-const MAX_SG_TAG_NAME_LENGTH = 60;
-
-export type PatchBot = (appId: string, patch: Partial<BotDefaultsRow> | ((bot: BotDefaultsRow) => BotDefaultsRow)) => void;
-export type CardPrefPatch = Record<string, boolean | number | null | string | string[]>;
-
-// These companions share a write order with their source key: an older source
-// response must not restore a companion after a newer direct companion save.
-const CARD_PREF_DERIVED_COMPANIONS: Record<string, readonly string[]> = {
-  replyCardMode: ['disableStreamingCard'],
-  codexBrowser: ['codexBrowserAutoApproveOrigins'],
+export {
+  DASHBOARD_MAX_TURN_TIMEOUT_MS,
+  botSandboxBlocksReplyCard,
+  buildSubstituteTarget,
+  effectiveAccess,
+  herdrConfigVisible,
+  isBotListHash,
+  networkPolicyTemplate,
+  networkPolicyUnsupported,
+  normalizeDeepLinkForBot,
+  patchCardPrefsFromBody,
+  readBotDefaultsDeepLink,
+  resolveBotDefaultsSectionVisibility,
+  sameOncallImprovementConfig,
+  sandboxSelectionOverride,
+  serializeCardPrefSave,
+  startupCommandsAgentDrift,
+  wecomDeepLinkStep,
+  wecomLinkSelection,
+  wecomRosterStateText,
+  zeroPromptSupportedFor,
+  zeroPromptUnsupportedReasonFor,
+  type AgentLockInfo,
+  type BotDefaultsDeepLink,
+  type BotDefaultsSectionVisibility,
+  type CardPrefPatch,
+  type ImprovementView,
+  type PatchBot,
+  type SandboxMode,
+  type SandboxSelectionOverride,
+  type WecomDeepLinkStep,
+  type WorkingDirMode,
 };
 
-function cardPrefRequestFields(patch: CardPrefPatch): string[] {
-  const fields = new Set<string>();
-  for (const key of Object.keys(patch)) {
-    fields.add(key);
-    for (const companion of CARD_PREF_DERIVED_COMPANIONS[key] ?? []) fields.add(companion);
-  }
-  return [...fields].sort();
-}
-
-/** Serialize overlapping per-bot preference writes, including the response
- * application inside `write`. Merely dropping an older response is insufficient:
- * if it committed later, the UI would diverge from the server instead. Unrelated
- * fields remain concurrent; multi-field patches wait on every overlapping lane. */
-export async function serializeCardPrefSave<T>(
-  queues: Map<string, Promise<void>>,
-  larkAppId: string,
-  patch: CardPrefPatch,
-  write: () => Promise<T>,
-): Promise<T> {
-  const keys = cardPrefRequestFields(patch).map(field => `${larkAppId}\0${field}`);
-  if (keys.length === 0) return write();
-  const previous = keys.map(key => queues.get(key) ?? Promise.resolve());
-  let release!: () => void;
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  const tail = Promise.all(previous).catch(() => undefined).then(() => gate);
-  for (const key of keys) queues.set(key, tail);
-  try {
-    await Promise.all(previous.map(promise => promise.catch(() => undefined)));
-    return await write();
-  } finally {
-    release();
-    for (const key of keys) {
-      if (queues.get(key) === tail) queues.delete(key);
-    }
-  }
-}
-
-const CARD_VISIBILITY_FIELDS = ['disableStreamingCard', 'hideClosedCardWorkingDir', 'hideClosedCardResumeCommand'] as const;
-type CardVisibilityValues = Record<typeof CARD_VISIBILITY_FIELDS[number], boolean>;
-type SaveCardVisibility = (patch: CardPrefPatch) => Promise<boolean>;
-type CardVisibilitySaveState = { pending: boolean; status: StatusMessage; unconfirmed?: boolean };
 // Keep only uncertain results across SPA page navigation. No values or writes
 // are retained, and a healthy explicit refresh clears the marker.
 let unconfirmedVisibilitySaves = new Map<string, CardVisibilitySaveState>();
@@ -413,12 +539,6 @@ function retainUnconfirmedVisibility(appId: string, state?: CardVisibilitySaveSt
   else unconfirmedVisibilitySaves.delete(appId);
   for (const listener of unconfirmedVisibilityListeners) listener();
 }
-type ReactionEmojiValues = Record<ReactionEmojiKey, string | null>;
-
-type JsonResponse = DashboardJsonResponse;
-type RosterRead = { pending: boolean; settled: Promise<void>; finish(): void };
-type SaveReactionEmojis = (patch: Partial<ReactionEmojiValues>) => Promise<boolean>;
-type ReactionEmojiSaveState = { pending: boolean; status: StatusMessage };
 
 async function fetchCardPreferenceRows(): Promise<BotDefaultsRow[]> {
   const body = await requestJson<{ bots?: BotDefaultsRow[] }>('/api/bots', {
@@ -426,100 +546,6 @@ async function fetchCardPreferenceRows(): Promise<BotDefaultsRow[]> {
   });
   return Array.isArray(body?.bots) ? body.bots : [];
 }
-
-function onlineReactionEmojis(bot: BotDefaultsRow | undefined): ReactionEmojiValues | null {
-  if (!bot || bot.error || bot.online === false) return null;
-  if (bot.receivedReactionEmoji === undefined || bot.doneReactionEmoji === undefined) return null;
-  return {
-    receivedReactionEmoji: readReactionEmoji(bot.receivedReactionEmoji),
-    doneReactionEmoji: readReactionEmoji(bot.doneReactionEmoji),
-  };
-}
-
-type NativeSlashCommandRow = {
-  command: string;
-  description: { default_value?: string };
-  source: 'botmux' | 'remote';
-  status: 'synced' | 'missing' | 'outdated' | 'unknown' | 'remote-extra';
-  commandId?: string;
-};
-
-type NativeSlashCommandState = {
-  commands: NativeSlashCommandRow[];
-  summary: { total: number; synced: number; missing: number; outdated: number; remoteExtra: number };
-  permissionUrls?: { read?: string; write?: string };
-  /** false = 可选 scope 缺失或租户未进灰度：面板降级为只读候选清单 + 开通提示。 */
-  available: boolean;
-  reason?: 'missing_scope' | 'not_enabled' | 'core_only';
-  missingScopes?: string[];
-};
-
-type RuntimeMode = 'official' | 'legacy' | 'custom';
-type NativePolicyMode = 'passthrough' | 'custom';
-type NativeEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
-type NativePolicyErrors = { model: string | null; effort: string | null };
-
-function nativePolicyModeFrom(policy: { mode?: unknown } | undefined): NativePolicyMode {
-  return policy?.mode === 'custom' ? 'custom' : 'passthrough';
-}
-
-type RuntimeDraft = {
-  mode: RuntimeMode;
-  id: string;
-  displayName: string;
-  executable: string;
-  legacyPath: string;
-  updateProvider: CliRuntimeUpdateProvider;
-  packageName: string;
-};
-
-function runtimeDraftFromBot(bot: Pick<BotDefaultsRow, 'cliRuntime' | 'cliPathOverride'>): RuntimeDraft {
-  const runtime = bot.cliRuntime;
-  if (!runtime || typeof runtime !== 'object') {
-    const legacyPath = typeof bot.cliPathOverride === 'string' ? bot.cliPathOverride.trim() : '';
-    return {
-      mode: legacyPath ? 'legacy' : 'official',
-      id: '',
-      displayName: '',
-      // Carry the path into the custom form so migrating a legacy entry does
-      // not require retyping it; the legacy state itself remains read-only.
-      executable: legacyPath,
-      legacyPath,
-      updateProvider: 'auto',
-      packageName: '',
-    };
-  }
-  const provider = runtime.update?.provider;
-  const updateProvider: CliRuntimeUpdateProvider = provider === 'self' || provider === 'npm' || provider === 'none'
-    ? provider
-    : 'auto';
-  return {
-    mode: 'custom',
-    id: typeof runtime.id === 'string' ? runtime.id : '',
-    displayName: typeof runtime.displayName === 'string' ? runtime.displayName : '',
-    executable: typeof runtime.executable === 'string' ? runtime.executable : '',
-    legacyPath: '',
-    updateProvider,
-    packageName: runtime.update?.provider === 'npm' && typeof runtime.update.packageName === 'string'
-      ? runtime.update.packageName
-      : '',
-  };
-}
-
-type BotProfileRoleItem = {
-  profileId: string;
-  loaded?: boolean;
-  loading?: boolean;
-  content?: string | null;
-  error?: string;
-};
-
-type BotProfileRoleState = {
-  loaded: boolean;
-  loading: boolean;
-  error?: string;
-  items: BotProfileRoleItem[];
-};
 
 export { BOT_DEFAULTS_TABS, type BotDefaultsTab };
 
@@ -617,24 +643,6 @@ export function BotDefaultsTabs(props: {
       </div>
     </nav>
   );
-}
-
-// Two-column waterfall (masonry) for the task panels. A plain row-major grid
-// locks each row to its tallest tile, stranding a short tile beside a tall one
-// with a dead gap below. This lays tiles out by greedily dropping each into the
-// currently shortest column and writing back an inline grid-column /
-// grid-row-start over the CSS 1px row track. Tiles stay direct grid children —
-// never reparented into per-column wrappers — so their unsaved form drafts
-// (the whole point of the focused editor) never remount. Degrades to the plain
-// auto-fill grid when there is only one column (mobile / narrow) or before the
-// first measure.
-const BD_GRID_ROW_PX = 1; // must match grid-auto-rows in style.css
-const BD_GRID_GAP_PX = 14; // must match .bd-tab-grid gap
-
-type BotDefaultsFilter = { query: string; modifiedIds: ReadonlySet<string> | null; onClear(): void };
-
-function normalizeSettingsSearch(text: string): string {
-  return text.trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
 function tileSearchText(tile: HTMLElement): string {
@@ -821,88 +829,6 @@ export function BdTabGrid(props: { children: ReactNode; className?: string; filt
   );
 }
 
-/**
- * Normalise an agent-switch close summary out of an (untrusted) JSON body.
- *
- * count and ids are read TOGETHER on purpose. Either one alone is evidence that a
- * remote session survived, and trusting only one is how a malformed payload
- * fails open:
- *  - count>0 with missing/empty ids used to print no id at all;
- *  - ids present with count 0/absent used to print "manual cleanup required" and
- *    still show the green tick.
- * So: any evidence at all ⇒ residual, and a declared residual with no usable id
- * renders as `unknown` rather than vanishing.
- */
-/** What a Riff-side agent persist reports back to its own visible status. */
-interface CliPersistOutcome {
-  ok: boolean;
-  /** True when a remote session survived (or the switch aborted). */
-  hadProblem: boolean;
-  note: string;
-}
-
-/**
- * Did this response come AFTER the irreversible agent-switch closes?
- *
- * Detected by the presence of the close-summary fields, deliberately NOT by
- * enumerating error codes. The enumeration was the bug: the server grew a fourth
- * post-close exit (`reasoning_effort_not_supported_by_model`) that carries the
- * same summary, but the client only recognised the two it knew, so the surviving
- * remote task ids were silently dropped and an operator had no handle to clean
- * them up. Any future post-close exit is now rendered without touching this file.
- */
-function carriesAgentSwitchCloseSummary(body: unknown): boolean {
-  if (!body || typeof body !== 'object') return false;
-  const record = body as Record<string, unknown>;
-  return 'closedMismatchedSessions' in record
-    || 'closedMismatchedFailed' in record
-    || 'closedMismatchedResidual' in record
-    || 'closedMismatchedResidualTaskIds' in record;
-}
-
-function parseAgentSwitchSummary(body: unknown): {
-  closed: number;
-  failed: number;
-  residual: number;
-  residualIds: string[];
-  hasResidual: boolean;
-} {
-  const record = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
-  const num = (v: unknown): number =>
-    typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : 0;
-  const closed = num(record.closedMismatchedSessions);
-  const failed = num(record.closedMismatchedFailed);
-  const residualCount = num(record.closedMismatchedResidual);
-  const rawIds = record.closedMismatchedResidualTaskIds;
-  const ids = Array.isArray(rawIds)
-    ? rawIds.map(id => (typeof id === 'string' && id.trim() ? id : 'unknown'))
-    : [];
-  const hasResidual = residualCount > 0 || ids.length > 0;
-  // A declared residual with no usable id must still be visible.
-  const residualIds = hasResidual && ids.length === 0 ? ['unknown'] : ids;
-  return {
-    closed,
-    failed,
-    residual: Math.max(residualCount, residualIds.length),
-    residualIds,
-    hasResidual,
-  };
-}
-
-/** Render residual remote ids; empty only when there is genuinely no residual. */
-function residualIdText(
-  summary: { residualIds: string[] },
-  tr: (key: string, params?: Record<string, string | number>) => string,
-): string {
-  if (summary.residualIds.length === 0) return '';
-  return tr('botDefaults.agentResidualIds', { ids: summary.residualIds.join(', ') });
-}
-
-function statusClass(status: StatusMessage, extra = ''): string {
-  const suffix = status ? ` ${status.ok ? 'hint-ok' : 'hint-warn-inline'}` : '';
-  return `oncall-status${extra ? ` ${extra}` : ''}${suffix}`;
-}
-
 function StatusSpan(props: { status: StatusMessage; attr?: Record<string, string> }) {
   // key 随文案变化：成功状态 1.5s 后 CSS 淡出，新消息到达时重挂载以重启动画
   return <span key={props.status?.text ?? ''} role="status" aria-live="polite" className={statusClass(props.status)} {...(props.attr ?? {})}>{props.status?.text ?? ''}</span>;
@@ -928,292 +854,6 @@ function ToggleRow({supported=true,...props}: Omit<ComponentProps<typeof BaseTog
   return <BaseToggleRow {...props} TitleComponent={FieldTitle} />;
 }
 
-function positiveIntegerOrNull(raw: string): number | null | 'invalid' {
-  const value = raw.trim();
-  if (!value) return null;
-  if (!/^[1-9]\d*$/.test(value)) return 'invalid';
-  return Number(value);
-}
-
-function nonNegativeInteger(raw: string, fallback: number): number | null {
-  const value = raw.trim();
-  if (value === '') return fallback;
-  if (!/^(0|[1-9]\d*)$/.test(value)) return null;
-  return Number(value);
-}
-
-type SubstituteTargetIdField = 'appId' | 'email' | 'openId' | 'userId' | 'unionId';
-
-type SubstituteTargetDraft = {
-  key: number;
-  idField: SubstituteTargetIdField;
-  idValue: string;
-  name: string;
-  persisted: BotSubstituteTarget;
-  originalIdField?: SubstituteTargetIdField;
-  resolving?: boolean;
-  resolution?: {
-    ok: boolean;
-    name?: string;
-    avatarUrl?: string;
-    reason?: SubstituteTargetResolution['reason'];
-  };
-};
-
-const substituteTargetIdFields: SubstituteTargetIdField[] = ['appId', 'email', 'openId', 'userId', 'unionId'];
-
-function parseSubstituteChats(text: string): string[] {
-  const values = text.split(/[\r\n,，;；]+/).map(s => s.trim()).filter(Boolean);
-  return [...new Set(values)];
-}
-
-function formatSubstituteChats(chats?: string[]): string {
-  return (chats ?? []).join('\n');
-}
-
-function substituteTargetIdField(target?: BotSubstituteTarget): SubstituteTargetIdField {
-  return substituteTargetIdFields.find(field => target?.[field]?.trim()) ?? 'email';
-}
-
-/**
- * Build the substitute target to PUT for one edited row. Returns null when the id value is
- * blank. When the id value/field was edited, every carried-over resolved id is dropped so the
- * server re-resolves the new value — otherwise `persisted` keeps a previously-resolved openId
- * alongside the email and the server (which prefers openId) would substitute the stale person.
- * An unchanged row keeps its resolved ids so the stable id is preserved.
- */
-export function buildSubstituteTarget(
-  row: Pick<SubstituteTargetDraft, 'idField' | 'idValue' | 'name' | 'persisted' | 'originalIdField'>,
-): BotSubstituteTarget | null {
-  const idValue = row.idValue.trim();
-  if (!idValue) return null;
-  if (row.idField === 'appId') return { appId: idValue };
-  const target: BotSubstituteTarget = { ...row.persisted };
-  const idEdited = row.persisted[row.idField] !== idValue
-    || (row.originalIdField != null && row.originalIdField !== row.idField);
-  if (idEdited) {
-    for (const field of substituteTargetIdFields) delete target[field];
-  }
-  target[row.idField] = idValue;
-  const name = row.name.trim();
-  if (name) target.name = name;
-  else delete target.name;
-  return target;
-}
-
-function brandStateLabel(brand: string | null, tr: ReturnType<typeof useT>): string {
-  if (brand == null) return tr('botDefaults.brandStateDefault');
-  return brand.trim() === '' ? tr('botDefaults.brandStateOff') : tr('botDefaults.brandStateCustom');
-}
-
-const GRANT_DURATION_VALUES = GRANT_DURATION_OPTIONS;
-
-function sessionCapStateLabel(cap: number | null, tr: ReturnType<typeof useT>): string {
-  return cap == null
-    ? tr('botDefaults.maxLiveWorkersStateDefault')
-    : tr('botDefaults.maxLiveWorkersStateOn', { count: cap });
-}
-
-export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submittedPatch?: CardPrefPatch): BotDefaultsRow {
-  const footer = normalizeReplyFooter(body);
-  // 旧响应只能回填本次提交的键；完整刷新才恢复所有省略的默认值。
-  for (const key of REPLY_FOOTER_KEYS) {
-    if (submittedPatch && !Object.hasOwn(submittedPatch, key)) delete footer[key];
-    else footer[key] ??= REPLY_FOOTER_DEFAULTS[key];
-  }
-  const replyFooterTemplate = submittedPatch && !Object.hasOwn(submittedPatch, 'replyFooterTemplate')
-    ? bot.replyFooterTemplate
-    : footer.replyFooterTemplate;
-  const merged: BotDefaultsRow = {
-    ...bot,
-    ...footer,
-    replyFooterTemplate,
-    showReplyTiming: body.showReplyTiming,
-    usageDisplay: body.usageDisplay,
-    showUsageQuota: body.showUsageQuota !== false,
-    // 无关保存的旧响应不得回滚费用选择器：本次 patch 不含 costDisplay 时保留当前值，
-    // 避免早发出的请求带着旧的 costDisplay:'off' 晚到把已选的 usd/cny 改回去。
-    costDisplay: submittedPatch && !Object.hasOwn(submittedPatch, 'costDisplay')
-      ? (bot.costDisplay ?? 'off')
-      : (body.costDisplay ?? bot.costDisplay ?? 'off'),
-    disableStreamingCard: submittedPatch && !Object.hasOwn(submittedPatch, 'disableStreamingCard')
-      ? bot.disableStreamingCard : body.disableStreamingCard,
-    ...(!submittedPatch && mermaidPatch(body)),
-    replyCardMode: body.replyCardMode,
-    hiddenStreamingCardButtons: body.hiddenStreamingCardButtons,
-    streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(body),
-    claudeEffortApplyNow: body.claudeEffortApplyNow,
-    claudeAdvisorButton: body.claudeAdvisorButton,
-    streamingCardAutoTitle: body.streamingCardAutoTitle,
-    pinStreamingCard: body.pinStreamingCard,
-    silentTurnReactions: body.silentTurnReactions,
-    suppressResumeSuccessNotice: body.suppressResumeSuccessNotice,
-    // A save response is a full, possibly older snapshot. An unrelated write
-    // must not roll back privacy choices already received by a refresh.
-    hideClosedCardWorkingDir: submittedPatch && !Object.hasOwn(submittedPatch, 'hideClosedCardWorkingDir')
-      ? bot.hideClosedCardWorkingDir : body.hideClosedCardWorkingDir,
-    hideClosedCardResumeCommand: submittedPatch && !Object.hasOwn(submittedPatch, 'hideClosedCardResumeCommand')
-      ? bot.hideClosedCardResumeCommand : body.hideClosedCardResumeCommand,
-    codexAppCleanInput: body.codexAppCleanInput,
-    codexBrowser: body.codexBrowser,
-    codexBrowserAutoApproveOrigins: body.codexBrowserAutoApproveOrigins,
-    writableTerminalLinkInCard: body.writableTerminalLinkInCard,
-    sessionHistoryLinkInCard: body.sessionHistoryLinkInCard ?? bot.sessionHistoryLinkInCard,
-    goalStatusCard: body.goalStatusCard,
-    followUpReply: body.followUpReply,
-    foldBackgroundUpdates: body.foldBackgroundUpdates,
-    privateCard: body.privateCard,
-    replyCardActions: body.replyCardActions,
-    replyCardNextStep: body.replyCardNextStep,
-    replyCardRecap: body.replyCardRecap,
-    replyCardRecapDefault: body.replyCardRecapDefault,
-    taskProgressInCard: body.taskProgressInCard,
-    taskProgressMinSteps: body.taskProgressMinSteps,
-    botToBotSerialInput: body.botToBotSerialInput,
-    cotEnabled: body.cotEnabled,
-    cotShowThinking: body.cotShowThinking,
-    replyCardShowTools: body.replyCardShowTools,
-    replyCardNativeCot: body.replyCardNativeCot,
-    senderTag: body.senderTag,
-    senderTagHideEmail: body.senderTagHideEmail,
-    hideLocalAddresses: body.hideLocalAddresses,
-    summaryMemory: body.summaryMemory,
-    summaryMemoryPath: body.summaryMemoryPath,
-    botToBotSameDir: body.botToBotSameDir,
-    autoInviteOwnerOnGroupAdd: body.autoInviteOwnerOnGroupAdd,
-    autoStartOnGroupJoin: body.autoStartOnGroupJoin,
-    groupJoinStatusCard: body.groupJoinStatusCard,
-    groupJoinStatusCardBody: body.groupJoinStatusCardBody,
-    autoStartOnGroupJoinPrompt: body.autoStartOnGroupJoinPrompt,
-    autoStartOnGroupJoinSeed: body.autoStartOnGroupJoinSeed,
-    groupJoinCommandEnabled: body.groupJoinCommandEnabled,
-    groupJoinCommand: body.groupJoinCommand,
-    autoStartOnNewTopic: body.autoStartOnNewTopic,
-    // 与 hideClosedCard* 同理：无关偏好的旧快照响应不得回滚更新的开关值。
-    topicStartConfirm: submittedPatch && !Object.hasOwn(submittedPatch, 'topicStartConfirm')
-      ? bot.topicStartConfirm : body.topicStartConfirm,
-    chatManagerEnabled: body.chatManagerEnabled,
-    chatManagerSharedTopic: body.chatManagerSharedTopic,
-    autoStartExcludedChats: body.autoStartExcludedChats,
-    regularGroupReplyMode: body.regularGroupReplyMode,
-    regularGroupMentionMode: body.regularGroupMentionMode,
-    docSubscribeDefaultMode: body.docSubscribeDefaultMode,
-  };
-
-  if (submittedPatch) {
-    // The response is a full snapshot captured when THIS request committed.
-    // Concurrent writes may have committed later and their responses may already
-    // have been applied; for fields this request did not write, keep the current
-    // row instead of letting the older snapshot roll back newer values. Fields
-    // the server derives as a side effect of a submitted key stay body-authoritative.
-    const derivedKeys = new Set<string>();
-    for (const key of Object.keys(submittedPatch)) {
-      for (const companion of CARD_PREF_DERIVED_COMPANIONS[key] ?? []) derivedKeys.add(companion);
-    }
-    for (const key of Object.keys(merged) as (keyof BotDefaultsRow)[]) {
-      const name = key as string;
-      if (!Object.hasOwn(submittedPatch, name) && !derivedKeys.has(name) && name in bot) {
-        (merged as Record<string, unknown>)[name] = (bot as Record<string, unknown>)[name];
-      }
-    }
-    for (const name of derivedKeys) {
-      if (name in body) (merged as Record<string, unknown>)[name] = (body as Record<string, unknown>)[name];
-    }
-  }
-  return merged;
-}
-
-export type BotDefaultsDeepLink = { tab: BotDefaultsTab; section: BotDefaultsSection | null; field: string | null };
-
-export function readBotDefaultsDeepLink(): BotDefaultsDeepLink | null {
-  const requestedField = hashQueryParam('field');
-  let sectionId = hashQueryParam('section');
-  let field = requestedField === 'ocTrace.groupRegexEnabled'
-    && (sectionId === 'working-dir' || sectionId === 'oncall-traces')
-    ? 'ocTrace.scope'
-    : requestedField;
-  // 字段迁到新宿主区块后，旧 section+field 深链显式改投新区块（书签 / 旧卡片）。
-  const legacyRedirect = sectionId && field
-    ? LEGACY_FIELD_SECTION_REDIRECTS[sectionId]?.[field]
-    : undefined;
-  if (legacyRedirect) {
-    sectionId = legacyRedirect.section;
-    if (legacyRedirect.field) field = legacyRedirect.field;
-  }
-  // 显式指向企微的链接没有 Oncall 工作台 Tab：旧 Working Directory 字段不迁移到 Oncall 区块，
-  // 保留 common + working-dir 落点（这些平台的自动接待控件受能力表 autoStart:false 关闭，找不到时
-  // 由落点逻辑给出「当前 Bot 不显示」提示，与重构前行为一致）。
-  const urlProvider = hashQueryParam('provider');
-  const oncallWorkspaceInUrl = !urlProvider || urlProvider === 'lark' || urlProvider === 'feishu';
-  const moved = oncallWorkspaceInUrl && sectionId === 'working-dir' && field
-    ? [...ONCALL_AUTOMATION_SECTION_IDS, 'oncall-traces']
-      .map(id => findBotDefaultsSection(id))
-      .find(section => section?.fieldKeys?.includes(field) || section?.aliasKeys?.includes(field))
-    : undefined;
-  const fieldSections = !sectionId && field ? BOT_DEFAULTS_SECTIONS.filter(section =>
-    (!section.provider || section.provider === urlProvider) && section.fieldKeys?.includes(field),
-  ) : [];
-  const requestedTab = parseBotDefaultsTab(hashQueryParam('tab'));
-  // 同一字段可能登记在多个区块（轨迹字段同时在 Oncall 工作台与高级页）。无 section 的
-  // 旧 field-only 链接不能因多候选而整体失效：显式 tab 优先落到对应分类；没有 tab 时保留
-  // 最早登记区块的历史落点（轨迹字段即 Oncall），后续 normalizeDeepLinkForBot 再按形态降级。
-  const fieldSection = fieldSections.length === 1 ? fieldSections[0]
-    : fieldSections.length > 1
-      ? (requestedTab ? fieldSections.find(section => section.tab === requestedTab) : undefined) ?? fieldSections[0]
-      : null;
-  const named = moved || findBotDefaultsSection(sectionId) || fieldSection;
-  // 旧一级「长期记忆」Tab 的链接没有 section：归一到高级里的原生记忆折叠区，而不是留下空白页。
-  const namedWithLegacyMemory = named ?? (requestedTab === 'memory' ? findBotDefaultsSection('bot-memory') : null);
-  // 平台专属区块只在带 provider=<那个平台> 的链接上生效（⌘K 的专属条目都带）；没带，或者部署里已确认
-  // 没有那个平台的机器人，就按未知区块处理（忽略），和这些区块登记之前一样。
-  const platformLinked = namedWithLegacyMemory?.provider !== undefined
-    && hashQueryParam('provider') === namedWithLegacyMemory.provider
-    && !deploymentLacksProvider(namedWithLegacyMemory.provider);
-  const section = namedWithLegacyMemory?.provider && !platformLinked ? null : namedWithLegacyMemory;
-  // 区块决定分类：手写链接里 tab 与 section 对不上时，以区块所在的分类为准。
-  const tab = section?.tab ?? (requestedTab === 'overview' && !oncallWorkspaceInUrl ? 'common' : requestedTab === 'memory' ? 'advanced' : requestedTab);
-  // 不在该区块登记表里的配置项（手写 / 过期链接）当没给：落到区块本身，不误报「当前 Bot 不显示」。
-  // 例外：迁移到 Oncall 区块的自动跟群 / 接待字段在不支持 Oncall 工作台的形态回退到 working-dir
-  // 渲染，字段键仍要保留给行内落点查找。
-  const fieldRegistered = Boolean(field && (section?.fieldKeys?.includes(field)
-    || (section?.id === ONCALL_AUTOMATION_FALLBACK_SECTION_ID && isOncallAutomationField(field))));
-  return tab ? { tab, section, field: fieldRegistered ? field : null } : null;
-}
-
-/**
- * 深链消费前按当前选中 Bot 的形态校正落点。Oncall 工作台 Tab 只对国内飞书（非 apiOnly、
- * brand !== 'lark'）开放；国际版 Lark / apiOnly 形态下该 Tab 被过滤，自动跟群 / 自动接待
- * 控件仍由 WorkingDirSection 的非 flat 分支渲染在 Common 的 Working Directory 格子里。
- * 解析阶段按登记表把旧 working-dir 字段迁到了 Oncall 区块，这里把不支持该 Tab 的形态改回
- * working-dir（字段保留，交给 resolveBotDefaultsTarget 在宿主格子里找行）。
- */
-export function normalizeDeepLinkForBot(
-  link: BotDefaultsDeepLink,
-  bot: unknown,
-  provider: ProviderKind,
-): BotDefaultsDeepLink {
-  // 调用方可能传飞书 BotDefaultsRow 或企微 WecomConnectionDto；只有飞书形态的 brand/apiOnly 参与判定。
-  const row = bot as { apiOnly?: boolean; brand?: string | null } | undefined;
-  const oncallWorkspace = provider === 'lark' && Boolean(row) && !row?.apiOnly && row?.brand !== 'lark';
-  if (oncallWorkspace) return link;
-  // 不支持 Oncall 工作台的形态：裸 tab=oncall（没有 section）也要确定性降级到 common，
-  // 否则深链消费 effect 会把 tab 写回 oncall、与 Bot 形态归一化 effect 竞争写同一个参数。
-  if (link.tab === 'oncall' && !link.section) return { ...link, tab: 'common' };
-  if (!link.section) return link;
-  if (link.section.id === 'oncall-traces' || (ONCALL_AUTOMATION_SECTION_IDS as readonly string[]).includes(link.section.id)) {
-    const workingDir = findBotDefaultsSection(ONCALL_AUTOMATION_FALLBACK_SECTION_ID);
-    if (workingDir) return { tab: 'common', section: workingDir, field: link.field };
-  }
-  return link;
-}
-
-/**
- * 区块里文字恰好是 label 的标题（区块标题 / 配置项标题 / 选项组标题）。
- * 候选除了两套 FieldTitle 渲染出的 class（页面 bd-* 与共享组件 ui-*）和 h3/h4，
- * 还包括 label/span/strong/small：部分配置行直接用 `<label><span>{tr()}</span><input/></label>`
- * 或 `<span>{tr()}</span><DropdownField/>`，没有专门的标题 class；少了它们深链会落到
- * 「当前 Bot 不显示该项」的假提示。文字全等匹配保证不会撞到按钮或说明文案。
- */
 function findLabeledElement(root: HTMLElement, label: string, includeControls = false): HTMLElement | null {
   const headings = '.bd-field-title-text, .bd-mode-group-title, .ui-field-title-text, h3, h4, h5, label, span, strong, small';
   const candidates = root.querySelectorAll<HTMLElement>(
@@ -1222,10 +862,6 @@ function findLabeledElement(root: HTMLElement, label: string, includeControls = 
   return [...candidates].find(el => el.textContent?.trim() === label
     || (includeControls && el.getAttribute('aria-label') === label)) ?? null;
 }
-
-const OWNER_GROUP_FOLLOW_RULE_FIELDS = new Set([
-  'Field', 'Op', 'Pattern', 'Name', 'Description', 'Any', 'Contains', 'StartsWith', 'EndsWith', 'Regex', 'Case', 'RemoveRule',
-].map(name => `botDefaults.ownerGroupFollow${name}`));
 
 /**
  * 深链落点：区块所在的格子 → 合放格子里的那个区块 → 区块里的那一行。当前 Bot 不显示该区块 /
@@ -1337,54 +973,6 @@ let lastShownWecomId: string | null = null;
 /** 测试隔离用：清掉上面的记忆。 */
 export function resetLastShownWecomBot(): void {
   lastShownWecomId = null;
-}
-
-/**
- * 带 provider=wecom 打开配置页时选哪个企业微信机器人：链接点名的（`bot=`）在名单里就选它；否则保持配置页
- * 当前（上一次显示）的企业微信机器人；都不在名单里时选名单里第一个。名单为空返回 null：按飞书的选法走。
- */
-export function wecomLinkSelection(
-  roster: readonly string[],
-  requested: string | null,
-  current: string | null,
-): string | null {
-  if (requested && roster.includes(requested)) return requested;
-  if (current && roster.includes(current)) return current;
-  return roster[0] ?? null;
-}
-
-export type WecomDeepLinkStep = 'wait' | 'land' | 'drop';
-
-/**
- * 带 provider=wecom 的分类 / 区块深链此刻该怎么办（落点 effect 每次相关状态变化时问一次）：
- * - 还没定下选哪个企业微信机器人（名单还在读）：等；
- * - 等待期间用户换了页签：放弃，不跳也不提示；
- * - 定下的是某个企业微信机器人：它正显示着、配置读完了（成功、只读、失败都算）就落点，还在读就等；
- *   已经换成别的机器人（用户在等待期间点了别的）：放弃；
- * - 名单里没有企业微信机器人（定下 null）：和飞书深链一样，飞书机器人显示出来就落点。
- * 读失败、只读时这一格不显示，落点照常提示「当前 Bot 不显示该项」，不会一直等。
- */
-export function wecomDeepLinkStep(state: {
-  choosing: boolean;
-  tabChanged: boolean;
-  target: string | null;
-  shownWecomId: string | null;
-  configSettled: boolean;
-  larkShown: boolean;
-}): WecomDeepLinkStep {
-  if (state.choosing) return 'wait';
-  if (state.tabChanged) return 'drop';
-  if (state.target === null) return state.larkShown ? 'land' : 'wait';
-  if (state.shownWecomId !== state.target) return 'drop';
-  return state.configSettled ? 'land' : 'wait';
-}
-
-export function isBotListHash(hash: string): boolean {
-  const queryIndex = hash.indexOf('?');
-  if (queryIndex === -1) return hash === BOT_DEFAULTS_HASH_PATH;
-  if (hash.slice(0, queryIndex) !== BOT_DEFAULTS_HASH_PATH) return false;
-  const params = new URLSearchParams(hash.slice(queryIndex + 1));
-  return !['bot', 'provider', 'tab', 'section', 'field', 'action', 'open'].some(key => params.has(key));
 }
 
 type BotDirectoryChoice = {
@@ -2324,13 +1912,6 @@ export function BotDefaultsPage() {
   );
 }
 
-export function wecomRosterStateText(bot: { connection: string; gateway: string; stateWriteFailure?: unknown }, tr: (key: string) => string): string {
-  // 状态文件写入失败的网关仍连着企业微信，但已不再处理消息：不显示成「已连接」。
-  if (bot.stateWriteFailure) return tr('botDefaults.wecomRosterStateWriteFailed');
-  if (bot.connection === 'connected') return tr('botDefaults.wecomRosterConnected');
-  return bot.gateway === 'running' ? tr('botDefaults.wecomRosterRunning') : tr('botDefaults.wecomRosterConfigured');
-}
-
 /**
  * 档案头 meta 行的 Oncall 状态胶囊：把原来孤零零的「上次启用时间」和两段群计数
  * 收敛成一个紧凑胶囊，完整明细（当前值班绑定数、历史自动绑定名单及解释、上次启用
@@ -2611,6 +2192,7 @@ export function BotOverviewPanel(props: {
   const sandbox = summary.sandbox !== 'off';
   const cards = bot.disableStreamingCard !== true;
   const openSandbox = () => bot.cliId === 'riff' ? onTabChange('security') : onLocate('sandbox');
+  const openGuestPolicy = () => bot.cliId === 'riff' ? onTabChange('security') : onLocate('guest-tool-policy');
   const openOncall = () => supportsOncall ? onTabChange('oncall') : onLocate('working-dir');
   const openMention = () => onLocate('agent', 'entryAgent.feishu');
   const advancedCount = agentAdvancedModifiedCount(bot);
@@ -2631,6 +2213,7 @@ export function BotOverviewPanel(props: {
   function toggleSandbox() {
     if (props.locked || bot.cliId === 'riff' || bot.localSandboxApplies === false
       || bot.sandboxCapable === false || bot.sandboxEnvForce || bot.readIsolation) return openSandbox();
+    if (bot.sandboxMode === 'readonly') return openGuestPolicy();
     const mode = sandbox ? 'off' : 'oncall';
     return save('sandbox', () => sendJson('PUT', base + '/sandbox', { mode }), body => {
       props.patchBot(bot.larkAppId, {
@@ -2664,7 +2247,8 @@ export function BotOverviewPanel(props: {
   const rows = [
     { id: 'sandbox', label: tr('botDefaults.capSandbox'), description: tr('botDefaults.capSandboxDesc'),
       on: sandbox, status: tr(summary.sandbox === 'scratch' ? 'botDefaults.sandboxModeScratch'
-        : sandbox ? 'botDefaults.sandboxModeOncall' : 'botDefaults.sandboxModeOff'),
+        : summary.sandbox === 'readonly' ? 'botDefaults.sandboxModeReadonly'
+          : sandbox ? 'botDefaults.sandboxModeOncall' : 'botDefaults.sandboxModeOff'),
       link: tr('botDefaults.overviewPermissionSettings'), open: openSandbox, toggle: toggleSandbox },
     { id: 'cards', label: tr('botDefaults.capCards'), description: tr('botDefaults.capCardsDesc'),
       on: cards, status: cards ? tr(bot.replyCardMode === 'unified' ? 'botDefaults.capCardsUnified' : 'botDefaults.capCardsStandard') : undefined,
@@ -2785,9 +2369,8 @@ export function BotDefaultsCard(props: {
   // 这张卡片只承载飞书机器人：页签、区块和共享区块的能力 props 都按飞书的能力表来。
   const caps = botProfileCapabilities('lark');
   const sectionProps = botProfileSectionProps(caps);
-  const supportsOncall = !bot.apiOnly && bot.brand !== 'lark';
-  const supportsCompiledWiki = Boolean(caps.advancedOther && (!caps.supportedSections || caps.supportedSections.includes('compiled-wiki')));
-  const tabs = botProfileTabs(caps).filter(tab => supportsOncall || tab !== 'oncall');
+  const visibility = resolveBotDefaultsSectionVisibility(bot, caps);
+  const { supportsOncall, supportsCompiledWiki, tabs } = visibility;
   const [oncallStatus, setOncallStatus] = useState<OncallSummaryState>();
   const [memoryEnabled, setMemoryEnabled] = useState(Boolean(bot.compiledWiki?.root));
   // 仅切换 Bot 时用本地覆盖初值占位；保存/清除目录覆盖后的真实生效状态由
@@ -2948,14 +2531,14 @@ export function BotDefaultsCard(props: {
           <div className="bd-common-flow">
             <BdTabGrid layout="rail" className="bd-common-grid" filter={commonFilter}>
               {caps.agent?<section className="bd-tile" id={botDefaultsSectionDomId('agent')}>
-                <BotAgentSection {...sectionProps.agent} filterQuery={commonFilter.query} modifiedOnly={props.modifiedOnly} bot={bot} sessionFallback={cli} cliState={cliState} patchBot={patchBot} lock={props.linkedAgent} />
+                <BotAgentSection {...sectionProps.agent} showAdoptHistoryDir filterQuery={commonFilter.query} modifiedOnly={props.modifiedOnly} bot={bot} sessionFallback={cli} cliState={cliState} patchBot={patchBot} lock={props.linkedAgent} />
               </section>:null}
               {caps.workingDirectory?<section className="bd-tile" id={botDefaultsSectionDomId('working-dir')}>
                 <WorkingDirSection capabilities={caps} bot={bot} patchBot={patchBot} putCardPref={putCardPref} lock={props.linkedAgent}
                   onOpenOncall={supportsOncall ? () => props.onTabChange('oncall') : undefined} />
               </section>:null}
               {caps.role?<section className="bd-tile" id={botDefaultsSectionDomId('role')}><RoleSection {...sectionProps.role} bot={bot} patchBot={patchBot} /></section>:null}
-              {caps.agent && (!bot.provider || bot.provider === 'lark') ? (
+              {visibility.showFeishuMentionGroup ? (
                 <div className="bd-mention-group" id="bd-section-feishu-mention" data-bd-filter-section="agent">
                   <h4 className="bd-group-label">{tr(!bot.apiOnly ? 'entryAgent.feishu' : 'entryStats.title')}</h4>
                   <div className="bd-group-card bd-mention-card">
@@ -3025,7 +2608,7 @@ export function BotDefaultsCard(props: {
               {/* 审计详情用所属 Bot 的飞书凭证读消息；apiOnly/core-only Bot 无飞书
                   传输且 /api/bots 载荷排除它们，渲染面板只会得到 404。格子本身保留
                   （⌘K 落点契约按 section id 解析），仅门控面板内容。 */}
-              {!bot.apiOnly ? <SubstituteRoutesPanel appId={bot.larkAppId} /> : null}
+              {visibility.showSubstituteRoutes ? <SubstituteRoutesPanel appId={bot.larkAppId} /> : null}
             </section>
             <section className="bd-tile" id={botDefaultsSectionDomId('command-trigger')}><CommandTriggerSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('cross-bot')}>
@@ -3034,18 +2617,17 @@ export function BotDefaultsCard(props: {
             <section className="bd-tile" id={botDefaultsSectionDomId('session-cap')}><SessionCapSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('execution-concurrency')}><ExecutionConcurrencySection bot={bot} patchBot={patchBot} /></section>
             {/* 原生归档只作用于自有本地 Codex 会话（ownedLocalCodex）；其它 CLI 只在留有显式覆盖时显示，以便清除。 */}
-            {codexArchiveSectionVisible(bot) ? (
+            {visibility.showCodexArchive ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('codex-archive')}><CodexArchiveSection bot={bot} patchBot={patchBot} /></section>
             ) : null}
             {/* 提示缓存 TTL / 保活只对 Claude Code 生效（--settings promptCacheTtl + 注入保活轮）。 */}
-            {bot.cliId === 'claude-code' ? (
+            {visibility.showPromptCache ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('prompt-cache')}><PromptCacheSection bot={bot} patchBot={patchBot} /></section>
             ) : null}
             {/* 暂态故障自动续跑接 Claude Code 与 Antigravity 终端模式的普通轮次（Codex 容量续跑另有开关）。
                 Antigravity ACP 传输在 daemon eligibility 与 worker 原生读取中均不挂接，
                 展示并保存该设置只会成为无效开关，故对 ACP Bot 隐藏（与远端 CLI 假选择同处理）。 */}
-            {isProviderRecoveryCli(bot.cliId)
-              && !(bot.cliId === 'antigravity' && bot.antigravityTransport === 'acp') ? (
+            {visibility.showProviderRecovery ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('provider-recovery')}><ProviderRecoverySection bot={bot} patchBot={patchBot} /></section>
             ) : null}
             <section className="bd-tile" id={botDefaultsSectionDomId('startup-commands')}><StartupCommandsSection bot={bot} patchBot={patchBot} lock={props.linkedAgent} /></section>
@@ -3057,22 +2639,31 @@ export function BotDefaultsCard(props: {
         <LazyTabPanel id="security" active={activeTab === 'security'}>
           <BdTabGrid layout="rail" filter={filterForTab('security')}>
             {/* riff 在远端沙箱执行、本地无 CLI 进程，文件沙盒对它无意义（worker 侧已旁路）。 */}
-            {bot.cliId !== 'riff' ? (
-              <section className="bd-tile" id={botDefaultsSectionDomId('sandbox')}><SandboxSection bot={bot} patchBot={patchBot} lock={props.linkedAgent} /><NetworkPolicySection bot={bot} patchBot={patchBot} /></section>
+            {visibility.showSandbox ? (
+              <>
+                <section className="bd-tile" id={botDefaultsSectionDomId('guest-tool-policy')}><AgentManagedLock lock={props.linkedAgent} section="sandbox"><GuestToolPolicySection bot={bot} patchBot={patchBot} /></AgentManagedLock></section>
+                <section className="bd-tile" id={botDefaultsSectionDomId('sandbox')}><SandboxSection bot={bot} patchBot={patchBot} lock={props.linkedAgent} /><NetworkPolicySection bot={bot} patchBot={patchBot} /></section>
+              </>
             ) : null}
-            {bot.cliId === 'codex' ? (
+            {visibility.showCodexAuth ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('codex-auth')}><CodexAuthSection {...sectionProps.codexAuth} bot={bot} patchBot={patchBot} /></section>
             ) : null}
-            {bot.cliId !== 'riff' && (bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off')) === 'oncall' ? (
+            {visibility.showSandboxPaths ? (
               <section className="bd-tile bd-tile-wide" id={botDefaultsSectionDomId('sandbox-paths')}><SandboxPathsSection bot={bot} patchBot={patchBot} /></section>
             ) : null}
             <section className="bd-tile" id={botDefaultsSectionDomId('trigger-user-auth')}><TriggerUserAuthSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('lark-tool-binding')}><LarkToolBindingSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('doc-comment-edit')}><DocCommentEditSection bot={bot} patchBot={patchBot} /></section>
-            {!bot.apiOnly && bot.brand !== 'lark' ? (
+            {visibility.showApprovalCompat ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('approval-compat')}><AutoAvoidApprovalSection bot={bot} patchBot={patchBot} /></section>
             ) : null}
             <section className="bd-tile" id={botDefaultsSectionDomId('grant')}><GrantSection bot={bot} patchBot={patchBot} /><GlobalGrantsEditor larkAppId={bot.larkAppId} tr={tr} /></section>
+            {providerOf(bot) === 'lark' && !bot.apiOnly ? (
+              <section className="bd-tile" id={botDefaultsSectionDomId('group-chat-policy')}><GroupChatPolicyBotSection bot={bot} patchBot={patchBot} /></section>
+            ) : null}
+            {providerOf(bot) === 'lark' && !bot.apiOnly ? (
+              <section className="bd-tile" id={botDefaultsSectionDomId('native-owner-send')}><NativeOwnerSendBotSection bot={bot} patchBot={patchBot} /></section>
+            ) : null}
             <section className="bd-tile" id={botDefaultsSectionDomId('blocked-users')}><BlockedUsersEditor larkAppId={bot.larkAppId} tr={tr}
               onConfiguredChange={blockedUsersConfigured => patchBot(providerBotKey(bot), { blockedUsersConfigured })} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('slash-commands')}><SlashCommandPermissionsSection {...sectionProps.slashCommands} bot={bot} patchBot={patchBot} /></section>
@@ -3101,19 +2692,19 @@ export function BotDefaultsCard(props: {
                 reconcileRiffBackendType 在 spawn 层按 isRemoteBackendId(cliId)
                 无条件改写为同名后端，所以这里手动切 pty/tmux 只是一个会被
                 静默覆盖的假选择。隐藏该区块。 */}
-            {caps.backend&&!isRemoteCliId(bot.cliId) ? (
+            {visibility.showBackend ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('backend')}><BackendTypeSection {...sectionProps.backend} bot={bot} patchBot={patchBot} lock={props.linkedAgent} /></section>
             ) : null}
             {caps.advancedOther?<>
-            {providerOf(bot) === 'lark' && <section className="bd-tile" id={botDefaultsSectionDomId('workspace-agents')}>
+            {visibility.showWorkspaceAgents && <section className="bd-tile" id={botDefaultsSectionDomId('workspace-agents')}>
               <WorkspaceAgentsEditor appId={bot.larkAppId} autoWorktree={bot.defaultWorkingDirAutoWorktree === true} />
             </section>}
             {/* 有效后端解析为 herdr 时才展示放置配置；herdr 不是远端 CLI，无上面那条隐藏限制。 */}
-            {herdrConfigVisible(bot) ? (
+            {visibility.showHerdr ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('herdr')}><HerdrConfigSection bot={bot} patchBot={patchBot} /></section>
             ) : null}
             {/* Codex App 历史显示只对 codex-app agent 有意义；CLI 停顿提醒区块对 codex 同样展示。 */}
-            {bot.cliId === 'codex-app' || bot.cliId === 'codex' ? (
+            {visibility.showCodexAppDisplay ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('codex-app-display')}><CodexAppDisplaySection bot={bot} putCardPref={putCardPref} patchBot={patchBot} /></section>
             ) : null}
             {/* 自动转发最终回复开关对所有 CLI 都显示：不支持的 CLI 禁用开关并说明原因，
@@ -3172,65 +2763,6 @@ export function BotDefaultsCard(props: {
   );
 }
 
-type OncallBasicDraft = {
-  target: OncallGroupBusinessTarget;
-  savedTarget: OncallGroupBusinessTarget | null;
-  secret: string;
-  savedSecret: string | null;
-  secretConfigured: boolean | null;
-  credentialActive: boolean;
-  connectionReady: boolean;
-  connectionOk?: boolean;
-  connectionError: string;
-  tenantName: string;
-  loaded: boolean;
-  loadError: string;
-};
-
-function emptyOncallBasicDraft(): OncallBasicDraft {
-  return { target: { tenantId: 0 }, savedTarget: null, secret: '', savedSecret: null, secretConfigured: null,
-    credentialActive: false, connectionReady: false, connectionError: '', tenantName: '', loaded: false, loadError: '' };
-}
-
-function oncallTargetValid(target: OncallGroupBusinessTarget, direct: boolean): boolean {
-  return Number.isSafeInteger(target.tenantId) && target.tenantId > 0
-    && (!direct || (Boolean(target.region?.trim()) && Number.isSafeInteger(target.typeId) && (target.typeId ?? 0) > 0));
-}
-
-function oncallTargetDirty(draft: OncallBasicDraft): boolean {
-  return draft.savedTarget !== null ? JSON.stringify(draft.target) !== JSON.stringify(draft.savedTarget) : draft.target.tenantId !== 0;
-}
-
-function oncallSecretDirty(draft: OncallBasicDraft): boolean {
-  return draft.savedSecret !== null && draft.secret.trim() !== draft.savedSecret.trim();
-}
-
-type OncallConnection = { endpoint: string; emailDomain: string };
-type OncallConnectionDraft = OncallConnection & { saved: OncallConnection | null; error: string };
-const emptyOncallConnection = (): OncallConnectionDraft => ({ endpoint: '', emailDomain: '', saved: null, error: '' });
-function oncallConnectionValid(connection: OncallConnection): boolean {
-  if (!/^[a-z0-9.-]+$/i.test(connection.emailDomain.trim())) return false;
-  try {
-    const url = new URL(connection.endpoint.trim());
-    return url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash;
-  } catch { return false; }
-}
-function oncallConnectionDirty(connection: OncallConnectionDraft): boolean {
-  return connection.saved !== null && (connection.endpoint.trim() !== connection.saved.endpoint || connection.emailDomain.trim() !== connection.saved.emailDomain);
-}
-
-type OncallIdentityApp = { appId: string; brand: 'feishu' | 'lark'; appSecretConfigured: boolean };
-type OncallIdentityDraft = OncallIdentityApp & { appSecret: string; saved: OncallIdentityApp | null; error: string };
-const emptyOncallIdentity = (): OncallIdentityDraft => ({ appId: '', brand: 'feishu', appSecretConfigured: false, appSecret: '', saved: null, error: '' });
-function oncallIdentityDirty(draft: OncallIdentityDraft): boolean {
-  return draft.saved !== null && (draft.appId.trim() !== draft.saved.appId || draft.brand !== draft.saved.brand || Boolean(draft.appSecret));
-}
-function oncallIdentityValid(draft: OncallIdentityDraft): boolean {
-  const sameApp = draft.saved?.appId === draft.appId.trim() && draft.saved?.brand === draft.brand;
-  return draft.saved !== null && /^cli_[a-zA-Z0-9]+$/.test(draft.appId.trim())
-    && (draft.appSecret ? Boolean(draft.appSecret.trim()) && draft.appSecret.trim().length <= 8192 && !/[^\x21-\x7e]/.test(draft.appSecret.trim()) : sameApp && draft.appSecretConfigured);
-}
-
 function OncallIdentitySettings(props: { source: 'bot' | 'shared'; draft: OncallIdentityDraft; busy: boolean;
   onSourceChange: (source: 'bot' | 'shared') => void; onChange: (value: Partial<OncallIdentityDraft>) => void }) {
   const { draft } = props;
@@ -3263,151 +2795,6 @@ function OncallIdentitySettings(props: { source: 'bot' | 'shared'; draft: Oncall
         <p className={`bd-section-note${draft.error ? ' bd-warn' : ''}`}>{draft.error || '查询应用凭据由同一部署共用，保存后下次转人工自动使用。'} <InfoTip>查询应用需开通“获取通讯录基本信息”“获取用户邮箱信息”“获取用户 user ID”“获取企业信息”只读权限，并将通讯录数据范围设为全部成员、审核发布。企业信息仅用于校验租户一致。业务机器人只需取得可信回调中的 user_id，无需拥有全员邮箱读取范围。</InfoTip></p>
       </>}
   </div>;
-}
-
-type OncallRouteMeta = { tenantName?: string; connectionOk?: boolean; connectionError?: string };
-
-type OncallRuleDraft = {
-  id: string;
-  name: string;
-  chatIds: string[];
-  privateIntakeChatIds: string[];
-  target: OncallGroupBusinessTarget;
-  flowMode: OncallFlowMode;
-  overrides?: OncallRouteOverrides;
-};
-
-function hasRuleOverrides(overrides?: OncallRouteOverrides): boolean {
-  if (!overrides) return false;
-  return overrides.forwardMode !== undefined
-    || overrides.formDisplay !== undefined
-    || overrides.customFormMode !== undefined
-    || overrides.button?.timing !== undefined
-    || overrides.button?.minTurns !== undefined;
-}
-
-function countRuleOverrides(overrides?: OncallRouteOverrides): number {
-  if (!overrides) return 0;
-  let count = 0;
-  if (overrides.forwardMode !== undefined) count++;
-  if (overrides.formDisplay !== undefined) count++;
-  if (overrides.customFormMode !== undefined) count++;
-  if (overrides.button?.timing !== undefined) count++;
-  if (overrides.button?.minTurns !== undefined) count++;
-  return count;
-}
-
-function canonicalUiFormDisplay(value: string | undefined): OncallFormDisplay | undefined {
-  return value === 'private_card' ? 'thread_card' : value as OncallFormDisplay | undefined;
-}
-
-function cleanRuleOverrides(overrides?: OncallRouteOverrides): OncallRouteOverrides | undefined {
-  if (!overrides) return undefined;
-  const next: OncallRouteOverrides = {};
-  if (overrides.forwardMode !== undefined) next.forwardMode = overrides.forwardMode;
-  const formDisplay = canonicalUiFormDisplay(overrides.formDisplay);
-  if (formDisplay !== undefined) next.formDisplay = formDisplay;
-  if (overrides.customFormMode !== undefined) next.customFormMode = overrides.customFormMode;
-  const timing = overrides.button?.timing;
-  const minTurns = overrides.button?.minTurns;
-  if (timing !== undefined || minTurns !== undefined) {
-    next.button = { ...(timing !== undefined ? { timing } : {}), ...(minTurns !== undefined ? { minTurns } : {}) };
-  }
-  return Object.keys(next).length ? next : undefined;
-}
-
-function defaultOncallPolicy(policy?: OncallGroupPolicy | null): OncallGroupPolicy {
-  if (!policy) return { enabled: false, chatIds: [], flowMode: 'classify', formDisplay: 'thread_card', button: { timing: 'first', minTurns: 1 } };
-  const formDisplay = canonicalUiFormDisplay(policy.formDisplay);
-  const routes = policy.routes?.map(route => {
-    const cleaned = cleanRuleOverrides(route.overrides);
-    return cleaned === route.overrides ? route : { ...route, ...(cleaned ? { overrides: cleaned } : { overrides: undefined }) };
-  });
-  return {
-    ...policy,
-    ...(formDisplay !== undefined ? { formDisplay } : {}),
-    ...(routes ? { routes } : {}),
-  };
-}
-
-function rulesFromPolicy(policy: OncallGroupPolicy, fallbackTarget: OncallGroupBusinessTarget): OncallRuleDraft[] {
-  if (policy.routes?.length) {
-    return policy.routes.map(route => ({
-      id: route.id,
-      name: route.name ?? '',
-      chatIds: [...route.chatIds],
-      privateIntakeChatIds: [...(route.privateIntakeChatIds ?? [])],
-      target: { ...route.target },
-      flowMode: route.flowMode,
-      overrides: cleanRuleOverrides(route.overrides),
-    }));
-  }
-  return [{
-    id: 'rule_1',
-    name: '',
-    chatIds: [...policy.chatIds],
-    privateIntakeChatIds: [...(policy.privateIntakeChatIds ?? [])],
-    target: { ...fallbackTarget },
-    flowMode: policy.flowMode ?? 'direct',
-  }];
-}
-
-function nextRuleId(rules: OncallRuleDraft[]): string {
-  const used = new Set(rules.map(rule => rule.id));
-  let n = rules.length + 1;
-  while (used.has(`rule_${n}`)) n++;
-  return `rule_${n}`;
-}
-
-function buildPolicyFromRules(base: OncallGroupPolicy, rules: OncallRuleDraft[]): OncallGroupPolicy {
-  const normalizedRules = rules.length ? rules : [{
-    id: 'rule_1', name: '', chatIds: [], privateIntakeChatIds: [], target: { tenantId: 0 }, flowMode: base.flowMode ?? 'classify',
-  }];
-  const singleLegacy = normalizedRules.length === 1 && !hasRuleOverrides(normalizedRules[0].overrides);
-  const { routes: _oldRoutes, ...rest } = base;
-  if (singleLegacy) {
-    const only = normalizedRules[0];
-    return {
-      ...rest,
-      chatIds: [...only.chatIds],
-      privateIntakeChatIds: only.privateIntakeChatIds.length ? [...only.privateIntakeChatIds] : undefined,
-      flowMode: only.flowMode,
-    };
-  }
-  const routes: OncallRouteRule[] = normalizedRules.map(rule => {
-    const overrides = cleanRuleOverrides(rule.overrides);
-    const trimmedName = rule.name.trim();
-    return {
-      id: rule.id,
-      ...(trimmedName ? { name: trimmedName } : {}),
-      chatIds: [...rule.chatIds],
-      ...(rule.privateIntakeChatIds.length ? { privateIntakeChatIds: [...rule.privateIntakeChatIds] } : {}),
-      target: {
-        tenantId: rule.target.tenantId,
-        ...(rule.target.region ? { region: rule.target.region } : {}),
-        ...(rule.target.typeId ? { typeId: rule.target.typeId } : {}),
-      },
-      flowMode: rule.flowMode,
-      ...(overrides ? { overrides } : {}),
-    };
-  });
-  const allChatIds = [...new Set(routes.flatMap(route => route.chatIds))];
-  const allPrivateChatIds = [...new Set(routes.flatMap(route => route.privateIntakeChatIds ?? []))];
-  return {
-    ...rest,
-    chatIds: allChatIds,
-    privateIntakeChatIds: allPrivateChatIds.length ? allPrivateChatIds : undefined,
-    flowMode: routes[0].flowMode,
-    routes,
-  };
-}
-
-function oncallSecretStatusText(draft: OncallBasicDraft): string {
-  if (oncallSecretDirty(draft)) return '待保存';
-  if (draft.credentialActive) return '已配置 · 当前可用';
-  if (draft.secretConfigured === true) return '已保存 · 待加载';
-  if (draft.secretConfigured === null) return '无法确认凭据状态';
-  return '尚未配置';
 }
 
 function OncallServiceSecretFields(props: { draft: OncallBasicDraft; busy: boolean; onSecretChange: (secret: string) => void }) {
@@ -4149,8 +3536,6 @@ function OncallSettingsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
   return <OncallGroupSettings {...props} chats={chats} />;
 }
 
-const FEEDBACK_AUDIENCES = ['requester', 'reviewers', 'everyone'] as const;
-
 function FeedbackReviewerWarningNotice({ warnings }: { warnings?: FeedbackReviewerWarnings }) {
   const tr = useT();
   if (!warnings) return null;
@@ -4566,8 +3951,6 @@ function ChatFeedbackEditor({ appId, chatId, savedJson }: { appId: string; chatI
   </>;
 }
 
-type QuotaFallbackKind = 'usage' | 'rate';
-
 function QuotaFallbackSection(props: { bot: BotDefaultsRow; bots: BotDefaultsRow[]; patchBot: PatchBot }) {
   const tr = useT();
   const initial = props.bot.quotaFallbackBot ?? null;
@@ -4703,16 +4086,6 @@ function QuotaFallbackSection(props: { bot: BotDefaultsRow; bots: BotDefaultsRow
       </div>
     </section>
   );
-}
-
-type QuotaFallbackChainStepDraft = { cliId: string; model: string };
-type QuotaFallbackChainNotice = 'thread' | 'owner-dm' | 'off';
-/** `refusal` is opt-in for the chain only; the backup-bot handoff never takes it. */
-type QuotaFallbackChainKind = QuotaFallbackKind | 'refusal';
-
-function quotaFallbackChainDraft(config: BotDefaultsRow['quotaFallbackChain']): QuotaFallbackChainStepDraft[] {
-  const steps = config?.steps.map(step => ({ cliId: step.cliId, model: step.model ?? '' })) ?? [];
-  return steps.length ? steps : [{ cliId: '', model: '' }];
 }
 
 export function QuotaFallbackChainSection(props: { bot: BotDefaultsRow; cliState: CliOptionsState; startCli: string; patchBot: PatchBot }) {
@@ -5069,19 +4442,6 @@ export function SessionTagSection(props: { bot: BotDefaultsRow; patchBot: PatchB
     </section>
   );
 }
-
-type OwnerReminderState = NonNullable<BotDefaultsRow['sessionOwnerReminder']>['states'][number];
-const OWNER_REMINDER_STATE_OPTIONS = [
-  { value: 'idle', labelKey: 'botDefaults.ownerReminderStateIdle' },
-  { value: 'dormant', labelKey: 'botDefaults.ownerReminderStateDormant' },
-  { value: 'pending_repo', labelKey: 'botDefaults.ownerReminderStatePendingRepo' },
-  { value: 'tui_prompt', labelKey: 'botDefaults.ownerReminderStateTuiPrompt' },
-  { value: 'agent_attention', labelKey: 'botDefaults.ownerReminderStateAgentAttention' },
-  { value: 'limited', labelKey: 'botDefaults.ownerReminderStateLimited' },
-] as const;
-
-// Offline/error rows can lack the daemon-provided default payload.
-const DEFAULT_OWNER_REMINDER = DEFAULT_SESSION_OWNER_REMINDER;
 
 function SessionOwnerReminderSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   const sendJson=useContext(BotProfileRequestContext);
@@ -5454,41 +4814,6 @@ function BotProfileIdentity(props: { botSelector?: ReactNode; compact?: boolean;
 
 }
 
-function isBotDescriptionSnapshot(value: unknown): value is BotDescriptionSnapshot {
-  if (!value || typeof value !== 'object') return false;
-  const record = value as Record<string, unknown>;
-  return typeof record.primaryLang === 'string'
-    && Array.isArray(record.languages)
-    && record.languages.every(row => {
-      if (!row || typeof row !== 'object') return false;
-      const item = row as Record<string, unknown>;
-      return typeof item.lang === 'string' && typeof item.description === 'string';
-    });
-}
-
-function botDescriptionErrorText(
-  tr: (key: string, params?: Record<string, string | number>) => string,
-  res: JsonResponse,
-): string {
-  const error = typeof res.body?.error === 'string' ? res.body.error : '';
-  const message = typeof res.body?.message === 'string' ? res.body.message : '';
-  if (error) {
-    const known = [
-      'no_session',
-      'session_expired',
-      'no_access',
-      'unsupported_brand',
-      'description_not_wired',
-      'body_too_large',
-      'api_error',
-    ];
-    return known.includes(error)
-      ? (message && error === 'api_error' ? message : tr(`botDefaults.descriptionWarn.${error}`))
-      : (message || error);
-  }
-  return responseErrorText(res);
-}
-
 export function BotDescriptionControl(props: { bot: BotDefaultsRow; compact?: boolean }) {
   const tr = useT();
   const { bot } = props;
@@ -5693,26 +5018,6 @@ export function BotDescriptionControl(props: { bot: BotDefaultsRow; compact?: bo
   );
 }
 
-/** 关联到 Agent 的 Bot：哪些分组由该 Agent 统一管理（与 agent-profiles-model 的 AGENT_SECTIONS 同名）。
- *  `startup` 是 Agent 的启动命令分组原值，用来标出 Bot 实际值与 Agent 不一致。 */
-export type AgentLockInfo = { id: string; name: string; sections: readonly string[]; startup?: AgentStartupConfig };
-
-/**
- * 启动命令由 Agent 统一、但 Bot 当前生效值（bots.json）与 Agent 不一致时的说明数据。
- * 锁定区显示的是 Bot 实际生效的值（会话启动 / 重启时重放的就是它），不一致只会在
- * Agent 页保存、关联或点同步时被改回 Agent 的值——daemon 不会自动对齐。
- */
-export function startupCommandsAgentDrift(
-  lock: AgentLockInfo | null | undefined,
-  botStartupCommands: string | undefined,
-): { agent: string[]; bot: string[] } | null {
-  if (!lock || !lock.sections.includes('startup') || !lock.startup) return null;
-  const agent = lock.startup.commands;
-  const bot = parseStartupCommands(botStartupCommands ?? '');
-  if (agent.join('\n') === bot.join('\n')) return null;
-  return { agent: [...agent], bot };
-}
-
 /**
  * Agent 托管分组的锁：置灰并整体 inert（不可聚焦、不可点击），点击锁定区域时提示去
  * Agent 关联图解除关联。未关联或该分组不归 Agent 管时原样渲染。`quiet` 只锁不再重复
@@ -5750,24 +5055,9 @@ export function AgentManagedLock(props: {
   );
 }
 
-function agentAdvancedModifiedCount(bot: BotDefaultsRow): number {
-  return [
-    bot.cliRuntime || bot.cliPathOverride,
-    bot.wrapperCli || bot.cliLaunchMode,
-    bot.cliConfigDir,
-    bot.modelBackendVariant != null,
-    bot.dshRuntime === 'tui',
-    bot.qoderPermissionMode != null,
-    bot.codexProfile,
-    bot.dshProfile,
-    bot.turnTimeoutMs != null,
-    bot.turnInactivityTimeoutMs != null,
-    bot.nativeSubagentRuntime && Object.keys(bot.nativeSubagentRuntime).length > 0,
-    bot.skillInjection != null && bot.skillInjection !== (bot.skillInjectionDefault ?? 'prompt'),
-  ].filter(Boolean).length;
-}
-
 export function BotAgentSection(props: {
+  /** Only the Lark bot editor persists this per-bot picker option. */
+  showAdoptHistoryDir?: boolean;
   commonOnly?:boolean;
   filterQuery?: string;
   modifiedOnly?: boolean;
@@ -5916,6 +5206,7 @@ export function BotAgentSection(props: {
   const [dshProfileTouched, setDshProfileTouched] = useState(false);
   const [cliConfigDir, setCliConfigDir] = useState(bot.cliConfigDir ?? '');
   const [cliConfigDirTouched, setCliConfigDirTouched] = useState(false);
+  const [adoptHistoryDir, setAdoptHistoryDir] = useState(bot.codexAdoptHistoryDir ?? '');
   const [dshProfileList, setDshProfileList] = useState<string[]>([]);
   const [dshProfileStatus, setDshProfileStatus] = useState<StatusMessage>(null);
   const dshPromptAbortRef = useRef<AbortController | null>(null);
@@ -5990,6 +5281,7 @@ export function BotAgentSection(props: {
     setDshProfile(bot.dshProfile ?? '');
     setDshProfileTouched(false);
     setCliConfigDir(bot.cliConfigDir ?? '');
+    setAdoptHistoryDir(bot.codexAdoptHistoryDir ?? '');
     setCliConfigDirTouched(false);
     setRuntimeDraft(runtimeDraftFromBot(bot));
     setRuntimeTouched(false);
@@ -6014,6 +5306,7 @@ export function BotAgentSection(props: {
     bot.qoderPermissionMode,
     bot.disableCliBypass,
     bot.cliConfigDir,
+    bot.codexAdoptHistoryDir,
     runtimeConfigKey,
     bot.wrapperCli,
     bot.skillInjection,
@@ -6400,6 +5693,8 @@ export function BotAgentSection(props: {
           ? { qoderPermissionMode: qoderPermissionMode || null }
           : {}),
         ...(cliSupportsConfigDir(saveCliId) && cliConfigDirTouched ? { cliConfigDir: cliConfigDir.trim() || null } : {}),
+        ...(props.showAdoptHistoryDir && saveCliId === 'codex' && adoptHistoryDir.trim() !== (bot.codexAdoptHistoryDir ?? '')
+          ? { codexAdoptHistoryDir: adoptHistoryDir.trim() || null } : {}),
         ...(runtimeTouched ? { cliRuntime } : {}),
         ...(saveCliId === 'traex' && nativePolicyTouched ? { nativeSubagentRuntime } : {}),
       };
@@ -6445,6 +5740,7 @@ export function BotAgentSection(props: {
             ? res.body.disableCliBypass
             : bot.disableCliBypass,
           cliConfigDir: typeof res.body.cliConfigDir === 'string' ? res.body.cliConfigDir : null,
+          ...(props.showAdoptHistoryDir ? { codexAdoptHistoryDir: res.body.codexAdoptHistoryDir ?? null } : {}),
           agentSelectionKey: res.body.selectionKey ?? cliKey,
           readIsolation: res.body.readIsolation === true,
           readIsolationSupported: res.body.readIsolationSupported === true,
@@ -6714,7 +6010,7 @@ export function BotAgentSection(props: {
   const effectiveQoderPermissionModeValue = qoderBypassDisabled && qoderPermissionMode === 'yolo'
     ? ''
     : qoderPermissionMode;
-  const supportsTurnTimeout = isDsh || selectedCliId === 'dsh-web' || selectedCliId === 'minimax' || selectedCliId === 'atomcode' || selectedCliId === 'qodercli' || selectedCliId === 'onlyloops' || selectedCliId === 'linbo';
+  const supportsTurnTimeout = isDsh || selectedCliId === 'dsh-web' || selectedCliId === 'minimax' || selectedCliId === 'atomcode' || selectedCliId === 'qodercli' || selectedCliId === 'onlyloops' || selectedCliId === 'linbo' || selectedCliId === 'arkloop';
   const reasoningEffortOptions = useMemo(
     () => {
       const capability = isTraex ? detectedModels?.modelCapabilities?.find(entry => entry.slug.toLowerCase() === model.toLowerCase()) : undefined;
@@ -6961,6 +6257,7 @@ export function BotAgentSection(props: {
     || (dshProfileTouched && dshProfile !== (bot.dshProfile ?? ''))
     || (qoderPermissionModeTouched && qoderPermissionMode !== (normalizeQoderPermissionMode(bot.qoderPermissionMode) ?? ''))
     || (cliConfigDirTouched && cliConfigDir.trim() !== (bot.cliConfigDir ?? '').trim())
+    || (props.showAdoptHistoryDir && selectedAgentCliId(cliKey) === 'codex' && adoptHistoryDir.trim() !== (bot.codexAdoptHistoryDir ?? ''))
     || runtimeTouched
     || nativePolicyTouched;
 
@@ -7288,6 +6585,17 @@ export function BotAgentSection(props: {
               spellCheck={false}
               onChange={event => { setCliConfigDir(event.currentTarget.value); setCliConfigDirTouched(true); }}
             />
+          </label>
+        </div>
+      )}
+      {props.showAdoptHistoryDir && selectedAgentCliId(cliKey) === 'codex' && (
+        <div className="bd-row">
+          <label>
+            <FieldTitle help={tr('botDefaults.codexAdoptHistoryDirHelp')}>{tr('botDefaults.codexAdoptHistoryDir')}</FieldTitle>
+            <input type="text" data-input="codexAdoptHistoryDir" value={adoptHistoryDir}
+              placeholder={tr('botDefaults.codexAdoptHistoryDirPlaceholder')} disabled={agentBusy}
+              autoCapitalize="none" autoComplete="off" spellCheck={false}
+              onChange={event => setAdoptHistoryDir(event.currentTarget.value)} />
           </label>
         </div>
       )}
@@ -7648,102 +6956,6 @@ export function BotAgentSection(props: {
  * (a browser bundle can't import that Node-side module); a unit test asserts the
  * two stay equal so this copy can't silently drift.
  */
-export const DASHBOARD_MAX_TURN_TIMEOUT_MS = 2_147_483_647;
-
-/**
- * Convert a stored dsh turn timeout (ms) into the minutes string shown in the
- * input. Absent / non-positive / non-integer / over-bound → empty (the field
- * then means "disable the runner watchdog"). A legal value that is not a whole
- * number of minutes is shown as its decimal minutes (trimmed of any float
- * tail) rather than hidden as empty; `parseTurnTimeoutMinInput` re-rounds it to
- * the nearest whole ms, so the displayed value round-trips back to the same ms.
- */
-function turnTimeoutMinFromMs(ms: unknown): string {
-  if (typeof ms !== 'number' || !Number.isInteger(ms) || ms <= 0 || ms > DASHBOARD_MAX_TURN_TIMEOUT_MS) return '';
-  const minutes = ms / 60_000;
-  // Trim any floating-point tail; parseTurnTimeoutMinInput re-rounds to ms.
-  return Number.isInteger(minutes) ? String(minutes) : String(Number(minutes.toFixed(10)));
-}
-
-/**
- * Parse the minutes input for the PUT body. Returns:
- *  - `''`        → cleared (empty input) → no runner watchdog,
- *  - a number    → minutes → ms, rounded to the nearest whole ms, a positive
- *                  integer within the arm-able bound,
- *  - `'invalid'` → the operator typed something that is not a clearable blank
- *                  and not a representable positive timeout (0, negative, NaN,
- *                  or a minutes value whose nearest ms is ≤0 / over-bound).
- * Rounding to the nearest whole ms makes the value shown by
- * `turnTimeoutMinFromMs` (a possibly-decimal minutes figure) round-trip back to
- * the exact stored ms; invalid input is surfaced inline, never silently cleared.
- */
-function parseTurnTimeoutMinInput(minutes: string): number | '' | 'invalid' {
-  const trimmed = minutes.trim();
-  if (!trimmed) return '';
-  const asMinutes = Number(trimmed);
-  if (!Number.isFinite(asMinutes) || asMinutes <= 0) return 'invalid';
-  // Round to the nearest whole ms: the minutes field is a lossy display of a
-  // ms value, so snapping back to an integer ms is the safe, non-destructive
-  // interpretation (e.g. 1.5000166667 min → 90001 ms).
-  const ms = Math.round(asMinutes * 60_000);
-  if (ms <= 0 || ms > DASHBOARD_MAX_TURN_TIMEOUT_MS) return 'invalid';
-  return ms;
-}
-
-function skillInjectionResolved(bot: BotDefaultsRow): string {
-  const override = bot.skillInjection === 'global' || bot.skillInjection === 'prompt' || bot.skillInjection === 'off' ? bot.skillInjection : '';
-  const def = bot.skillInjectionDefault === 'global' || bot.skillInjectionDefault === 'off' ? bot.skillInjectionDefault : 'prompt';
-  return override || def;
-}
-
-export interface ImprovementView {
-  config: OncallSelfImprovementConfig | null;
-  available: boolean;
-  botCliEligible?: boolean;
-  botCliUnavailableReason?: string;
-  readiness: ImprovementReadiness | null;
-  nextAt: number | null;
-  diagnostics?: AuthorizationDiagnostics;
-  pendingCount?: number;
-  chatNames?: Record<string, string>;
-  candidates: Array<{ name: string; path: string; scope?: 'project' | 'user'; sourceLabel?: string }>;
-  run: { id?: string; date?: string; startedAt?: number; state: string; error?: string; coverage?: ImprovementCoverage;
-    progress?: { stage: 'reading' | 'analyzing'; done?: number; total?: number } } | null;
-  runHasProposal?: boolean;
-  resultDelivery?: { blocked: number; retired: number; unconfirmed: number };
-  nextCursor?: string;
-  cursorExpired?: boolean;
-  proposals: Array<{
-    id: string; version: string; createdAt: number; state: ImprovementProposal['state'];
-    coverage: ImprovementCoverage; evidence: EvidenceRef[]; hasSnapshot: boolean; error?: string;
-    dropped?: Array<{ targetId: string; reason: string }>;
-    notification: ImprovementProposal['notification']['state'];
-    publications?: ImprovementProposal['publications'];
-    includeWikiNotes?: boolean;
-    wikiRoot?: string;
-    wikiNotes?: ImprovementWikiNote[];
-    wikiNotePreviews?: WikiInboxNotePreview[];
-    wikiInbox?: WikiInboxApplyResult;
-    snapshot?: Array<{ kind: string; path?: string; existed: boolean; expectedNewSha256: string | null }>;
-    edits: Array<{ targetId: string; kind: 'skill' | 'role'; path?: string; rationale: string; evidenceIds: string[]; diff: string }>;
-  }>;
-}
-
-function isLoopbackAuthUrl(authUrl: string, fallbackRedirectUrl?: string | null, source?: string): boolean {
-  if (source === 'platform') return false;
-  let redirect = fallbackRedirectUrl ?? '';
-  try {
-    redirect = new URL(authUrl).searchParams.get('redirect_uri') || redirect;
-  } catch { /* ignore malformed authUrl */ }
-  if (!redirect) return source === 'local';
-  try {
-    const host = new URL(redirect).hostname;
-    return host === '127.0.0.1' || host === 'localhost' || host === '[::1]';
-  } catch {
-    return /^https?:\/\/127\.0\.0\.1[:/]/i.test(redirect);
-  }
-}
-
 function oncallRequestId(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
 }
@@ -7757,179 +6969,6 @@ function oncallBrowserId(): string {
     sessionStorage.setItem(key, id);
     return id;
   } catch { return oncallRequestId(); }
-}
-
-const improvementReadinessLabels = {
-  authorized: 'botDefaults.oncallV2Authorized',
-  ready: 'botDefaults.oncallImproveReady', disabled: 'botDefaults.summaryOff', paused: 'botDefaults.oncallImprovePaused',
-  owner_unresolved: 'botDefaults.oncallImproveOwner', user_authorization_required: 'botDefaults.oncallImproveNeedsAuth',
-  app_permissions_required: 'botDefaults.oncallImproveAppPermissions', group_history_unavailable: 'botDefaults.oncallImproveNoHistory',
-  no_oncall_groups: 'botDefaults.oncallImproveNoOncallGroups', no_expansion_groups: 'botDefaults.oncallImproveNoExpansionGroups',
-  temporarily_unavailable: 'botDefaults.oncallImproveUnavailable', expansion_include_required: 'botDefaults.ownerGroupFollowIncludeRequired',
-} as const satisfies Record<ImprovementReadiness['state'], string>;
-
-const improvementProposalLabels = {
-  pending: 'botDefaults.oncallImprovePending', approved: 'botDefaults.oncallImproveApplying', applying: 'botDefaults.oncallImproveApplying',
-  applied: 'botDefaults.oncallImproveApplied', rejected: 'botDefaults.oncallImproveRejected', superseded: 'botDefaults.oncallImproveSuperseded',
-  conflict: 'botDefaults.oncallImproveConflict', rolling_back: 'botDefaults.oncallImproveRollingBack', rolled_back: 'botDefaults.oncallImproveRolledBack',
-} as const;
-
-const improvementRunStatusLabels = {
-  claimed: 'botDefaults.oncallImproveRunStatus.claimed',
-  busy: 'botDefaults.oncallImproveAlreadyRunning',
-  duplicate: 'botDefaults.oncallImproveRunStatus.duplicate',
-  not_due: 'botDefaults.oncallImproveRunStatus.not_due',
-  stale: 'botDefaults.oncallImproveRunStatus.stale',
-  waiting_for_groups: 'botDefaults.oncallImproveSummaryWaiting',
-  ...improvementReadinessLabels,
-} as const;
-
-/** What a running run is doing now, for the status next to the run button. */
-function runningLabel(tr: (key: string, vars?: Record<string, string | number>) => string,
-  run: { startedAt?: number; progress?: { stage: 'reading' | 'analyzing'; done?: number; total?: number } }): string {
-  const minutes = run.startedAt ? Math.max(0, Math.floor((Date.now() - run.startedAt) / 60_000)) : undefined;
-  const step = run.progress?.stage === 'reading' ? tr('botDefaults.oncallImproveProgressReading')
-    : run.progress?.stage === 'analyzing' && run.progress.total
-      ? tr('botDefaults.oncallImproveProgressAnalyzing', { done: run.progress.done ?? 0, total: run.progress.total })
-      : tr('botDefaults.oncallImproveAlreadyRunning');
-  return minutes === undefined ? step : `${step} ${tr('botDefaults.oncallImproveProgressElapsed', { minutes })}`;
-}
-
-const improvementRunErrorLabels = {
-  group_history_unavailable: 'botDefaults.oncallImproveNoHistory',
-  no_oncall_groups: 'botDefaults.oncallImproveNoOncallGroups',
-  no_expansion_groups: 'botDefaults.oncallImproveNoExpansionGroups',
-  isolated_cli_unsupported: 'botDefaults.oncallImproveRunError.isolated_cli_unsupported',
-  isolated_cli_no_tool_mode_unverified: 'botDefaults.oncallImproveRunError.isolated_cli_no_tool_mode_unverified',
-  isolated_cli_unavailable: 'botDefaults.oncallImproveRunError.isolated_cli_unavailable',
-  isolated_cli_login_required: 'botDefaults.oncallImproveRunError.isolated_cli_login_required',
-  isolated_cli_failed: 'botDefaults.oncallImproveRunError.isolated_cli_failed',
-  isolated_cli_file_unsupported: 'botDefaults.oncallImproveRunError.isolated_cli_file_unsupported',
-  analyzer_timeout: 'botDefaults.oncallImproveRunError.analyzer_timeout',
-  analyzer_unsupported: 'botDefaults.oncallImproveRunError.analyzer_unsupported',
-  analyzer_network_policy_unsupported: 'botDefaults.oncallImproveRunError.analyzer_network_policy_unsupported',
-  model_key_unavailable: 'botDefaults.oncallImproveRunError.model_key_unavailable',
-  model_request_failed: 'botDefaults.oncallImproveRunError.model_request_failed',
-  invalid_model_response: 'botDefaults.oncallImproveRunError.invalid_model_response',
-  invalid_analyzer_output: 'botDefaults.oncallImproveRunError.invalid_analyzer_output',
-  invalid_analyzer_edit: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit',
-  invalid_inject_mode: 'botDefaults.oncallImproveRunError.invalid_inject_mode',
-  invalid_analyzer_edit_target: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_target',
-  skill_frontmatter_changed: 'botDefaults.oncallImproveRunError.skill_frontmatter_changed',
-  proposal_too_large: 'botDefaults.oncallImproveRunError.proposal_too_large',
-  invalid_analyzer_edit_shape: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_shape',
-  invalid_analyzer_edit_sensitive: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_sensitive',
-  invalid_analyzer_edit_hidden_characters: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_hidden_characters',
-  invalid_analyzer_edit_evidence: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_evidence',
-  invalid_analyzer_edit_context_only: 'botDefaults.oncallImproveRunError.invalid_analyzer_edit_context_only',
-  sensitive_target_content: 'botDefaults.oncallImproveRunError.sensitive_target_content',
-  unsafe_analyzer_edit: 'botDefaults.oncallImproveRunError.unsafe_analyzer_edit',
-  analyzer_input_too_large: 'botDefaults.oncallImproveRunError.analyzer_input_too_large',
-  skill_not_allowed: 'botDefaults.oncallImproveRunError.skill_not_allowed',
-  lark_temporarily_unavailable: 'botDefaults.oncallImproveRunError.lark_temporarily_unavailable',
-  authority_changed: 'botDefaults.oncallImproveRunError.authority_changed',
-} as const;
-
-const isolatedCliRunErrors = new Set([
-  'isolated_cli_unsupported',
-  'isolated_cli_no_tool_mode_unverified',
-  'isolated_cli_unavailable',
-  'isolated_cli_login_required',
-  'isolated_cli_failed',
-  'isolated_cli_file_unsupported',
-]);
-
-function formatImprovementRunStatus(tr: ReturnType<typeof useT>, status: string): string {
-  const key = ownLabel(improvementRunStatusLabels, status);
-  return key ? tr(key) : tr('botDefaults.oncallImproveRunResult', { state: status });
-}
-
-function formatImprovementRunError(tr: ReturnType<typeof useT>, error?: string): string {
-  const code = error?.trim() || 'run_failed';
-  if (isCurrentBotCliFailure(code)) return tr(`botDefaults.oncallImproveRunError.${code}`);
-  const key = ownLabel(improvementRunErrorLabels, code);
-  return key ? tr(key) : tr('botDefaults.oncallImproveRunErrorFallback', { code });
-}
-
-function formatImprovementProposal(tr: ReturnType<typeof useT>, state: string): string {
-  const key = ownLabel(improvementProposalLabels, state);
-  // Unknown/prototype state: show the raw string rather than indexing Object.prototype.
-  return key ? tr(key) : state;
-}
-
-function sameRunIdentity(a: ImprovementView['run'], b: ImprovementView['run']): boolean {
-  if (!a || !b) return false;
-  if (a.id && b.id) return a.id === b.id;
-  return !a.id && !b.id && a.state === b.state && a.error === b.error
-    && a.date === b.date && a.startedAt === b.startedAt;
-}
-
-function hasReviewGrant(state?: ImprovementReadiness['state']) {
-  return state === 'authorized' || state === 'ready' || state === 'no_oncall_groups'
-    || state === 'no_expansion_groups' || state === 'group_history_unavailable';
-}
-
-interface ImprovementAuthorizationResponse {
-  readiness: ImprovementReadiness;
-  diagnostics?: AuthorizationDiagnostics;
-}
-
-/** Blank and the default text both mean "use the default", as the server stores them. */
-function sameReviewPrompt(a: string | undefined, b: string | undefined): boolean {
-  const effective = (text: string | undefined) => text?.trim() || DEFAULT_ONCALL_REVIEW_PROMPT;
-  return effective(a) === effective(b);
-}
-
-const WORKDAYS = [1, 2, 3, 4, 5];
-/** Monday first, the way the week reads in a calendar. */
-const WEEKDAY_ORDER = [1, 2, 3, 4, 5, 6, 0];
-
-type ScheduleMode = 'daily' | 'workdays' | 'custom';
-function scheduleMode(weekdays: number[] | undefined, customPicked: boolean): ScheduleMode {
-  if (customPicked) return 'custom';
-  if (!weekdays) return 'daily';
-  return JSON.stringify(weekdays) === JSON.stringify(WORKDAYS) ? 'workdays' : 'custom';
-}
-const SCHEDULE_MODE_KEY: Record<ScheduleMode, string> = {
-  daily: 'botDefaults.oncallV2Frequency_daily',
-  workdays: 'botDefaults.oncallV2Frequency_workdays',
-  custom: 'botDefaults.oncallV2Frequency_custom',
-};
-
-/** Toggle one day; keep at least one, and store all seven as "every day". */
-function toggleWeekday(weekdays: number[] | undefined, day: number): number[] | undefined {
-  const current = new Set(weekdays ?? [0, 1, 2, 3, 4, 5, 6]);
-  if (current.has(day)) { if (current.size > 1) current.delete(day); } else current.add(day);
-  const days = [...current].sort((a, b) => a - b);
-  return days.length === 7 ? undefined : days;
-}
-
-function skillRegistryJson(registries: OncallSelfImprovementConfig['skillRegistries']): string {
-  if (!registries) return '';
-  const rows = Object.entries(registries).map(([name, commands]) => [
-    `  ${JSON.stringify(name)}: {`,
-    `    "latest": ${JSON.stringify(commands.latest)},`,
-    `    "publish": ${JSON.stringify(commands.publish)}`,
-    '  }',
-  ].join('\n'));
-  return `{\n${rows.join(',\n')}\n}`;
-}
-
-export function sameOncallImprovementConfig(a: OncallSelfImprovementConfig, b: OncallSelfImprovementConfig): boolean {
-  return a.playbookSkillName === b.playbookSkillName && a.enabled === b.enabled && a.time === b.time && a.timezone === b.timezone && a.teamRole === b.teamRole
-    && (a.wikiInboxEnabled === true) === (b.wikiInboxEnabled === true)
-    && JSON.stringify(a.weekdays ?? null) === JSON.stringify(b.weekdays ?? null)
-    && sameReviewPrompt(a.reviewPrompt, b.reviewPrompt)
-    && JSON.stringify(a.analyzer) === JSON.stringify(b.analyzer)
-    && JSON.stringify(a.expansion ?? null) === JSON.stringify(b.expansion ?? null)
-    && JSON.stringify(a.skillRegistries ?? null) === JSON.stringify(b.skillRegistries ?? null)
-    && a.skillPaths.length === b.skillPaths.length && a.skillPaths.every(path => b.skillPaths.includes(path));
-}
-
-function invalidDraftForPermission(draft: OncallSelfImprovementConfig, bot: BotDefaultsRow): boolean {
-  return draft.expansion?.kind === 'rules' && !draft.expansion.rules.includeRules?.length
-    || draft.expansion?.kind === 'follow' && !bot.ownerGroupFollow?.includeRules?.length
-    || draft.playbookSkillName !== undefined && !/^[a-z0-9][a-z0-9-]{0,47}$/.test(draft.playbookSkillName);
 }
 
 export function OncallImprovementSection({ bot, patchBot, active, onSummary, renderWorkspace, onEditAnalyzer }: {
@@ -9102,22 +8141,13 @@ export function WorkingDirSection(props: {
       setStatus({ text: tr('botDefaults.required') });
       return;
     }
-    const nextAutoWorktree = mode === 'default' && autoWorktree;
-    // Omit the field when the draft matches the confirmed row: an unrelated
-    // directory save must not overwrite a value changed concurrently through
-    // /botconfig or another client. The backend treats omission as "keep".
-    const topicStartConfirmChanged = manageTopicStartConfirm
-      && topicStartConfirm !== (bot.topicStartConfirm === true);
+    const { payload, topicStartConfirmChanged } = buildWorkingDirSavePayload(
+      bot,
+      { mode, workingDir, autoWorktree, autoWorktreeNotify, autoWorktreeFailClosed, topicStartConfirm, oncallTraceDir, oncallTraceBytedcli },
+      { manageTopicStartConfirm, hasOncallEntry: Boolean(props.onOpenOncall) },
+    );
     await saveBotField({
-      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(bot))}/working-dir-mode`, {
-        mode,
-        workingDir: dir,
-        autoWorktree: nextAutoWorktree,
-        autoWorktreeNotify,
-        autoWorktreeFailClosed,
-        ...(topicStartConfirmChanged ? { topicStartConfirm } : {}),
-        ...(mode === 'oncall' && !props.onOpenOncall ? { traceDir: oncallTraceDir.trim(), createTraceDir: true, traceBytedcli: oncallTraceBytedcli } : {}),
-      }),
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(bot))}/working-dir-mode`, payload),
       setStatus,
       setBusy,
       saved: body => `${tr('botDefaults.workingDirSaved')}${body.resolvedPath ? ` → ${body.resolvedPath}` : ''}`,
@@ -9182,20 +8212,11 @@ export function WorkingDirSection(props: {
   const topicDirty = manageTopicStartConfirm
     && topicStartConfirm !== (bot.topicStartConfirm === true);
 
-  const workingDirDirty = mode !== initial.mode
-    || workingDir.trim() !== initial.workingDir.trim()
-    || (manageTopicStartConfirm && topicStartConfirm !== (bot.topicStartConfirm === true))
-    || (mode === 'default' && (
-      autoWorktree !== (bot.defaultWorkingDirAutoWorktree === true)
-      || (autoWorktree && (
-        autoWorktreeNotify !== (bot.defaultWorkingDirAutoWorktreeNotify !== false)
-        || autoWorktreeFailClosed !== (bot.defaultWorkingDirAutoWorktreeFailClosed === true)
-      ))
-    ))
-    || (mode === 'oncall' && !props.onOpenOncall && (
-      oncallTraceDir.trim() !== (bot.defaultOncall?.traceDir ?? '').trim()
-      || oncallTraceBytedcli !== (bot.defaultOncall?.traceBytedcli === true)
-    ));
+  const workingDirDirty = isWorkingDirDraftDirty(
+    bot,
+    { mode, workingDir, autoWorktree, autoWorktreeNotify, autoWorktreeFailClosed, topicStartConfirm, oncallTraceDir, oncallTraceBytedcli },
+    { manageTopicStartConfirm, hasOncallEntry: Boolean(props.onOpenOncall) },
+  );
 
   // Agent workspace 托管时整个目录表单在 inert 锁内；topicStartConfirm 是 Bot 级
   // 偏好、Agent workspace 模型不管理它，故锁定期把该行与保存链路放在锁外。
@@ -9251,8 +8272,6 @@ export function WorkingDirSection(props: {
     </BotSettingSection>
   );
 }
-
-export type WorkingDirMode = 'off' | 'default' | 'oncall';
 
 /**
  * 工作目录三选一 + 目录 + 自动 worktree 的受控表单（不负责保存）。Bot 配置页的
@@ -9402,12 +8421,6 @@ function TopicStartConfirmRow(props: {
   );
 }
 
-function workingDirState(bot: BotDefaultsRow): { mode: 'off' | 'default' | 'oncall'; workingDir: string } {
-  const def = bot.defaultOncall ?? { enabled: false, workingDir: '' };
-  const mode = def.enabled ? 'oncall' : (bot.defaultWorkingDir ? 'default' : 'off');
-  return { mode, workingDir: bot.defaultWorkingDir || def.workingDir || '' };
-}
-
 export function OwnerGroupFollowControls(props: { bot: BotDefaultsRow; patchBot: PatchBot; flat?: boolean }) {
   const tr = useT();
   const { bot } = props;
@@ -9418,16 +8431,6 @@ export function OwnerGroupFollowControls(props: { bot: BotDefaultsRow; patchBot:
     </div>;
   }
   return <OwnerGroupFollowEditor key={bot.larkAppId} {...props} />;
-}
-
-function ownerGroupFollowDraft(config: OwnerGroupFollowConfig | null | undefined) {
-  return {
-    filtered: Boolean(config?.includeRules?.length),
-    includeRules: config?.includeRules ?? [],
-    excludeRules: config?.excludeRules ?? [],
-    excluded: (config?.excludeChatIds ?? []).join('\n'),
-    maxOncallChatMembers: String(config?.maxOncallChatMembers ?? DEFAULT_OWNER_GROUP_FOLLOW_ONCALL_MAX_MEMBERS),
-  };
 }
 
 function OwnerGroupFollowEditor(props: ComponentProps<typeof OwnerGroupFollowControls>) {
@@ -9620,14 +8623,6 @@ function OwnerGroupFollowRuleRow(props: {
     {error && <small className="ogf-rule-error" id={errorId}>{tr(`botDefaults.ownerGroupFollowRuleError.${error}`)}</small>}
   </div>;
 }
-
-const OWNER_GROUP_FOLLOW_RESULT_KEYS: Record<OwnerGroupFollowMatchResult['reason'], string> = {
-  all: 'botDefaults.ownerGroupFollowTestAll',
-  included_rule: 'botDefaults.ownerGroupFollowTestIncluded',
-  not_included: 'botDefaults.ownerGroupFollowTestNotIncluded',
-  excluded_rule: 'botDefaults.ownerGroupFollowTestExcluded',
-  excluded_chat_id: 'botDefaults.ownerGroupFollowTestExcludedId',
-};
 
 function OwnerGroupFollowTester(props: { config: OwnerGroupFollowConfig; invalidDraft?: string; defaultOncallEnabled: boolean; flat?: boolean }) {
   const tr = useT();
@@ -9928,10 +8923,6 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
  * server bypasses the wrapper entirely — an operator who is not told either of
  * those would believe the boundary is complete.
  */
-const CLI_IDENTITY_MODES = ['machine', 'actor', 'mixed'] as const;
-const BYTEDCLI_POLICY_FILTERS = ['all', 'actor', 'machine'] as const;
-const BYTEDCLI_POLICY_PAGE_SIZE = 20;
-
 export function TriggerUserAuthSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   const tr = useT();
   const policyTableId = useId();
@@ -10736,9 +9727,6 @@ function PiDmResetSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   );
 }
 
-const DOC_COMMENT_EDIT_POLICY_OPTIONS = ['owner', 'allowed-users', 'doc-editors', 'always'] as const;
-type DocCommentEditPolicyOption = (typeof DOC_COMMENT_EDIT_POLICY_OPTIONS)[number];
-
 export function DocCommentEditSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   const tr = useT();
   const groupId = useId();
@@ -10863,19 +9851,6 @@ export function DocCommentEditSection(props: { bot: BotDefaultsRow; patchBot: Pa
   );
 }
 
-type ArchiveCodexChoice = 'inherit' | 'on' | 'off';
-
-const ARCHIVE_CODEX_INAPPLICABLE_KEYS = {
-  'not-codex': 'botDefaults.archiveCodexNotCodex',
-  wrapper: 'botDefaults.archiveCodexWrapper',
-  scratch: 'botDefaults.archiveCodexScratch',
-  backend: 'botDefaults.archiveCodexBackend',
-} as const satisfies Record<CodexArchiveInapplicable, string>;
-
-function archiveCodexChoice(value: boolean | null | undefined): ArchiveCodexChoice {
-  return value === true ? 'on' : value === false ? 'off' : 'inherit';
-}
-
 /** Per-bot override of the global close/cleanup archive switch. Explicit on/off
  *  is persisted even when it equals the global value, so a later global change
  *  does not move this bot; only "follow global" removes the override. */
@@ -10976,20 +9951,6 @@ function CodexAuthSection(props: { supportsConfigInfo?:boolean; bot: BotDefaults
     </section>
   );
 }
-
-type CodexConfigInfo = {
-  isolated: boolean;
-  path: string;
-  exists: boolean;
-  hostPath: string;
-  hostExists: boolean;
-  agentsPath?: string;
-  hostAgentsPath?: string;
-  hostAgentsExists?: boolean;
-  agentsOverridePath?: string;
-  hostAgentsOverridePath?: string;
-  hostAgentsOverrideExists?: boolean;
-};
 
 /**
  * 独立 CODEX_HOME 的 config.toml：worker 只在首次从宿主复制一次（之后可能有本 bot 的
@@ -11106,88 +10067,73 @@ export function CodexIsolatedConfigInfo(props: { bot: BotDefaultsRow }) {
  * force included, so on those bots nothing overrides the selection. Old
  * daemons send `localSandboxApplies: null` — keep their historical behaviour.
  */
-export interface SandboxSelectionOverride {
-  /** BOTMUX_SANDBOX forces local spawns to this mode and it differs from the
-   *  selector. Absent when the force matches the selection. */
-  envMode?: 'oncall' | 'scratch';
-  /** Lingering readIsolation flag with no env force active, while the
-   *  selector is off/scratch (oncall is already what the flag means). Gives
-   *  the clear-legacy-flag repair. */
-  legacyReadIsolation?: true;
-  /** BOTMUX_SANDBOX=scratch × legacy readIsolation: the worker refuses to
-   *  START every new session (spawn guard in worker.ts), even when the
-   *  selector already shows scratch (where the env-mismatch note is silent).
-   *  Clearing readIsolation is the repair offered. */
-  rejectsCombo?: true;
-}
-
-export function sandboxSelectionOverride(
-  bot: Pick<BotDefaultsRow, 'readIsolation' | 'sandboxEnvForce' | 'localSandboxApplies'>,
-  selected: SandboxMode,
-): SandboxSelectionOverride | null {
-  if (bot.localSandboxApplies === false) return null;
-  const forced = bot.sandboxEnvForce;
-  const legacy = bot.readIsolation === true;
-  const result: SandboxSelectionOverride = {};
-  if ((forced === 'oncall' || forced === 'scratch') && forced !== selected) {
-    result.envMode = forced;
-  }
-  if (forced === 'scratch' && legacy) result.rejectsCombo = true;
-  // No env force: the lingering flag silently downgrades off/scratch to
-  // oncall. Under env=oncall clearing it changes nothing (the env still
-  // wins); env=scratch is already reported as rejectsCombo above.
-  if (legacy && selected !== 'oncall' && !forced) result.legacyReadIsolation = true;
-  return Object.keys(result).length > 0 ? result : null;
-}
-
 export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot; lock?: AgentLockInfo | null }) {
   const sendJson = useContext(BotProfileRequestContext);
   const tr = useT();
   const { bot, patchBot } = props;
-  const mode: 'off' | 'oncall' | 'scratch' = bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
-  const [selected, setSelected] = useState(mode);
+  // Read-only tools now belong to GuestToolPolicySection, not the file sandbox.
+  const configuredMode = bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
+  const mode: SandboxMode = configuredMode === 'readonly' ? 'off' : configuredMode;
+  const [selected, setSelected] = useState<SandboxMode>(mode);
   const [storage, setStorage] = useState<'tmpfs' | 'disk'>(bot.scratchStorage ?? 'tmpfs');
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    setSelected(bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off'));
+    const configured = bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
+    setSelected(configured === 'readonly' ? 'off' : configured);
     setStorage(bot.scratchStorage ?? 'tmpfs');
-  }, [bot.sandboxMode, bot.sandbox, bot.scratchStorage]);
+  }, [bot.larkAppId, bot.sandboxMode, bot.sandbox, bot.scratchStorage]);
 
-  async function save(next: 'off' | 'oncall' | 'scratch', nextStorage: 'tmpfs' | 'disk'): Promise<void> {
+  async function save(next: SandboxMode, nextStorage: 'tmpfs' | 'disk', confirmAccessExpansion = false): Promise<void> {
     setSelected(next);
     await saveBotField({
       request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(bot))}/sandbox`, {
         mode: next,
         ...(next === 'scratch' ? { scratchStorage: nextStorage } : {}),
+        ...(confirmAccessExpansion ? { confirmAccessExpansion: true } : {}),
       }),
       setStatus,
       setBusy,
       saved: tr('botDefaults.sandboxSaved'),
       errorText: res => configErrorText(res, tr),
-      onSaved: body => patchBot(providerBotKey(bot), {
-        sandbox: body.sandbox === true,
-        sandboxMode: (body.mode ?? next) as 'off' | 'oncall' | 'scratch',
-        effectiveSandboxMode: null,
-        ...(next === 'scratch' ? { scratchStorage: nextStorage } : {}),
-      }),
-      rollback: () => setSelected(mode),
+      onSaved: body => {
+        patchBot(providerBotKey(bot), {
+          sandbox: body.sandbox === true,
+          sandboxMode: (body.mode ?? next) as SandboxMode,
+          ...(body.guestToolPolicy ? { guestToolPolicy: body.guestToolPolicy } : {}),
+          effectiveSandboxMode: null,
+          ...(next === 'scratch' ? { scratchStorage: nextStorage } : {}),
+        });
+      },
+      rollback: () => { setSelected(mode); },
     });
   }
 
-  // 切到 oncall / scratch 前先弹一次确认（说明含义 + 只对新会话生效）；取消即不保存。
-  // 切回关闭、或在当前模式内再点一次不弹。
+  // 切到 oncall / scratch 前先弹一次确认；取消即不保存。旧文件沙盒 readonly
+  // 还是访客只读来源时，切到任意非 readonly 模式都属于放宽权限，需要确认。
   async function selectMode(next: SandboxMode): Promise<void> {
+    const removingLegacyReadOnly = configuredMode === 'readonly';
     if (next !== 'off' && next !== selected) {
+      const modeLabel = tr(next === 'scratch' ? 'botDefaults.sandboxModeScratch' : 'botDefaults.sandboxModeOncall');
+      const message = tr(next === 'scratch' ? 'botDefaults.sandboxConfirmScratch' : 'botDefaults.sandboxConfirmOncall');
       const ok = await confirm({
-        title: tr('botDefaults.sandboxConfirmTitle', { mode: tr(next === 'scratch' ? 'botDefaults.sandboxModeScratch' : 'botDefaults.sandboxModeOncall') }),
-        message: tr(next === 'scratch' ? 'botDefaults.sandboxConfirmScratch' : 'botDefaults.sandboxConfirmOncall'),
+        title: tr('botDefaults.sandboxConfirmTitle', { mode: modeLabel }),
+        message: removingLegacyReadOnly
+          ? `${message}\n${tr('botDefaults.sandboxConfirmLegacyReadOnly')}`
+          : message,
         confirmLabel: tr('botDefaults.sandboxConfirmOk'),
       });
       if (!ok) return;
+    } else if (removingLegacyReadOnly) {
+      const ok = await confirm({
+        title: tr('botDefaults.sandboxConfirmTitle', { mode: tr('botDefaults.sandboxModeOff') }),
+        message: tr('botDefaults.sandboxConfirmLegacyReadOnly'),
+        confirmLabel: tr('botDefaults.guestToolPolicyConfirmOk'),
+      });
+      if (!ok) return;
     }
-    await save(next, next === 'scratch' ? storage : 'tmpfs');
+    await save(next, next === 'scratch' ? storage : 'tmpfs', removingLegacyReadOnly);
   }
 
   async function clearLegacyReadIsolation(): Promise<void> {
@@ -11289,9 +10235,9 @@ export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
 }
 
 /**
- * Shown on a bot that other people use while the allowlist sandbox is off
- * (core/shared-bot-sandbox-advice.ts). Display only: it changes no default.
- * The verified-CLI list comes from the same table the advice reads.
+ * Shown on a bot that other people use while neither read-only tools nor the
+ * allowlist sandbox is active (core/shared-bot-sandbox-advice.ts). Display only:
+ * it changes no default. The verified-CLI list is specifically the allowlist matrix.
  */
 export function SharedBotSandboxAdvice(props: { bot: BotDefaultsRow }) {
   const tr = useT();
@@ -11317,6 +10263,9 @@ export function SharedBotSandboxAdvice(props: { bot: BotDefaultsRow }) {
     platform: bot.sandboxNetworkPolicyPlatform ?? undefined,
   });
   if (!advice) return null;
+  const recommendedMode = readOnlyToolSupportForCli(bot.cliId) !== 'unknown'
+    ? 'readonly'
+    : advice.cliSupport === 'verified' ? 'oncall' : null;
   const name = (id: string) => lookupCliDisplayName(id) ?? id;
   const cli = name(bot.cliId ?? '');
   // Literal tr() calls on purpose: the dashboard-i18n structural test only
@@ -11327,8 +10276,9 @@ export function SharedBotSandboxAdvice(props: { bot: BotDefaultsRow }) {
     if (r === 'allowedUsers') return tr('botDefaults.sharedSandboxReason.allowedUsers');
     return tr('botDefaults.sharedSandboxReason.triggerUserAuth');
   };
-  // This backend refuses to spawn under a sandbox: do not say "turn it on
-  // below" — point at tmux/pty instead, and hide the matrix list.
+  // This backend refuses the allowlist file sandbox: keep its diagnostic and
+  // hide the matrix, but still offer read-only tools, which do not wrap the CLI
+  // in bwrap/Seatbelt and therefore are not blocked by that backend verdict.
   const backendBlocked = advice.cliSupport === 'blocked';
   const cliLine = advice.cliSupport === 'verified'
     ? tr('botDefaults.sharedSandboxCliVerified', { cli })
@@ -11343,12 +10293,15 @@ export function SharedBotSandboxAdvice(props: { bot: BotDefaultsRow }) {
   // verified list folds away.
   return (
     <div className="bd-section-note bd-warn bd-shared-sandbox-advice" role="note" data-shared-sandbox-advice={advice.cliSupport}>
-      <p><strong>⚠️ {tr('botDefaults.sharedSandboxTitle')}</strong></p>
+      <p><strong>⚠️ {tr(recommendedMode === 'readonly' ? 'botDefaults.sharedSandboxTitle'
+        : recommendedMode === 'oncall' ? 'botDefaults.sharedSandboxTitleOncall' : 'botDefaults.sharedSandboxTitleGeneric')}</strong></p>
       <p>{tr('botDefaults.sharedSandboxAdvice')}</p>
       <p>{tr('botDefaults.sharedSandboxReasons', { reasons: advice.reasons.map(reasonText).join(tr('agents.listSep')) })}</p>
-      {!backendBlocked && (
-        <p>{tr('botDefaults.sharedSandboxAction', { mode: tr('botDefaults.sandboxModeOncall') })}</p>
-      )}
+      {recommendedMode ? (
+        <p>{tr('botDefaults.sharedSandboxAction', {
+          mode: tr(recommendedMode === 'readonly' ? 'botDefaults.sandboxModeReadonly' : 'botDefaults.sandboxModeOncall'),
+        })}</p>
+      ) : null}
       <p>{cliLine}</p>
       {!backendBlocked && (
         <details>
@@ -11360,9 +10313,8 @@ export function SharedBotSandboxAdvice(props: { bot: BotDefaultsRow }) {
   );
 }
 
-export type SandboxMode = 'off' | 'oncall' | 'scratch';
-
-/** 文件沙盒三选一（不负责保存）。Bot 配置页与 Agent 页共用；`.bot-defaults-page` 作用域。 */
+/** 文件沙盒分段控件（不负责保存）。访客只读工具策略在独立的
+ * GuestToolPolicySection 中维护，避免两个入口互相覆盖。 */
 export function SandboxModeFields(props: {
   mode: SandboxMode;
   disabled?: boolean;
@@ -11394,85 +10346,15 @@ export function SandboxModeFields(props: {
   );
 }
 
-// ── Sandbox paths (three-tier whitelist) ──────────────────────────────────────
-type SandboxTier = 'readWrite' | 'readOnly' | 'deny';
-type SandboxTiers = { readWrite: string[]; readOnly: string[]; deny: string[] };
-
-/** Restrictiveness ranking — mirrors fs-policy.ts RESTRICTIVENESS so a same-path
- *  cross-tier conflict resolves the SAME way the sandbox will (deny > ro > rw). */
-const SBX_RESTRICTIVENESS: Record<SandboxTier, number> = { readWrite: 0, readOnly: 1, deny: 2 };
-
-/** Effective access for `path` under the three tiers: DEEPEST (longest-prefix)
- *  matching rule wins; at equal depth (same path across tiers) the MORE
- *  RESTRICTIVE tier wins — mirrors fs-policy.ts accessForPath + mergeFsRules so
- *  the UI's live labels + path tester agree with what the sandbox enforces.
- *  `home` expands a leading `~` the same way the worker does before matching, so
- *  `~`-relative entries line up with absolute tree nodes. */
-export function effectiveAccess(tiers: SandboxTiers, path: string, home: string): { access: SandboxTier | 'none'; rule?: string } {
-  const expand = (p: string) => (p === '~' || p.startsWith('~/')) ? home.replace(/\/+$/, '') + p.slice(1) : p;
-  const norm = (p: string) => expand(p).replace(/\/+$/, '') || '/';
-  const target = norm(path);
-  const covers = (parent: string, child: string) => {
-    const a = norm(parent), b = norm(child);
-    return a === b || b.startsWith(a === '/' ? '/' : a + '/');
-  };
-  const depth = (p: string) => norm(p) === '/' ? 0 : norm(p).split('/').filter(Boolean).length;
-  let best: { access: SandboxTier; ruleDepth: number; rule: string } | undefined;
-  const consider = (access: SandboxTier, rule: string) => {
-    if (!covers(rule, target)) return;
-    const d = depth(rule);
-    if (!best || d > best.ruleDepth
-      || (d === best.ruleDepth && SBX_RESTRICTIVENESS[access] > SBX_RESTRICTIVENESS[best.access])) {
-      best = { access, ruleDepth: d, rule };
-    }
-  };
-  for (const p of tiers.readWrite) consider('readWrite', p);
-  for (const p of tiers.readOnly) consider('readOnly', p);
-  for (const p of tiers.deny) consider('deny', p);
-  return best ? { access: best.access, rule: best.rule } : { access: 'none' };
-}
-
-function emptyTiers(): SandboxTiers { return { readWrite: [], readOnly: [], deny: [] }; }
-function normTiers(t?: BotDefaultsRow['sandboxPaths']): SandboxTiers {
-  if (!t) return emptyTiers();
-  return { readWrite: [...(t.readWrite ?? [])], readOnly: [...(t.readOnly ?? [])], deny: [...(t.deny ?? [])] };
-}
-function tiersEqual(a: SandboxTiers, b: SandboxTiers): boolean {
-  const k = (x: string[]) => [...x].sort().join('\n');
-  return k(a.readWrite) === k(b.readWrite) && k(a.readOnly) === k(b.readOnly) && k(a.deny) === k(b.deny);
-}
-/** Serialize tiers to the copy-paste text form (one path per line, tier-tagged). */
-function tiersToText(t: SandboxTiers): string {
-  const lines: string[] = [];
-  for (const p of t.readWrite) lines.push(`rw  ${p}`);
-  for (const p of t.readOnly) lines.push(`ro  ${p}`);
-  for (const p of t.deny) lines.push(`deny ${p}`);
-  return lines.join('\n');
-}
-/** Parse the copy-paste text form back into tiers. Tolerates `rw`/`readWrite`,
- *  `ro`/`readOnly`, `deny`/`-`; blank lines and `#` comments are ignored. */
-function textToTiers(text: string): SandboxTiers {
-  const t = emptyTiers();
-  for (const raw of text.split('\n')) {
-    const line = raw.trim();
-    if (!line || line.startsWith('#')) continue;
-    const m = /^(\S+)\s+(.+)$/.exec(line);
-    if (!m) continue;
-    const tag = m[1].toLowerCase();
-    const path = m[2].trim();
-    if (tag === 'rw' || tag === 'readwrite' || tag === 'rw:') t.readWrite.push(path);
-    else if (tag === 'ro' || tag === 'readonly' || tag === 'ro:') t.readOnly.push(path);
-    else if (tag === 'deny' || tag === '-' || tag === 'deny:') t.deny.push(path);
-  }
-  return t;
-}
-
 function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   const sendJson = useContext(BotProfileRequestContext);
   const tr = useT();
   const { bot, patchBot } = props;
-  const [tiers, setTiers] = useState<SandboxTiers>(() => normTiers(bot.sandboxPaths));
-  const [text, setText] = useState<string>(() => tiersToText(normTiers(bot.sandboxPaths)));
+  const saved = useMemo(() => normTiers(bot.sandboxPaths), [bot.sandboxPaths]);
+  const [tiers, setTiers] = useState(saved);
+  const [{ text, invalidLine }, setEditor] = useState<{ text: string; invalidLine?: number }>(() => ({ text: tiersToText(saved) }));
+  const errorId = useId();
+  const invalid = invalidLine !== undefined;
   const [textMode, setTextMode] = useState(false);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
@@ -11486,8 +10368,7 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   // nodes and effective-access labels are accurate.
   const [homeRoot, setHomeRoot] = useState<string>('~');
 
-  const saved = useMemo(() => normTiers(bot.sandboxPaths), [bot.sandboxPaths]);
-  useEffect(() => { setTiers(normTiers(bot.sandboxPaths)); setText(tiersToText(normTiers(bot.sandboxPaths))); }, [bot.sandboxPaths]);
+  useEffect(() => { setTiers(saved); setEditor({ text: tiersToText(saved) }); }, [saved]);
   const dirty = !tiersEqual(tiers, saved);
 
   const loadDir = useCallback(async (path: string) => {
@@ -11526,18 +10407,24 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
       const strip = (arr: string[]) => arr.filter(p => (p.replace(/\/+$/, '') || '/') !== n);
       const t: SandboxTiers = { readWrite: strip(prev.readWrite), readOnly: strip(prev.readOnly), deny: strip(prev.deny) };
       if (next) t[next].push(path);
-      setText(tiersToText(t));
+      setEditor({ text: tiersToText(t) });
       return t;
     });
   }, [explicitTier]);
 
   function syncFromText(next: string) {
-    setText(next);
-    setTiers(textToTiers(next));
     setStatus(null);
+    const parsed = textToTiers(next);
+    if ('invalidLine' in parsed) {
+      setEditor({ text: next, invalidLine: parsed.invalidLine });
+      return;
+    }
+    setEditor({ text: next });
+    setTiers(parsed);
   }
 
   async function save() {
+    if (busy || invalid) return;
     await saveBotField({
       request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(bot))}/sandbox-paths`, tiers),
       setStatus,
@@ -11574,6 +10461,7 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
             type="button"
             className={`bd-sbx-state bd-sbx-state-${explicit ?? 'inherit'}`}
             data-action="cycle-sandbox-path"
+            disabled={busy}
             data-path={path}
             title={explicit ? undefined : `${tr('botDefaults.sbxInherit')}: ${tierBadge(eff.access)}`}
             onClick={() => cycleNode(path)}
@@ -11593,7 +10481,7 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
     );
   }
 
-  const testResult = testPath.trim() ? effectiveAccess(tiers, testPath.trim(), homeRoot) : null;
+  const testResult = !invalid && testPath.trim() ? effectiveAccess(tiers, testPath.trim(), homeRoot) : null;
 
   return (
     <section className="bd-section">
@@ -11610,7 +10498,7 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
         </p>
       ) : null}
       <div className="actions" style={{ gap: 8, flexWrap: 'wrap' }}>
-        <button type="button" className="bd-btn" onClick={() => setTextMode(m => !m)}>
+        <button type="button" className="bd-btn" disabled={busy || invalid} onClick={() => setTextMode(m => !m)}>
           {textMode ? tr('botDefaults.sbxPathsTreeMode') : tr('botDefaults.sbxPathsTextMode')}
         </button>
       </div>
@@ -11621,6 +10509,9 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
           data-field="sandbox-paths-text"
           rows={8}
           value={text}
+          disabled={busy}
+          aria-invalid={invalid}
+          aria-describedby={invalid ? errorId : undefined}
           spellCheck={false}
           placeholder={'rw  ~/my-data\nro  ~/reference-repos\ndeny ~/my-data/secrets'}
           onChange={e => syncFromText(e.target.value)}
@@ -11629,6 +10520,12 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
         <div className="bd-sbx-tree" data-field="sandbox-paths-tree">
           {roots.map(r => <TreeNode key={r.path} name={r.name} path={r.path} depth={0} />)}
         </div>
+      )}
+
+      {invalid && (
+        <p id={errorId} role="alert" className="bd-section-note bd-warn">
+          {tr('botDefaults.sbxInvalidLine', { line: invalidLine })}
+        </p>
       )}
 
       <div className="bd-sbx-tester">
@@ -11647,7 +10544,7 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
       </div>
 
       <div className="actions">
-        <button type="button" className="bd-btn bd-btn-primary" data-action="save-sandbox-paths" disabled={busy || !dirty} onClick={() => void save()}>
+        <button type="button" className="bd-btn bd-btn-primary" data-action="save-sandbox-paths" disabled={busy || invalid || !dirty} onClick={() => void save()}>
           {tr('botDefaults.sbxPathsSave')}
         </button>
         <StatusSpan status={status} attr={{ 'data-sandbox-paths-status': '' }} />
@@ -11655,15 +10552,6 @@ function SandboxPathsSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
     </section>
   );
 }
-
-const BACKEND_TYPE_OPTIONS: Array<{ value: string; labelKey: string; hintKey: string }> = [
-  { value: '', labelKey: 'botDefaults.backendAuto', hintKey: 'botDefaults.backendAutoHint' },
-  { value: 'tmux', labelKey: 'botDefaults.backendTmux', hintKey: 'botDefaults.backendTmuxHint' },
-  { value: 'herdr', labelKey: 'botDefaults.backendHerdr', hintKey: 'botDefaults.backendHerdrHint' },
-  { value: 'zellij', labelKey: 'botDefaults.backendZellij', hintKey: 'botDefaults.backendZellijHint' },
-  { value: 'zmx', labelKey: 'botDefaults.backendZmx', hintKey: 'botDefaults.backendZmxHint' },
-  { value: 'hc', labelKey: 'botDefaults.backendHc', hintKey: 'botDefaults.backendHcHint' },
-];
 
 function BackendTypeSection(props: { supportedValues?:readonly string[]; bot: BotDefaultsRow; patchBot: PatchBot; lock?: AgentLockInfo | null }) {
   const sendJson = useContext(BotProfileRequestContext);
@@ -11756,30 +10644,6 @@ export function BackendTypeField(props: { value: string; supportedValues?:readon
       />
     </div>
   );
-}
-
-type HerdrPlacementDraft = '' | 'workspace' | 'tab' | 'split';
-type HerdrSplitDirectionDraft = '' | 'right' | 'down';
-
-const HERDR_PLACEMENT_OPTIONS: ReadonlyArray<{ value: HerdrPlacementDraft; labelKey: string }> = [
-  { value: '', labelKey: 'botDefaults.herdrPlacementDefault' },
-  { value: 'workspace', labelKey: 'botDefaults.herdrPlacementWorkspace' },
-  { value: 'tab', labelKey: 'botDefaults.herdrPlacementTab' },
-  { value: 'split', labelKey: 'botDefaults.herdrPlacementSplit' },
-];
-
-const HERDR_SPLIT_DIRECTION_OPTIONS: ReadonlyArray<{ value: HerdrSplitDirectionDraft; labelKey: string }> = [
-  { value: '', labelKey: 'botDefaults.herdrSplitDefault' },
-  { value: 'right', labelKey: 'botDefaults.herdrSplitRight' },
-  { value: 'down', labelKey: 'botDefaults.herdrSplitDown' },
-];
-
-function herdrPlacementFromConfig(value: unknown): HerdrPlacementDraft {
-  return value === 'workspace' || value === 'tab' || value === 'split' ? value : '';
-}
-
-function herdrSplitDirectionFromConfig(value: unknown): HerdrSplitDirectionDraft {
-  return value === 'right' || value === 'down' ? value : '';
 }
 
 /** herdr 后端放置配置（sessionName/placement/workspace/tab/splitDirection/chatTypes）。
@@ -12149,14 +11013,6 @@ function ProfileRoles(props: { appId: string }) {
   );
 }
 
-/** 动态单卡在沙盒会话里一律回落旧版（turn-reply-card 的 replyCardSandboxBlocked：卡片记录
- *  目录在沙盒白名单外）。这里按 bot 当前配置提示，口径同新会话冻结规则：oncall / scratch，
- *  或 legacy readIsolation。 */
-export function botSandboxBlocksReplyCard(bot: Pick<BotDefaultsRow, 'sandbox' | 'sandboxMode' | 'readIsolation'>): boolean {
-  const mode = bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
-  return mode === 'oncall' || mode === 'scratch' || bot.readIsolation === true;
-}
-
 export function CardBehaviorSection(props: {
   supportedFields?: readonly CardBehaviorField[];
   supportedButtons?: readonly StreamingCardButtonId[];
@@ -12168,6 +11024,7 @@ export function CardBehaviorSection(props: {
   visibilitySave?: CardVisibilitySaveState;
 }) {
   const tr = useT();
+  const locale = useDashboardLocale();
   // 字段 / 按钮白名单由能力表给（企业微信卡片传入，飞书卡片不收窄）。
   const supports = (field: CardBehaviorField) => cardFieldSupported({ cardFields: props.supportedFields }, field);
   const { bot, putCardPref } = props;
@@ -12178,7 +11035,7 @@ export function CardBehaviorSection(props: {
   const [footerPrefs, setFooterPrefs] = useState(() => normalizeReplyFooter(bot));
   const [footerTemplateDraft, setFooterTemplateDraft] = useState(() => bot.replyFooterTemplate ?? '');
   const [showTiming, setShowTiming] = useState(bot.showReplyTiming === true);
-  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterTokens, bot.replyFooterTemplate, bot.replyFooterRecipients, bot.replyFooterSession, bot.replyFooterContextSharing, bot.replyFooterVoice, bot.replyFooterCompact, bot.showReplyTiming]);
+  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterTokens, bot.replyFooterQuotaRemaining, bot.replyFooterQuotaReset, bot.replyFooterCost, bot.replyFooterTemplate, bot.replyFooterRecipients, bot.replyFooterSession, bot.replyFooterContextSharing, bot.replyFooterVoice, bot.replyFooterCompact, bot.showReplyTiming]);
   // Sync the template draft only when the *saved* template changes. Keeping it
   // out of the boolean refresh effect preserves an unsaved draft when another
   // footer toggle is saved and the row is refreshed.
@@ -12196,11 +11053,14 @@ export function CardBehaviorSection(props: {
   };
   const disableStreaming = props.saveCardVisibility ? visibilityValues.disableStreamingCard : localDisableStreaming;
   const [replyMode, setReplyMode] = useState(bot.replyCardMode ?? 'legacy');
+  const sandboxBlocked = botSandboxBlocksReplyCard(bot);
+  const showSandboxWarning = !props.supportedFields && sandboxBlocked;
   const [hiddenButtons, setHiddenButtons] = useState<StreamingCardButtonId[]>(bot.hiddenStreamingCardButtons ?? []);
   const [foldedLayout, setFoldedLayout] = useState(resolveStreamingCardFoldedLayout(bot));
   const [effortApplyNow, setEffortApplyNow] = useState(bot.claudeEffortApplyNow === true);
   const [advisorButton, setAdvisorButton] = useState(bot.claudeAdvisorButton === true);
   const [autoTitle, setAutoTitle] = useState(bot.streamingCardAutoTitle === true);
+  const [sharedTopicAiTitle, setSharedTopicAiTitle] = useState(bot.streamingCardSharedTopicAiTitle === true);
   const [pinStreamingCard, setPinStreamingCard] = useState(bot.pinStreamingCard === true);
   const [silentReactions, setSilentReactions] = useState(bot.silentTurnReactions === true);
   const [pendingReactionEmojis, setPendingReactionEmojis] = useState<{
@@ -12214,6 +11074,12 @@ export function CardBehaviorSection(props: {
     ...(pendingReactionEmojis?.bot === bot ? pendingReactionEmojis.patch : {}),
   };
   const [quietResumeNotice, setQuietResumeNotice] = useState(bot.suppressResumeSuccessNotice === true);
+  const [silentReceipt, setSilentReceipt] = useState(bot.silentTurnReceipt !== false);
+  const [silentRecheck, setSilentRecheck] = useState(bot.silentTurnRecheck === true);
+  const [reactionTriggerEnabled, setReactionTriggerEnabled] = useState(bot.reactionEventTrigger?.enabled === true);
+  const [reactionTriggerEmojis, setReactionTriggerEmojis] = useState(
+    bot.reactionEventTrigger?.emojis?.join(', ') ?? '',
+  );
   const [localHideClosedDir, setHideClosedDir] = useState(bot.hideClosedCardWorkingDir === true);
   const [localHideClosedCommand, setHideClosedCommand] = useState(bot.hideClosedCardResumeCommand === true);
   const hideClosedDir = props.saveCardVisibility ? visibilityValues.hideClosedCardWorkingDir : localHideClosedDir;
@@ -12227,6 +11093,7 @@ export function CardBehaviorSection(props: {
   const [followUpReply, setFollowUpReply] = useState(bot.followUpReply === true);
   const [foldBackgroundUpdates, setFoldBackgroundUpdates] = useState(bot.foldBackgroundUpdates !== false);
   const [privateCard, setPrivateCard] = useState(bot.privateCard === true);
+  const [adaptive, setAdaptive] = useState(bot.adaptiveReplies === true);
   const [replyActions, setReplyActions] = useState(bot.replyCardActions === true);
   const [nextStep, setNextStep] = useState(bot.replyCardNextStep !== false);
   const [recap, setRecap] = useState(bot.replyCardRecap ?? bot.replyCardRecapDefault ?? true);
@@ -12255,14 +11122,18 @@ export function CardBehaviorSection(props: {
     setEffortApplyNow(bot.claudeEffortApplyNow === true);
     setAdvisorButton(bot.claudeAdvisorButton === true);
     setAutoTitle(bot.streamingCardAutoTitle === true);
+    setSharedTopicAiTitle(bot.streamingCardSharedTopicAiTitle === true);
     setPinStreamingCard(bot.pinStreamingCard === true);
     setSilentReactions(bot.silentTurnReactions === true);
     setQuietResumeNotice(bot.suppressResumeSuccessNotice === true);
+    setSilentReceipt(bot.silentTurnReceipt !== false);
+    setSilentRecheck(bot.silentTurnRecheck === true);
     setWritableLink(bot.writableTerminalLinkInCard === true);
     setGoalStatusCard(bot.goalStatusCard === true);
     setFollowUpReply(bot.followUpReply === true);
     setFoldBackgroundUpdates(bot.foldBackgroundUpdates !== false);
     setPrivateCard(bot.privateCard === true);
+    setAdaptive(bot.adaptiveReplies === true);
     setReplyActions(bot.replyCardActions === true);
     setNextStep(bot.replyCardNextStep !== false);
     setRecap(bot.replyCardRecap ?? bot.replyCardRecapDefault ?? true);
@@ -12272,7 +11143,34 @@ export function CardBehaviorSection(props: {
     setCotShowThinking(bot.cotShowThinking !== false);
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
-  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.streamingCardSharedTopicAiTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.adaptiveReplies, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.silentTurnReceipt, bot.silentTurnRecheck, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+
+  useEffect(() => {
+    setReactionTriggerEnabled(bot.reactionEventTrigger?.enabled === true);
+    setReactionTriggerEmojis(bot.reactionEventTrigger?.emojis?.join(', ') ?? '');
+  }, [bot.reactionEventTrigger]);
+
+  async function saveReactionTrigger(nextEnabled: boolean, emojisText: string): Promise<void> {
+    const emojis = emojisText
+      .split(/[\s,，]+/)
+      .map(emoji => emoji.trim())
+      .filter(Boolean);
+    const value = nextEnabled
+      ? (emojis.length > 0 ? { enabled: true as const, emojis } : true as const)
+      : null;
+    const previousEnabled = reactionTriggerEnabled;
+    const previousEmojis = reactionTriggerEmojis;
+    setReactionTriggerEnabled(nextEnabled);
+    setReactionTriggerEmojis(emojis.join(', '));
+    await savePatch(
+      { reactionEventTrigger: value },
+      'reaction-event-trigger',
+      () => {
+        setReactionTriggerEnabled(previousEnabled);
+        setReactionTriggerEmojis(previousEmojis);
+      },
+    );
+  }
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
     if (props.saveCardVisibility && CARD_VISIBILITY_FIELDS.some(field => Object.hasOwn(patch, field))) {
@@ -12381,7 +11279,7 @@ export function CardBehaviorSection(props: {
       <div className="bd-card-settings">
         {providerOf(bot) === 'lark' && !bot.apiOnly && <CardBehaviorExample
           cliId={bot.cliId ?? 'claude-code'}
-          unified={replyMode === 'unified' && !botSandboxBlocksReplyCard(bot)
+          unified={replyMode === 'unified' && !sandboxBlocked
             && supportsUnifiedReplyCardCli(bot.cliId ?? 'claude-code') && !['riff', 'mojo'].includes(bot.backendType ?? '')}
           separateStatus={!disableStreaming}
           reactions={!silentReactions} activity={cotEnabled} nativeCot={nativeCot} tools={showTools} pinStatus={pinStreamingCard}
@@ -12407,11 +11305,27 @@ export function CardBehaviorSection(props: {
                 }}
               />
             </div>
-            <p className="bd-card-setting-copy">{tr(replyMode === 'unified' ? copy.replyUnifiedDescription : copy.replySplitDescription)}</p>
-            {!props.supportedFields&&botSandboxBlocksReplyCard(bot) ? (
+            {(!showSandboxWarning || replyMode !== 'unified') && (
+              <p className="bd-card-setting-copy">{tr(replyMode === 'unified' ? copy.replyUnifiedDescription : copy.replySplitDescription)}</p>
+            )}
+            {showSandboxWarning ? (
               <p className="bd-section-note bd-warn" data-reply-card-sandbox-blocked="">{tr('botDefaults.replyCardSandboxBlocked')}</p>
             ) : null}
           </div>
+          {providerOf(bot) === 'lark' && !bot.apiOnly && (
+            <ToggleRow
+              checked={adaptive}
+              disabled={busy !== null || replyMode !== 'legacy'}
+              dataAction="toggle-adaptive-replies"
+              title={tr('botDefaults.adaptiveReplies')}
+              description={tr('botDefaults.adaptiveRepliesDescription')}
+              onChange={checked => {
+                const previous = adaptive;
+                setAdaptive(checked);
+                void savePatch({ adaptiveReplies: checked }, 'adaptive-replies', () => setAdaptive(previous));
+              }}
+            />
+          )}
           <ToggleRow
             className="bd-card-primary-toggle"
             checked={!disableStreaming}
@@ -12475,15 +11389,15 @@ export function CardBehaviorSection(props: {
             />
             {props.saveReactionEmojis && providerOf(bot) === 'lark' && !bot.apiOnly && supports('receivedReactionEmoji') && supports('doneReactionEmoji') && (reactionEmojisAvailable ? <>
               <div className="bd-reaction-fields" aria-busy={reactionBusy} key={reactionDraftRevision}>
-                <ReactionEmojiField field="receivedReactionEmoji" title={<FieldTitle>{tr('botDefaults.receivedReactionEmoji')}</FieldTitle>}
+                <ReactionEmojiField field="receivedReactionEmoji" role="processing" title={<FieldTitle>{tr('botDefaults.receivedReactionEmoji')}</FieldTitle>}
                   value={reactionEmojis.receivedReactionEmoji} disabled={busy !== null || reactionBusy || silentReactions}
                   onSave={value => saveReactionEmojis({ receivedReactionEmoji: value })} />
-                <ReactionEmojiField field="doneReactionEmoji" title={<FieldTitle>{tr('botDefaults.doneReactionEmoji')}</FieldTitle>}
+                <ReactionEmojiField field="doneReactionEmoji" role="done" title={<FieldTitle>{tr('botDefaults.doneReactionEmoji')}</FieldTitle>}
                   value={reactionEmojis.doneReactionEmoji} disabled={busy !== null || reactionBusy || silentReactions}
                   onSave={value => saveReactionEmojis({ doneReactionEmoji: value })} />
               </div>
               <p className="bd-section-note bd-reaction-docs">{tr('reactionEmoji.codeHelp')}{' '}
-                <a href="https://open.feishu.cn/document/server-docs/im-v1/message-reaction/emojis-introduce?lang=zh-CN"
+                <a href={feishuReactionDocsUrl(locale)}
                   target="_blank" rel="noopener noreferrer" data-reaction-emoji-docs>{tr('reactionEmoji.docs')}</a>
               </p>
               {reactionEmojis.receivedReactionEmoji === reactionEmojis.doneReactionEmoji && reactionEmojis.receivedReactionEmoji !== null
@@ -12502,6 +11416,50 @@ export function CardBehaviorSection(props: {
             </p>)}
             <p role="status" data-card-pref-moot className="bd-card-mode-note">{tr('botDefaults.manualCardHint')}</p>
           </div>
+          {providerOf(bot) === 'lark' && !bot.apiOnly && supports('reactionEventTrigger') && (
+            <div className="bd-field bd-reaction-trigger">
+              <ToggleRow
+                checked={reactionTriggerEnabled}
+                disabled={busy !== null}
+                supported={supports('reactionEventTrigger')}
+                dataAction="toggle-reaction-event-trigger"
+                title={tr('botDefaults.reactionEventTrigger')}
+                description={tr('botDefaults.reactionEventTriggerDescription')}
+                help={tr('botDefaults.reactionEventTriggerHelp')}
+                onChange={checked => void saveReactionTrigger(checked, reactionTriggerEmojis)}
+              />
+              <div className="bd-reaction-fields">
+                <label className="bd-field" data-reaction-trigger-emojis>
+                  <FieldTitle>{tr('botDefaults.reactionEventTriggerEmojis')}</FieldTitle>
+                  <input
+                    type="text"
+                    value={reactionTriggerEmojis}
+                    disabled={busy !== null || !reactionTriggerEnabled}
+                    placeholder="OK, THUMBSUP"
+                    onChange={event => setReactionTriggerEmojis(event.target.value)}
+                    onKeyDown={event => {
+                      if (event.key === 'Enter' && reactionTriggerEnabled) {
+                        event.preventDefault();
+                        void saveReactionTrigger(true, reactionTriggerEmojis);
+                      }
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="primary"
+                  data-action="save-reaction-event-trigger-emojis"
+                  disabled={busy !== null || !reactionTriggerEnabled}
+                  onClick={() => void saveReactionTrigger(true, reactionTriggerEmojis)}
+                >
+                  {tr('botDefaults.save')}
+                </button>
+              </div>
+              <p className="bd-section-note" data-reaction-trigger-note>
+                {tr('botDefaults.reactionEventTriggerNote')}
+              </p>
+            </div>
+          )}
           <ToggleRow
             checked={quietResumeNotice}
             disabled={busy !== null}
@@ -12514,6 +11472,34 @@ export function CardBehaviorSection(props: {
               const previous = quietResumeNotice;
               setQuietResumeNotice(checked);
               void savePatch({ suppressResumeSuccessNotice: checked }, 'quiet-resume-notice', () => setQuietResumeNotice(previous));
+            }}
+          />
+          <ToggleRow
+            checked={silentReceipt}
+            disabled={busy !== null}
+            supported={supports('silentTurnReceipt')}
+            dataAction="toggle-silent-turn-receipt"
+            title={tr('botDefaults.silentTurnReceipt')}
+            description={tr('botDefaults.silentTurnReceiptDescription')}
+            help={tr('botDefaults.silentTurnReceiptHelp')}
+            onChange={checked => {
+              const previous = silentReceipt;
+              setSilentReceipt(checked);
+              void savePatch({ silentTurnReceipt: checked }, 'silent-turn-receipt', () => setSilentReceipt(previous));
+            }}
+          />
+          <ToggleRow
+            checked={silentRecheck}
+            disabled={busy !== null}
+            supported={supports('silentTurnRecheck')}
+            dataAction="toggle-silent-turn-recheck"
+            title={tr('botDefaults.silentTurnRecheck')}
+            description={tr('botDefaults.silentTurnRecheckDescription')}
+            help={tr('botDefaults.silentTurnRecheckHelp')}
+            onChange={checked => {
+              const previous = silentRecheck;
+              setSilentRecheck(checked);
+              void savePatch({ silentTurnRecheck: checked }, 'silent-turn-recheck', () => setSilentRecheck(previous));
             }}
           />
           <ToggleRow
@@ -12682,6 +11668,21 @@ export function CardBehaviorSection(props: {
               void savePatch({ streamingCardAutoTitle: checked }, 'auto-title', () => setAutoTitle(previous));
             }}
           />
+          {/* Keep the row mounted (disabled) when the parent switch is off so
+              the ⌘K field deep link always lands on a reachable control. */}
+          <ToggleRow
+            checked={sharedTopicAiTitle}
+            disabled={busy !== null || !autoTitle}
+            supported={!props.supportedFields} dataAction="toggle-streaming-card-shared-topic-ai-title"
+            title={tr('botDefaults.streamingCardSharedTopicAiTitle')}
+            description={tr('botDefaults.streamingCardSharedTopicAiTitleDescription')}
+            help={tr('botDefaults.streamingCardSharedTopicAiTitleHelp')}
+            onChange={checked => {
+              const previous = sharedTopicAiTitle;
+              setSharedTopicAiTitle(checked);
+              void savePatch({ streamingCardSharedTopicAiTitle: checked }, 'shared-topic-ai-title', () => setSharedTopicAiTitle(previous));
+            }}
+          />
           <div className="bd-card-button-grid" data-card-button-grid>
             {buttonOptions.map(option => {
               const visible = !hiddenButtons.includes(option.id);
@@ -12721,7 +11722,7 @@ export function CardBehaviorSection(props: {
             {REPLY_FOOTER_KEYS.filter(key=>supports(key)).map(key => (
               <ToggleRow key={key} dataAction={`toggle-${key}`}
                 title={key === 'replyFooterRecipients' ? tr(copy.footerRecipientsTitle) : key === 'replyFooterModel' ? tr(copy.footerModelTitle) : tr(`botDefaults.${key}`)} checked={footerPrefs[key] ?? REPLY_FOOTER_DEFAULTS[key]}
-                help={key === 'replyFooterConsole' ? tr('botDefaults.replyFooterConsoleHelp') : key === 'replyFooterEffortSource' ? tr('botDefaults.replyFooterEffortSourceHelp') : key === 'replyFooterTokens' ? tr('botDefaults.replyFooterTokensHelp') : key === 'replyFooterCompact' ? tr('botDefaults.replyFooterCompactHelp') : undefined}
+                help={key === 'replyFooterConsole' ? tr('botDefaults.replyFooterConsoleHelp') : key === 'replyFooterEffortSource' ? tr('botDefaults.replyFooterEffortSourceHelp') : key === 'replyFooterTokens' ? tr('botDefaults.replyFooterTokensHelp') : key === 'replyFooterQuotaRemaining' ? tr('botDefaults.replyFooterQuotaRemainingHelp') : key === 'replyFooterQuotaReset' ? tr('botDefaults.replyFooterQuotaResetHelp') : key === 'replyFooterCompact' ? tr('botDefaults.replyFooterCompactHelp') : key === 'replyFooterContextSharing' ? tr('botDefaults.replyFooterContextSharingHelp') : undefined}
                 disabled={busy !== null}
                 onChange={checked => {
                   const previous = footerPrefs;
@@ -12735,6 +11736,19 @@ export function CardBehaviorSection(props: {
                 const previous = showTiming; setShowTiming(checked);
                 void savePatch({ showReplyTiming: checked }, 'showReplyTiming', () => setShowTiming(previous));
               }} />
+            {!props.supportedFields && bot.replyFooterCostSupported === true && (
+              <ReplyCostSettings key={bot.larkAppId} value={footerPrefs.replyFooterCost} disabled={busy !== null}
+                visible={footerPrefs.replyFooterEnabled !== false && footerPrefs.replyFooterUsage !== false}
+                onChange={next => {
+                  const previous = footerPrefs;
+                  setFooterPrefs({ ...footerPrefs, replyFooterCost: next });
+                  void savePatch({ replyFooterCost: next }, 'replyFooterCost', () => setFooterPrefs(previous));
+                }}
+                savePrice={ui.authed ? async edit => {
+                  const result = await sendJson('PUT', `/api/bots/${encodeURIComponent(bot.larkAppId)}/model-price`, edit);
+                  return result.ok && result.body?.ok === true;
+                } : undefined} />
+            )}
             {supports('replyFooterTemplate') && (
               <div className="bd-field" style={{ marginTop: 8 }}>
                 <FieldTitle help={tr('botDefaults.replyFooterTemplateHelp')}>{tr('botDefaults.replyFooterTemplate')}</FieldTitle>
@@ -12951,7 +11965,7 @@ export function CardBehaviorSection(props: {
         </section>
 
         {providerOf(bot) === 'lark' && !bot.apiOnly && supports('replyCardMermaid') &&
-          <MermaidSettingsGroup key={bot.larkAppId} bot={bot} blocked={botSandboxBlocksReplyCard(bot)}
+          <MermaidSettingsGroup key={bot.larkAppId} bot={bot} blocked={sandboxBlocked}
             disabled={busy !== null} putCardPref={putCardPref} />}
 
         {supports('privateCard')?<section className="bd-card-setting-group" data-card-manual-group>
@@ -13214,38 +12228,6 @@ function TopicUnavailablePolicySection(props: { bot: BotDefaultsRow; patchBot: P
       <StatusSpan status={status} />
     </div>
   );
-}
-
-/** 按 Bot 当前行的 CLI / 后端 / 沙盒实时判断（与 daemon 写入时的校验同一个函数），
- *  本页改了沙盒、后端或 CLI 后立即反映，不依赖加载时的快照。 */
-export function zeroPromptSupportedFor(bot: Pick<BotDefaultsRow, 'cliId' | 'backendType' | 'defaultBackendType' | 'sandbox' | 'sandboxMode' | 'doubaoTransport'>): boolean {
-  return zeroPromptUnsupportedReasonFor(bot) === null;
-}
-
-/** 不支持零注入的具体原因（null = 支持），与 {@link zeroPromptSupportedFor} 同一口径。 */
-export function zeroPromptUnsupportedReasonFor(bot: Pick<BotDefaultsRow, 'cliId' | 'backendType' | 'defaultBackendType' | 'sandbox' | 'sandboxMode' | 'doubaoTransport'>): ZeroPromptUnsupportedReason | null {
-  const sandbox = bot.sandboxMode === 'off' || bot.sandboxMode === 'oncall' || bot.sandboxMode === 'scratch'
-    ? bot.sandboxMode
-    : bot.sandbox ? 'oncall' : 'off';
-  // 后端按新会话 spawn 时的生效值（覆盖值，否则 daemon 默认，再按 CLI 配对），与 daemon
-  // 写入校验、spawn 时的强制校验一致。
-  const backendType = resolvePairedBackendId(bot.cliId, bot.backendType, bot.defaultBackendType);
-  return zeroPromptInjectionUnsupportedReason(bot.cliId, { backendType, sandbox, doubaoTransport: bot.doubaoTransport });
-}
-
-const ZERO_PROMPT_UNSUPPORTED_COPY: Record<ZeroPromptUnsupportedReason, string> = {
-  cli_unsupported: 'botDefaults.promptInjectionUnsupportedCli',
-  backend_unsupported: 'botDefaults.promptInjectionUnsupportedBackend',
-  scratch_unsupported_for_cli: 'botDefaults.promptInjectionUnsupportedScratch',
-  oncall_unsupported_for_cli: 'botDefaults.promptInjectionUnsupportedOncall',
-  zmx_unsupported_for_antigravity: 'botDefaults.promptInjectionUnsupportedZmx',
-};
-
-/** 「高级」tab 里 herdr 放置配置区块是否展示：有效后端（bot 覆盖 → daemon 默认 →
- *  CLI 配对）解析为 herdr 时才出现，与 {@link BackendTypeSection} 的后端选择同口径。
- *  herdr 不是远端 CLI，无需像远端 CLI 那样隐藏后端选择区块。 */
-export function herdrConfigVisible(bot: Pick<BotDefaultsRow, 'cliId' | 'backendType' | 'defaultBackendType'>): boolean {
-  return resolvePairedBackendId(bot.cliId, bot.backendType, bot.defaultBackendType) === 'herdr';
 }
 
 /**
@@ -13747,8 +12729,6 @@ function CrossBotSection(props: { bot: BotDefaultsRow; patchBot: PatchBot; putCa
   );
 }
 
-type LoopChoice = 'inherit' | 'on' | 'off';
-
 function BotLoopBreakerControl(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   const tr = useT();
   const globalDefault = props.bot.botLoopBreakerDefault ?? { enabled: true, limit: 100 };
@@ -13862,7 +12842,9 @@ function BotLoopBreakerControl(props: { bot: BotDefaultsRow; patchBot: PatchBot 
 function SummaryTriggerSection(props: { bot: BotDefaultsRow; patchBot: PatchBot; putCardPref(patch: CardPrefPatch): Promise<JsonResponse> }) {
   const tr = useT();
   const initial = summaryRange(props.bot);
+  const limitRef = useRef<HTMLInputElement>(null);
   const [limit, setLimit] = useState(String(initial.limit));
+  const sinceHoursRef = useRef<HTMLInputElement>(null);
   const [sinceHours, setSinceHours] = useState(String(initial.sinceHours));
   const [memoryOn, setMemoryOn] = useState(props.bot.summaryMemory === true);
   const [memoryPath, setMemoryPath] = useState(summaryMemoryPath(props.bot));
@@ -13883,7 +12865,10 @@ function SummaryTriggerSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
     setStatus(null);
     const nextLimit = nonNegativeInteger(limit, 50);
     const nextSinceHours = nonNegativeInteger(sinceHours, 24);
-    if (nextLimit == null || nextSinceHours == null) {
+    // A malformed or overflowing number has value="" too. Check the live
+    // validity at save time: deleting the bad text may not fire onChange.
+    if (limitRef.current?.validity.badInput || sinceHoursRef.current?.validity.badInput
+      || nextLimit == null || nextSinceHours == null) {
       setStatus({ text: `✗ ${tr('botDefaults.summaryNumberInvalid')}` });
       return;
     }
@@ -13936,11 +12921,11 @@ function SummaryTriggerSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
       <div className="bd-row bd-summary-limits">
         <label>
           <span>{tr('botDefaults.summaryLimit')}</span>
-          <input type="number" min={0} step={1} data-input="summaryLimit" value={limit} disabled={busy} onChange={event => setLimit(event.currentTarget.value)} />
+          <input type="number" min={0} step={1} ref={limitRef} data-input="summaryLimit" value={limit} disabled={busy} onChange={event => setLimit(event.currentTarget.value)} />
         </label>
         <label>
           <span>{tr('botDefaults.summarySinceHours')}</span>
-          <input type="number" min={0} step={1} data-input="summarySinceHours" value={sinceHours} disabled={busy} onChange={event => setSinceHours(event.currentTarget.value)} />
+          <input type="number" min={0} step={1} ref={sinceHoursRef} data-input="summarySinceHours" value={sinceHours} disabled={busy} onChange={event => setSinceHours(event.currentTarget.value)} />
         </label>
       </div>
       <div className="actions">
@@ -13968,21 +12953,36 @@ function SummaryTriggerSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
   );
 }
 
-function normalizeSummaryMemoryPath(raw: string): string {
-  const value = raw.trim();
-  return value || 'summary.md';
-}
-
-function summaryMemoryPath(bot: Pick<BotDefaultsRow, 'summaryMemoryPath'>): string {
-  return normalizeSummaryMemoryPath(typeof bot.summaryMemoryPath === 'string' ? bot.summaryMemoryPath : '');
-}
-
-function summaryRange(bot: BotDefaultsRow): { limit: number; sinceHours: number } {
-  const range = bot.summaryRange ?? { limit: 50, sinceHours: 24 };
-  return {
-    limit: Number.isInteger(range.limit) && Number(range.limit) >= 0 ? Number(range.limit) : 50,
-    sinceHours: Number.isInteger(range.sinceHours) && Number(range.sinceHours) >= 0 ? Number(range.sinceHours) : 24,
-  };
+function DocCommentGroupPicker(props: {
+  bot: BotDefaultsRow;
+  active: boolean;
+  disabled: boolean;
+  onChange(chatId: string): void;
+}) {
+  const tr = useT();
+  const id = useId();
+  const chats = useBotChats(props.bot.larkAppId, props.active);
+  const perDoc = '__doc_native__';
+  const fallback = tr('botDefaults.docCommentPerDoc');
+  const groups = chats.filter(chat => chat.chatMode !== 'topic' && !chat.sessionGroup);
+  return (
+    <div className="bd-field">
+      <FieldTitle>{tr('botDefaults.docCommentDefaultChat')}</FieldTitle>
+      <SearchableGroupPicker
+        id={id}
+        label={tr('botDefaults.docCommentDefaultChat')}
+        groups={[{ chatId: perDoc, name: fallback }, ...groups]}
+        value={props.bot.docCommentDefaultChatId || perDoc}
+        disabled={props.disabled}
+        placeholder={fallback}
+        searchPlaceholder={tr('botDefaults.stewardChatSearch')}
+        emptyLabel={tr('botDefaults.stewardChatEmpty')}
+        selectedCountLabel={count => String(count)}
+        onChange={value => props.onChange(value === perDoc ? '' : String(value))}
+      />
+      <p className="bd-section-note">{tr('botDefaults.docCommentDefaultChatHelp')}</p>
+    </div>
+  );
 }
 
 function SessionModeSection(props: {
@@ -14048,6 +13048,7 @@ function SessionModeSection(props: {
   const [regularStatus, setRegularStatus] = useState<StatusMessage>(null);
   const [mentionStatus, setMentionStatus] = useState<StatusMessage>(null);
   const [docStatus, setDocStatus] = useState<StatusMessage>(null);
+  const [docChatStatus, setDocChatStatus] = useState<StatusMessage>(null);
   const [chatManager, setChatManager] = useState(props.bot.chatManagerEnabled === true);
   const [chatManagerStatus, setChatManagerStatus] = useState<StatusMessage>(null);
   const [chatManagerSharedTopic, setChatManagerSharedTopic] = useState(props.bot.chatManagerSharedTopic === true);
@@ -14400,15 +13401,18 @@ function SessionModeSection(props: {
         </div>
         <div className="actions"><StatusSpan status={docStatus} attr={{ 'data-doc-subscribe-mode-status': '' }} /></div>
       </div>
+      <div className="bd-row bd-session-mode-doc">
+        <DocCommentGroupPicker
+          bot={props.bot}
+          active={props.active !== false}
+          disabled={busy === 'docChat'}
+          onChange={docCommentDefaultChatId => void saveCardMode('docChat', { docCommentDefaultChatId }, setDocChatStatus)}
+        />
+        <div className="actions"><StatusSpan status={docChatStatus} /></div>
+      </div>
     </section>
   );
 }
-
-const TASK_ROUTING_TIER_KEYS: Readonly<Record<TaskRoutingCostTier, string>> = {
-  low: 'botDefaults.taskRoutingTierLow',
-  medium: 'botDefaults.taskRoutingTierMedium',
-  high: 'botDefaults.taskRoutingTierHigh',
-};
 
 /** Per-bot task-routing opt-in switch + natural-language capability profile editor. */
 export function TaskRoutingSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
@@ -14583,6 +13587,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   const savedMaxHandbacks = String(current?.maxHandbacksPerMessage ?? SUPERAGENT_LIMITS.defaultHandbacksPerMessage);
   const savedStickyMs = String(current?.stickySingleActiveWindowMs ?? 0);
   const savedRouterPrompt = current?.routerPrompt ?? '';
+  const savedRouterPromptMode: SuperAgentRouterPromptMode = current?.routerPromptMode ?? 'append';
 
   const [routerSessionMode, setRouterSessionMode] = useState<SuperAgentRouterSessionMode>(savedRouterMode);
   const [routerHomeChatId, setRouterHomeChatId] = useState(savedRouterHomeChat);
@@ -14597,6 +13602,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   const [maxHandbacks, setMaxHandbacks] = useState(savedMaxHandbacks);
   const [stickyWindowMs, setStickyWindowMs] = useState(savedStickyMs);
   const [routerPrompt, setRouterPrompt] = useState(savedRouterPrompt);
+  const [routerPromptMode, setRouterPromptMode] = useState<SuperAgentRouterPromptMode>(savedRouterPromptMode);
   const [chats, setChats] = useState<GroupChat[] | null>(null);
   const chatsGateRef = useRef(createOncePerKeyGate());
   const [busy, setBusy] = useState(false);
@@ -14622,11 +13628,12 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
     setMaxHandbacks(savedMaxHandbacks);
     setStickyWindowMs(savedStickyMs);
     setRouterPrompt(savedRouterPrompt);
+    setRouterPromptMode(savedRouterPromptMode);
     setFormStatus(null);
   }, [
     appId, savedRouterMode, savedRouterHomeChat, savedScope, savedIncludeDm, savedWorkerChat, savedWorkerApp,
     savedGlobalChatsKey, savedExcludedChatsKey, savedFinalOnlyOriginChatsKey, savedInlineTickets, savedMaxHandbacks,
-    savedStickyMs, savedRouterPrompt,
+    savedStickyMs, savedRouterPrompt, savedRouterPromptMode,
   ]);
 
   useEffect(() => {
@@ -14658,6 +13665,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
       ...(defaultWorkerChatId.trim() ? { defaultWorkerChatId: defaultWorkerChatId.trim() } : {}),
       ...(defaultWorkerAppId.trim() ? { defaultWorkerAppId: defaultWorkerAppId.trim() } : {}),
       ...(routerPrompt.trim() ? { routerPrompt: routerPrompt.trim() } : {}),
+      routerPromptMode,
       maxInlineTickets: Number(maxInlineTickets) || SUPERAGENT_LIMITS.defaultInlineTickets,
       maxHandbacksPerMessage: Number(maxHandbacks) || SUPERAGENT_LIMITS.defaultHandbacksPerMessage,
       stickySingleActiveWindowMs: Math.max(0, Number(stickyWindowMs) || 0),
@@ -14862,6 +13870,25 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
               <FieldTitle>{tr('botDefaults.superAgentStickyMs')}</FieldTitle>
               <input type="number" min={0} max={86400000} disabled={busy} value={stickyWindowMs} onChange={e => setStickyWindowMs(e.currentTarget.value)} />
             </label>
+          </div>
+
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.superAgentRouterPromptModeHelp')}>{tr('botDefaults.superAgentRouterPromptMode')}</FieldTitle>
+            <div className="bd-tr-tier-group" role="radiogroup" aria-label={tr('botDefaults.superAgentRouterPromptMode')}>
+              {SUPERAGENT_ROUTER_PROMPT_MODES.map(modeOpt => (
+                <button
+                  key={modeOpt}
+                  type="button"
+                  role="radio"
+                  aria-checked={routerPromptMode === modeOpt}
+                  className={`bd-tr-tier-btn${routerPromptMode === modeOpt ? ' is-active' : ''}`}
+                  disabled={busy}
+                  onClick={() => setRouterPromptMode(modeOpt)}
+                >
+                  {modeOpt === 'append' ? tr('botDefaults.superAgentRouterPromptModeAppend') : tr('botDefaults.superAgentRouterPromptModeReplace')}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="bd-field">
@@ -15439,15 +14466,6 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   );
 }
 
-type CommandTriggerCheck = {
-  input: string;
-  valid: boolean;
-  cmd?: string;
-  kind: 'daemon' | 'passthrough' | 'force-topic' | null;
-};
-
-type CommandTriggerRow = { key: number; cmd: string; prompt: string };
-
 /**
  * 免@ 斜杠命令。普通群里旁人直接发一条配置内的命令（未 @ 任何 bot）→ 落进该群
  * 已有的会话续聊，正文由该命令的 prompt 模板决定。
@@ -15713,6 +14731,62 @@ function CommandTriggerSection(props: { bot: BotDefaultsRow; patchBot: PatchBot 
   );
 }
 
+type SubstituteModeEditorBody = BotSubstituteMode & {
+  substituteTopicSessions?: boolean;
+  codexAppSubstituteSteer?: boolean;
+  codexAppMixedSubstituteSteer?: boolean;
+  substituteIntentPlugin?: string;
+};
+
+const SUBSTITUTE_TARGET_SNAPSHOT_KEYS = ['appId', 'openId', 'userId', 'unionId', 'email', 'name', 'avatarUrl'] as const;
+
+/** Canonical projection used only to distinguish an edited draft from the last
+ * synchronized Bot snapshot. Legacy read-only fields deliberately do not join. */
+function substituteModeEditorSnapshot(body: SubstituteModeEditorBody): string {
+  const list = (values?: string[]) => [...new Set((values ?? []).map(value => value.trim()).filter(Boolean))];
+  return JSON.stringify({
+    enabled: body.enabled,
+    targets: body.targets.map(target => target.appId?.trim()
+      ? { appId: target.appId.trim().toLowerCase() }
+      : Object.fromEntries(SUBSTITUTE_TARGET_SNAPSHOT_KEYS.flatMap(key => {
+          const value = target[key]?.trim();
+          return value ? [[key, value]] : [];
+        }))),
+    ignoreMentionsBetweenTargets: body.ignoreMentionsBetweenTargets === true,
+    ignoredSenderOpenIds: list(body.ignoredSenderOpenIds),
+    keywords: list(body.keywords),
+    disclosure: body.disclosure === 'none' ? 'none' : 'prefix',
+    chats: list(body.chats),
+    excludedChats: list(body.excludedChats),
+    replyMode: body.replyMode === 'quote' ? 'quote' : 'thread',
+    disableControlCard: body.disableControlCard === true,
+    substituteTopicSessions: body.substituteTopicSessions === true,
+    codexAppSubstituteSteer: body.codexAppSubstituteSteer === true,
+    codexAppMixedSubstituteSteer: body.codexAppMixedSubstituteSteer === true,
+    substituteIntentPlugin: body.substituteIntentPlugin?.trim() ?? '',
+  });
+}
+
+function savedSubstituteModeEditorSnapshot(bot: BotDefaultsRow): string {
+  const mode = bot.substituteMode;
+  return substituteModeEditorSnapshot({
+    enabled: mode?.enabled === true,
+    targets: mode?.targets ?? [],
+    ignoreMentionsBetweenTargets: mode?.ignoreMentionsBetweenTargets === true,
+    ignoredSenderOpenIds: mode?.ignoredSenderOpenIds ?? [],
+    keywords: mode?.keywords ?? [],
+    disclosure: mode?.disclosure === 'none' ? 'none' : 'prefix',
+    chats: mode?.chats ?? [],
+    excludedChats: mode?.excludedChats ?? [],
+    replyMode: mode?.replyMode === 'quote' ? 'quote' : 'thread',
+    disableControlCard: mode?.disableControlCard === true,
+    substituteTopicSessions: bot.substituteTopicSessions === true,
+    codexAppSubstituteSteer: bot.codexAppSubstituteSteer === true,
+    codexAppMixedSubstituteSteer: bot.codexAppMixedSubstituteSteer === true,
+    substituteIntentPlugin: bot.substituteIntentPlugin ?? '',
+  });
+}
+
 export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   const tr = useT();
   const initial = props.bot.substituteMode ?? null;
@@ -15728,19 +14802,12 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   }
   const [disclosure, setDisclosure] = useState<'prefix' | 'none'>(initial?.disclosure === 'none' ? 'none' : 'prefix');
   const [replyMode, setReplyMode] = useState<'thread' | 'quote'>(initial?.replyMode === 'quote' ? 'quote' : 'thread');
-  const [replyAsOwner, setReplyAsOwner] = useState(initial?.replyAsOwner === true);
-  const [readOnlyTools, setReadOnlyTools] = useState(initial?.readOnlyTools === true);
-  const [ownerSendSignature, setOwnerSendSignature] = useState(initial?.ownerSendSignature ?? '');
-  const [bridgeStatus, setBridgeStatus] = useState<{ kind: 'checking' | 'ready' | 'unavailable'; count: number }>({ kind: 'unavailable', count: 0 });
   const [ignoreMutual, setIgnoreMutual] = useState(initial?.ignoreMentionsBetweenTargets === true);
   const [ignoredSenders, setIgnoredSenders] = useState(() => formatSubstituteChats(initial?.ignoredSenderOpenIds));
   const [controlCard, setControlCard] = useState(initial?.disableControlCard !== true);
   const [chatsText, setChatsText] = useState(() => formatSubstituteChats(initial?.chats));
   const [excludedChatsText, setExcludedChatsText] = useState(() => formatSubstituteChats(initial?.excludedChats));
   const [keywordsText, setKeywordsText] = useState(() => (initial?.keywords ?? []).join('\n'));
-  // 话题群相关开关缺省开：只有显式 false 才是关（与 normalize 语义一致）。
-  const [topicGroups, setTopicGroups] = useState(initial?.topicGroups !== false);
-  const [topicActiveSessionTrigger, setTopicActiveSessionTrigger] = useState(initial?.topicActiveSessionTrigger !== false);
   // 两项新路由能力均缺省关/未选：substituteTopicSessions 显式 true 才开；
   // substituteIntentPlugin 为空表示不接判定插件，完全沿用旧路由。
   const [topicSessions, setTopicSessions] = useState(props.bot.substituteTopicSessions === true);
@@ -15752,6 +14819,9 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   const [busy, setBusy] = useState(false);
   const targetSequence = useRef(0);
   const skipModeSync = useRef(false);
+  const syncedAppId = useRef(props.bot.larkAppId);
+  const syncedSnapshot = useRef(savedSubstituteModeEditorSnapshot(props.bot));
+  const [draftConflict, setDraftConflict] = useState(false);
 
   // 拉取已安装且声明替身意图回调的插件作为下拉选项；列表只是配置辅助，
   // 运行时网关还会重新校验插件安装、启用与服务存活，失败一律回原路由。
@@ -15787,29 +14857,6 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     })();
     return () => { cancelled = true; };
   }, [props.bot.larkAppId]);
-
-  useEffect(() => {
-    if (!replyAsOwner) return;
-    const controller = new AbortController();
-    setBridgeStatus({ kind: 'checking', count: 0 });
-    void (async () => {
-      try {
-        const query = new URLSearchParams({ platform: 'lark', appId: props.bot.larkAppId });
-        const response = await fetch(`/api/im-user-bridge/status?${query}`, { cache: 'no-store', signal: controller.signal });
-        const body = await response.json().catch(() => null) as {
-          bridges?: Array<{ ready?: boolean; authenticated?: boolean; capabilities?: string[] }>;
-        } | null;
-        if (controller.signal.aborted) return;
-        const count = response.ok && body ? (body.bridges ?? []).filter(bridge =>
-          bridge.ready === true && bridge.authenticated === true && bridge.capabilities?.includes('send') === true,
-        ).length : 0;
-        setBridgeStatus({ kind: count > 0 ? 'ready' : 'unavailable', count });
-      } catch {
-        if (!controller.signal.aborted) setBridgeStatus({ kind: 'unavailable', count: 0 });
-      }
-    })();
-    return () => controller.abort();
-  }, [props.bot.larkAppId, replyAsOwner]);
 
   function makeTargetDraft(target?: BotSubstituteTarget): SubstituteTargetDraft {
     const idField = substituteTargetIdField(target);
@@ -15886,35 +14933,53 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     return targets.length ? targets.map(target => makeTargetDraft(target)) : [makeTargetDraft()];
   });
 
-  useEffect(() => {
-    if (skipModeSync.current) {
-      skipModeSync.current = false;
-      return;
-    }
+  const draftSnapshot = substituteModeEditorSnapshot(currentDraftBody());
+
+  function resetDraftFromProps(): void {
+    skipModeSync.current = false;
+    syncedAppId.current = props.bot.larkAppId;
+    syncedSnapshot.current = savedSubstituteModeEditorSnapshot(props.bot);
+    setDraftConflict(false);
     const next = props.bot.substituteMode ?? null;
     setEnabled(next?.enabled === true);
     setDisclosure(next?.disclosure === 'none' ? 'none' : 'prefix');
     setReplyMode(next?.replyMode === 'quote' ? 'quote' : 'thread');
-    setReplyAsOwner(next?.replyAsOwner === true);
-    setReadOnlyTools(next?.readOnlyTools === true);
-    setOwnerSendSignature(next?.ownerSendSignature ?? '');
     setControlCard(next?.disableControlCard !== true);
     setIgnoreMutual(next?.ignoreMentionsBetweenTargets === true);
     setIgnoredSenders(formatSubstituteChats(next?.ignoredSenderOpenIds));
     setChatsText(formatSubstituteChats(next?.chats));
     setExcludedChatsText(formatSubstituteChats(next?.excludedChats));
     setKeywordsText((next?.keywords ?? []).join('\n'));
-    setTopicGroups(next?.topicGroups !== false);
-    setTopicActiveSessionTrigger(next?.topicActiveSessionTrigger !== false);
     setTopicSessions(props.bot.substituteTopicSessions === true);
     setSubstituteSteer(props.bot.codexAppSubstituteSteer === true);
     setMixedSteer(props.bot.codexAppMixedSubstituteSteer === true);
     setIntentPlugin(props.bot.substituteIntentPlugin ?? '');
     const targets = next?.targets ?? [];
     setTargetRows(targets.length ? targets.map(target => makeTargetDraft(target)) : [makeTargetDraft()]);
-  }, [props.bot.larkAppId, props.bot.substituteMode]);
+  }
 
-  async function save(body: BotSubstituteMode & { substituteTopicSessions?: boolean; codexAppSubstituteSteer?: boolean; codexAppMixedSubstituteSteer?: boolean; substituteIntentPlugin?: string }): Promise<void> {
+  useEffect(() => {
+    const botChanged = syncedAppId.current !== props.bot.larkAppId;
+    if (!botChanged && skipModeSync.current) {
+      // The save response already resolved the visible rows. Keep those rows,
+      // but never mark rejected/unpersisted inputs as the synchronized baseline.
+      skipModeSync.current = false;
+      setDraftConflict(draftSnapshot !== syncedSnapshot.current);
+      return;
+    }
+    if (!botChanged && draftSnapshot !== syncedSnapshot.current) {
+      // A roster reload may report another entry's migration while this form is
+      // edited. Keep the whole draft, update the comparison baseline, and make
+      // the external change visible instead of silently discarding user input.
+      syncedSnapshot.current = savedSubstituteModeEditorSnapshot(props.bot);
+      setDraftConflict(true);
+      return;
+    }
+    resetDraftFromProps();
+  }, [props.bot.larkAppId, props.bot.substituteMode, props.bot.substituteTopicSessions,
+    props.bot.codexAppSubstituteSteer, props.bot.codexAppMixedSubstituteSteer, props.bot.substituteIntentPlugin]);
+
+  async function save(body: SubstituteModeEditorBody): Promise<void> {
     setBusy(true);
     setStatus(null);
     try {
@@ -15933,50 +14998,37 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         setEnabled(next?.enabled === true);
         setDisclosure(next?.disclosure === 'none' ? 'none' : 'prefix');
         setReplyMode(next?.replyMode === 'quote' ? 'quote' : 'thread');
-        setReplyAsOwner(next?.replyAsOwner === true);
-        setReadOnlyTools(next?.readOnlyTools === true);
-        setOwnerSendSignature(next?.ownerSendSignature ?? '');
         setControlCard(next?.disableControlCard !== true);
         setIgnoreMutual(next?.ignoreMentionsBetweenTargets === true);
         setIgnoredSenders(formatSubstituteChats(next?.ignoredSenderOpenIds));
         setChatsText(formatSubstituteChats(next?.chats));
         setExcludedChatsText(formatSubstituteChats(next?.excludedChats));
         setKeywordsText((next?.keywords ?? []).join('\n'));
-        setTopicGroups(next?.topicGroups !== false);
-        setTopicActiveSessionTrigger(next?.topicActiveSessionTrigger !== false);
         if (resolution.length) {
           skipModeSync.current = true;
+          // The persisted response is authoritative for every accepted row: the
+          // server may replace unionId with openId and omit a stale avatar. Keep
+          // only rejected local inputs beside those normalized rows; merging a
+          // resolution back into the old row would immediately invent a conflict.
+          const savedRows = (next?.targets ?? []).map(target => makeTargetDraft(target));
           setTargetRows(rows => {
-            const pending = [...resolution];
-            return rows.map(row => {
-              const input = row.idValue.trim();
+            const pending = resolution.filter(entry => entry?.ok === false);
+            const rejectedRows = rows.flatMap(row => {
+              const submitted = buildSubstituteTarget(row);
+              const input = String(submitted?.appId ?? submitted?.openId ?? submitted?.unionId
+                ?? submitted?.email ?? submitted?.userId ?? row.idValue).trim();
               const index = pending.findIndex(entry => String(entry.input ?? '').trim() === input);
-              if (index < 0) return row;
+              if (index < 0) return [];
               const entry = pending.splice(index, 1)[0];
-              if (entry?.ok === true) {
-                const persisted: BotSubstituteTarget = { ...row.persisted };
-                if (entry.openId) persisted.openId = entry.openId;
-                if (row.idField === 'email') persisted.email = input;
-                if (entry.name) persisted.name = entry.name;
-                if (entry.avatarUrl) persisted.avatarUrl = entry.avatarUrl;
-                return {
-                  ...row,
-                  name: entry.name ?? row.name,
-                  persisted,
-                  resolution: { ok: true, name: entry.name, avatarUrl: entry.avatarUrl },
-                };
-              }
-              return {
-                ...row,
-                resolution: { ok: false, reason: entry?.reason },
-              };
+              return [{ ...row, resolution: { ok: false as const, reason: entry?.reason } }];
             });
+            return [...savedRows, ...rejectedRows];
           });
         } else {
           const targets = next?.targets ?? [];
           setTargetRows(targets.length ? targets.map(target => makeTargetDraft(target)) : [makeTargetDraft()]);
         }
-        props.patchBot(props.bot.larkAppId, {
+        const savedPatch: Partial<BotDefaultsRow> = {
           substituteMode: next,
           // 仅同步本次保存显式携带的选项；「关闭替身」等精简载荷不动它们。
           ...(body.substituteIntentPlugin !== undefined
@@ -15995,7 +15047,11 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
           ...(body.substituteTopicSessions !== undefined
             ? { substituteTopicSessions: body.substituteTopicSessions === true ? true : undefined }
             : {}),
-        });
+        };
+        syncedAppId.current = props.bot.larkAppId;
+        syncedSnapshot.current = savedSubstituteModeEditorSnapshot({ ...props.bot, ...savedPatch });
+        setDraftConflict(false);
+        props.patchBot(props.bot.larkAppId, savedPatch);
         setStatus(unresolved.length
           ? { text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}: ${unresolved.join(', ')}` }
           : { text: `✓ ${tr('botDefaults.cardPrefSaved')}`, ok: true });
@@ -16017,6 +15073,28 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     }
   }
 
+  function currentDraftBody(): SubstituteModeEditorBody {
+    return {
+      enabled,
+      targets: targetRows.flatMap(row => {
+        const target = buildSubstituteTarget(row);
+        return target ? [target] : [];
+      }),
+      ignoreMentionsBetweenTargets: ignoreMutual,
+      ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders),
+      keywords: parseSubstituteChats(keywordsText),
+      disclosure,
+      chats: parseSubstituteChats(chatsText),
+      excludedChats: parseSubstituteChats(excludedChatsText),
+      replyMode,
+      disableControlCard: !controlCard,
+      substituteTopicSessions: topicSessions,
+      codexAppSubstituteSteer: substituteSteer,
+      codexAppMixedSubstituteSteer: mixedSteer,
+      substituteIntentPlugin: intentPlugin,
+    };
+  }
+
   function saveCurrent(): void {
     const targets: BotSubstituteTarget[] = [];
     let invalid = false;
@@ -16033,7 +15111,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
       setStatus({ text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}` });
       return;
     }
-    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, replyAsOwner, readOnlyTools, ownerSendSignature, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, codexAppSubstituteSteer: substituteSteer, codexAppMixedSubstituteSteer: mixedSteer, substituteIntentPlugin: intentPlugin });
+    void save(currentDraftBody());
   }
 
   const disclosureOptions: DropdownFieldOption<'prefix' | 'none'>[] = [
@@ -16048,6 +15126,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   return (
     <section className="bd-section bd-substitute-section">
       <h3 className="bd-section-title">{tr('botDefaults.sectionSubstitute')}</h3>
+      <p className="bd-section-note" data-testid="substitute-group-reply-intro">{tr('botDefaults.substituteGroupReplyIntro')}</p>
       <ToggleRow
         checked={enabled}
         disabled={busy}
@@ -16056,20 +15135,8 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         help={tr('botDefaults.substituteHelp')}
         onChange={setEnabled}
       />
-      <ToggleRow
-        checked={replyAsOwner}
-        disabled={busy || !replyAsOwner}
-        dataAction="toggle-substitute-reply-as-owner"
-        title={tr('botDefaults.substituteReplyAsOwner')}
-        help={tr('botDefaults.substituteReplyAsOwnerLegacyControlHelp')}
-        onChange={value => {
-          // Legacy installations may always turn owner delivery OFF; new
-          // owner-identity enablement is deliberately global-only.
-          if (replyAsOwner && !value) setReplyAsOwner(false);
-        }}
-      />
-      {replyAsOwner ? (
-        <div className="bd-personal-substitute-legacy-warning" data-testid="legacy-reply-as-owner-warning" role="alert">
+      {initial?.replyAsOwner === true ? (
+        <div className="bd-personal-substitute-legacy-warning" data-testid="legacy-reply-as-owner-warning" role="note">
           <strong>{tr('botDefaults.substituteReplyAsOwnerLegacyWarning')}</strong>
           <p>{tr('botDefaults.substituteReplyAsOwnerLegacyWarningHelp')}</p>
           <a href="#/settings?section=settings-personal-substitute" data-action="open-personal-substitute-settings">
@@ -16083,37 +15150,12 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
           </a>
         </p>
       )}
-      {replyAsOwner && (
-        <div className="bd-row">
-          <p className="help" data-substitute-bridge-status={bridgeStatus.kind}>
-            {bridgeStatus.kind === 'checking'
-              ? tr('botDefaults.substituteBridgeChecking')
-              : bridgeStatus.kind === 'ready'
-                ? tr('botDefaults.substituteBridgeReady', { count: bridgeStatus.count })
-                : tr('botDefaults.substituteBridgeUnavailable')}
-          </p>
-          <label>
-            <FieldTitle help={tr('botDefaults.substituteOwnerSendSignatureHelp')}>{tr('botDefaults.substituteOwnerSendSignature')}</FieldTitle>
-            <textarea
-              data-input="substituteOwnerSendSignature"
-              rows={2}
-              maxLength={500}
-              value={ownerSendSignature}
-              disabled={busy}
-              onChange={event => setOwnerSendSignature(event.currentTarget.value)}
-            />
-          </label>
-        </div>
-      )}
-      <ToggleRow
-        checked={readOnlyTools}
-        disabled={busy}
-        dataAction="toggle-substitute-read-only-tools"
-        title={tr('botDefaults.substituteReadOnlyTools')}
-        help={tr('botDefaults.substituteReadOnlyToolsHelp')}
-        onChange={setReadOnlyTools}
-      />
-      {readOnlyTools && <p className="help" data-substitute-external-policy="">{tr('botDefaults.substituteExternalReadOnlyHelp')}</p>}
+      <p className="bd-section-note" data-testid="substitute-guest-tool-policy">
+        {tr('botDefaults.substituteGuestToolPolicyHelp')}{' '}
+        <a href={botDefaultsHref({ bot: props.bot.larkAppId, tab: 'security', section: 'guest-tool-policy' })}>
+          {tr('botDefaults.substituteGuestToolPolicyOpen')}
+        </a>
+      </p>
       <div className="bd-row">
         <label>
           <FieldTitle help={tr('botDefaults.substituteKeywordsHelp')}>{tr('botDefaults.substituteKeywords')}</FieldTitle>
@@ -16144,22 +15186,6 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
           <p className="help">{tr('botDefaults.substituteIgnoredSendersHelp')}</p>
         </label>
       </div>
-      <ToggleRow
-        checked={topicGroups}
-        disabled={busy}
-        dataAction="toggle-substitute-topic-groups"
-        title={tr('botDefaults.substituteTopicGroups')}
-        help={tr('botDefaults.substituteTopicGroupsHelp')}
-        onChange={setTopicGroups}
-      />
-      <ToggleRow
-        checked={topicActiveSessionTrigger}
-        disabled={busy || !topicGroups}
-        dataAction="toggle-substitute-topic-active"
-        title={tr('botDefaults.substituteTopicActive')}
-        help={tr('botDefaults.substituteTopicActiveHelp')}
-        onChange={setTopicActiveSessionTrigger}
-      />
       <ToggleRow
         checked={substituteSteer}
         disabled={busy}
@@ -16372,6 +15398,14 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
           </button>
         </div>
       </div>
+      {draftConflict ? (
+        <div className="bd-section-note bd-warn" data-testid="substitute-draft-conflict" role="alert">
+          <p>{tr('botDefaults.substituteDraftConflict')}</p>
+          <button type="button" className="secondary" data-action="reload-substitute-mode" disabled={busy} onClick={resetDraftFromProps}>
+            {tr('settings.ownerReload')}
+          </button>
+        </div>
+      ) : null}
       <div className="actions">
         <button type="button" className="primary" data-action="save-substitute-mode" disabled={busy} onClick={saveCurrent}>
           {tr('botDefaults.substituteSave')}
@@ -16388,10 +15422,6 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
       </div>
     </section>
   );
-}
-
-function normalizeP2pMode(value: unknown): 'thread' | 'chat' | 'group' {
-  return value === 'thread' ? 'thread' : value === 'group' ? 'group' : 'chat';
 }
 
 /** 会话群标签行（p2pMode=group 时显示）：tag mode 选择器 + 按模式分支的
@@ -16950,18 +15980,6 @@ export function SessionGroupTagRow(props: { bot: BotDefaultsRow }) {
   );
 }
 
-function regularGroupMode(bot: BotDefaultsRow): string {
-  return bot.regularGroupReplyMode === 'chat' || bot.regularGroupReplyMode === 'new-topic' || bot.regularGroupReplyMode === 'shared'
-    ? bot.regularGroupReplyMode
-    : 'chat-topic';
-}
-
-function mentionMode(bot: BotDefaultsRow): string {
-  return bot.regularGroupMentionMode === 'topic' || bot.regularGroupMentionMode === 'never' || bot.regularGroupMentionMode === 'ambient'
-    ? bot.regularGroupMentionMode
-    : 'always';
-}
-
 function SessionCapSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   const sendJson = useContext(BotProfileRequestContext);
   const tr = useT();
@@ -16972,8 +15990,10 @@ function SessionCapSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   const dormant = Number.isFinite(props.bot.dormantSessionCount) ? Number(props.bot.dormantSessionCount) : 0;
   const [cap, setCap] = useState<number | null>(initial);
   const effectiveCap = cap ?? 30;
+  const capRef = useRef<HTMLInputElement>(null);
   const [input, setInput] = useState(initial == null ? '' : String(initial));
   const [ttl, setTtl] = useState<number | null>(initialTtl);
+  const ttlRef = useRef<HTMLInputElement>(null);
   const [ttlInput, setTtlInput] = useState(initialTtl == null ? '' : String(initialTtl));
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
@@ -17021,7 +16041,7 @@ function SessionCapSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   }
 
   function saveInput(): void {
-    const parsed = positiveIntegerOrNull(input);
+    const parsed = capRef.current?.validity.badInput ? 'invalid' : positiveIntegerOrNull(input);
     if (parsed === 'invalid') {
       setStatus({ text: `✗ ${tr('botDefaults.maxLiveWorkersInvalid')}` });
       return;
@@ -17030,7 +16050,7 @@ function SessionCapSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   }
 
   function saveTtlInput(): void {
-    const parsed = positiveIntegerOrNull(ttlInput);
+    const parsed = ttlRef.current?.validity.badInput ? 'invalid' : positiveIntegerOrNull(ttlInput);
     if (parsed === 'invalid') {
       setStatus({ text: `✗ ${tr('botDefaults.idleSuspendMinutesInvalid')}` });
       return;
@@ -17044,7 +16064,7 @@ function SessionCapSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
       <div className="bd-row bd-quota">
         <label>
           <FieldTitle help={tr('botDefaults.maxLiveWorkersHelp')}>{tr('botDefaults.maxLiveWorkers')}</FieldTitle>
-          <input type="number" min={1} step={1} data-input="maxLiveWorkers" placeholder={tr('botDefaults.maxLiveWorkersPlaceholder')} value={input} disabled={busy} onChange={event => setInput(event.currentTarget.value)} />
+          <input type="number" min={1} step={1} ref={capRef} data-input="maxLiveWorkers" placeholder={tr('botDefaults.maxLiveWorkersPlaceholder')} value={input} disabled={busy} onChange={event => setInput(event.currentTarget.value)} />
         </label>
         <small data-session-cap-state>{sessionCapStateLabel(cap, tr)}</small>
         <small className="bd-help bd-session-residency">{tr('botDefaults.maxLiveWorkersUsage', {
@@ -17057,7 +16077,7 @@ function SessionCapSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
       <div className="bd-row bd-quota">
         <label>
           <FieldTitle help={tr('botDefaults.idleSuspendMinutesHelp')}>{tr('botDefaults.idleSuspendMinutes')}</FieldTitle>
-          <input type="number" min={1} step={1} data-input="idleSuspendMinutes" placeholder={tr('botDefaults.idleSuspendMinutesPlaceholder')} value={ttlInput} disabled={busy} onChange={event => setTtlInput(event.currentTarget.value)} />
+          <input type="number" min={1} step={1} ref={ttlRef} data-input="idleSuspendMinutes" placeholder={tr('botDefaults.idleSuspendMinutesPlaceholder')} value={ttlInput} disabled={busy} onChange={event => setTtlInput(event.currentTarget.value)} />
         </label>
         <small data-idle-ttl-state>{ttl == null
           ? tr('botDefaults.idleSuspendMinutesStateDefault')
@@ -17840,25 +16860,6 @@ function LaunchShellSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) 
 
 
 
-/** riff UI 按执行引擎给出的建议模型（服务端另有隐藏降级备胎，不在此列）。 */
-const RIFF_MODEL_SUGGESTIONS_BY_AGENT: Record<'codex' | 'claude', readonly string[]> = {
-  codex: [
-    'gpt-6.2-sol', 'GPT-6.1-Sol', 'gpt-6-astra', 'gpt-5.5',
-    'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.4', 'gpt-5.4-pro',
-    'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-argon',
-  ],
-  claude: [
-    'glm-5.3', 'glm-5.3-flash', 'deepseek-v4.1-flash',
-    'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-argon',
-  ],
-};
-/** riff 思考等级档位（与 riff 服务端对齐）；'' = 跟随 riff 默认（medium）。 */
-const RIFF_REASONING_EFFORT_OPTIONS = ['', 'low', 'medium', 'high', 'xhigh'];
-/** riff task-execute 的 sandboxCluster；缺省行为与服务端一致，回落 BOE。 */
-const RIFF_SANDBOX_CLUSTER_OPTIONS = ['boe', 'cn'] as const;
-/** riff task-execute 的 agent（harness）；缺省行为与服务端一致，回落 codex。 */
-const RIFF_AGENT_OPTIONS = ['codex', 'claude'] as const;
-
 function RiffSection(props: { bot: BotDefaultsRow; patchBot: PatchBot; persistCliSelection?: () => Promise<CliPersistOutcome> }) {
   const sendJson = useContext(BotProfileRequestContext);
   const tr = useT();
@@ -18147,15 +17148,7 @@ function BrandSection(props: { bot: BotDefaultsRow; patchBot: PatchBot; brandEna
   );
 }
 
-const REPLY_LAYOUT_LABEL_KEYS: Record<ReplyLayout, string> = {
-  result: 'botDefaults.replyStyleLayout.result',
-  progress: 'botDefaults.replyStyleLayout.progress',
-  risk: 'botDefaults.replyStyleLayout.risk',
-  blocked: 'botDefaults.replyStyleLayout.blocked',
-  handoff: 'botDefaults.replyStyleLayout.handoff',
-};
-
-function ReplyStyleSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+export function ReplyStyleSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
   const tr = useT();
   const [draft, setDraft] = useState(() => replyStyleDraftFromConfig(props.bot.replyStyle));
   const [status, setStatus] = useState<StatusMessage>(null);
@@ -18357,6 +17350,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   const tr = useT();
   const [autoCard, setAutoCard] = useState(props.bot.autoGrantRequestCards !== false);
   const [ownerDm, setOwnerDm] = useState(props.bot.grantRequestToOwnerDm === true);
+  const [deniedReplyInput, setDeniedReplyInput] = useState(props.bot.p2pDeniedReply ?? '');
   const [restrict, setRestrict] = useState(props.bot.restrictGrantCommands === true);
   const [p2pOpen, setP2pOpen] = useState(props.bot.p2pOpen === true);
   const [talkerSchedules, setTalkerSchedules] = useState(props.bot.scheduleCreateByTalkers === true);
@@ -18368,6 +17362,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   const [duration, setDuration] = useState(typeof props.bot.grantDefaultDurationMs === 'number' ? props.bot.grantDefaultDurationMs : null);
   const [durationInput, setDurationInput] = useState(String(props.bot.grantDefaultDurationMs ?? DEFAULT_GRANT_DURATION_MS));
   const [quota, setQuota] = useState(typeof props.bot.messageQuotaDefaultLimit === 'number' ? props.bot.messageQuotaDefaultLimit : null);
+  const quotaRef = useRef<HTMLInputElement>(null);
   const [quotaInput, setQuotaInput] = useState(
     typeof props.bot.messageQuotaDefaultLimit === 'number' ? String(props.bot.messageQuotaDefaultLimit) : '',
   );
@@ -18382,6 +17377,10 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   useEffect(() => {
     setOwnerDm(props.bot.grantRequestToOwnerDm === true);
   }, [props.bot.grantRequestToOwnerDm]);
+
+  useEffect(() => {
+    setDeniedReplyInput(props.bot.p2pDeniedReply ?? '');
+  }, [props.bot.p2pDeniedReply]);
 
   useEffect(() => {
     setRestrict(props.bot.restrictGrantCommands === true);
@@ -18429,6 +17428,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
     patch: {
       autoGrantRequestCards?: boolean;
       grantRequestToOwnerDm?: boolean;
+      p2pDeniedReply?: string | null;
       restrictGrantCommands?: boolean;
       p2pOpen?: boolean;
       allowArbitraryMention?: boolean;
@@ -18472,10 +17472,13 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
         if ('messageQuotaDefaultLimit' in patch) {
           setQuotaInput(nextQuota === null ? '' : String(nextQuota));
         }
+        const nextDeniedReply = typeof body.p2pDeniedReply === 'string' ? body.p2pDeniedReply : null;
+        if ('p2pDeniedReply' in patch) setDeniedReplyInput(nextDeniedReply ?? '');
         if ('grantDelegateBots' in patch) setDelegateBotsInput(nextDelegateBots.join(', '));
         props.patchBot(props.bot.larkAppId, {
           autoGrantRequestCards: body.autoGrantRequestCards !== false,
           grantRequestToOwnerDm: body.grantRequestToOwnerDm === true,
+          p2pDeniedReply: nextDeniedReply,
           restrictGrantCommands: body.restrictGrantCommands === true,
           p2pOpen: body.p2pOpen === true,
           allowArbitraryMention: body.allowArbitraryMention === true,
@@ -18512,7 +17515,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   }
 
   function saveQuota(): void {
-    const parsed = positiveIntegerOrNull(quotaInput);
+    const parsed = quotaRef.current?.validity.badInput ? 'invalid' : positiveIntegerOrNull(quotaInput);
     const quotaChanged = parsed !== quota;
     setStatus(null);
     if (!quotaChanged) {
@@ -18541,6 +17544,17 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
     }
     const previousInput = delegateBots.join(', ');
     void savePatch({ grantDelegateBots: parsed }, 'delegateBots', () => setDelegateBotsInput(previousInput));
+  }
+
+  function saveDeniedReply(): void {
+    const saved = props.bot.p2pDeniedReply ?? '';
+    const next = deniedReplyInput.trim();
+    setStatus(null);
+    if (next === saved) {
+      setDeniedReplyInput(saved);
+      return;
+    }
+    void savePatch({ p2pDeniedReply: next || null }, 'p2pDeniedReply', () => setDeniedReplyInput(saved));
   }
 
   const durationOptions: DropdownFieldOption<string>[] = [
@@ -18700,6 +17714,30 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
           saveQuota();
         }}
       >
+        <div className="bd-row bd-grant-denied-reply">
+          <label>
+            <FieldTitle help={tr('botDefaults.p2pDeniedReplyHelp')}>{tr('botDefaults.p2pDeniedReply')}</FieldTitle>
+            <input
+              type="text"
+              data-input="p2pDeniedReply"
+              maxLength={P2P_DENIED_REPLY_MAX_CHARS}
+              placeholder={tr('botDefaults.p2pDeniedReplyPlaceholder')}
+              value={deniedReplyInput}
+              disabled={busy !== null}
+              aria-label={tr('botDefaults.p2pDeniedReply')}
+              onChange={event => {
+                setDeniedReplyInput(event.currentTarget.value);
+                setStatus(null);
+              }}
+              onBlur={saveDeniedReply}
+              onKeyDown={event => {
+                if (event.key !== 'Enter') return;
+                event.preventDefault();
+                event.currentTarget.blur();
+              }}
+            />
+          </label>
+        </div>
         <div className="bd-row bd-grant-delegate-bots">
           <label>
             <FieldTitle help={tr('botDefaults.grantDelegateBotsHelp')}>{tr('botDefaults.grantDelegateBots')}</FieldTitle>
@@ -18744,6 +17782,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
               min={1}
               max={MAX_GRANT_QUOTA}
               step={1}
+              ref={quotaRef}
               data-input="quotaLimit"
               placeholder={tr('botDefaults.quotaPlaceholder', { count: DEFAULT_GRANT_QUOTA })}
               value={quotaInput}
@@ -18777,35 +17816,6 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
 
 export function renderBotDefaultsPage(root: HTMLElement): PageDisposer {
   return mountReactPage(root, <BotDefaultsPage />);
-}
-
-
-/** Starting text when no policy is stored: public allowed, private blocked,
- *  the host's own nameservers as dnsServers (a policy without them has no DNS
- *  at all), and trusted-egress when the workers inherit a proxy (otherwise the
- *  session refuses to start). */
-export function networkPolicyTemplate(bot: Pick<BotDefaultsRow, 'sandboxNetworkHostDns' | 'sandboxNetworkProxyEnv'>): Record<string, unknown> {
-  return {
-    version: 1,
-    public: { mode: 'allow' },
-    private: { mode: 'block' },
-    ...(bot.sandboxNetworkHostDns?.length ? { dnsServers: bot.sandboxNetworkHostDns } : {}),
-    ...(bot.sandboxNetworkProxyEnv?.length ? { proxyMode: 'trusted-egress' } : {}),
-  };
-}
-
-/** Why new sessions of this bot cannot enforce a policy, as an i18n key +
- *  params; undefined when they can. Mirrors the daemon's save-time check:
- *  the effective backend is the override or the daemon default, reconciled
- *  with the CLI (a remote CLI dictates its backend; a local CLI on a remote
- *  default falls back to a local backend). */
-export function networkPolicyUnsupported(bot: Pick<BotDefaultsRow, 'cliId' | 'sandboxNetworkPolicyPlatform' | 'backendType' | 'defaultBackendType' | 'sandboxMode' | 'sandbox'>): { key: string; params?: Record<string, string> } | undefined {
-  if (bot.sandboxNetworkPolicyPlatform !== 'linux') return { key: 'botDefaults.networkUnsupportedPlatform', params: { platform: String(bot.sandboxNetworkPolicyPlatform ?? '?') } };
-  const backend = resolvePairedBackendId(bot.cliId, bot.backendType, bot.defaultBackendType) ?? 'tmux';
-  if (backend !== 'tmux' && backend !== 'hc') return { key: 'botDefaults.networkUnsupportedBackend', params: { backend } };
-  const mode = bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
-  if (mode !== 'oncall') return { key: 'botDefaults.networkUnsupportedMode', params: { mode } };
-  return undefined;
 }
 
 export function NetworkPolicySection({ bot, patchBot }: { bot: BotDefaultsRow; patchBot: PatchBot }) {

@@ -8,10 +8,11 @@
  *
  * Real worker (tmux backend + claude-code adapter + ready gate), fake Claude.
  */
+import { fingerprintPromptText } from '../src/services/prompt-context-store.js';
 import { randomUUID } from 'node:crypto';
 import { execFileSync, type ChildProcess } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { expect, it } from 'vitest';
 import { claudeJsonlPathForSession } from '../src/adapters/cli/claude-code.js';
 import { preferredManagedTmuxSocket } from '../src/adapters/backend/tmux-socket.js';
@@ -79,7 +80,14 @@ setInterval(() => {
 setInterval(() => {}, 1000);
 `;
 
-it.skipIf(!tmuxAvailable)('submits the first prompt left in the composer once the late SessionStart arrives', async () => {
+// The late-SessionStart and idle-compaction cases both need a real worker
+// behind a static composer with no further PTY output until the next input.
+it.skipIf(!tmuxAvailable)('submits the first prompt left in the composer once the late SessionStart arrives',
+  () => runStaticComposer('startup'), 240_000);
+it.skipIf(!tmuxAvailable)('recovers a serialized input after an idle compaction hook without another PTY edge',
+  () => runStaticComposer('compact'), 120_000);
+
+async function runStaticComposer(scenario: 'startup' | 'compact'): Promise<void> {
   const sessionId = randomUUID();
   const root = mkdtempSync(join('/tmp', 'bmx-late-session-start-'));
   const home = join(root, 'home');
@@ -121,6 +129,7 @@ it.skipIf(!tmuxAvailable)('submits the first prompt left in the composer once th
       env: privateTmuxEnv(root, {
         HOME: home, SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId,
         LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'secret',
+        ...(scenario === 'compact' ? { BOTMUX_TEST_CLAUDE_COMPACTION_RECHECK_MS: '1500' } : {}),
       }),
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
@@ -130,10 +139,40 @@ it.skipIf(!tmuxAvailable)('submits the first prompt left in the composer once th
     child.send({
       type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
       workingDir, cliId: 'claude-code', cliPathOverride: fakeCli, cliConfigDir: claudeDir,
-      backendType: 'tmux', prompt: FIRST_PROMPT, turnId: 'om_test', larkAppId: 'app_test', larkAppSecret: 'secret',
+      backendType: 'tmux', larkAppId: 'app_test', larkAppSecret: 'secret',
+      ...(scenario === 'startup' ? { prompt: FIRST_PROMPT, turnId: 'om_test' } : { prompt: '' }),
     } satisfies DaemonToWorker);
 
     await waitFor(() => logs.join('').includes('Ready gate armed'), 60_000, 'the ready gate');
+    if (scenario === 'compact') {
+      const ack = async (requestId: string) => waitFor(
+        () => messages.some(m => m.type === 'session_ready_ack' && m.requestId === requestId), 15_000, requestId);
+      await waitFor(() => existsSync(pidFile), 30_000, 'the fake CLI');
+      child.send({ type: 'session_ready', source: 'startup', requestId: 'init' } satisfies DaemonToWorker);
+      await ack('init');
+      writeFileSync(hooksDone, '');
+      await waitFor(() => messages.some(m => m.type === 'prompt_ready'), 30_000, 'first ready');
+      mkdirSync(dirname(transcript), { recursive: true });
+      writeFileSync(transcript, JSON.stringify({ type: 'system', subtype: 'turn_duration' }) + '\n');
+      const start = messages.length;
+      child.send({ type: 'claude_compaction_start', startedAtMs: Date.now(), requestId: 'pre' } satisfies DaemonToWorker);
+      await ack('pre');
+      const timestamp = new Date().toISOString();
+      writeFileSync(transcript, [
+        { type: 'system', subtype: 'compact_boundary', compactMetadata: { trigger: 'auto' }, timestamp },
+        { type: 'system', subtype: 'informational', tag: 'compacted_while_away', timestamp },
+      ].map(row => JSON.stringify(row) + '\n').join(''), { flag: 'a' });
+      child.send({ type: 'session_ready', source: 'compact', requestId: 'compact' } satisfies DaemonToWorker);
+      await ack('compact');
+      child.send({ type: 'session_ready', source: 'startup', requestId: 'post' } satisfies DaemonToWorker);
+      await ack('post');
+      child.send({ type: 'prompt_submitted', at: Date.now(), fingerprint: fingerprintPromptText('unmatched') } satisfies DaemonToWorker);
+      await waitFor(() => messages.slice(start).some(m => m.type === 'direct_submit_started'), 10_000, 'direct submit');
+      child.send({ type: 'message', dispatchAttempt: 1, turnId: 'om_after', content: 'after-compact' } satisfies DaemonToWorker);
+      await waitFor(() => events().some(e => e.kind === 'submit'), 15_000, 'serialized input after compaction');
+      expect(events().filter(e => e.kind === 'submit').map(e => e.text)).toEqual(['after-compact']);
+      return;
+    }
     // The fallback types the prompt and its Enters are dropped while Claude starts.
     await waitFor(() => events().filter(e => e.kind === 'enter-dropped').length >= 3, 90_000, 'the dropped submit attempts');
     await new Promise(r => setTimeout(r, 3_000));
@@ -160,7 +199,7 @@ it.skipIf(!tmuxAvailable)('submits the first prompt left in the composer once th
     }
     rmSync(root, { recursive: true, force: true });
   }
-}, 240_000);
+}
 
 it.skipIf(!tmuxAvailable)('rewrites a first prompt swallowed before the late startup SessionStart exactly once', async () => {
   const sessionId = randomUUID();

@@ -70,6 +70,7 @@ vi.mock('node:child_process', async (importOriginal) => {
 
 vi.mock('../src/services/hook-runner.js', () => ({
   emitHookEvent: (...args: unknown[]) => emitHookEventMock(...args),
+  hasOutboundHook: () => false,
 }));
 
 const offerSessionTagOnSpawnMock = vi.hoisted(() => vi.fn());
@@ -157,6 +158,7 @@ vi.mock('../src/bot-registry.js', () => ({
     botName: 'TestBot',
   })),
   resolveBrandLabel: vi.fn(() => 'TestBot'),
+  getBotBrand: vi.fn(() => 'feishu'),
   getAllBots: vi.fn(() => []),
   getLoadedConfigPath: vi.fn(() => '/home/u/.botmux/bots.json'),
   // Provenance travels with the path (see core/config-dir.ts): 'loaded' = the
@@ -244,6 +246,7 @@ vi.mock('../src/core/dashboard-events.js', () => ({
 
 vi.mock('../src/core/dashboard-rows.js', () => ({
   composeRowFromActive: vi.fn(() => ({ tokenUsage: null })),
+  liveTraexHomeForDaemonSession: vi.fn(() => undefined),
 }));
 
 vi.mock('../src/skills/installer.js', () => ({
@@ -380,7 +383,7 @@ import { prepareFollowUpReforkInput } from '../src/core/session-manager.js';
 import { config } from '../src/config.js';
 import { logger } from '../src/utils/logger.js';
 import { botLocale, t as tr } from '../src/i18n/index.js';
-import { invalidateGlobalConfigCache, readGlobalConfig } from '../src/global-config.js';
+import { invalidateGlobalConfigCache, readGlobalConfig, writePersonalSubstituteConfig } from '../src/global-config.js';
 import { setLinkRefRuntime, type LinkRefRuntime } from '../src/services/link-ref-runtime.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { retireCodexAppDispatchAfterBackingMissing } from '../src/utils/codex-app-dispatch-ledger.js';
@@ -1040,6 +1043,19 @@ describe('new topics on the existing shared server', () => {
     });
   });
 
+  it('preserves native serial execution from a durable payload into cold-fork init', async () => {
+    const ds = setup();
+    // Use the ordinary local-fork branch, not this describe's shared-open path.
+    ds.session.sharedThreadOpening = undefined;
+    forkWorker(ds, { content: 'native serial', queueAfterActiveTurn: true }, {
+      resume: true, turnId: 'om_native_serial',
+    });
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledOnce());
+    expect(ds.initConfig).toMatchObject({
+      prompt: 'native serial', resume: true, queueAfterActiveTurn: true,
+    });
+  });
+
   it('releases the opening gate on a synchronous tail-only refusal without hiding its quarantine', async () => {
     const ds = setup();
     sharedOpenMock.mockImplementation(async () => {
@@ -1324,6 +1340,56 @@ afterEach(() => {
 });
 
 describe('worker start operation', () => {
+  it.each(['unchanged', 'clear', 'switch-launch', 'enable'])('rechecks restored Codex adopt history at deferred fork (%s)', async change => {
+    const chosen = join(REPO, 'chosen-home');
+    const other = join(REPO, 'other-home');
+    mkdirSync(chosen, { recursive: true });
+    mkdirSync(other, { recursive: true });
+    const legacy = change === 'enable';
+    const live = defaultBot({ cliId: 'codex', wrapperCli: undefined, backendType: 'tmux',
+      codexAdoptHistoryDir: legacy ? undefined : chosen, cliConfigDir: chosen, model: undefined });
+    vi.mocked(getBot).mockReturnValue(live);
+    const ds = makeDs({ hasHistory: true });
+    const store = await vi.importActual<typeof import('../src/services/session-store.js')>('../src/services/session-store.js');
+    store.init('app_test');
+    const row = store.createSession('oc_adopt', 'om_adopt', 'original', 'group', 'thread');
+    const target = 'new-thread';
+    Object.assign(row, { cliId: 'codex', workingDir: REPO, cliSessionId: target, title: 'imported',
+      pendingSharedResumeImport: target, pendingSharedResumeImportPrevious: {
+        workingDir: REPO, title: 'original', cliSessionId: 'old-thread', hasHistory: false,
+        selectedCodexHistoryHome: legacy ? null : chosen,
+      } });
+    store.updateSession(row);
+    store.init('app_test');
+    ds.session = store.getOwnedSession(row.sessionId)!;
+    vi.mocked(sessionStore.updateSession).mockImplementation(s => store.updateSession(s));
+    const reply = vi.fn(async () => 'om_result');
+    initWorkerPool({ sessionReply: reply, getSessionWorkingDir: () => REPO, getActiveCount: () => 1 });
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    // Hold the real admission boundary across the config edit; no timing sleeps.
+    const nonce = 'r'.repeat(32);
+    acquireDeviceIsolationFreeze({ nonce, inventoryGeneration: 'g1', leaseIdFactory: () => 'adopt-lease' });
+    try {
+      expect(forkWorker(ds, '', { resume: true, turnId: 'adopt-turn' })).toBe(true);
+      expect(forkMock).not.toHaveBeenCalled();
+      if (change === 'clear') delete live.config.codexAdoptHistoryDir;
+      if (change === 'switch-launch') live.config.cliConfigDir = other;
+      if (change === 'enable') live.config.codexAdoptHistoryDir = chosen;
+      releaseDeviceIsolationFreeze({ nonce, leaseId: 'adopt-lease' });
+      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+      store.init('app_test');
+      const final = store.getOwnedSession(row.sessionId)!;
+      expect(forkMock).toHaveBeenCalledTimes(change === 'unchanged' ? 1 : 0);
+      expect(final.cliSessionId).toBe(change === 'unchanged' ? target : 'old-thread');
+      expect(final.pendingSharedResumeImportPrevious).toBeUndefined();
+      expect(final).not.toHaveProperty('selectedCodexHistoryHome');
+      expect(reply).toHaveBeenCalledTimes(1);
+    } finally {
+      setActiveSessionsRegistry(undefined);
+      resetDeviceIsolationActivationForTest();
+    }
+  });
+
   it.each([false, true])('keeps the adopted screenshot after capture identity precedes execution start (pre-admitted=%s)', async preAdmitted => {
     vi.useFakeTimers();
     const data = mkdtempSync(join(tmpdir(), 'botmux-adopt-screenshot-'));
@@ -7857,9 +7923,11 @@ describe('Codex App clean-input feature gate', () => {
       'turn-steer-tail': { target: { mode: 'thread', rootMessageId: 'om_root' },
         requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted' },
     };
-    // Admit a plain-human steerable follow-up into the tail.
+    // Admit a plain-human steerable follow-up into the tail, including listener provenance.
+    const trustedCaller = { requestLarkAppId: 'app_test', requestUserOpenId: 'ou_requester',
+      senderType: 'user' as const, observedByListener: true as const };
     expect(sendWorkerInput(ds, { content: 'follow', codexAppSteerable: true }, 'turn-steer-tail', {
-      codexAppSteerable: true,
+      codexAppSteerable: true, trustedCaller,
     })).toBe(true);
     // The PERSISTED tail entry must carry the frozen flag (admit must not strip).
     const tailEntry = ds.session.queuedActivationTail?.find(e => e.turnId === 'turn-steer-tail');
@@ -7873,7 +7941,7 @@ describe('Codex App clean-input feature gate', () => {
     // both still carry the flag (promote exactInput + acceptCodexAppDispatch COPY).
     expect(ds.session.queuedActivationInput?.codexAppSteerable).toBe(true);
     expect(ds.session.codexAppDispatchLedger?.find(e => e.codexAppSteerable)).toMatchObject({
-      requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted',
+      requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted', trustedCaller,
     });
   });
 
@@ -8079,9 +8147,11 @@ describe('Codex App clean-input feature gate', () => {
       om_root: { target: { mode: 'thread', rootMessageId: 'om_root' },
         requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted' },
     };
-    forkWorker(ds, 'opening', { turnId: 'om_root' });
+    const trustedCaller = { requestLarkAppId: 'app_test', requestUserOpenId: 'ou_requester',
+      senderType: 'user' as const, observedByListener: true as const };
+    forkWorker(ds, 'opening', { turnId: 'om_root', trustedCaller });
     expect(ds.session.codexAppDispatchLedger?.[0]).toMatchObject({
-      turnId: 'om_root', requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted',
+      turnId: 'om_root', requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted', trustedCaller,
     });
   });
 
@@ -8108,7 +8178,10 @@ describe('Codex App clean-input feature gate', () => {
       'turn-b': { target: { mode: 'thread', rootMessageId: 'om_topic_b' } },
     };
 
-    expect(sendWorkerInput(ds, 'late A input', 'turn-a')).toBe(true);
+    const trustedCaller = { requestLarkAppId: 'app_test', requestUserOpenId: 'ou_requester',
+      senderType: 'user' as const, observedByListener: true as const };
+    expect(sendWorkerInput(ds, 'late A input', 'turn-a', { trustedCaller })).toBe(true);
+    expect(ds.session.codexAppDispatchLedger?.[0]?.trustedCaller).toEqual(trustedCaller);
     expect(ds.session.codexAppDispatchLedger?.[0]?.replyTarget)
       .toEqual({ mode: 'thread', rootMessageId: 'om_topic_a' });
     expect(ds.session.codexAppDispatchLedger?.[0]).toMatchObject({
@@ -14115,6 +14188,7 @@ describe('ordinary-turn recovery admission (scheduled turns, type-ahead)', () =>
 });
 
 describe('providerRecovery switch (Claude auto-continue)', () => {
+  const sessions: DaemonSession['session'][] = [];
   const RETRY_AT_OFFSET = 117_000;
 
   async function boot(
@@ -14134,6 +14208,7 @@ describe('providerRecovery switch (Claude auto-continue)', () => {
     });
     const ds = makeDs();
     prepare?.(ds);
+    sessions.push(ds.session);
     forkWorker(ds, openingInput, 'om_original');
     const worker = forkMock.mock.results.at(-1)!.value;
     worker.emit('message', { type: 'ready', port: 3456, token: 'token' });
@@ -14166,7 +14241,7 @@ describe('providerRecovery switch (Claude auto-continue)', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     invalidateGlobalConfigCache();
-    disposeOrdinaryTurnRecovery({ sessionId: 'sid-start-test' });
+    for (const session of sessions.splice(0)) disposeOrdinaryTurnRecovery(session);
   });
 
   it('is off by default: the failure settles at once with one card naming the provider\'s time, and nothing is continued', async () => {
@@ -15366,6 +15441,7 @@ describe('folded-turn reply relay', () => {
     config.session.dataDir = backgroundDataDir;
   });
   afterEach(() => {
+    vi.unstubAllEnvs();
     config.session.dataDir = previousDataDir;
     rmSync(backgroundDataDir, { recursive: true, force: true });
   });
@@ -15427,6 +15503,48 @@ describe('folded-turn reply relay', () => {
     expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
       type: 'absorbed_reply_delivered', turnId: 'om_task', replyUuid: 'om_task-a1',
     }));
+  });
+
+  it('never posts standalone Antigravity progress or follow-up cards for a personal substitute turn', async () => {
+    vi.useFakeTimers();
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(backgroundDataDir, 'config.json'));
+    const owner = 'ou_personal_antigravity_owner';
+    writePersonalSubstituteConfig({
+      enabled: true,
+      targetBotAppId: 'cli_antigravity',
+      transport: 'platform',
+      targets: [{ openId: owner }],
+    });
+    vi.mocked(getBot).mockImplementation(() => defaultBot({
+      cliId: 'antigravity', larkAppId: 'cli_antigravity', followUpReply: true,
+    }));
+    const policy = { personal: true, personalOwner: { openId: owner } };
+    const sessionReply = vi.fn(async () => 'om_source_forbidden');
+    const { worker } = forkWithReply({
+      larkAppId: 'cli_antigravity',
+      session: {
+        ...makeDs().session,
+        cliId: 'antigravity',
+        replyTargets: {
+          om_task: { updatedAt: new Date().toISOString(), substituteOwnerPolicy: policy },
+          om_followup: { updatedAt: new Date().toISOString(), substituteOwnerPolicy: policy },
+        },
+      },
+    }, sessionReply);
+    sessionReply.mockClear();
+
+    worker.emit('message', { ...reply('om_task', 'PRIVATE PROGRESS'), progress: true, antigravityProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+    worker.emit('message', { ...reply('om_followup', 'PRIVATE FOLLOW UP'), progress: true, backgroundProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(sessionReply).not.toHaveBeenCalled();
+    for (const [turnId, replyUuid] of [['om_task', 'om_task-a1'], ['om_followup', 'om_followup-a1']]) {
+      expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'absorbed_reply_skipped', turnId, replyUuid,
+      }));
+    }
+    expect(worker.send.mock.calls.some(([msg]: any[]) => msg.type === 'absorbed_reply_delivered')).toBe(false);
   });
 
   it('stops retrying an ordinary Antigravity progress reply once followUpReply is turned off', async () => {
@@ -16326,6 +16444,7 @@ describe('protected rollback live-cache fork projection', () => {
 });
 
 describe('providerRecovery switch (Antigravity executor error auto-continue)', () => {
+  const sessions: DaemonSession['session'][] = [];
   async function bootAntigravity(
     botConfig: Record<string, unknown>,
     prepare?: (ds: any) => void,
@@ -16343,6 +16462,7 @@ describe('providerRecovery switch (Antigravity executor error auto-continue)', (
     const ds = makeDs({ backendType: 'tmux' });
     ds.session.cliId = 'antigravity';
     prepare?.(ds);
+    sessions.push(ds.session);
     forkWorker(ds, 'check mr 102', 'om_agy_orig');
     const worker = forkMock.mock.results.at(-1)!.value;
     worker.emit('message', { type: 'ready', port: 3456, token: 'token' });
@@ -16363,7 +16483,7 @@ describe('providerRecovery switch (Antigravity executor error auto-continue)', (
   afterEach(() => {
     vi.unstubAllEnvs();
     invalidateGlobalConfigCache();
-    disposeOrdinaryTurnRecovery({ sessionId: 'sid-start-test' });
+    for (const session of sessions.splice(0)) disposeOrdinaryTurnRecovery(session);
   });
 
   it('auto-continues retryable Antigravity provider_server_error (404) when providerRecovery is enabled and suppresses duplicate failure cards', async () => {

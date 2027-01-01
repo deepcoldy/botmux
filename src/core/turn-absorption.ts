@@ -7,10 +7,12 @@
  * pulling in the reply-target/session-store module graph. The coverage and
  * folding verdicts below add reply-destination and ledger evidence on top.
  */
+import type { CodexAppDeliverySink } from '../types.js';
 import type { DaemonSession } from './types.js';
 import { isHttpVirtualSession } from './types.js';
 import { parseReplyMessageTarget } from './reply-message.js';
-import { replyTargetKey } from './reply-target.js';
+import { replyTargetKey, type SessionReplyTarget } from './reply-target.js';
+import { isDutyTurn, isDutyOwnerTurn } from '../utils/duty-turn.js';
 import {
   absorbedHostForTurn,
   absorbedMembersOfHost,
@@ -38,7 +40,9 @@ export type AbsorbedTurnCoverage = 'settled' | 'host_execution' | 'pre_send_unma
 
 /** Whether two turns in a chat-scope session address the exact same Lark reply
  *  destination. Thread-scope sessions share one root thread and always return
- *  true; missing chat-scope metadata fails closed (false).
+ *  true; missing chat-scope metadata fails closed (false), except for two
+ *  target-less daemon trigger turns that are still bound to the public IM sink
+ *  of this chat (see {@link sameChatReplyDestination}).
  *
  *  Native gateways (WeCom/DingTalk/riff) drive http-virtual sessions whose
  *  synthetic chat id (`http_async_*`/`http_wait_*`/`headless_*`) is the whole
@@ -47,30 +51,363 @@ export type AbsorbedTurnCoverage = 'settled' | 'host_execution' | 'pre_send_unma
  *  same-destination; the terminal confirmation/cleanup/historical branches
  *  all funnel through this helper, so the exemption lives here to keep the
  *  absorption link from being cleared at `turn_terminal` (which would let the
- *  merged answer be re-delivered per member). */
+ *  merged answer be re-delivered per member).
+ *
+ *  A missing target is ambiguous: it may be a flat-chat trigger (no anchor was
+ *  ever recorded), a `replyTargets`-only topic anchor (`inheritTriggerReplyAnchor`),
+ *  or a record that was pruned after the 32/256-entry windows. We therefore
+ *  consult both per-turn tables, fail closed on unparseable or known-evicted
+ *  destinations, and only extend the chat-default exemption to server-minted
+ *  `trg_…` turns whose sink is the public IM chat — HTTP wait/async turns return
+ *  to their caller only and cannot cover a group turn's failure card. */
+type ChatDestinationDs = Pick<
+  DaemonSession,
+  | 'scope'
+  | 'session'
+  | 'pendingWaitPromises'
+  | 'asyncTriggerResults'
+  | 'settledHttpTerminalTurns'
+  | 'suppressedFinalOutputTurns'
+  | 'acceptedInputTurns'
+  | 'settledInputTurns'
+> & { chatId?: string };
+
+type TurnDestinationEvidence =
+  | { kind: 'target'; target: SessionReplyTarget }
+  | { kind: 'invalid' }
+  | { kind: 'evicted' }
+  | { kind: 'absent' };
+
+type LedgerEntry = NonNullable<DaemonSession['session']['codexAppDispatchLedger']>[number];
+type ReplyContext = NonNullable<DaemonSession['session']['turnReplyContexts']>[string];
+type DeliverySinkHistory = NonNullable<ReplyContext['deliverySinkByAttempt']>;
+
+const TURN_LEVEL_SINK_KEY = 'turn';
+const LEGACY_ATTEMPT_SINK_KEY = 'legacy';
+
+function sinkKey(dispatchAttempt: number | undefined): string {
+  return dispatchAttempt === undefined ? LEGACY_ATTEMPT_SINK_KEY : String(dispatchAttempt);
+}
+
+interface SinkHistoryState {
+  history: DeliverySinkHistory;
+  order: string[];
+}
+
+function sinkHistoryState(
+  turnId: string,
+  context: ReplyContext,
+  previousLedger?: readonly LedgerEntry[],
+): SinkHistoryState {
+  const history: DeliverySinkHistory = { ...(context.deliverySinkByAttempt ?? {}) };
+  let summaryKey: string | undefined;
+  if (context.deliverySink) {
+    summaryKey = context.deliverySinkAttempt !== undefined
+      ? sinkKey(context.deliverySinkAttempt)
+      : context.deliverySinkOrder?.at(-1)
+        ?? (previousLedger?.some(entry => entry.turnId === turnId && entry.dispatchAttempt === undefined)
+          ? LEGACY_ATTEMPT_SINK_KEY
+          : TURN_LEVEL_SINK_KEY);
+    history[summaryKey] ??= context.deliverySink;
+  }
+  const order = [...(context.deliverySinkOrder ?? [])];
+  for (const key of Object.keys(history).sort((a, b) => sinkHistoryOrder(a) - sinkHistoryOrder(b))) {
+    if (!order.includes(key)) order.push(key);
+  }
+  if (summaryKey && history[summaryKey]) {
+    const index = order.indexOf(summaryKey);
+    if (index >= 0) order.splice(index, 1);
+    order.push(summaryKey);
+  }
+  return { history, order };
+}
+
+function sinkHistoryOrder(key: string): number {
+  if (key === TURN_LEVEL_SINK_KEY) return -2;
+  if (key === LEGACY_ATTEMPT_SINK_KEY) return -1;
+  const attempt = Number(key);
+  return Number.isSafeInteger(attempt) && attempt >= 0 ? attempt : -3;
+}
+
+function normalizedSinkOrder(history: DeliverySinkHistory, order: readonly string[]): string[] {
+  const normalized = [...new Set(order.filter(key => history[key] !== undefined))];
+  for (const key of Object.keys(history).sort((a, b) => sinkHistoryOrder(a) - sinkHistoryOrder(b))) {
+    if (!normalized.includes(key)) normalized.push(key);
+  }
+  return normalized;
+}
+
+function latestSinkInHistory(
+  history: DeliverySinkHistory,
+  order: readonly string[],
+): { sink: CodexAppDeliverySink; attempt?: number } | undefined {
+  const key = normalizedSinkOrder(history, order).at(-1);
+  if (!key) return undefined;
+  const attempt = sinkHistoryOrder(key) >= 0 ? Number(key) : undefined;
+  return { sink: history[key]!, ...(attempt !== undefined ? { attempt } : {}) };
+}
+
+function applySinkHistory(context: ReplyContext, state: SinkHistoryState): void {
+  const latest = latestSinkInHistory(state.history, state.order);
+  if (!latest) {
+    delete context.deliverySinkByAttempt;
+    delete context.deliverySinkOrder;
+    delete context.deliverySink;
+    delete context.deliverySinkAttempt;
+    return;
+  }
+  context.deliverySinkByAttempt = state.history;
+  context.deliverySinkOrder = normalizedSinkOrder(state.history, state.order);
+  context.deliverySink = latest.sink;
+  if (latest.attempt === undefined) delete context.deliverySinkAttempt;
+  else context.deliverySinkAttempt = latest.attempt;
+}
+
+export interface TurnDeliverySinkSnapshot {
+  deliverySink?: CodexAppDeliverySink;
+  deliverySinkAttempt?: number;
+  deliverySinkByAttempt?: DeliverySinkHistory;
+  deliverySinkOrder?: string[];
+}
+
+export function snapshotTurnDeliverySink(ds: ChatDestinationDs, turnId: string): TurnDeliverySinkSnapshot {
+  const context = ds.session.turnReplyContexts?.[turnId];
+  return {
+    ...(context?.deliverySink !== undefined ? { deliverySink: context.deliverySink } : {}),
+    ...(context?.deliverySinkAttempt !== undefined ? { deliverySinkAttempt: context.deliverySinkAttempt } : {}),
+    ...(context?.deliverySinkByAttempt !== undefined
+      ? { deliverySinkByAttempt: { ...context.deliverySinkByAttempt } }
+      : {}),
+    ...(context?.deliverySinkOrder !== undefined
+      ? { deliverySinkOrder: [...context.deliverySinkOrder] }
+      : {}),
+  };
+}
+
+export function restoreTurnDeliverySink(
+  ds: ChatDestinationDs,
+  turnId: string,
+  snapshot: TurnDeliverySinkSnapshot,
+): void {
+  const context = ds.session.turnReplyContexts?.[turnId];
+  if (!context) return;
+  delete context.deliverySink;
+  delete context.deliverySinkAttempt;
+  delete context.deliverySinkByAttempt;
+  delete context.deliverySinkOrder;
+  if (snapshot.deliverySink !== undefined) context.deliverySink = snapshot.deliverySink;
+  if (snapshot.deliverySinkAttempt !== undefined) context.deliverySinkAttempt = snapshot.deliverySinkAttempt;
+  if (snapshot.deliverySinkByAttempt !== undefined) {
+    context.deliverySinkByAttempt = { ...snapshot.deliverySinkByAttempt };
+  }
+  if (snapshot.deliverySinkOrder !== undefined) {
+    context.deliverySinkOrder = [...snapshot.deliverySinkOrder];
+  }
+}
+
+export function resolveTurnDeliverySink(
+  ds: ChatDestinationDs,
+  turnId: string,
+  dispatchAttempt?: number,
+): CodexAppDeliverySink | 'unknown' {
+  const armedThrough = dispatchAttempt !== undefined
+    ? ds.suppressedFinalOutputTurns?.get(turnId)
+    : undefined;
+  if (armedThrough !== undefined && dispatchAttempt! <= armedThrough) return 'suppressed';
+
+  if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return 'http_wait';
+  if (ds.pendingWaitPromises?.has(turnId)) return 'http_wait';
+  if (ds.asyncTriggerResults?.has(turnId)) return 'http_async';
+  if (ds.settledHttpTerminalTurns?.has(turnId)) return 'http_wait';
+
+  const entries = ds.session.codexAppDispatchLedger?.filter(entry => entry.turnId === turnId) ?? [];
+  let ledgerEntry: LedgerEntry | undefined;
+  if (dispatchAttempt !== undefined) {
+    ledgerEntry = entries.find(entry => entry.dispatchAttempt === dispatchAttempt);
+  } else if (entries.length > 0) {
+    // Ledger order is acceptance order. An attempt-less accept may legitimately
+    // follow a numeric attempt, so attempt numbers alone cannot order recency.
+    ledgerEntry = entries.at(-1);
+  }
+  if (ledgerEntry) return ledgerEntry.deliverySink ?? 'lark';
+
+  const context = ds.session.turnReplyContexts?.[turnId];
+  if (dispatchAttempt !== undefined) {
+    const history = context?.deliverySinkByAttempt;
+    const historicalSink = history?.[sinkKey(dispatchAttempt)];
+    if (historicalSink) return historicalSink;
+    if (history && Object.keys(history).length > 0) return 'unknown';
+    if (context?.deliverySink && (context.deliverySinkAttempt === undefined
+      || context.deliverySinkAttempt === dispatchAttempt)) {
+      return context.deliverySink;
+    }
+    return 'unknown';
+  }
+  if (context?.deliverySinkByAttempt) {
+    const state = sinkHistoryState(turnId, context);
+    const latest = latestSinkInHistory(state.history, state.order);
+    if (latest) return latest.sink;
+  }
+  return context?.deliverySink ?? 'unknown';
+}
+
+export function isProgramOnlySinkTurn(
+  ds: ChatDestinationDs,
+  turnId: string,
+  dispatchAttempt?: number,
+): boolean {
+  const sink = resolveTurnDeliverySink(ds, turnId, dispatchAttempt);
+  return sink !== 'lark' && sink !== 'unknown';
+}
+
+/** Record one accepted attempt without discarding older durable evidence. */
+export function recordTurnDeliverySink(
+  ds: ChatDestinationDs,
+  turnId: string,
+  sink: CodexAppDeliverySink,
+  dispatchAttempt?: number,
+): void {
+  const context = ds.session.turnReplyContexts?.[turnId];
+  if (!context) return;
+  const state = sinkHistoryState(turnId, context);
+  const key = sinkKey(dispatchAttempt);
+  state.history[key] = sink;
+  state.order = [...state.order.filter(candidate => candidate !== key), key];
+  applySinkHistory(context, state);
+}
+
+/** Reconcile history with the remaining ledger after cancellation. The rollback
+ * identity is an object so an attempt-less legacy dispatch can be removed too. */
+export function syncTurnDeliverySinkFromLedger(
+  ds: ChatDestinationDs,
+  turnId: string,
+  rollback?: { dispatchAttempt?: number; previousLedger?: readonly LedgerEntry[] },
+): void {
+  const context = ds.session.turnReplyContexts?.[turnId];
+  if (!context) return;
+  const state = sinkHistoryState(turnId, context, rollback?.previousLedger);
+  if (rollback) {
+    const key = sinkKey(rollback.dispatchAttempt);
+    delete state.history[key];
+    state.order = state.order.filter(candidate => candidate !== key);
+  }
+  const entries = ds.session.codexAppDispatchLedger?.filter(entry => entry.turnId === turnId) ?? [];
+  for (const entry of entries) {
+    const key = sinkKey(entry.dispatchAttempt);
+    state.history[key] = entry.deliverySink ?? 'lark';
+    state.order = [...state.order.filter(candidate => candidate !== key), key];
+  }
+  applySinkHistory(context, state);
+}
+
+/** Positive admission/settlement evidence for the current worker generation.
+ *  Runtime maps are cleared at generation end and absent after restart; without
+ *  this proof a missing destination cannot be told apart from a pruned one, so
+ *  historical replay must stay fail-closed. Keys are `turnId\0dispatchAttempt`. */
+function hasLiveInputEvidence(ds: ChatDestinationDs, turnId: string): boolean {
+  for (const entry of ds.acceptedInputTurns?.values() ?? []) {
+    if (entry?.turnId === turnId) return true;
+  }
+  for (const key of ds.settledInputTurns?.keys() ?? []) {
+    if (key.split('\0', 1)[0] === turnId) return true;
+  }
+  return false;
+}
+
+function resolveTurnDestination(ds: ChatDestinationDs, turnId: string): TurnDestinationEvidence {
+  const contextTarget = ds.session.turnReplyContexts?.[turnId]?.target;
+  if (contextTarget !== undefined) {
+    const parsed = parseReplyMessageTarget(contextTarget);
+    // An explicit but unparseable target must stay fail-closed rather than be
+    // mistaken for a target-less chat-default trigger.
+    return parsed ? { kind: 'target', target: parsed } : { kind: 'invalid' };
+  }
+  const replyEntry = ds.session.replyTargets?.[turnId];
+  const rootMessageId = replyEntry?.rootMessageId;
+  if (typeof rootMessageId === 'string' && rootMessageId.length > 0) {
+    // `oc_…` is a chat id, never a thread root: the destination is the chat.
+    if (rootMessageId.startsWith('oc_')) {
+      return { kind: 'target', target: { mode: 'plain', chatId: ds.chatId ?? rootMessageId } };
+    }
+    return {
+      kind: 'target',
+      target: replyEntry?.quoteOnly
+        ? { mode: 'quote', rootMessageId }
+        : { mode: 'thread', rootMessageId },
+    };
+  }
+  // The per-turn maps are bounded (32 reply targets / 256 contexts). A pruned
+  // turn whose admission time is retained must not be treated as target-less.
+  if (ds.session.replyTargetsEvictedAt?.[turnId]) return { kind: 'evicted' };
+  return { kind: 'absent' };
+}
+
 export function sameChatReplyDestination(
-  ds: Pick<DaemonSession, 'scope' | 'session'> & { chatId?: string },
+  ds: ChatDestinationDs,
   hostTurnId: string,
   memberTurnId: string,
+  options: { hostDispatchAttempt?: number; memberDispatchAttempt?: number } = {},
 ): boolean {
   if (ds.scope === 'thread') return true;
   if (isHttpVirtualSession(ds.chatId ?? ds.session?.chatId)) return true;
-  const hostTarget = parseReplyMessageTarget(ds.session.turnReplyContexts?.[hostTurnId]?.target);
-  const memberTarget = parseReplyMessageTarget(ds.session.turnReplyContexts?.[memberTurnId]?.target);
-  if (!hostTarget || !memberTarget) return false;
-  return replyTargetKey(hostTarget) === replyTargetKey(memberTarget);
+  const hostSink = resolveTurnDeliverySink(ds, hostTurnId, options.hostDispatchAttempt);
+  const memberSink = resolveTurnDeliverySink(ds, memberTurnId, options.memberDispatchAttempt);
+  const sinkCompatible = (a: CodexAppDeliverySink | 'unknown', b: CodexAppDeliverySink | 'unknown'): boolean => {
+    if (a === b) return true;
+    // Unknown may be a legacy public turn, so it remains compatible only with
+    // another unknown/public sink — never with a proven non-Lark consumer.
+    if (a === 'unknown') return b === 'lark';
+    if (b === 'unknown') return a === 'lark';
+    return false;
+  };
+  // An explicitly selected attempt must have exact evidence. A newer summary or
+  // a different attempt's ledger entry must never stand in for it.
+  if ((options.hostDispatchAttempt !== undefined && hostSink === 'unknown')
+    || (options.memberDispatchAttempt !== undefined && memberSink === 'unknown')) {
+    return false;
+  }
+  if (!sinkCompatible(hostSink, memberSink)) return false;
+  const hostProgramOnly = hostSink !== 'lark' && hostSink !== 'unknown';
+  const memberProgramOnly = memberSink !== 'lark' && memberSink !== 'unknown';
+  const host = resolveTurnDestination(ds, hostTurnId);
+  const member = resolveTurnDestination(ds, memberTurnId);
+  if (host.kind === 'invalid' || member.kind === 'invalid') return false;
+  if (host.kind === 'evicted' || member.kind === 'evicted') return false;
+  if (host.kind === 'target' || member.kind === 'target') {
+    return host.kind === 'target'
+      && member.kind === 'target'
+      && replyTargetKey(host.target) === replyTargetKey(member.target);
+  }
+  // Both turns have no retained destination record and no eviction trace. Only
+  // daemon-minted triggers bound to the public IM sink default to this chat, and
+  // only while current-generation admission/settlement evidence still exists:
+  // after generation end/restart those maps are empty and replay must fail closed.
+  if (hostProgramOnly || memberProgramOnly) return false;
+  if (!hostTurnId.startsWith('trg_') || !memberTurnId.startsWith('trg_')) return false;
+  return hasLiveInputEvidence(ds, hostTurnId) && hasLiveInputEvidence(ds, memberTurnId);
 }
 
 /** Whether two turns in a private-reply session belong to the exact same human
- *  recipient. Missing sender metadata fails closed (false). */
+ *  recipient. Prefers the exact inbound requester (`requesterOpenId` /
+ *  `replyTargets[turnId].senderOpenId`) and refuses to treat a third-party
+ *  quoted author (`replyTargetSenderOpenId` paired with a foreign `quoteTargetId`)
+ *  as the requester. Missing sender metadata fails closed (false). */
 export function samePrivateReplySender(
   ds: Pick<DaemonSession, 'session'>,
   hostTurnId: string,
   memberTurnId: string,
 ): boolean {
-  const senderOf = (turnId: string): string | undefined =>
-    ds.session.replyTargets?.[turnId]?.senderOpenId
-    ?? ds.session.turnReplyContexts?.[turnId]?.replyTargetSenderOpenId;
+  const senderOf = (turnId: string): string | undefined => {
+    const ctx = ds.session.turnReplyContexts?.[turnId];
+    if (ctx?.requesterOpenId) return ctx.requesterOpenId;
+    const replyTargetSender = ds.session.replyTargets?.[turnId]?.senderOpenId;
+    if (replyTargetSender) return replyTargetSender;
+    const isForeignQuote = ctx?.quoteTargetId !== undefined
+      && ctx.quoteTargetId !== turnId
+      && (ctx.sourceMessageId === undefined || ctx.quoteTargetId !== ctx.sourceMessageId);
+    if (isForeignQuote) return undefined;
+    return ctx?.replyTargetSenderOpenId;
+  };
   const hostSender = senderOf(hostTurnId);
   const memberSender = senderOf(memberTurnId);
   return !!hostSender && !!memberSender && hostSender === memberSender;

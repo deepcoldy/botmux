@@ -43,6 +43,7 @@ vi.mock('../src/bot-registry.js', async (importOriginal) => {
 });
 
 import { freezeSessionSandboxDecision } from '../src/core/worker-pool.js';
+import { frozenReadOnlyWorkerInitFields } from '../src/core/bot-read-only-admission.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { BotConfig } from '../src/bot-registry.js';
 
@@ -68,6 +69,19 @@ beforeEach(() => {
 });
 
 describe('freezeSessionSandboxDecision', () => {
+  it('keeps configured all-off grants for readonly substitute sessions instead of defaulting them', () => {
+    const ds = makeSession();
+    ds.session.substituteReadOnly = { schemaVersion: 1, external: false, trust: 'internal' };
+    const allOff = {
+      workspaceCode: false, chatHistory: false, larkRead: false,
+      ghRead: false, extensionsRead: false, webRead: false,
+    };
+    freezeSessionSandboxDecision(ds, botCfg({
+      sandbox: false, guestToolPolicy: 'readonly', readOnlyTools: allOff,
+    }));
+    expect(frozenReadOnlyWorkerInitFields(ds.session)?.readOnlyTools).toEqual(allOff);
+  });
+
   it.each(['claude-code', 'codex'])('deeply freezes protected tool maps and does not replace them on restore (%s)', cliId => {
     const ds = makeSession(); ds.session.cliId = cliId;
     const cfg = botCfg({ sandbox: true, protectedResults: true,
@@ -97,6 +111,26 @@ describe('freezeSessionSandboxDecision', () => {
     expect(ds.session.protectedResults).toBe(true);
     expect(ds.session.sandboxWithholdBotSecret).toBeUndefined();
     expect(ds.session.sandbox).toBe(true);
+  });
+
+  it('gives a guarded session the sandbox once it moves to a CLI without a tool hook, and never takes it back', () => {
+    const cfg = botCfg({ cliId: 'claude-code', guestToolPolicy: 'guarded' });
+    const move = (ds: DaemonSession, cliId: string) => { ds.session.cliLaunchSnapshot = { schemaVersion: 1, cliId } as never; };
+    const guest = makeSession();
+    guest.session.guestGuard = { schemaVersion: 1, external: false, trust: 'internal' };
+    const owner = makeSession();
+    for (const ds of [guest, owner]) {
+      freezeSessionSandboxDecision(ds, cfg);
+      expect(ds.session.sandbox).toBe(false);
+      move(ds, 'kimi');
+      freezeSessionSandboxDecision(ds, cfg);
+    }
+    expect(guest.session.sandbox).toBe(true);
+    expect(owner.session.sandbox).toBe(false);
+    expect(mocks.updateSession.mock.calls.filter(([saved]) => saved === guest.session)).toHaveLength(2);
+    move(guest, 'claude-code');
+    freezeSessionSandboxDecision(guest, cfg);
+    expect(guest.session.sandbox).toBe(true);
   });
 
   it('records the live bot config on the session at freeze time and persists it', () => {
@@ -198,6 +232,42 @@ describe('freezeSessionSandboxDecision', () => {
     cfg.sandbox = false;      // dashboard flips OFF during the build
     freezeSessionSandboxDecision(ds, cfg);
     expect(ds.session.sandbox).toBe(true);
+  });
+
+  it.each([
+    { sandbox: true },
+    { sandbox: false, readIsolation: true },
+  ] as const)('freezes exact readonly grants with oncall/readIsolation rather than reviving defaults (%j)', config => {
+    const ds = makeSession();
+    const allOff = { workspaceCode: false, chatHistory: false, larkRead: false, ghRead: false, extensionsRead: false, webRead: false } as const;
+    const extensions = [{ name: 'reader', executable: '/opt/reader', commands: { lookup: ['lookup'] } }];
+    const cfg = botCfg({ ...config, guestToolPolicy: 'readonly', readOnlyTools: allOff, readOnlyExtensions: extensions });
+    freezeSessionSandboxDecision(ds, cfg);
+    expect(ds.session.sandbox).toBe(true);
+    expect(ds.session.guestToolPolicy).toBe('readonly');
+    expect(ds.session.readOnlyTools).toEqual(allOff);
+    expect(ds.session.readOnlyExtensions).toEqual(extensions);
+    expect(ds.session.readOnlyTools).not.toBe(cfg.readOnlyTools);
+    expect(ds.session.readOnlyExtensions).not.toBe(cfg.readOnlyExtensions);
+  });
+
+  it.each([
+    // The tool hook holds these guests; the owner's own sandbox choice stands.
+    { cliId: 'claude-code', sandbox: false, frozen: false },
+    { cliId: 'claude-code', sandbox: 'scratch', frozen: 'scratch' },
+    // Without a hook the file sandbox is what holds them.
+    { cliId: 'kimi', sandbox: false, frozen: true },
+    { cliId: 'claude-code', wrapperCli: 'wrap claude', sandbox: false, frozen: true },
+  ] as const)('puts guarded guests in the file sandbox only where no hook holds them (%j)', ({ frozen, ...config }) => {
+    const guest = makeSession();
+    guest.session.cliId = config.cliId;
+    guest.session.guestGuard = { schemaVersion: 1, external: false, trust: 'internal' };
+    freezeSessionSandboxDecision(guest, botCfg({ ...config, guestToolPolicy: 'guarded' }));
+    expect(guest.session.sandbox).toBe(frozen);
+    const owner = makeSession();
+    owner.session.cliId = config.cliId;
+    freezeSessionSandboxDecision(owner, botCfg({ ...config, guestToolPolicy: 'guarded' }));
+    expect(owner.session.sandbox).toBe(config.sandbox);
   });
 
   it('resume session pre-dating the field stays NOT sandboxed', () => {

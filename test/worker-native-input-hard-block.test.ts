@@ -986,6 +986,70 @@ describe('TraeX queue-owned untouched vetoes', () => {
   });
 });
 
+describe('TRAE native hint text still needs empty-composer evidence', () => {
+  const hint = 'Find and fix a bug in @filename';
+  const prompt = `❯ ${hint}`;
+  const pending = fixture('traex-0.216.0-renamed.txt')
+    .replace('Context 100% left', 'Context pending');
+  const ordinary = fixture('traex-0.216.0-renamed.txt');
+  const promptY = pending.split('\n').findIndex(row => row === prompt);
+  const dim = pending.replace(prompt, `❯ \x1b[2m${hint}\x1b[0m`);
+  const mixed = pending.replace(prompt, `❯ \x1b[2mFind\x1b[0m${hint.slice(4)}`);
+
+  it('keeps a hint-shaped real draft blocked when its cursor is after the text', () => {
+    const h = inputHarness('traex', pending);
+    const captureViewportCells = vi.fn(() => parseCapturedScreenRows(pending));
+    Object.assign(h.backend, {
+      captureInputState: () => ({ viewport: pending, cursor: { x: 2 + hint.length, y: promptY } }),
+      captureViewportCells,
+    });
+    expect(h.scope.sessionInputBlocksDeliveryNow()).toBe(true);
+    expect(captureViewportCells).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['all-dim placeholder', dim, false],
+    ['normal-intensity real draft', pending, true],
+    ['partially accepted real draft', mixed, true],
+  ])('uses SGR evidence without cursor evidence: %s', (_name, cells, blocked) => {
+    const h = inputHarness('traex', pending);
+    Object.assign(h.backend, {
+      captureInputState: () => ({ viewport: pending }),
+      captureViewportCells: () => parseCapturedScreenRows(cells),
+    });
+    expect(h.scope.sessionInputBlocksDeliveryNow()).toBe(blocked);
+  });
+
+  it('keeps a normal-intensity pending draft blocked after Home returns the cursor to the prompt', () => {
+    const h = inputHarness('traex', pending);
+    Object.assign(h.backend, {
+      captureInputState: () => ({ viewport: pending, cursor: { x: 2, y: promptY } }),
+      captureViewportCells: () => parseCapturedScreenRows(pending),
+    });
+    expect(h.scope.sessionInputBlocksDeliveryNow()).toBe(true);
+  });
+
+  it('keeps pending blocked when the style capture itself fails', () => {
+    const h = inputHarness('traex', pending);
+    Object.assign(h.backend, {
+      captureInputState: () => ({ viewport: pending, cursor: { x: 2, y: promptY } }),
+      captureViewportCells: () => { throw new Error('capture failed'); },
+    });
+    expect(h.scope.sessionInputBlocksDeliveryNow()).toBe(true);
+  });
+
+  it('preserves a non-dim native placeholder for an existing percentage footer', () => {
+    const h = inputHarness('traex', ordinary);
+    const captureViewportCells = vi.fn(() => parseCapturedScreenRows(ordinary));
+    Object.assign(h.backend, {
+      captureInputState: () => ({ viewport: ordinary, cursor: { x: 2, y: promptY } }),
+      captureViewportCells,
+    });
+    expect(h.scope.sessionInputBlocksDeliveryNow()).toBe(false);
+    expect(captureViewportCells).not.toHaveBeenCalled();
+  });
+});
+
 describe('TRAE dim ghost suggestion opens the hard delivery gate', () => {
   const suggestion = 'Push the branch and watch CI';
   const plainComposer = fixture('traex-0.216.0-rename-left-in-composer.txt')

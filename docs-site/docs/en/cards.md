@@ -11,13 +11,31 @@ Botmux uses Lark cards to show what the CLI is doing, and lets you control it ri
 | **Terminal status card** | One card per turn with a live terminal screenshot and session controls | Bot-level `disableStreamingCard`, or `/card off` in this chat |
 | **Thinking process (CoT)** | The CLI's thinking text and tool calls, streamed as a native Lark CoT message | Bot-level `cotEnabled: false`, or `/cot off` in this chat |
 | **Message status marks** | Only in chats with the status card off: a "GoGoGo" reaction on your message when work starts, swapped for ✅ when it ends | Bot-level `silentTurnReactions: true` |
-| **Replies** | Answers, images, files and cards the agent sends with `botmux send` | Sent on demand, no switch |
+| **Replies** | Answers, images, files and cards the agent sends with `botmux send` | Sent on demand. Set `adaptiveReplies` to allow format selection. |
 
 A few notes:
 
 - Status marks and the status card are **either/or**: with the status card on, no reactions are added; with it off, the reaction is the only lightweight progress signal. Swap the two emoji with `receivedReactionEmoji` / `doneReactionEmoji` (see [bots.json](/en/bots-json)).
 - The thinking process needs Lark PC ≥ 7.70 or mobile ≥ 7.74, and only appears for CLIs that emit thinking (Claude Code, Codex, TraeX, Pi, Kimi and others).
 - To get "one card per turn" instead, see the "Dynamic single cards" section below.
+
+## Let the model choose the reply format
+
+Select a Lark bot in the Dashboard, open **Message cards**, select **Default mode**, and enable **Let the model choose the reply format**. This switch is off by default and applies only to that bot. Dynamic single cards still receive updates in place. The terminal status card has its own switch.
+
+Native thinking and tool activity defaults to off in this mode to avoid a separate collapsed completion message. Enable **CoT thinking and tool activity** to see it again. Explicit preferences take precedence. Completion reactions on the original message are independent.
+
+Short answers default to plain chat bubbles. Lists, emphasis and links can use rich text. Tables, charts and messages requiring buttons keep their cards. Bubbles have no card footer or action menu.
+
+The model can select a format with `botmux send --reply-format`. For automatically forwarded replies or when the flag is omitted, Botmux uses the formatting in the answer.
+
+```sh
+botmux send --response-kind final --reply-format text 'Done.'
+botmux send --response-kind final --reply-format post '**Result** All checks passed.'
+botmux send --response-kind final --reply-format card 'Choose the next step.'
+```
+
+Each command is a separate example. Selecting `card` only sets the format. Use existing card controls to add buttons.
 
 ## Terminal status card
 
@@ -177,7 +195,7 @@ Questions you tick or fill in and then Submit (multi-select, default picks, a no
 | Layer | Bot-level default (Dashboard "Bot config → Task Cards") | Per-chat override (send in the chat) | Default |
 |-------|---------------------------------------------------------|--------------------------------------|---------|
 | Separate status card | `disableStreamingCard` | `/card off` / `/card on`; bare `/card` summons one now | On |
-| Thinking process | `cotEnabled` | `/cot off` / `/cot on`; `/cot show` for one look; `/cot` shows status | On |
+| Thinking process | `cotEnabled` | `/cot off` / `/cot on`; `/cot show` for one look; `/cot` shows status | Off for adaptive replies, on otherwise |
 | Message status marks | `silentTurnReactions` | None | Automatic in card-off chats; `true` stops them |
 | Card buttons | `hiddenStreamingCardButtons` | None | All shown |
 | Pin status card | `pinStreamingCard` | `/card pin off｜on｜status` | Off |
@@ -279,10 +297,12 @@ The footer at the bottom of the final reply card can show the items below; toggl
 | `replyFooterModel` | Model name, reasoning effort, backend spec | On |
 | `replyFooterUsage` | Usage | On |
 | `replyFooterTokens` | Session-cumulative token usage and cache hit rate (independent of `usageDisplay`, without showing context occupancy) | Off |
-| `replyFooterTemplate` | Custom footer template (`{model}`, `{cost}`, `{tokensRaw}`, `{cacheHitPct}`, `{waiting}`, `{duration}`, `{extra}`, etc.; pair `{extra}` with `botmux send --footer-extra` for per-reply custom text; recipients always stay last) | Off |
+| `replyFooterQuotaRemaining` | Render 5h / 7d account quota as remaining percentage (`5h 98% left · 7d 17% left`) instead of used percentage | Off |
+| `replyFooterQuotaReset` | Append compact reset countdowns (e.g. `(4h17m)`, `(2d)`) beside 5h / 7d account quota when reset timestamps are available | Off |
+| `replyFooterTemplate` | Custom footer template (`{model}`, `{cost}`, `{tokensRaw}`, `{cacheHitPct}`, `{quota}`, `{quotaRemaining}`, `{quota5hPct}`, `{quota5hRemainingPct}`, `{quota5hReset}`, `{quota7dPct}`, `{quota7dRemainingPct}`, `{quota7dReset}`, `{waiting}`, `{duration}`, `{extra}`, etc.; pair `{extra}` with `botmux send --footer-extra` for per-reply custom text; recipients always stay last) | Off |
 | `replyFooterRecipients` | Recipients and their @ notifications; when off the footer no longer @-mentions anyone, while explicit @ in the body is unaffected | On |
 | `replyFooterSession` | Session name. A named session shows only its name in its own chat/thread; an unnamed session shows the first 8 characters of its ID, replaced by that short ID when leaving the session. Omitted without a usable short ID | Off |
-| `replyFooterContextSharing` | Context sharing status in this group (also on the live status card) | On |
+| `replyFooterContextSharing` | Display switch for this group's missed-message hint and history-lookup status (also on the live status card; the status itself is not rendered when the group feature is off) | On |
 | `replyFooterVoice` | Voice summary button | On |
 | `showReplyTiming` | Waiting and execution time | Off |
 
@@ -339,7 +359,7 @@ Rules:
 
 - At most 4 segments of at most 40 characters each, shown as plain text (Markdown is escaped).
 - Run with `/bin/sh -c`, 3-second timeout, stdin closed, non-zero exit counts as failure. The environment includes `BOTMUX_LARK_APP_ID`, `BOTMUX_CLI_ID` and `BOTMUX_BOT_NAME` (the bot's configured CLI).
-- No timer: a background refresh starts only while cards are rendered and the result is older than `refreshSeconds` (default 60, range 10–3600); rendering never waits for the command. All of a bot's sessions share one result.
+- Once configured, the daemon warms the result at startup and refreshes it on a background timer every `refreshSeconds` (default 60, range 10–3600); no timer is installed without this configuration, and rendering never waits for the command. All of a bot's sessions share one result.
 - On failure the last good result is kept; once the last success is older than 10 minutes nothing is shown.
 - Works for every CLI; follows `usageDisplay` and is hidden with it under `off`.
 

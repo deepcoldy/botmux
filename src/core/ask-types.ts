@@ -482,8 +482,8 @@ export function isCustomReply(result: AskResult): boolean {
 /** Card dispatcher contract. The im/lark side registers a dispatcher via
  *  `setCardDispatcher`; the broker is otherwise IM-agnostic. */
 export interface AskCardDispatcher {
-  /** Multi-step dispatchers can recheck after each await before sending more messages. */
-  send(ask: PendingAsk, isLive?: () => boolean): Promise<{ messageId: string }>;
+  /** Multi-step dispatchers can recheck after each await before sending more messages, and abort retry sleeps via `signal`. */
+  send(ask: PendingAsk, isLive?: () => boolean, signal?: AbortSignal): Promise<{ messageId: string }>;
   /** Called when an ask settles (answered / timedOut / invalidated). Card
    *  builder uses this to PATCH the card into a terminal state. Best-effort —
    *  the broker does not block on it. */
@@ -516,19 +516,23 @@ export class AskDispatchError extends Error {
   readonly code?: string;
   /** The dispatcher released this pending send because the broker settled the
    *  ask (its `onSettle` ran). Nothing is waiting on the card any more, so the
-   *  broker does not record it as a delivery failure. Only the native gateway
-   *  dispatcher sets this; every other failure is reported as before. */
+   *  broker does not record it as a delivery failure. */
   readonly releasedBySettle: boolean;
+  /** True when the card POST itself hit the wire with a commit-unknown outcome
+   *  (5xx / timeout / 2200 / 230049) before releasing or failing. Never set for
+   *  pre-wire cancels, attachment uploads, or deterministic 4xx/429 rejections. */
+  readonly mayHaveCommitted: boolean;
   constructor(
     message: string,
     retryable: boolean,
-    options: { releasedBySettle?: boolean; code?: string } = {},
+    options: { releasedBySettle?: boolean; code?: string; mayHaveCommitted?: boolean } = {},
   ) {
     super(message);
     this.name = 'AskDispatchError';
     this.retryable = retryable;
     this.code = options.code;
     this.releasedBySettle = options.releasedBySettle === true;
+    this.mayHaveCommitted = options.mayHaveCommitted === true;
   }
 }
 

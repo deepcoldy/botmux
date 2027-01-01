@@ -1,10 +1,22 @@
-import ts from 'typescript';
+import type ts from 'typescript';
 import { scheduledSessionRun, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { clearWebhookToolCredential, forgetWebhookGitPreDispatchProcesses } from '../../src/core/webhook-tool-credential.js';
-import { getWorkerPoolSourceFile, loadWorkerPoolFunction } from './worker-pool-function-harness.js';
-import { readHistoricalSink } from '../../src/core/turn-reply-card.js';
+import { loadWorkerPoolFunction, workerPoolSlice } from './worker-pool-function-harness.js';
+import { typescript } from './source-slices.js';
+import { checkOutboundText } from '../../src/core/outbound-check.js';
+import { readHistoricalSink, interruptSupersededTurnReplyCard } from '../../src/core/turn-reply-card.js';
+import { isSupersededByNewerInputFailure } from '../../src/services/turn-failure-notice.js';
+import {
+  codexAppSupersededHeadMatchesSuccessor,
+  frozenReplyTargetForTurnOrigin,
+  hasSupersededSameConversationFollowUpWithStores,
+  isSupersededFinalDeliveryEligible,
+  turnHasOwnDurableFinal,
+} from '../../src/core/superseded-turn-origin.js';
+import { hasCompletedTurn, latestTurnOutcomeStatus } from '../../src/core/turn-outcome.js';
 import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
+import { finalDeliveryEvidence, settleSilentRecheck, silentRecheckSourceState, unresolvedFinalDeliveryEvidence } from '../../src/core/silent-recheck-state.js';
 import { recordLateGuidanceFailure, recordLateGuidanceFinal } from '../../src/services/private-guidance.js';
 import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from '../../src/core/task-progress-display.js';
 import { taskProgressDigest } from '../../src/services/session-task-progress.js';
@@ -24,6 +36,27 @@ import { sessionAnchorId } from '../../src/core/types.js';
 import { shouldEmitAntigravityBackgroundReply } from '../../src/services/antigravity-background-reply.js';
 import { sessionPromptInjection } from '../../src/core/prompt-injection.js';
 import { effectiveReplyDelivery } from '../../src/core/reply-delivery.js';
+import { getBotBrand } from '../../src/bot-registry.js';
+import { nativeP2pAdmissionWrite } from '../../src/core/personal-substitute-native-p2p-admission.js';
+import {
+  beginManagedTurnOriginPending,
+  noteManagedTurnPublication,
+  settleManagedTurnOriginPending,
+} from '../../src/core/managed-turn-epoch.js';
+
+/**
+ * Partial `vi.mock('../src/bot-registry.js')` factories omit getBotBrand;
+ * accessing the missing ESM mock export throws even under `typeof`, so read
+ * it inside try/catch and fall back to the default Feishu brand.
+ */
+function resolveHarnessBotBrand(): (larkAppId: string | undefined) => string {
+  try {
+    if (typeof getBotBrand === 'function') return getBotBrand;
+  } catch {
+    // Missing mock export — inert default keeps sliced clauses executable.
+  }
+  return () => 'feishu';
+}
 import {
   confirmDeliveryAdmission,
   deliveryAttemptCurrent,
@@ -58,14 +91,37 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('shouldEmitAntigravityBackgroundReply' in scope)) scope.shouldEmitAntigravityBackgroundReply = shouldEmitAntigravityBackgroundReply;
   if (!('sessionPromptInjection' in scope)) scope.sessionPromptInjection = sessionPromptInjection;
   if (!('effectiveReplyDelivery' in scope)) scope.effectiveReplyDelivery = effectiveReplyDelivery;
+  // Keep the external turn-id protocol local: importing the full recheck module
+  // would pull its ledger/drain graph into suites that only partially mock it.
+  if (!('silentRecheckTurnId' in scope)) scope.silentRecheckTurnId = (turnId: string) => `bmx-silent-recheck:${turnId}`;
+  if (!('silentRecheckSourceState' in scope)) scope.silentRecheckSourceState = silentRecheckSourceState;
+  if (!('finalDeliveryEvidence' in scope)) scope.finalDeliveryEvidence = finalDeliveryEvidence;
+  if (!('unresolvedFinalDeliveryEvidence' in scope)) scope.unresolvedFinalDeliveryEvidence = unresolvedFinalDeliveryEvidence;
+  if (!('settleSilentRecheck' in scope)) scope.settleSilentRecheck = settleSilentRecheck;
   if (!('auxiliaryReplyPresentation' in scope)) scope.auxiliaryReplyPresentation = loadWorkerPoolFunction('auxiliaryReplyPresentation', scope);
+  // Card/reply builders resolve the sending bot's Lark/Feishu platform brand via
+  // getBotBrand (sidebar AppLink host). Sliced clauses cannot see the module
+  // import; use the test mock when present and a feishu default otherwise.
+  if (!('getBotBrand' in scope)) {
+    scope.getBotBrand = resolveHarnessBotBrand();
+  }
   if (!('deliverAntigravityBackgroundCarriers' in scope)) scope.deliverAntigravityBackgroundCarriers = loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
+  if (!('checkOutboundText' in scope)) scope.checkOutboundText = checkOutboundText;
+  // Background progress now reserves its worker-message epoch even without a
+  // hook. Execute the real ordering helpers with this fixture's isolated maps.
+  if (!('beginProgressDelivery' in scope)) scope.beginProgressDelivery = loadWorkerPoolFunction('beginProgressDelivery', scope);
+  if (!('progressDeliveryIsCurrent' in scope)) scope.progressDeliveryIsCurrent = loadWorkerPoolFunction('progressDeliveryIsCurrent', scope);
   if (!('settleScheduledSessionRun' in scope)) scope.settleScheduledSessionRun = settleScheduledSessionRun;
   // The sliced branches run under a raw `with (scope)`: module-level imports in
   // worker-pool.ts are not in scope, so every free binding the branch references
   // must be injected here. Master's scheduled-run branches call these two.
   if (!('scheduledSessionRun' in scope)) scope.scheduledSessionRun = scheduledSessionRun;
   if (!('parseScheduledTurnId' in scope)) scope.parseScheduledTurnId = parseScheduledTurnId;
+  // managed_turn_origin publishes the daemon-local successor epoch through this
+  // module import; extracted clauses cannot see worker-pool's imports directly.
+  if (!('noteManagedTurnPublication' in scope)) scope.noteManagedTurnPublication = noteManagedTurnPublication;
+  if (!('beginManagedTurnOriginPending' in scope)) scope.beginManagedTurnOriginPending = beginManagedTurnOriginPending;
+  if (!('settleManagedTurnOriginPending' in scope)) scope.settleManagedTurnOriginPending = settleManagedTurnOriginPending;
   // The turn_terminal branch revokes a webhook turn's per-turn credential and
   // its Git pre-dispatch anchors (PR #4055); these module imports are not in
   // the sliced branch's scope and must be injected like the other free bindings.
@@ -78,6 +134,11 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // paths executable. The real flush is covered by the PR's lifecycle/integration
   // tests against the full handler.
   if (!('flushVisibleCliLaunchNotices' in scope)) scope.flushVisibleCliLaunchNotices = () => {};
+  // The crash-parked input clause resets the startup-notice latch through this
+  // module-level WeakMap; sliced message clauses cannot see it. An empty map
+  // keeps the optional reset a no-op (the real reset is covered by the full
+  // worker-pool integration test).
+  if (!('parkedWorkerStartupNoticeReset' in scope)) scope.parkedWorkerStartupNoticeReset = new WeakMap();
   // The native_input_consumed clause checks sessionWaiting(ds) to decide
   // whether to run publishWaitingStateChange (when a live working-host
   // previous_turn wait just cleared) or the Dashboard-only publishWaitingPatch.
@@ -89,6 +150,23 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('sessionWaiting' in scope)) scope.sessionWaiting = () => undefined;
   if (!('publishWaitingStateChange' in scope)) scope.publishWaitingStateChange = () => {};
   if (!('publishWaitingPatch' in scope)) scope.publishWaitingPatch = () => {};
+  // The startup-failure clauses (claude_exit startup_failure / error /
+  // pre-ready exit) append sandbox guidance through this module-local helper.
+  // Sliced clauses run outside the module scope; these IPC fixtures exercise
+  // their own branch logic, so keep the reason byte-identical. The real
+  // guidance is covered by cli-startup-bwrap-sandbox-hint against the full
+  // worker pool.
+  if (!('withStartupSandboxGuidance' in scope)) {
+    scope.withStartupSandboxGuidance = (
+      _ds: unknown,
+      _botCfg: unknown,
+      reason: string,
+    ) => reason;
+  }
+  // The startup-failure clauses pass the closure-local bot config as an
+  // argument; sliced clauses cannot see it. The default guidance passthrough
+  // ignores it, and tests exercising these clauses normally do not inject it.
+  if (!('botCfg' in scope)) scope.botCfg = {};
   if (!('observeDelivery' in scope)) scope.observeDelivery = observeDelivery;
   if (!('deliveryAttemptCurrent' in scope)) scope.deliveryAttemptCurrent = deliveryAttemptCurrent;
   // The turn_input_rejected sliced branch rolls back the admission identity via
@@ -97,6 +175,10 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // clause, so wire the real implementations like deliveryAttemptCurrent.
   if (!('rollbackDeliveryAdmissionAttempt' in scope)) scope.rollbackDeliveryAdmissionAttempt = rollbackDeliveryAdmissionAttempt;
   if (!('noteDeliveryAdmissionAttempt' in scope)) scope.noteDeliveryAdmissionAttempt = noteDeliveryAdmissionAttempt;
+  // turn_input_committed evaluates the native-P2P admission predicate; sliced
+  // clauses cannot see worker-pool's import. Reply-card fixtures have no native
+  // policy, so the real pure predicate returns undefined without writing state.
+  if (!('nativeP2pAdmissionWrite' in scope)) scope.nativeP2pAdmissionWrite = nativeP2pAdmissionWrite;
   if (!('confirmDeliveryAdmission' in scope)) scope.confirmDeliveryAdmission = confirmDeliveryAdmission;
   // A completed turn_terminal clears the usage limit it was holding through
   // setupWorkerHandlers' closure-local clearUsageLimitOnCompletedTerminal
@@ -161,6 +243,11 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('recordLateGuidanceFinal' in scope)) scope.recordLateGuidanceFinal = recordLateGuidanceFinal;
   if (!('recordLateGuidanceFailure' in scope)) scope.recordLateGuidanceFailure = recordLateGuidanceFailure;
   if (!('rejectDutyWaiter' in scope)) scope.rejectDutyWaiter = loadWorkerPoolFunction('rejectDutyWaiter', scope);
+  if (!('SCHEDULED_WAIT_TURNS_MAX' in scope)) scope.SCHEDULED_WAIT_TURNS_MAX = 64;
+  if (!('recordScheduledWaitTurn' in scope)) scope.recordScheduledWaitTurn = loadWorkerPoolFunction('recordScheduledWaitTurn', scope);
+  if (!('getScheduledWaitTurn' in scope)) scope.getScheduledWaitTurn = loadWorkerPoolFunction('getScheduledWaitTurn', scope);
+  if (!('hasAnyScheduledWaitTurns' in scope)) scope.hasAnyScheduledWaitTurns = loadWorkerPoolFunction('hasAnyScheduledWaitTurns', scope);
+  if (!('deleteScheduledWaitTurn' in scope)) scope.deleteScheduledWaitTurn = loadWorkerPoolFunction('deleteScheduledWaitTurn', scope);
   if (!('requiredReplyDisplayDecision' in scope)) scope.requiredReplyDisplayDecision = loadWorkerPoolFunction('requiredReplyDisplayDecision', scope);
   if (!('settleCurrentTurnDisplay' in scope)) scope.settleCurrentTurnDisplay = loadWorkerPoolFunction('settleCurrentTurnDisplay', scope);
   if (!('settleHistoricalTurnDisplay' in scope)) scope.settleHistoricalTurnDisplay = loadWorkerPoolFunction('settleHistoricalTurnDisplay', scope);
@@ -227,17 +314,97 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('discardPublicCommentaryText' in scope)) {
     scope.discardPublicCommentaryText = () => false;
   }
-  const pool = getWorkerPoolSourceFile();
-  const clauses: string[] = [];
-  function visit(node: ts.Node) {
-    if (ts.isCaseClause(node) && ts.isStringLiteral(node.expression) && names.includes(node.expression.text)) clauses.push(node.getText(pool));
-    ts.forEachChild(node, visit);
+  if (!('isSupersededByNewerInputFailure' in scope)) {
+    scope.isSupersededByNewerInputFailure = isSupersededByNewerInputFailure;
   }
-  visit(pool);
-  if (clauses.length !== names.length) throw new Error('pool IPC handler missing');
-  const code = ts.transpileModule(`${asynchronous ? 'async ' : ''}function handle(msg: any) { switch (msg.type) { ${clauses.join('\n')} } }`, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-  }).outputText;
+  if (!('isSupersededFinalDeliveryEligible' in scope)) {
+    scope.isSupersededFinalDeliveryEligible = isSupersededFinalDeliveryEligible;
+  }
+  if (!('hasSupersededSameConversationFollowUpWithStores' in scope)) {
+    scope.hasSupersededSameConversationFollowUpWithStores = hasSupersededSameConversationFollowUpWithStores;
+  }
+  if (!('turnHasOwnDurableFinal' in scope)) {
+    scope.turnHasOwnDurableFinal = turnHasOwnDurableFinal;
+  }
+  if (!('codexAppSupersededHeadMatchesSuccessor' in scope)) {
+    scope.codexAppSupersededHeadMatchesSuccessor = codexAppSupersededHeadMatchesSuccessor;
+  }
+  if (!('frozenReplyTargetForTurnOrigin' in scope)) {
+    scope.frozenReplyTargetForTurnOrigin = frozenReplyTargetForTurnOrigin;
+  }
+  if (!('claimSupersededLegacyFailureCard' in scope)) {
+    scope.claimSupersededLegacyFailureCard = (_ds: unknown, _turnId: string) => () => {};
+  }
+  if (!('interruptSupersededTurnReplyCard' in scope)) {
+    scope.interruptSupersededTurnReplyCard = interruptSupersededTurnReplyCard;
+  }
+  if (!('hasCompletedTurn' in scope)) {
+    scope.hasCompletedTurn = hasCompletedTurn;
+  }
+  if (!('latestTurnOutcomeStatus' in scope)) {
+    scope.latestTurnOutcomeStatus = latestTurnOutcomeStatus;
+  }
+  // The turn_terminal / unstarted-expiry clauses release an unanswered
+  // bot-round admitted turn through worker-pool's module-local helper. Sliced
+  // clauses run under a raw `with(scope)` and cannot see module-local
+  // declarations; reply-card fixtures do not enable bot-round SQLite tracking,
+  // so an inert no-op keeps terminal settlement executable (the real release
+  // path is covered end-to-end by test/bot-round-turn-terminal-release.test.ts).
+  if (!('releaseBotRoundAdmittedTurn' in scope)) {
+    scope.releaseBotRoundAdmittedTurn = () => {};
+  }
+  // Personal-substitute final-output and lifecycle seams. Reply-card fixtures
+  // model ordinary Bot turns; provide inert defaults so extracted clauses can
+  // execute without the full worker-pool module graph. Tests that exercise
+  // substitute delivery can inject real spies through `scope`.
+  if (!('personalSubstituteReactions' in scope)) {
+    scope.personalSubstituteReactions = {
+      begin: () => {},
+      delivered: () => {},
+      end: () => {},
+      endWorkerTurn: () => {},
+      endSession: () => {},
+    };
+  }
+  if (!('personalFinalFormat' in scope)) scope.personalFinalFormat = () => undefined;
+  if (!('personalReplyPolicy' in scope)) scope.personalReplyPolicy = (policy: unknown) => policy;
+  if (!('isPersonalSubstituteTurn' in scope)) scope.isPersonalSubstituteTurn = () => false;
+  if (!('isSubstituteTurn' in scope)) scope.isSubstituteTurn = () => false;
+  if (!('substituteOwnerDeliveryDecision' in scope)) {
+    scope.substituteOwnerDeliveryDecision = () => 'not_requested';
+  }
+  if (!('resolveEffectiveSubstituteMode' in scope)) scope.resolveEffectiveSubstituteMode = () => undefined;
+  if (!('substituteOwnerTextRequestExceedsLimit' in scope)) {
+    scope.substituteOwnerTextRequestExceedsLimit = () => false;
+  }
+  if (!('sendSubstituteOwnerFinal' in scope)) {
+    scope.sendSubstituteOwnerFinal = async () => ({ messageId: 'om_harness_substitute' });
+  }
+  if (!('SubstituteOwnerSendError' in scope)) {
+    scope.SubstituteOwnerSendError = class extends Error {
+      code = 'harness_substitute_error';
+      uncertain = false;
+    };
+  }
+  if (!('substituteOwnerFailureNoticeKey' in scope)) {
+    scope.substituteOwnerFailureNoticeKey = (code: string) => code;
+  }
+  if (!('terminalSubstituteOwnerSendFailure' in scope)) {
+    scope.terminalSubstituteOwnerSendFailure = () => false;
+  }
+  const code = workerPoolSlice(`messages:${JSON.stringify([asynchronous, names])}`, pool => {
+    const ts = typescript();
+    const clauses: string[] = [];
+    function visit(node: ts.Node) {
+      if (ts.isCaseClause(node) && ts.isStringLiteral(node.expression) && names.includes(node.expression.text)) clauses.push(node.getText(pool));
+      ts.forEachChild(node, visit);
+    }
+    visit(pool);
+    if (clauses.length !== names.length) throw new Error('pool IPC handler missing');
+    return ts.transpileModule(`${asynchronous ? 'async ' : ''}function handle(msg: any) { switch (msg.type) { ${clauses.join('\n')} } }`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+    }).outputText;
+  });
   // The generated wrapper is deterministic for a given clause set; reuse the
   // compiled factory across calls while still invoking it per scope so the
   // returned handler closes over that call's fixture scope.

@@ -17,6 +17,8 @@
  * ref'd keepalive so a fire-and-forget shutdown handler cannot exit mid-wait.
  */
 
+const MAX_SAFE_TIMER_MS = 2_147_483_647;
+
 /** Minimal shape used by the fence — real ChildProcess plus test doubles. */
 export interface ProducerHandle {
   connected?: boolean;
@@ -42,7 +44,13 @@ export async function waitAllWithin(
   const keepalive = setInterval(() => { /* ref'd: hold the loop while awaiting */ }, 1000);
   try {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), budget); });
+    // The subtraction above can exceed the caller's original bound when the
+    // wall clock moves backward. Clamp at the actual scheduling boundary:
+    // Node otherwise converts an oversized delay (and non-finite values) to 1ms.
+    const timerDelayMs = Number.isFinite(budget)
+      ? Math.min(MAX_SAFE_TIMER_MS, Math.max(1, Math.trunc(budget)))
+      : 1;
+    const timeout = new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), timerDelayMs); });
     const outcome = await Promise.race([Promise.allSettled(promises).then(() => 'settled' as const), timeout]);
     if (timer) clearTimeout(timer);
     return outcome === 'settled';

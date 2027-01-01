@@ -4,6 +4,7 @@ export const state = {
   listBotsApiTimeoutMs: 3000,
   listBotsApiItems: undefined as Array<{ bot_id: string; bot_name: string }> | undefined,
   listBotsApiError: undefined as Error | undefined,
+  listBotsApiPending: false,
   listBotsApiCode: 0,
   listBotsApiCalls: 0,
   botConfigs: [
@@ -12,6 +13,7 @@ export const state = {
   ],
   inChatByAppId: {} as Record<string, boolean>,
   inChatErrorByAppId: {} as Record<string, Error>,
+  inChatPendingByAppId: {} as Record<string, boolean>,
   inChatCodeByAppId: {} as Record<string, number>,
   inChatCalls: [] as string[],
 };
@@ -30,6 +32,7 @@ export class MockClient {
     if (url.includes('/members/bots')) {
       state.listBotsApiCalls++;
       if (state.listBotsApiError) throw state.listBotsApiError;
+      if (state.listBotsApiPending) return new Promise<never>(() => {});
       return {
         code: state.listBotsApiCode,
         msg: state.listBotsApiCode === 0 ? 'success' : 'business error',
@@ -39,6 +42,7 @@ export class MockClient {
     if (url.includes('/members/is_in_chat')) {
       state.inChatCalls.push(this.appId);
       if (state.inChatErrorByAppId[this.appId]) throw state.inChatErrorByAppId[this.appId];
+      if (state.inChatPendingByAppId[this.appId]) return new Promise<never>(() => {});
       const code = state.inChatCodeByAppId[this.appId] ?? 0;
       return {
         code,

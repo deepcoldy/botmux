@@ -482,6 +482,7 @@ function reconcileConfirmedNudgesUnlocked(
       turnId: pending.turnId,
       createdAt: pending.createdAt,
       requestFingerprint: pending.requestFingerprint,
+      autoMentionIntent: pending.autoMentionIntent,
       ref: pending.ref,
       taskBatchId: pending.taskBatchId,
       targetChatId: pending.targetChatId,
@@ -1415,6 +1416,7 @@ export function claimNudgeSend(
     targetChatId: string;
     targetTopicId?: string;
     mentionOpenIds: string[];
+    autoMentionAppId?: string;
     bodyText: string;
     by: 'owner' | 'schedule';
     expectedBindingRevision: number;
@@ -1437,6 +1439,23 @@ export function claimNudgeSend(
     mentionOpenIds: input.mentionOpenIds,
     bodyDigest,
   });
+  const autoMentionIntent = input.autoMentionAppId ? sha256Hex(canonicalJson({
+    appId: input.autoMentionAppId, taskBatchId: input.expectedTaskBatchId, ref: input.ref,
+    targetChatId: input.targetChatId, targetTopicId: input.targetTopicId ?? null, bodyDigest,
+  })) : undefined;
+  const legacyEmptyMentionFingerprint = input.autoMentionAppId
+    ? buildNudgeFingerprint({
+      ref: input.ref,
+      targetChatId: input.targetChatId,
+      targetTopicId: input.targetTopicId,
+      mentionOpenIds: [],
+      bodyDigest,
+    })
+    : undefined;
+  const sameRequest = (record: PendingNudge | NudgeOutcomeRecord) => record.autoMentionIntent !== undefined
+    ? record.autoMentionIntent === autoMentionIntent
+    : record.requestFingerprint === requestFingerprint
+      || (legacyEmptyMentionFingerprint !== undefined && record.requestFingerprint === legacyEmptyMentionFingerprint);
 
   return withDirLock(boardDir, () => {
     const binding = assertBindingActive(
@@ -1450,7 +1469,7 @@ export function claimNudgeSend(
     // 1. Check durable outcome ledger first (never evicted by recentRequests).
     const existingOutcome = state.nudgeOutcomes[requestKey];
     if (existingOutcome) {
-      if (existingOutcome.requestFingerprint !== requestFingerprint) {
+      if (!sameRequest(existingOutcome)) {
         throw new SecretaryV2Error(
           'nudge_idempotency_conflict',
           `requestKey ${requestKey} already settled with different parameters`,
@@ -1472,7 +1491,7 @@ export function claimNudgeSend(
     // 2. Check in-flight pendingNudges.
     const existingPending = state.pendingNudges.find(p => p.requestKey === requestKey);
     if (existingPending) {
-      if (existingPending.requestFingerprint !== requestFingerprint) {
+      if (!sameRequest(existingPending)) {
         throw new SecretaryV2Error(
           'nudge_idempotency_conflict',
           `requestKey ${requestKey} in-flight with different parameters`,
@@ -1497,6 +1516,9 @@ export function claimNudgeSend(
         || (input.expectedTaskBatchId !== undefined && found.task.taskBatchId !== input.expectedTaskBatchId)
         || !nudgeTargetMatchesNode(found.node, input.targetChatId, input.targetTopicId)) {
         throw new SecretaryV2Error('secretary_task_not_found', `active task batch for ${input.ref} no longer active`);
+      }
+      if (existingPending.requestFingerprint !== requestFingerprint) {
+        clearNudgeAutoMention(existingPending);
       }
       existingPending.authSnapshot = {
         secretaryAppId: ctx.secretaryAppId,
@@ -1542,6 +1564,7 @@ export function claimNudgeSend(
       requestId: input.requestId,
       uuid: buildNudgeFeishuUuid(ctx.secretaryAppId, requestKey),
       requestFingerprint,
+      autoMentionIntent,
       ref: found.task.ref,
       taskBatchId: found.task.taskBatchId,
       targetChatId: input.targetChatId,
@@ -1569,23 +1592,16 @@ export function claimNudgeSend(
   });
 }
 
-/**
- * 最终 beforeWrite 的所有异步检查之后、真正调飞书之前，锁内持久化发送边界。
- * 只有尚未 crossed 的同代 claim 可以推进；此后的崩溃/网络结果一律按 unknown，不再重发。
- */
-export function markNudgeCrossed(
-  ctx: StoreContext,
-  input: {
-    requestKey: string;
-    claimId: string;
-    expectedBindingRevision: number;
-    expectedTaskBatchId: string;
-    now?: Date | number | string;
-  },
-): string {
+type NudgeClaimFence = {
+  requestKey: string;
+  claimId: string;
+  expectedBindingRevision: number;
+  expectedTaskBatchId: string;
+};
+
+function updateUncrossedNudge(ctx: StoreContext, input: NudgeClaimFence, edit: (pending: PendingNudge) => void): void {
   const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
-  const nowIso = formatBeijingIso(input.now ?? new Date());
-  return withDirLock(boardDir, () => {
+  withDirLock(boardDir, () => {
     assertBindingActive(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId, input.expectedBindingRevision);
     const state = loadAndRecoverStateUnlocked(ctx, boardDir);
     const pending = state.pendingNudges.find(p => p.requestKey === input.requestKey);
@@ -1597,10 +1613,33 @@ export function markNudgeCrossed(
       || !nudgeTargetMatchesNode(found.node, pending.targetChatId, pending.targetTopicId)) {
       throw new SecretaryV2Error('secretary_task_not_found', `nudge task batch or target changed before crossing the wire`);
     }
-    pending.crossedAt = nowIso;
+    edit(pending);
     commitStateUnlocked(boardDir, state, ctx.faults);
-    return nowIso;
   });
+}
+
+function clearNudgeAutoMention(pending: PendingNudge): void {
+  pending.mentionOpenIds = [];
+  pending.requestFingerprint = buildNudgeFingerprint(pending);
+}
+
+export function dropNudgeAutoMention(ctx: StoreContext, input: NudgeClaimFence, executorOpenId: string): void {
+  updateUncrossedNudge(ctx, input, pending => {
+    if (pending.mentionOpenIds.length !== 1 || pending.mentionOpenIds[0] !== executorOpenId) {
+      throw new SecretaryV2Error('nudge_idempotency_conflict', 'nudge recipient changed before fallback');
+    }
+    clearNudgeAutoMention(pending);
+  });
+}
+
+/**
+ * 最终 beforeWrite 的所有异步检查之后、真正调飞书之前，锁内持久化发送边界。
+ * 只有尚未 crossed 的同代 claim 可以推进；此后的崩溃/网络结果一律按 unknown，不再重发。
+ */
+export function markNudgeCrossed(ctx: StoreContext, input: NudgeClaimFence & { now?: Date | number | string }): string {
+  const nowIso = formatBeijingIso(input.now ?? new Date());
+  updateUncrossedNudge(ctx, input, pending => { pending.crossedAt = nowIso; });
+  return nowIso;
 }
 
 /**
@@ -1695,6 +1734,7 @@ export function failNudgeSend(
       turnId: pending.turnId,
       createdAt: pending.createdAt,
       requestFingerprint: pending.requestFingerprint,
+      autoMentionIntent: pending.autoMentionIntent,
       ref: pending.ref,
       taskBatchId: pending.taskBatchId,
       targetChatId: pending.targetChatId,

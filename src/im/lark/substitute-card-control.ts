@@ -20,10 +20,7 @@ export interface SubstituteCardControl {
  *   • only group chats (p2p has no meaningful per-chat group toggle);
  *   • bot-level substitute mode must be enabled;
  *   • configured excludedChats (hard off) hides the button;
- *   • a configured chats allow-list must include this chat;
- *   • topic groups are hidden when the bot disabled topicGroups support.
- *     A strict cache miss is treated as unknown and hidden when topicGroups is
- *     false — a lenient `unknown → group` fallback must never prove flat mode.
+ *   • a configured chats allow-list must include this chat.
  */
 export function resolveSubstituteCardControl(
   larkAppId: string,
@@ -38,11 +35,6 @@ export function resolveSubstituteCardControl(
 
   const strictMode = getCachedChatModeStrict(larkAppId, chatId);
   if (strictMode === 'p2p') return undefined;
-  if (cfg.topicGroups === false) {
-    // topicGroups=false: only a proven flat group may show the toggle. A topic
-    // chat cannot use it, and an unproven mode is not safe to treat as flat.
-    if (strictMode !== 'group') return undefined;
-  }
 
   return { enabled: isSubstituteEnabledForChat(larkAppId, chatId) };
 }

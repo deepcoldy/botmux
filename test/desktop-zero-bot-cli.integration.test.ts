@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { listFleetApps } from '../src/desktop/host/fleet-apps.js';
 import { locateDashboard } from '../src/desktop/host/runtime-actions.js';
 import { createRuntimeService } from '../src/desktop/host/runtime-service.js';
@@ -14,6 +14,7 @@ import {
 } from '../src/desktop/host/zero-bot-lifecycle.js';
 import { readFleetState } from '../src/core/fleet-state-store.js';
 import { pidAlive } from '../src/core/fleet-supervisor.js';
+import { stagePersistentRuntime } from '../src/core/persistent-runtime.js';
 import {
   createDesktopHostLeaseRegistry,
   parseStopIfEmptyCliOutcome,
@@ -23,6 +24,21 @@ import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 const REPO_ROOT = resolve(import.meta.dirname, '..');
 const CLI_DIST = join(REPO_ROOT, 'dist', 'cli.js');
 const activeHomes: string[] = [];
+
+// `start` from a checkout first copies the build and all of node_modules into the
+// HOME's releases directory: gigabytes for every fresh HOME, and most of the 28-46s a
+// start took on a loaded runner. Run from a finished release it copies nothing, so the
+// cases share one; the first lifecycle case keeps starting from the checkout (CLI_DIST).
+let releases: string;
+let releaseRoot: string;
+const releaseCli = () => join(releaseRoot, 'dist', 'cli.js');
+
+beforeAll(() => {
+  releases = mkdtempSync(join(tmpdir(), 'botmux-0bot-releases-'));
+  releaseRoot = stagePersistentRuntime({ sourceRoot: REPO_ROOT, releasesDir: releases }).root;
+}, 120_000);
+
+afterAll(() => { rmSync(releases, { recursive: true, force: true }); });
 
 async function reserveFreePort(): Promise<number> {
   return new Promise((resolvePort, reject) => {
@@ -62,7 +78,7 @@ function cliEnv(home: string, port: number, extra: Record<string, string> = {}):
 
 function runCli(args: string[], env: NodeJS.ProcessEnv, timeoutMs = 40_000): { code: number; stdout: string; stderr: string } {
   try {
-    const stdout = execFileSync(process.execPath, [CLI_DIST, ...args], {
+    const stdout = execFileSync(process.execPath, [releaseCli(), ...args], {
       env,
       encoding: 'utf-8',
       timeout: timeoutMs,
@@ -164,6 +180,8 @@ describe('0-bot CLI + Desktop end-to-end onboarding lifecycle', () => {
       fs: { existsSync, readFileSync },
       bundledRuntime: bundled,
       fleetApps: () => listFleetApps(paths),
+      // This start copies the checkout (see above); the 30s default is for one that does not.
+      commandTimeoutMs: 90_000,
     });
 
     const lifecycle = createZeroBotLifecycle({
@@ -231,7 +249,7 @@ describe('0-bot CLI + Desktop end-to-end onboarding lifecycle', () => {
 
     const afterQuit = await lifecycle.runtime.getState();
     expect(afterQuit.status).toBe('not_configured');
-  }, 45_000);
+  }, 120_000);
 
   it('transitions seamlessly from 0-bot to 1-bot without restarting Dashboard and protects the 1-bot fleet from stop --if-empty', async () => {
     const home = makeTempHome();
@@ -244,8 +262,8 @@ describe('0-bot CLI + Desktop end-to-end onboarding lifecycle', () => {
     };
     const bundled = {
       kind: 'bundled' as const,
-      root: REPO_ROOT,
-      cliPath: CLI_DIST,
+      root: releaseRoot,
+      cliPath: releaseCli(),
       nodePath: process.execPath,
       version: '1.0.0',
       runtimeSource: 'bundled' as const,

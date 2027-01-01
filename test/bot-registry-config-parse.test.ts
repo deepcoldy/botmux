@@ -12,6 +12,14 @@ describe('Bot document delivery config parsing', () => {
   const parse = (extra: Record<string, unknown>) => parseBotConfigsFromText(JSON.stringify([
     { larkAppId: 'delivery', larkAppSecret: 'secret', cliId: 'codex', ...extra },
   ]))[0];
+  it('parses docCommentDefaultChatId and drops blank values', () => {
+    expect(parse({}).docCommentDefaultChatId).toBeUndefined();
+    expect(parse({ docCommentDefaultChatId: '  ' }).docCommentDefaultChatId).toBeUndefined();
+    expect(parse({ docCommentDefaultChatId: 123 }).docCommentDefaultChatId).toBeUndefined();
+    expect(parse({ docCommentDefaultChatId: 'om_thread' }).docCommentDefaultChatId).toBeUndefined();
+    expect(parse({ docCommentDefaultChatId: 'oc_bad id' }).docCommentDefaultChatId).toBeUndefined();
+    expect(parse({ docCommentDefaultChatId: ' oc_group1 ' }).docCommentDefaultChatId).toBe('oc_group1');
+  });
   it('preserves optional booleans without enabling an absent choice', () => {
     expect(parse({}).larkBotDocumentDelivery).toBeUndefined();
     expect(parse({ larkBotDocumentDelivery: false }).larkBotDocumentDelivery).toBe(false);
@@ -270,5 +278,29 @@ describe('internalTaskIngress bot config parsing', () => {
   it('passes a malformed enabled block through for the daemon fail-closed warning instead of silently dropping it', () => {
     const bad = { enabled: true, fixedChatId: 'not-a-chat', peers: [] };
     expect(parse(bad)?.internalTaskIngress).toEqual(bad);
+  });
+});
+
+describe('reactionEventTrigger bot config parsing', () => {
+  const parse = (reactionEventTrigger: unknown) => parseBotConfigsFromText(JSON.stringify([
+    { larkAppId: 'cli_reaction_parse', larkAppSecret: 'secret', cliId: 'codex', reactionEventTrigger },
+  ]))[0];
+
+  it('stays disabled when absent, false, or explicitly disabled', () => {
+    expect(parse(undefined)?.reactionEventTrigger).toBeUndefined();
+    expect(parse(false)?.reactionEventTrigger).toBeUndefined();
+    expect(parse({ enabled: false })?.reactionEventTrigger).toBeUndefined();
+    expect(parse({ enabled: false, emojis: ['OK'] })?.reactionEventTrigger).toBeUndefined();
+    expect(parse('OK')?.reactionEventTrigger).toBeUndefined();
+  });
+
+  it('accepts boolean shorthand true and object config with deduped emojis', () => {
+    expect(parse(true)?.reactionEventTrigger).toEqual({ enabled: true });
+    expect(parse({ enabled: true })?.reactionEventTrigger).toEqual({ enabled: true });
+    expect(parse({ enabled: true, emojis: [] })?.reactionEventTrigger).toEqual({ enabled: true });
+    expect(parse({ enabled: true, emojis: [' OK ', '', 123, 'THUMBSUP', 'OK'] })?.reactionEventTrigger).toEqual({
+      enabled: true,
+      emojis: ['OK', 'THUMBSUP'],
+    });
   });
 });

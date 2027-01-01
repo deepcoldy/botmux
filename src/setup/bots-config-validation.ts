@@ -4,6 +4,7 @@ import { parseExternalActorAuthorizationConfig } from '../services/external-acto
 import { retiredCli } from '../adapters/cli/retired-cli.js';
 import { normalizeCliRuntimeConfig, supportsConfiguredCliRuntime } from '../adapters/cli/runtime.js';
 import { normalizeSandboxMode, normalizeScratchStorage, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
+import { normalizeReadOnlyExtensions, normalizeReadOnlyToolOptions } from '../core/read-only-tool-options.js';
 import { normalizeBotActorOwnerBindings } from '../core/bot-actor-owner-binding.js';
 import { cliSupportsConfigDir, normalizeCliConfigDir } from '../core/cli-config-dir.js';
 import { normalizeCliLaunchMode, validateCliLaunchModeConfig } from '../core/cli-launch-mode.js';
@@ -25,6 +26,7 @@ import { normalizeTurnInactivityTimeoutMs } from '../services/turn-inactivity-wa
 import { normalizeOncallGroupPolicy } from '../services/oncall-group-policy.js';
 import { parseTriggerUserAuthConfig } from '../services/trigger-user-auth.js';
 import { normalizeVcMeetingListenerPolicy } from '../services/vc-meeting-listener-policy.js';
+import { normalizeVcMeetingListenerChatPolicy } from '../services/vc-meeting-listener-chat-policy.js';
 import { isQoderPermissionModeAllowed, normalizeQoderPermissionMode } from '../services/qoder-permission-mode.js';
 import { isLocalBotId } from './local-bot.js';
 import { isBotEntryDisabled } from '../core/bot-entry-disabled.js';
@@ -164,6 +166,7 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
 
       if (cliSupportsConfigDir(entryCliId)) {
         normalizeCliConfigDir(entry.cliConfigDir);
+        if (entryCliId === 'codex') normalizeCliConfigDir(entry.codexAdoptHistoryDir);
       }
       const credentialsSourceDir = normalizeCredentialsSourceDir(entry.credentialsSourceDir);
       if (credentialsSourceDir && entry.codexAuthSync === 'isolated') {
@@ -177,6 +180,8 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
       }
 
       const sandboxMode: SandboxMode = normalizeSandboxMode(entry.sandbox);
+      normalizeReadOnlyToolOptions(entry.readOnlyTools);
+      normalizeReadOnlyExtensions(entry.readOnlyExtensions);
       if (entry.scratchStorage !== undefined) {
         normalizeScratchStorage(entry.scratchStorage);
       }
@@ -289,6 +294,9 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
       }
       if (entry.vcMeetingAgent?.listenerPolicy !== undefined) {
         normalizeVcMeetingListenerPolicy(entry.vcMeetingAgent.listenerPolicy);
+      }
+      if (entry.vcMeetingAgent?.listenerChatPolicy !== undefined) {
+        normalizeVcMeetingListenerChatPolicy(entry.vcMeetingAgent.listenerChatPolicy);
       }
       if (entry.botActorOwnerBindings !== undefined) {
         normalizeBotActorOwnerBindings(entry.botActorOwnerBindings, `Bot config [${i}].botActorOwnerBindings`);

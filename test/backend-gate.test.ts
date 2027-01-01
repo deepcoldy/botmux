@@ -372,17 +372,27 @@ describe('hc wiring inside the worker spawn and web closures', () => {
   // （relayHcWebSnapshot / broadcastOwnedPaneReadOnlyFollowerGrid 有行为测试）；接线在后端事件的闭包里，必须带
   // 后端代际围栏，否则旧后端的迟到事件会把替换后的视图覆盖成上一代的屏幕。
   it('relays hc resync paints and size changes to web clients behind the backend generation fence', () => {
+    // The fence primitive itself has behavioral tests in worker-lifecycle-seams;
+    // this K2 guard pins its wiring to both hc web-viewer callbacks.
+    expect(workerSource).toContain('createBackendGenerationFence(observedBackend, () => backend)');
+
     // Both callbacks are bound to the session runtime (bindSessionRuntimeCallback).
-    const resync = workerSource.indexOf('backend.onScreenResync?.(bindSessionRuntimeCallback((snapshot) => {');
+    const resync = workerSource.indexOf(
+      'backend.onScreenResync?.(bindSessionRuntimeCallback(backendFence.guard((snapshot: string) => {',
+    );
     expect(resync).toBeGreaterThan(-1);
-    const resyncBody = workerSource.slice(resync, workerSource.indexOf('\n  }, true));\n', resync));
-    expect(resyncBody).toMatch(/if \(observedBackend !== backend\) return;[\s\S]*effectiveBackendType === 'hc'[\s\S]*relayHcWebSnapshot\(snapshot\)/);
-    const size = workerSource.indexOf('hcBackend?.onPaneSizeChange(bindSessionRuntimeCallback(() => {');
+    const resyncEnd = workerSource.indexOf('\n  }), true));\n', resync);
+    const resyncBody = workerSource.slice(resync, resyncEnd);
+    expect(resyncBody).toMatch(/effectiveBackendType === 'hc'[\s\S]*relayHcWebSnapshot\(snapshot\)/);
+    const size = workerSource.indexOf(
+      'hcBackend?.onPaneSizeChange(bindSessionRuntimeCallback(backendFence.guard(() => {',
+    );
     expect(size).toBeGreaterThan(resync);
     // K2 护栏：尺寸回调必须先过后端代际围栏再广播。围栏与广播之间允许插入
     // observedPaneGridRevision / 视口存证失效等同级语句；切片已收口到本回调体，
     // 非贪婪匹配仍钉死「围栏在前、广播在后」的顺序不变量。
-    expect(workerSource.slice(size, workerSource.indexOf('}, true));', size)))
-      .toMatch(/if \(observedBackend !== backend\) return;[\s\S]*?broadcastOwnedPaneReadOnlyFollowerGrid\(\);/);
+    const sizeEnd = workerSource.indexOf('}), true));', size);
+    expect(workerSource.slice(size, sizeEnd))
+      .toMatch(/backendFence\.guard\([\s\S]*?broadcastOwnedPaneReadOnlyFollowerGrid\(\);/);
   });
 });

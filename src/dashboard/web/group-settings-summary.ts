@@ -18,6 +18,7 @@ export interface SettingCell {
 export const BOT_SETTING_COLUMNS = [
   'role',
   'replyMode',
+  'chatPolicy',
   'oncall',
   'model',
   'serialInput',
@@ -45,6 +46,38 @@ export function summarizeBotSettings(
     : reply.inherited
       ? { text: tr('groups.summary.roleInherit'), tone: 'off' as const, detail: tr('groups.summary.inherit', { value: tr(MODE_LABEL_KEY[reply.effective]) }) }
       : on(tr(MODE_LABEL_KEY[reply.effective]));
+
+  const gcp = member.groupChatPolicy;
+  let chatPolicy: SettingCell;
+  if (!gcp) {
+    chatPolicy = off('—');
+  } else {
+    const hOpen = gcp.resolved.humans.effective === 'open';
+    const bOpen = gcp.resolved.bots.effective === 'open';
+    const accessPart = hOpen && bOpen
+      ? tr('groups.summary.chatPolicyFreeAll')
+      : hOpen
+        ? tr('groups.summary.chatPolicyFreeHumans')
+        : bOpen
+          ? tr('groups.summary.chatPolicyFreeBots')
+          : tr('groups.summary.chatPolicyOriginal');
+    const rEff = gcp.resolved.botRounds.effective;
+    const roundPart = rEff.mode === 'confirm'
+      ? tr('groups.summary.chatPolicyConfirm', { n: rEff.maxRounds })
+      : rEff.mode === 'pause'
+        ? tr('groups.summary.chatPolicyPause', { n: rEff.maxRounds })
+        : tr('groups.summary.chatPolicyUnlimited');
+    const hasChatOverride = gcp.override !== null;
+    const isNonDefault = hOpen || bOpen || rEff.mode !== 'unlimited';
+    const detail = `${accessPart} · ${roundPart}`;
+    if (hasChatOverride) {
+      chatPolicy = { text: detail, tone: 'on', detail };
+    } else if (isNonDefault) {
+      chatPolicy = { text: tr('groups.summary.inherit', { value: detail }), tone: 'on', detail };
+    } else {
+      chatPolicy = { text: tr('groups.summary.roleInherit'), tone: 'off', detail };
+    }
+  }
 
   const dir = member.oncallChat?.workingDir?.trim();
   const oncall = dir ? on(dir) : off(tr('groups.summary.off'));
@@ -87,9 +120,10 @@ export function summarizeBotSettings(
   return {
     role: member.hasRole ? on(tr('groups.summary.roleChat')) : off(tr('groups.summary.roleInherit')),
     replyMode,
+    chatPolicy,
     oncall,
     model,
-    serialInput: member.serialInput ? on(tr('groups.summary.on')) : off(tr('groups.summary.off')),
+    serialInput: member.serialInput ? on(tr(member.serialInput === 'others' ? 'groups.summary.serialOthers' : 'groups.summary.on')) : off(tr('groups.summary.off')),
     idleClose,
     cardMode,
     pin,

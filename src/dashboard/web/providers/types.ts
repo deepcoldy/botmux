@@ -41,9 +41,9 @@ export interface ProviderDeploymentCapabilities {
  * 页面按它决定显示哪些开关，命令面板经 {@link CARD_BEHAVIOR_FIELD_LABEL_KEYS} 换成配置项键。
  */
 export type CardBehaviorField =
-  | 'replyCardMode' | 'disableStreamingCard' | 'silentTurnReactions' | 'receivedReactionEmoji' | 'doneReactionEmoji' | 'suppressResumeSuccessNotice' | 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand' | 'goalStatusCard'
+  | 'replyCardMode' | 'disableStreamingCard' | 'silentTurnReactions' | 'silentTurnReceipt' | 'silentTurnRecheck' | 'receivedReactionEmoji' | 'doneReactionEmoji' | 'reactionEventTrigger' | 'suppressResumeSuccessNotice' | 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand' | 'goalStatusCard'
   | 'cotEnabled' | 'cotShowThinking' | 'replyCardShowTools' | 'replyCardNativeCot' | 'replyCardMermaid' | 'pinStreamingCard'
-  | 'replyFooterEnabled' | 'replyFooterBrand' | 'replyFooterConsole' | 'replyFooterModel' | 'replyFooterEffortSource' | 'replyFooterUsage' | 'replyFooterTokens' | 'replyFooterTemplate'
+  | 'replyFooterEnabled' | 'replyFooterBrand' | 'replyFooterConsole' | 'replyFooterModel' | 'replyFooterEffortSource' | 'replyFooterUsage' | 'replyFooterTokens' | 'replyFooterQuotaRemaining' | 'replyFooterQuotaReset' | 'replyFooterTemplate'
   | 'replyFooterRecipients' | 'replyFooterSession' | 'replyFooterContextSharing' | 'replyFooterCompact' | 'replyFooterVoice' | 'showReplyTiming' | 'usageDisplay'
   | 'writableTerminalLinkInCard' | 'replyCardActions' | 'privateCard' | 'taskProgressInCard';
 

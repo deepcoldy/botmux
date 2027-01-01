@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { config } from '../config.js';
@@ -8,6 +8,7 @@ import {
   runDurableConfigMutation,
 } from './durable-config-mutation.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import { resolveDurableConfigMutationPath } from '../utils/durable-config-path.js';
 import { withFileLock } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
 
@@ -88,12 +89,12 @@ export function groupContextSettingsStorePath(dataDir: string = config.session.d
     if (!isAbsolute(configured)) {
       throw new Error(`${GROUP_CONTEXT_SETTINGS_FILE_ENV} must be an absolute path`);
     }
-    return configured;
+    return resolveDurableConfigMutationPath(configured);
   }
   if (process.env.BOTMUX_COORDINATION_MODE?.trim() === 'primary') {
     throw new Error(`${GROUP_CONTEXT_SETTINGS_FILE_ENV} is required in primary mode`);
   }
-  return join(dataDir, GROUP_CONTEXT_SETTINGS_STORE_FILE);
+  return resolveDurableConfigMutationPath(join(dataDir, GROUP_CONTEXT_SETTINGS_STORE_FILE));
 }
 
 function emptyRegistry(): GroupContextSettingsRegistry {
@@ -130,21 +131,33 @@ function validateSettings(value: unknown, label: string): asserts value is Group
 }
 
 function readRegistry(path: string): GroupContextSettingsRegistry {
+  path = resolveDurableConfigMutationPath(path);
   if (!existsSync(path)) return emptyRegistry();
   return parseRegistry(JSON.parse(readFileSync(path, 'utf8')));
 }
 
 /** Read and validate the settings file off the event loop; a missing file is
  *  the empty registry, anything invalid rejects. */
-export async function readGroupContextSettingsDocument(path: string): Promise<GroupContextSettingsRegistry> {
-  let text: string;
+export async function readGroupContextSettingsDocumentWithProof(path: string): Promise<{
+  document: GroupContextSettingsRegistry;
+  fileSha256: string;
+}> {
+  path = resolveDurableConfigMutationPath(path);
+  let bytes: Buffer;
   try {
-    text = await readFile(path, 'utf8');
+    bytes = await readFile(path);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    return emptyRegistry();
+    bytes = Buffer.from('{"schemaVersion":1,"configs":{}}\n', 'utf8');
   }
-  return parseRegistry(JSON.parse(text));
+  return {
+    document: parseRegistry(JSON.parse(bytes.toString('utf8'))),
+    fileSha256: createHash('sha256').update(bytes).digest('hex'),
+  };
+}
+
+export async function readGroupContextSettingsDocument(path: string): Promise<GroupContextSettingsRegistry> {
+  return (await readGroupContextSettingsDocumentWithProof(path)).document;
 }
 
 function validateChatConfigs(configs: Record<string, unknown>, label: string): void {
@@ -348,10 +361,10 @@ export async function setGroupContextSettings(
   return runDurableConfigMutation({
     scope: 'group-context',
     path,
-    mutation: async () => {
+    mutation: async boundPath => {
       let result!: GroupContextSettings;
-      await withFileLock(path, async () => {
-        const registry = readRegistry(path);
+      await withFileLock(boundPath, async () => {
+        const registry = readRegistry(boundPath);
         const previous = effectiveSettings(resolveStoredSettings(registry, appId, chatId));
         result = { ...previous, ...patch };
         if (result.enabled) result.mode = 'progress';
@@ -364,7 +377,7 @@ export async function setGroupContextSettings(
         const bots = registry.botConfigs ??= {};
         const own = Object.hasOwn(bots, appId) ? bots[appId]! : (bots[appId] = {});
         own[chatId] = result;
-        writeRegistry(path, registry);
+        writeRegistry(boundPath, registry);
         if (registrySnapshot?.path === path) registrySnapshot.publish?.(registry);
       });
       return { ...result };

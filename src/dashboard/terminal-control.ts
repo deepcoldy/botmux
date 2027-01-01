@@ -27,6 +27,9 @@ export interface TerminalDashboardActor {
    * are permanently read-only and cannot promote themselves via takeover.
    */
   terminalCapability?: 'controlled' | 'owner' | 'readonly';
+  /** Platform-injected union principal for exact-person authorization gates.
+   * Role/capability alone never substitutes for this identity. */
+  principalUnionId?: string;
   /**
    * #2004: a central-platform visitor the platform let in WITHOUT a sign-in —
    * the terminal subdomain allows anonymous read-only viewing, and such a

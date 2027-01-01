@@ -61,6 +61,28 @@ describe('dashboard grant defaults', () => {
     vi.restoreAllMocks();
   });
 
+  it('keeps the quota override on invalid numeric input, but allows a deliberate clear', async () => {
+    const requests = installServer({ quota: 5 });
+    const validity = { badInput: true };
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(GrantSection, {
+        bot: { larkAppId: 'app_grant', messageQuotaDefaultLimit: 5 }, patchBot: vi.fn(),
+      }), {
+        createNodeMock: el => (el.props as { 'data-input'?: string })['data-input'] === 'quotaLimit' ? { validity } : null,
+      });
+    });
+    const input = renderer.root.findByProps({ 'data-input': 'quotaLimit' });
+    act(() => input.props.onChange({ currentTarget: { value: '' } }));
+    await flushAction(() => input.props.onBlur());
+    expect(requests).toHaveLength(0);
+    expect(input.props['aria-invalid']).toBe(true);
+    validity.badInput = false;
+    await flushAction(() => input.props.onBlur());
+    expect(requests.map(req => req.body)).toEqual([{ messageQuotaDefaultLimit: null }]);
+    act(() => renderer.unmount());
+  });
+
   it('shows the built-in values without save or reset buttons', () => {
     const requests = installServer();
     const { root } = renderGrantSection();
@@ -493,6 +515,32 @@ describe('dashboard grant defaults', () => {
     expect(requests).toEqual([{ url: '/api/bots/app_grant/grant-prefs', body: { grantRequestToOwnerDm: true } }]);
     expect(patchBot).toHaveBeenCalledWith('app_grant', expect.objectContaining({ grantRequestToOwnerDm: true }));
     expect(root.findByProps({ 'data-action': 'toggle-grant-request-owner-dm' }).props.checked).toBe(true);
+  });
+
+  it('saves the blocked-DM reply on blur, clears it when emptied and restores it when the save fails', async () => {
+    const requests: any[] = [];
+    let ok = true;
+    (globalThis as any).fetch = vi.fn(async (_url: string, init?: any) => {
+      const body = JSON.parse(init?.body ?? '{}');
+      requests.push(body);
+      return { ok, status: ok ? 200 : 500, json: async () => (ok ? { ok: true, ...body } : { ok: false, error: 'boom' }) } as any;
+    });
+    const { root, patchBot } = renderGrantSection({ p2pDeniedReply: '旧文案' });
+    const input = () => root.findByProps({ 'data-input': 'p2pDeniedReply' });
+    const edit = async (value: string) => {
+      await flushAction(() => input().props.onChange({ currentTarget: { value } }));
+      await flushAction(() => input().props.onBlur());
+    };
+    expect(input().props.value).toBe('旧文案');
+    await edit(' 旧文案 ');
+    expect(requests).toEqual([]);
+    await edit(' 去群里找我 ');
+    await edit('');
+    expect(requests).toEqual([{ p2pDeniedReply: '去群里找我' }, { p2pDeniedReply: null }]);
+    expect(patchBot).toHaveBeenLastCalledWith('app_grant', expect.objectContaining({ p2pDeniedReply: null }));
+    ok = false;
+    await edit('存不上');
+    expect(input().props.value).toBe('旧文案');
   });
 
   it('shows the same-owner bot trust toggle on by default and saves turning it off', async () => {

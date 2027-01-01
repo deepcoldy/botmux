@@ -15,6 +15,7 @@
  */
 import { readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDefaultChatWatch, normalizeDocCommentDefaultChatId } from '../core/doc-comment-routing.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withManagedDirectories } from './managed-directory-retention.js';
 
@@ -89,6 +90,10 @@ export interface DocSubscription {
   sessionAnchor: string;
   /** 显式绑定会话的 sessionId。文档原生 watch 不绑定 session；旧记录会迁移清除。 */
   sessionId?: string;
+  /** 缺失时兼容旧显式绑定，即使旧行没有 sessionId。 */
+  routeKind?: 'default-chat';
+  /** 仅自动登记占位时持有。审计通过或重新登记后，旧事件不能再删除该行。 */
+  autoSubRollbackId?: string;
   /** 会话 scope —— 重订阅 / 落点路由时要知道。 */
   scope: 'thread' | 'chat';
   /** 显式绑定的群；文档原生 watch 与 sessionAnchor 同为内部 watch 地址。 */
@@ -172,6 +177,28 @@ export function docWatchAnchor(fileToken: string): string {
   return `doc:${fileToken}:watch`;
 }
 
+/** Anchor for a doc comment that has no explicit subscription yet: the bot's
+ *  configured `docCommentDefaultChatId` (its chat-scope group session answers)
+ *  when set, else the per-document doc-native watch anchor. */
+export function docCommentWatchAnchor(fileToken: string, defaultChatId?: string): string {
+  return normalizeDocCommentDefaultChatId(defaultChatId) ?? docWatchAnchor(fileToken);
+}
+
+/** Apply the group default only at registration. Editing the watch must not
+ *  move an existing document or thread into a different conversation. */
+export function docWatchRoute(fileToken: string, defaultChatId?: string, existing?: DocSubscription | null):
+  Pick<DocSubscription, 'sessionAnchor' | 'sessionId' | 'scope' | 'chatId' | 'routeKind'> {
+  if (existing && !isDocNativeWatchSubscription(existing)) {
+    const { sessionAnchor, sessionId, scope, chatId, routeKind } = existing;
+    return { sessionAnchor, sessionId, scope, chatId, routeKind };
+  }
+  const anchor = docCommentWatchAnchor(fileToken, existing ? undefined : defaultChatId);
+  return {
+    sessionAnchor: anchor, sessionId: undefined, scope: 'chat', chatId: anchor,
+    routeKind: anchor.startsWith('oc_') ? 'default-chat' : undefined,
+  };
+}
+
 export function docCommentThreadAnchor(fileToken: string, commentId: string): string {
   return `doc:${fileToken}:${commentId}`;
 }
@@ -221,6 +248,17 @@ function writeFile(dataDir: string, larkAppId: string, data: FileShape): void {
     atomicWriteFileSync(filePath(dataDir, larkAppId), JSON.stringify(data, null, 2) + '\n'));
 }
 
+/** A push has already been ACKed. Retry a transient failure once with the
+ *  same snapshot, synchronously so another writer cannot interleave. */
+function writeDeliveryState(dataDir: string, larkAppId: string, data: FileShape, watch: DocSubscription): void {
+  try {
+    writeFile(dataDir, larkAppId, data);
+  } catch (error) {
+    if (!watch.autoSubRollbackId && !isDefaultChatWatch(watch)) throw error;
+    writeFile(dataDir, larkAppId, data);
+  }
+}
+
 /**
  * 新增 / 覆盖一条订阅（fileToken 主键）。显式绑定模式下会覆盖旧会话绑定；
  * 文档原生 watch 模式下只覆盖文档级监听配置。返回旧订阅供调用方提示。
@@ -243,6 +281,9 @@ export function putDocSubscription(
   const data = readFile(dataDir, larkAppId);
   const previous = data[sub.fileToken];
   const next: DocSubscription = { ...sub };
+  // A Dashboard save can preserve every route and provenance field. The save
+  // itself transfers ownership, even when only the directory changed.
+  if (previous) delete next.autoSubRollbackId;
   // 未决 WS 投递是功能状态：调用方没显式带时一律保住，不能因一次重写而丢重试队列。
   if (previous?.pendingDocCommentDeliveries && next.pendingDocCommentDeliveries === undefined) {
     next.pendingDocCommentDeliveries = previous.pendingDocCommentDeliveries;
@@ -255,8 +296,28 @@ export function putDocSubscription(
     }
   }
   data[sub.fileToken] = next;
-  writeFile(dataDir, larkAppId, data);
+  writeDeliveryState(dataDir, larkAppId, data, next);
   return { previous };
+}
+
+/** Compare and settle the exact placeholder in one synchronous store update.
+ *  A competing registration or an audited delivery has already claimed it
+ *  when the id no longer matches. Never restore a stale event snapshot. */
+export function settleDocAutoSubscription(
+  dataDir: string,
+  larkAppId: string,
+  sub: DocSubscription,
+  action: 'confirm' | 'rollback',
+): void {
+  if (!sub.autoSubRollbackId) return;
+  const data = readFile(dataDir, larkAppId);
+  const current = data[sub.fileToken];
+  if (current?.autoSubRollbackId !== sub.autoSubRollbackId) return;
+  if (action === 'confirm') delete current.autoSubRollbackId;
+  else delete data[sub.fileToken];
+  // The original registration retains its ID even after confirmation has
+  // removed it from the snapshot being written.
+  writeDeliveryState(dataDir, larkAppId, data, sub);
 }
 
 /**
@@ -370,6 +431,7 @@ export function setCommentTriggerMode(
   const sub = data[fileToken];
   if (!sub) return false;
   sub.commentTriggerMode = mode;
+  delete sub.autoSubRollbackId;
   if (ownerOpenId) sub.ownerOpenId = ownerOpenId;
   writeFile(dataDir, larkAppId, data);
   return true;
@@ -417,7 +479,7 @@ export function upsertPendingDocCommentDelivery(
       : delivery;
   } else pending.push(delivery);
   sub.pendingDocCommentDeliveries = pending;
-  writeFile(dataDir, larkAppId, data);
+  writeDeliveryState(dataDir, larkAppId, data, sub);
   return true;
 }
 
@@ -432,7 +494,11 @@ export function settleDocCommentWsDelivery(
   const sub = getDocSubscription(dataDir, larkAppId, fileToken);
   if (!sub) return 'stopped';
   if (accepted) {
-    if (sub.managedBy === 'watch-comment' && sub.commentTriggerMode === 'all') {
+    // On group recovery the WS retry and poller can see the same reply in
+    // one tick. Keep the acceptance marker until the cursor commits.
+    const waitingForCursor = sub.commentTriggerMode === 'all'
+      || (isDefaultChatWatch(sub) && sub.commentTriggerMode === 'owner-mention');
+    if (sub.managedBy === 'watch-comment' && waitingForCursor) {
       upsertPendingDocCommentDelivery(dataDir, larkAppId, fileToken, {
         ...delivery,
         acceptedAt: Date.now(),

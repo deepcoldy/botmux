@@ -1,8 +1,8 @@
 /**
- * cot-tool-display.ts — CoT 工具名称友好化、MCP 前缀精简、摘要提取与安全脱敏裁剪。
+ * cot-tool-display.ts — CoT 工具名称解析、MCP 前缀精简、统一分类、标题格式化与安全脱敏裁剪。
  *
- * 零依赖纯函数模块（仅使用语言内建），供 `cot-subject.ts`（转写层 dependency-free）
- * 与 `task-progress-activity.ts` 共用，消除散落在各处的工具名清洗、分类与截断逻辑。
+ * 零依赖纯函数模块（仅使用语言内建），供 `cot-subject.ts`（转写层 dependency-free）、
+ * `task-progress-activity.ts` 与 `cot-message.ts` 共用，统一工具名清洗、分类、标题渲染与脱敏规则。
  */
 
 /** 工具显示名称默认最大长度（单行标题内紧凑展示）。 */
@@ -10,8 +10,6 @@ export const COT_TOOL_LABEL_MAX_CHARS = 48;
 
 /** 脱敏替换占位符。 */
 export const COT_REDACTED_PLACEHOLDER = '[REDACTED]';
-
-export type ToolDisplayLocale = 'zh' | 'en';
 
 export type ToolDisplayCategory =
   | 'shell'
@@ -22,6 +20,8 @@ export type ToolDisplayCategory =
   | 'find_files'
   | 'web_search'
   | 'web_fetch'
+  | 'subagent'
+  | 'swarm'
   | 'task'
   | 'skill'
   | 'mcp'
@@ -42,28 +42,27 @@ export interface ParsedToolName {
   canonicalName: string;
 }
 
-export interface HumanizeToolNameOptions {
-  locale?: ToolDisplayLocale;
-  maxChars?: number;
+export interface ToolDisplayMeta {
+  icon: string;
+  labelKey: string;
+  /** 面向人类的短工具名：MCP 为 `server/tool`，普通工具为剥离命名空间并安全裁剪后的名称。 */
+  displayName: string;
+  isMcp: boolean;
+  category: ToolDisplayCategory;
 }
 
 export interface SanitizeToolSubjectOptions {
-  /** 是否把 `/Users/<name>/...`、`/home/<name>/...`、`C:\Users\<name>\...` 缩写为 `~/...`。默认 true。 */
-  shortenHomePath?: boolean;
   /** 可选显示截断上限（不传则不截断）。 */
   maxChars?: number;
 }
 
-export interface FormatToolTitleOptions {
-  locale?: ToolDisplayLocale;
-  /** 显式传入的已提取主题（优先级高于从 args/input 提取）。 */
-  subject?: string;
-  /** 工具标签上限，默认 `COT_TOOL_LABEL_MAX_CHARS`。 */
-  maxLabelChars?: number;
-  /** 主题摘要上限，默认 80。 */
-  maxSubjectChars?: number;
-  /** 是否缩写本地主目录路径，默认 true。 */
-  shortenHomePath?: boolean;
+export interface FormatToolTitleInput {
+  name: string;
+  subject: string;
+  compact?: boolean;
+  meta?: ToolDisplayMeta;
+  /** 由调用方接入仓库既有 `t(labelKey, { name }, locale)`，不维护平行文案表。 */
+  resolveLabel: (labelKey: string, displayName: string) => string;
 }
 
 const NAMESPACE_PREFIX_RE = /^(?:default_api|functions|tools|tool|builtin)[:.]/i;
@@ -202,118 +201,128 @@ export function parseToolName(rawName: string): ParsedToolName {
   };
 }
 
-const CANONICAL_CATEGORY_MAP: Readonly<Record<string, Exclude<ToolDisplayCategory, 'mcp' | 'other'>>> = {
+/** 使用 Map 避免命中 `Object.prototype`（如 `constructor`/`toString`/`__proto__`）。 */
+const CANONICAL_CATEGORY_MAP: ReadonlyMap<string, Exclude<ToolDisplayCategory, 'mcp' | 'other'>> = new Map([
   // Shell / 命令执行
-  bash: 'shell',
-  shell: 'shell',
-  exec: 'shell',
-  exec_command: 'shell',
-  run_command: 'shell',
-  run_terminal_cmd: 'shell',
-  terminal: 'shell',
-  command_status: 'shell',
-  send_command_input: 'shell',
+  ['bash', 'shell'],
+  ['shell', 'shell'],
+  ['exec', 'shell'],
+  ['exec_command', 'shell'],
+  ['run_command', 'shell'],
+  ['run_terminal_cmd', 'shell'],
+  ['terminal', 'shell'],
+  ['command_status', 'shell'],
+  ['send_command_input', 'shell'],
 
   // 读取文件
-  read: 'read',
-  read_file: 'read',
-  view_file: 'read',
-  view_file_outline: 'read',
-  view_code_item: 'read',
-  open_file: 'read',
-  read_notebook: 'read',
-  notebook_read: 'read',
-  cat: 'read',
+  ['read', 'read'],
+  ['read_file', 'read'],
+  ['view_file', 'read'],
+  ['view_file_outline', 'read'],
+  ['view_code_item', 'read'],
+  ['open_file', 'read'],
+  ['read_notebook', 'read'],
+  ['notebook_read', 'read'],
+  ['cat', 'read'],
 
   // 写入文件
-  write: 'write',
-  write_file: 'write',
-  write_to_file: 'write',
-  create_file: 'write',
-  save_file: 'write',
+  ['write', 'write'],
+  ['write_file', 'write'],
+  ['write_to_file', 'write'],
+  ['create_file', 'write'],
+  ['save_file', 'write'],
 
   // 编辑文件
-  edit: 'edit',
-  edit_file: 'edit',
-  multi_edit: 'edit',
-  notebook_edit: 'edit',
-  apply_patch: 'edit',
-  replace_file_content: 'edit',
-  multi_replace_file_content: 'edit',
-  str_replace_editor: 'edit',
-  patch_file: 'edit',
-  update_file: 'edit',
+  ['edit', 'edit'],
+  ['edit_file', 'edit'],
+  ['multi_edit', 'edit'],
+  ['notebook_edit', 'edit'],
+  ['apply_patch', 'edit'],
+  ['replace_file_content', 'edit'],
+  ['multi_replace_file_content', 'edit'],
+  ['str_replace_editor', 'edit'],
+  ['patch_file', 'edit'],
+  ['update_file', 'edit'],
 
   // 代码/文本检索
-  grep: 'search_code',
-  grep_search: 'search_code',
-  ripgrep: 'search_code',
-  rg: 'search_code',
-  search_code: 'search_code',
-  search_files: 'search_code',
-  find_in_files: 'search_code',
-  codebase_search: 'search_code',
-  fast_batch_search: 'search_code',
-  find_symbol: 'search_code',
-  find_referencing_symbols: 'search_code',
+  ['grep', 'search_code'],
+  ['grep_search', 'search_code'],
+  ['ripgrep', 'search_code'],
+  ['rg', 'search_code'],
+  ['search_code', 'search_code'],
+  ['search_files', 'search_code'],
+  ['find_in_files', 'search_code'],
+  ['codebase_search', 'search_code'],
+  ['fast_batch_search', 'search_code'],
+  ['find_symbol', 'search_code'],
+  ['find_referencing_symbols', 'search_code'],
 
   // 文件查找与目录列举
-  glob: 'find_files',
-  find_by_name: 'find_files',
-  find_files: 'find_files',
-  list_dir: 'find_files',
-  list_files: 'find_files',
-  ls: 'find_files',
-  search_dir: 'find_files',
+  ['glob', 'find_files'],
+  ['find_by_name', 'find_files'],
+  ['find_files', 'find_files'],
+  ['list_dir', 'find_files'],
+  ['list_files', 'find_files'],
+  ['ls', 'find_files'],
+  ['search_dir', 'find_files'],
 
   // 网络搜索
-  web_search: 'web_search',
-  search_web: 'web_search',
-  google_search: 'web_search',
-  internet_search: 'web_search',
+  ['web_search', 'web_search'],
+  ['search_web', 'web_search'],
+  ['google_search', 'web_search'],
+  ['internet_search', 'web_search'],
 
   // 网页抓取
-  web_fetch: 'web_fetch',
-  fetch_url: 'web_fetch',
-  read_url_content: 'web_fetch',
-  open_url: 'web_fetch',
-  http_fetch: 'web_fetch',
+  ['web_fetch', 'web_fetch'],
+  ['fetch_url', 'web_fetch'],
+  ['read_url_content', 'web_fetch'],
+  ['open_url', 'web_fetch'],
+  ['http_fetch', 'web_fetch'],
 
-  // 任务与子代理
-  task: 'task',
-  task_create: 'task',
-  task_update: 'task',
-  invoke_subagent: 'task',
-  agent: 'task',
-  todo_write: 'task',
-  update_plan: 'task',
+  // 子代理与 Swarm 协作
+  ['invoke_subagent', 'subagent'],
+  ['define_subagent', 'subagent'],
+  ['manage_subagents', 'subagent'],
+  ['swarm', 'swarm'],
+
+  // 任务与计划
+  ['task', 'task'],
+  ['task_create', 'task'],
+  ['task_update', 'task'],
+  ['task_get', 'task'],
+  ['task_list', 'task'],
+  ['agent', 'task'],
+  ['todo_write', 'task'],
+  ['update_plan', 'task'],
 
   // 技能与资源
-  skill: 'skill',
-  read_resource: 'skill',
-  list_resources: 'skill',
-};
+  ['skill', 'skill'],
+  ['read_resource', 'skill'],
+  ['list_resources', 'skill'],
+]);
 
-const CATEGORY_FRIENDLY_LABELS: Readonly<
-  Record<Exclude<ToolDisplayCategory, 'mcp' | 'other'>, readonly [zh: string, en: string]>
-> = {
-  shell: ['执行命令', 'Run command'],
-  read: ['读取文件', 'Read file'],
-  write: ['写入文件', 'Write file'],
-  edit: ['编辑文件', 'Edit file'],
-  search_code: ['搜索代码', 'Search code'],
-  find_files: ['查找文件', 'Find files'],
-  web_search: ['搜索网页', 'Web search'],
-  web_fetch: ['获取网页', 'Fetch URL'],
-  task: ['任务处理', 'Task'],
-  skill: ['调用技能', 'Skill'],
-};
+const CATEGORY_META_MAP: ReadonlyMap<ToolDisplayCategory, { icon: string; labelKey: string }> = new Map([
+  ['shell', { icon: 'bash', labelKey: 'cot.tool.bash' }],
+  ['read', { icon: 'read', labelKey: 'cot.tool.read' }],
+  ['write', { icon: 'write', labelKey: 'cot.tool.write' }],
+  ['edit', { icon: 'write', labelKey: 'cot.tool.write' }],
+  ['search_code', { icon: 'search', labelKey: 'cot.tool.search' }],
+  ['find_files', { icon: 'search', labelKey: 'cot.tool.search' }],
+  ['web_search', { icon: 'search', labelKey: 'cot.tool.search' }],
+  ['web_fetch', { icon: 'search', labelKey: 'cot.tool.search' }],
+  ['subagent', { icon: 'task', labelKey: 'cot.tool.subagent' }],
+  ['swarm', { icon: 'task', labelKey: 'cot.tool.swarm' }],
+  ['task', { icon: 'task', labelKey: 'cot.tool.task' }],
+  ['skill', { icon: 'default', labelKey: 'cot.tool.skill' }],
+  ['mcp', { icon: 'default', labelKey: 'cot.tool.default' }],
+  ['other', { icon: 'default', labelKey: 'cot.tool.default' }],
+]);
 
 /** 归类原始工具名到统一显示类别（兼容命名空间前缀与 MCP 工具的核心名）。 */
 export function classifyToolDisplayCategory(rawName: string): ToolDisplayCategory {
   const parsed = parseToolName(rawName);
   if (!parsed.canonicalName) return 'other';
-  const mapped = CANONICAL_CATEGORY_MAP[parsed.canonicalName];
+  const mapped = CANONICAL_CATEGORY_MAP.get(parsed.canonicalName);
   if (mapped) return mapped;
   return parsed.isMcp ? 'mcp' : 'other';
 }
@@ -356,46 +365,77 @@ export function simplifyMcpToolName(rawName: string, maxChars = COT_TOOL_LABEL_M
   return truncateDisplayText(compact, maxChars);
 }
 
-/** 将原始工具名映射为面向人类的友好短标签。
- *  - 内置常见工具映射为中/英文友好标签（如 `default_api:run_command` -> `执行命令`）；
- *  - MCP 工具精简为 `server/tool`（保留 server 辨识度并去掉 `mcp_xxx_xxx_` 重复前缀）；
- *  - 其余未知工具剥离命名空间前缀并安全裁剪。 */
-export function humanizeToolName(rawName: string, options: HumanizeToolNameOptions = {}): string {
-  const { locale = 'zh', maxChars = COT_TOOL_LABEL_MAX_CHARS } = options;
+/** 解析工具在飞书 CoT 气泡中的图标、i18n labelKey 与精简显示名。
+ *  - 先命中精确 canonical 分类表；
+ *  - 非精确命中时按核心工具名子串回退（延续原有 `toolMeta` 跨 CLI 兼容语义）；
+ *  - MCP 工具保留精简后的 `server/tool` 显示名，同时沿用核心动作的语义图标。 */
+export function resolveToolDisplayMeta(rawName: string, maxChars = COT_TOOL_LABEL_MAX_CHARS): ToolDisplayMeta {
   const parsed = parseToolName(rawName);
-  if (!parsed.raw) return '';
-  if (parsed.isMcp) {
-    return simplifyMcpToolName(rawName, maxChars);
+  const displayName = parsed.isMcp
+    ? simplifyMcpToolName(rawName, maxChars)
+    : truncateDisplayText(parsed.stripped, maxChars);
+  const exactCategory = parsed.canonicalName ? CANONICAL_CATEGORY_MAP.get(parsed.canonicalName) : undefined;
+  if (exactCategory) {
+    const meta = CATEGORY_META_MAP.get(exactCategory)!;
+    return {
+      icon: meta.icon,
+      labelKey: meta.labelKey,
+      displayName,
+      isMcp: parsed.isMcp,
+      category: exactCategory,
+    };
   }
-  const known = CANONICAL_CATEGORY_MAP[parsed.canonicalName];
-  if (known) {
-    return CATEGORY_FRIENDLY_LABELS[known][locale === 'en' ? 1 : 0];
+
+  const n = parsed.toolName.toLowerCase();
+  if (n.includes('bash') || n.includes('shell') || n.includes('command') || /(^|[^a-z])exec([^a-z]|$)/.test(n)) {
+    return { icon: 'bash', labelKey: 'cot.tool.bash', displayName, isMcp: parsed.isMcp, category: 'shell' };
   }
-  return truncateDisplayText(parsed.stripped, maxChars);
+  if (n.includes('write') || n.includes('edit') || n.includes('patch')) {
+    return { icon: 'write', labelKey: 'cot.tool.write', displayName, isMcp: parsed.isMcp, category: 'edit' };
+  }
+  if (n.includes('read') || n.includes('notebook')) {
+    return { icon: 'read', labelKey: 'cot.tool.read', displayName, isMcp: parsed.isMcp, category: 'read' };
+  }
+  if (n.includes('grep') || n.includes('glob') || n.includes('search') || n.includes('fetch')) {
+    return { icon: 'search', labelKey: 'cot.tool.search', displayName, isMcp: parsed.isMcp, category: 'search_code' };
+  }
+  if (n.includes('subagent')) {
+    return { icon: 'task', labelKey: 'cot.tool.subagent', displayName, isMcp: parsed.isMcp, category: 'subagent' };
+  }
+  if (n === 'swarm' || n.startsWith('swarm_') || n.endsWith('_swarm')) {
+    return { icon: 'task', labelKey: 'cot.tool.swarm', displayName, isMcp: parsed.isMcp, category: 'swarm' };
+  }
+  if (n.includes('task') || n.includes('todo') || n.includes('plan')) {
+    return { icon: 'task', labelKey: 'cot.tool.task', displayName, isMcp: parsed.isMcp, category: 'task' };
+  }
+  return {
+    icon: 'default',
+    labelKey: 'cot.tool.default',
+    displayName,
+    isMcp: parsed.isMcp,
+    category: parsed.isMcp ? 'mcp' : 'other',
+  };
 }
 
-/** 从对象或 JSON 字符串中优先提取显式 `toolSummary`（折叠单行，空白返回 `''`）。 */
-export function extractExplicitToolSummary(input: unknown): string {
-  if (!input) return '';
-  if (typeof input === 'string') {
-    const raw = input.trim();
-    if (!raw.startsWith('{')) return '';
-    try {
-      return extractExplicitToolSummary(JSON.parse(raw));
-    } catch {
-      const m = raw.match(/"toolSummary"\s*:\s*"((?:[^"\\]|\\.)*)"/);
-      if (!m) return '';
-      try {
-        const value = JSON.parse(`"${m[1]}"`);
-        return typeof value === 'string' ? collapseDisplayWhitespace(value) : '';
-      } catch {
-        return '';
-      }
+/** 统一生成 CoT 工具节点标题（覆盖普通与 compact 分支，标签完全复用 `cot.tool.*` i18n）。
+ *  - `compact` 模式下 `shell` 优先展示 subject，MCP 工具名精简为 `server/tool`，其余保留紧凑名称；
+ *  - 普通模式下 MCP 工具直接以 `server/tool` 作友好前缀，非 MCP 工具由 `resolveLabel(labelKey, displayName)` 查 i18n。 */
+export function formatToolDisplayTitle(input: FormatToolTitleInput): string {
+  const { name, subject, compact, resolveLabel } = input;
+  const meta = input.meta ?? resolveToolDisplayMeta(name);
+  if (compact && name !== 'apply_patch') {
+    if (name === 'shell' && subject) return subject;
+    if (name !== 'shell') {
+      const compactName = meta.isMcp ? meta.displayName : (meta.displayName || name);
+      return subject ? `${compactName} ${subject}` : compactName;
     }
   }
-  if (typeof input !== 'object' || Array.isArray(input)) return '';
-  const summary = (input as Record<string, unknown>).toolSummary;
-  return typeof summary === 'string' ? collapseDisplayWhitespace(summary) : '';
+  const label = meta.isMcp
+    ? meta.displayName
+    : resolveLabel(meta.labelKey, meta.displayName || name);
+  if (!label) return subject;
+  if (!subject || subject === label) return label;
+  return `${label} · ${subject}`;
 }
 
 const URL_CREDENTIALS_RE = /(https?:\/\/[^\s/:@]+):([^\s/@]+)@/g;
@@ -405,10 +445,6 @@ const CLI_SENSITIVE_FLAG_RE = /(--?(?:token|access-token|api-key|apikey|secret|c
 const ENV_SENSITIVE_ASSIGN_RE = /(\b(?:[A-Z0-9_]*?(?:TOKEN|SECRET|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|PASSWORD|PASSWD|AUTH_KEY|COOKIE|CREDENTIAL))=(?!\$))(?:"[^"]*"|'[^']*'|[^\s"'&;|,]+)/g;
 const LOWER_SENSITIVE_ASSIGN_RE = /(\b(?:token|access_token|api_key|apikey|secret|client_secret|app_secret|password|passwd|pwd)=(?!\$))(?:"[^"]*"|'[^']*'|[^\s"'&;|,]+)/gi;
 const KNOWN_SECRET_LITERAL_RE = /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b/g;
-
-const MAC_HOME_PATH_RE = /(^|[\s"'`=(])\/Users\/[^/\s"'`)+,;]+(?=\/|$)/g;
-const LINUX_HOME_PATH_RE = /(^|[\s"'`=(])\/home\/[^/\s"'`)+,;]+(?=\/|$)/g;
-const WIN_HOME_PATH_RE = /(^|[\s"'`=(])[A-Za-z]:\\Users\\[^\\\s"'`)+,;]+(?=\\|$)/g;
 
 const TRUNCATED_JSON_SKELETON_RE = /^\{\s*"[^"]+"\s*:\s*["{[]?$/;
 
@@ -425,24 +461,12 @@ export function redactSensitiveToolFragments(text: string): string {
     .replace(KNOWN_SECRET_LITERAL_RE, COT_REDACTED_PLACEHOLDER);
 }
 
-/** 将本地主目录路径缩写为 `~`，隐藏系统用户名并节省单行标题宽度。 */
-export function shortenHomePathFragments(text: string): string {
-  if (!text) return '';
-  return text
-    .replace(MAC_HOME_PATH_RE, '$1~')
-    .replace(LINUX_HOME_PATH_RE, '$1~')
-    .replace(WIN_HOME_PATH_RE, '$1~');
-}
-
-/** 清洗、脱敏并按需裁剪工具主题文本：折叠空白、过滤裸截断 JSON 残片、脱敏凭据与可选缩写主目录路径。 */
+/** 清洗、脱敏并按需裁剪工具主题文本：折叠空白、过滤裸截断 JSON 残片、脱敏凭据。 */
 export function sanitizeToolSubject(raw: string, options: SanitizeToolSubjectOptions = {}): string {
-  const { shortenHomePath = true, maxChars } = options;
+  const { maxChars } = options;
   const collapsed = collapseDisplayWhitespace(raw);
   if (!collapsed || TRUNCATED_JSON_SKELETON_RE.test(collapsed)) return '';
-  let cleaned = redactSensitiveToolFragments(collapsed);
-  if (shortenHomePath) {
-    cleaned = shortenHomePathFragments(cleaned);
-  }
+  const cleaned = redactSensitiveToolFragments(collapsed);
   return maxChars !== undefined ? truncateDisplayText(cleaned, maxChars) : cleaned;
 }
 
@@ -477,73 +501,13 @@ export function extractShellCommandFromArgs(args: string): string | undefined {
 }
 
 /** 按「对人类读者辨识度」排序的工具主题提取字段：优先尊重显式 `toolSummary`，
- *  再依次覆盖 shell 命令、文件路径、检索/URL 与兜底描述。 */
+ *  再依次覆盖 shell 命令、文件路径、检索/URL 与兜底描述，并保留 Antigravity subagent/swarm 字段在后。 */
 export const COT_TOOL_SUBJECT_FIELDS = [
   'toolSummary',
   'command', 'cmd', 'CommandLine', 'file_path', 'notebook_path', 'path', 'TargetFile', 'AbsolutePath',
   'pattern', 'query', 'url', 'Url', 'skill', 'subject',
   'toolAction', 'description', 'prompt', 'code',
+  // Antigravity subagent/swarm fields stay after the pre-existing fallbacks so
+  // this shared list does not change precedence for other transcript parsers.
+  'Role', 'name', 'title', 'Prompt', 'brief', 'action',
 ] as const;
-
-function extractRawSubjectForTitle(argsOrInput: unknown): string {
-  if (argsOrInput === undefined || argsOrInput === null) return '';
-  if (typeof argsOrInput === 'string') {
-    const raw = argsOrInput.trim();
-    if (!raw) return '';
-    if (raw.startsWith('{')) {
-      try {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          return extractRawSubjectForTitle(parsed);
-        }
-      } catch {
-        const summary = extractExplicitToolSummary(raw);
-        if (summary) return summary;
-        for (const key of COT_TOOL_SUBJECT_FIELDS) {
-          const m = raw.match(new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`));
-          if (!m) continue;
-          try {
-            const decoded = JSON.parse(`"${m[1]}"`);
-            if (typeof decoded === 'string' && decoded.trim()) return decoded;
-          } catch { /* bad escape */ }
-        }
-        return '';
-      }
-    }
-    return raw;
-  }
-  if (typeof argsOrInput !== 'object' || Array.isArray(argsOrInput)) return '';
-  const o = argsOrInput as Record<string, unknown>;
-  for (const key of COT_TOOL_SUBJECT_FIELDS) {
-    const v = o[key];
-    if (typeof v === 'string' && v.trim().length > 0) return v;
-    if (Array.isArray(v) && v.length > 0) {
-      const last = String(v[v.length - 1] ?? '').trim();
-      if (last.length > 0) return last;
-    }
-  }
-  return '';
-}
-
-/** 统一生成工具展示标题：`友好工具名 · 脱敏裁剪后的主题摘要`（无主题或与标签重复时仅返回标签）。 */
-export function formatToolDisplayTitle(
-  rawName: string,
-  argsOrInput?: unknown,
-  options: FormatToolTitleOptions = {},
-): string {
-  const {
-    locale = 'zh',
-    subject: explicitSubject,
-    maxLabelChars = COT_TOOL_LABEL_MAX_CHARS,
-    maxSubjectChars = 80,
-    shortenHomePath = true,
-  } = options;
-  const label = humanizeToolName(rawName, { locale, maxChars: maxLabelChars });
-  const rawSubject = explicitSubject?.trim()
-    ? explicitSubject
-    : extractRawSubjectForTitle(argsOrInput);
-  const subject = sanitizeToolSubject(rawSubject, { shortenHomePath, maxChars: maxSubjectChars });
-  if (!label) return subject;
-  if (!subject || subject === label) return label;
-  return `${label} · ${subject}`;
-}

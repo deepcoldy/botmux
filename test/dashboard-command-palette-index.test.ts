@@ -77,6 +77,9 @@ const BOT_CONFIG_SOURCE_FILES = [
   'bot-defaults-page.tsx', 'mermaid-settings.tsx', 'blocked-users-editor.tsx', 'session-env-editor.tsx', 'prompt-cache-editor.tsx',
   'provider-recovery-editor.tsx', 'execution-concurrency-editor.tsx',
   'traex-auto-model-editor.tsx', 'quiet-preset-section.tsx',
+  'group-chat-policy-bot-section.tsx',
+  'native-owner-send-bot-section.tsx',
+  'reply-cost-settings.tsx',
   'wecom-bot-defaults-card.tsx', 'bot-profile-ui.tsx',
 ];
 
@@ -345,6 +348,7 @@ const NOT_CONFIG_LABELS: ReadonlyMap<string, string> = new Map([
   ['botDefaults.mermaidTotal', 'Mermaid 超时输入下方的范围说明，不是独立配置项；输入行标签 botDefaults.mermaidSeconds 已登记'],
   ['botDefaults.mermaidZero', 'Mermaid 缓存输入下方的取值说明，不是独立配置项；输入行标签 botDefaults.mermaidHours 已登记'],
   ['botDefaults.mermaidFullWidth', 'Mermaid 图片宽度下方的全宽说明，输入行标签 botDefaults.mermaidWidth 已登记'],
+  ['botDefaults.turnModel', '本轮费用自定义价格编辑器（仅本机 owner、折叠详情内）的模型名输入标签；搜索入口是已登记的 botDefaults.replyFooterCost'],
 ]);
 
 const BOT_CONFIG_KEY_NAMESPACES = ['botDefaults.', 'sessionEnv.', 'quietPreset.', 'promptCache.', 'providerRecovery.', 'executionConcurrency.', 'roles.', 'blocked.'];
@@ -544,7 +548,7 @@ describe('⌘K index coverage', () => {
     const headings: string[] = [];
     // 标题可能写在随区块拆分出的组件里（oncall-traces）；h3 上的 data-oc-section
     // 等导航属性不影响“这是区块标题”的判定。
-    const headingFiles = ['bot-defaults-page.tsx', 'wecom-bot-defaults-card.tsx', 'blocked-users-editor.tsx', 'bot-profile-ui.tsx', 'oncall-traces.tsx'];
+    const headingFiles = ['bot-defaults-page.tsx', 'wecom-bot-defaults-card.tsx', 'blocked-users-editor.tsx', 'group-chat-policy-bot-section.tsx', 'native-owner-send-bot-section.tsx', 'bot-profile-ui.tsx', 'oncall-traces.tsx'];
     for (const file of headingFiles) {
       const source = readBotConfigSource(file);
       // 区块标题是带 bd-section-title class 的 <h3>，或不带 class/id 的裸 <h3>（含

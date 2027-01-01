@@ -74,17 +74,32 @@ export function bytedcliExecutionAuditBase(request: BytedcliExecutionRequest, le
       request.operation.stagedInputs.map(input => input.dataBase64)]), timestamp: new Date().toISOString(),
   };
 }
+const MULTI_SEGMENT_HEADER_PATTERN = /((?:"|\b)(?:(?:proxy[_-])?authorization|(?:set[_-])?cookie)(?:"[ \t]*:|[ \t]*[:=])[ \t]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\r\n}]+)/gi;
+const KEY_VALUE_CREDENTIAL_PATTERN = /((?:"|\b)(?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|jwt|authorization|cookie|client[_-]?secret|secret[_-]?access[_-]?key|device[_-]?code|authorize[_-]?url)(?:"\s*:|\s*[:=])\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)/gi;
+
 export function redactBytedcliOutput(buffer: Buffer, activeSecrets: readonly string[]): Buffer {
   let text = buffer.toString('utf8');
   for (const secret of activeSecrets) {
     if (!secret) continue;
-    for (const value of [secret, encodeURIComponent(secret), Buffer.from(secret).toString('base64')]) {
-      text = text.split(value).join('[REDACTED]');
+    const variants = new Set([
+      secret,
+      encodeURIComponent(secret),
+      Buffer.from(secret).toString('base64'),
+      Buffer.from(secret).toString('base64url'),
+    ]);
+    for (const value of variants) {
+      if (value) text = text.split(value).join('[REDACTED]');
     }
   }
-  // Structural whole-run JWS/JWE redaction first so the generic regex below
+  // Structural whole-run JWS/JWE redaction first so generic patterns below
   // cannot partially consume a five-segment JWE and leave ciphertext/tag.
   text = redactJwtRuns(text);
+  // Redact multi-segment Authorization/Cookie headers and quoted credential
+  // values BEFORE maskCredentialShapes so its `\S+` matcher cannot truncate
+  // spaces/semicolons or tear open quoted values.
+  text = text
+    .replace(MULTI_SEGMENT_HEADER_PATTERN, '$1"[REDACTED]"')
+    .replace(KEY_VALUE_CREDENTIAL_PATTERN, '$1"[REDACTED]"');
   text = maskCredentialShapes(text);
   // Boundary-safe token prefixes (ghp_/AKIA/…), linear over the output.
   for (const pattern of CREDENTIAL_TOKEN_PATTERNS) text = text.replace(pattern, '[REDACTED]');
@@ -114,9 +129,49 @@ export function redactBytedcliOutput(buffer: Buffer, activeSecrets: readonly str
       return output.join('.');
     });
   text = text
-    .replace(/((?:"|\b)(?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|jwt|authorization|cookie|client[_-]?secret|secret[_-]?access[_-]?key|device[_-]?code|authorize[_-]?url)(?:"\s*:|\s*[:=])\s*)(?:"(?:\\.|[^"\\])*"|[^\s,;}]+)/gi, '$1"[REDACTED]"')
+    .replace(MULTI_SEGMENT_HEADER_PATTERN, '$1"[REDACTED]"')
+    .replace(KEY_VALUE_CREDENTIAL_PATTERN, '$1"[REDACTED]"')
     .replace(/\bBearer\s+[^\s"',;}]+/gi, 'Bearer [REDACTED]');
   return Buffer.from(text, 'utf8');
+}
+function redactUpstreamValue(value: unknown, activeSecrets: readonly string[]): unknown {
+  if (typeof value === 'string') {
+    return redactBytedcliOutput(Buffer.from(value, 'utf8'), activeSecrets).toString('utf8');
+  }
+  if (Array.isArray(value)) {
+    return value.map(item => redactUpstreamValue(item, activeSecrets));
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value)) {
+      out[key] = redactUpstreamValue(item, activeSecrets);
+    }
+    return out;
+  }
+  return value;
+}
+function redactUpstreamDiagnostics(
+  raw: BytedcliUpstreamDiagnostics,
+  activeSecrets: readonly string[],
+): BytedcliUpstreamDiagnostics | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const redacted = redactUpstreamValue(raw, activeSecrets);
+  try {
+    return parseBytedcliUpstreamDiagnostics(redacted);
+  } catch {
+    // Redacting a credential-shaped string leaf introduces `[REDACTED]` or
+    // quotes outside the strict wire token alphabet; omit only redacted string
+    // leaves so clean closed metadata (e.g. httpStatus, logId) is preserved.
+    const sanitized: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(raw)) {
+      const redactedValue = (redacted as Record<string, unknown>)[key];
+      if (typeof value === 'string' && redactedValue !== value) continue;
+      sanitized[key] = redactedValue;
+    }
+    if (Object.keys(sanitized).length === 0) return undefined;
+    try { return parseBytedcliUpstreamDiagnostics(sanitized); }
+    catch { return undefined; }
+  }
 }
 const GLOBAL_OUTPUT_LIMIT = 128 * 1024 * 1024;
 async function joinOwnedWork(work: readonly Promise<unknown>[]): Promise<void> {
@@ -265,16 +320,13 @@ export class BytedcliExecutor {
       }
       const execution = executionOf(authority);
       // A policy/account change invalidates cached output, never the fact that
-      // this execution already dispatched a write. Keep that fence in the same
-      // bounded entry set rather than an unbounded secondary history.
-      const dispatched = [...this.entries.values()].find(old => old.execution === execution && old.requestId === request.requestId
-        && (old.manual || isBytedcliWriteLike(old.effect)) && old.dispatched);
-      if (dispatched) {
-        if (!isBytedcliWriteLike(dispatched.effect)) return rejectResponse(request,'policy_changed');
-        // Historical dispatch, not today's declaration, decides whether the
-        // prior outcome can still be uncertain. Carry the same proof to clients.
-        return Object.freeze({...rejectResponse({...request,operation:{...operation,effect:dispatched.effect}},
-          'policy_changed',dispatched.identity??{kind:'actor'},true),commandDeclarations:dispatched.commandDeclarations});
+      // this execution already dispatched or has an in-flight write/manual
+      // attempt. Keep that fence in the same bounded entry set rather than an
+      // unbounded secondary history.
+      const conflict = this.findExecutionConflict(execution, request.requestId);
+      if (conflict) {
+        if (conflict.dispatched) return this.conflictResponse(request, conflict);
+        throw new BytedcliBrokerError('policy_changed');
       }
       const overflow = this.entries.size >= 4096;
       if (overflow && ![...this.entries.values()].some(old => this.retirable(old, authority, tuple))) {
@@ -300,6 +352,33 @@ export class BytedcliExecutor {
       return response;
     }
     finally { if (!ownedAdmission) this.admissions--; }
+  }
+  private findExecutionConflict(execution: string, requestId: string, self?: Entry): Entry | undefined {
+    let inflight: Entry | undefined;
+    for (const old of this.entries.values()) {
+      if (old === self) continue;
+      if (old.execution !== execution || old.requestId !== requestId) continue;
+      if (!old.manual && !isBytedcliWriteLike(old.effect)) continue;
+      if (old.dispatched) return old;
+      if (!old.settled && !inflight) inflight = old;
+    }
+    return inflight;
+  }
+  private conflictResponse(request: BytedcliExecutionRequest, conflict: Entry): BytedcliExecResponse {
+    if (!conflict.dispatched || !isBytedcliWriteLike(conflict.effect)) {
+      return rejectResponse(request, 'policy_changed');
+    }
+    // Historical dispatch, not today's declaration, decides whether the
+    // prior outcome can still be uncertain. Carry the same proof to clients.
+    return Object.freeze({
+      ...rejectResponse(
+        { ...request, operation: { ...request.operation, effect: conflict.effect } },
+        'policy_changed',
+        conflict.identity ?? { kind: 'actor' },
+        true,
+      ),
+      ...(conflict.commandDeclarations ? { commandDeclarations: conflict.commandDeclarations } : {}),
+    });
   }
   private retirable(entry: Entry, authority: BytedcliFrozenAuthority, tuple: string): boolean {
     return entry.settled && entry.sessionId === authority.sessionId && entry.tuple !== tuple
@@ -440,7 +519,7 @@ export class BytedcliExecutor {
     let release: (() => void) | undefined; let root: string | undefined; let lease: BytedcliCredentialLease | undefined;
     let identity: BytedcliEffectiveIdentity = { kind: 'none' };
     let auditBase: Omit<BytedcliAuditRecord, 'phase'> = bytedcliExecutionAuditBase(request);
-    let heldOutput = 0; const started = Date.now();
+    let heldOutput = 0; let outputReleased = false; const started = Date.now();
     let stage = 'admission', stageStarted = started;
     const enterStage = (next: string) => { stage = next; stageStarted = Date.now(); };
     const bounded = <T>(promise: Promise<T>) => this.abortable(owner.track(promise), controller.signal);
@@ -508,7 +587,6 @@ export class BytedcliExecutor {
         argv[input.argvIndex] = stage(`input-${index}${extension}`, bytes);
       }
       if (entry.manual) argv=normalizeBytedcliDeclaredBooleanFlags(argv,entry.commandDeclarations??[]);
-      if (!api && !git) { const jwtPath = stage('request.jwt', Buffer.from(lease.jwt)); argv.unshift('--bytecloud-user-jwt-file', jwtPath); }
       auditBase = { ...auditBase, inputDigest: digest };
       enterStage('intent_audit');
       try { await bounded(this.deps.audit.append({ ...auditBase, phase: 'intent' })); }
@@ -516,33 +594,67 @@ export class BytedcliExecutor {
       enterStage('pre_dispatch_validation');
       await bounded(this.check(active)); const leaseCode = await bounded(lease.stillCurrent()); if (leaseCode) throw new BytedcliBrokerError(leaseCode);
       await bounded(this.check(active)); if (cli && !cli.stillCurrent()) throw new BytedcliBrokerError('executor_unavailable');
+      const preDispatchConflict = this.findExecutionConflict(entry.execution, request.requestId, entry);
+      if (preDispatchConflict) {
+        if (preDispatchConflict.dispatched && isBytedcliWriteLike(preDispatchConflict.effect)) {
+          const fenced = this.conflictResponse(request, preDispatchConflict);
+          try { await bounded(this.deps.audit.append({ ...auditBase, phase: 'result', outcome: fenced.outcome,
+            resultRevision: 2, success: false, dispatched: false, timestamp: new Date().toISOString(),
+            errorCode: fenced.errorCode, ...(fenced.failureCode ? { failureCode: fenced.failureCode } : {}),
+            durationMs: Date.now() - started, exitCode: 77 })); } catch { /* persisted intent remains authoritative */ }
+          return fenced;
+        }
+        throw new BytedcliBrokerError('policy_changed');
+      }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        timeout = true;
+        controller.abort();
+        throw new BytedcliBrokerError('timeout');
+      }
+      if (controller.signal.aborted) throw new BytedcliBrokerError('cancelled');
       const onDispatch = () => { dispatched = true; entry.dispatched = true; };
       const reserveOutput = (bytes: number) => {
+        if (outputReleased || !Number.isSafeInteger(bytes) || bytes < 0) return false;
         if (this.outputBytes + bytes > GLOBAL_OUTPUT_LIMIT) return false;
         this.outputBytes += bytes; heldOutput += bytes; return true;
       };
       enterStage('execution');
+      let jwtPath: string | undefined;
       let childWork;
-      if (git) {
-        childWork = this.deps.hostGit!({ requestRoot: root, home, cwd, operation: request.operation, argv, cli: trustedCli!, lease, gitHost: request.authority.gitHost,
-          signal: controller.signal, timeoutMs: Math.max(1, request.operation.timeoutMs - (Date.now() - started)),
-          outputLimitBytes: request.operation.outputLimitBytes, onDispatch, reserveOutput,
-          recheck: async () => { await this.check(active); } });
-      } else if (api) {
-        childWork = this.deps.hostApi!({ requestRoot: root, home, cwd, descriptor: api, lease, signal: controller.signal,
-          outputLimitBytes: request.operation.outputLimitBytes, onDispatch, reserveOutput });
-      } else {
-        const invocation = { executable: cli!.executable!, argv: [...(cli!.prefixArgs ?? []), ...argv], cwd,
-          env: { ...bytedcliMinimalEnv(home, cwd, cli!.path!, this.deps.networkEnv), ...(dbRuntime ? { DB_CLI_BINARY: dbRuntime.executable } : {}),
-            ...(officialPackRuntime ? { BYTECLOUD_OFFICIAL_PACK_PATH: officialPackRuntime.executable } : {}),
-            ...(pythonRuntime ? { BYTEDCLI_MINDAI_PYTHON: pythonRuntime.executable, PYTHONNOUSERSITE: '1', PYTHONDONTWRITEBYTECODE: '1' } : {}) }, signal: controller.signal,
-          timeoutMs: Math.max(1, request.operation.timeoutMs - (Date.now() - started)), outputLimitBytes: request.operation.outputLimitBytes,
-          onDispatch, reserveOutput };
-        const prepared = request.operation.execution === 'isolated-native' ? isolateBytedcliInvocation(invocation, cli! as BytedcliTrustedCli, root) : invocation;
-        if (this.deps.run) onDispatch();
-        childWork = (this.deps.run ?? runBoundedBytedcliChild)(prepared);
+      try {
+        if (!api && !git) {
+          jwtPath = stage('request.jwt', Buffer.from(lease.jwt));
+          argv.unshift('--bytecloud-user-jwt-file', jwtPath);
+        }
+        if (git) {
+          childWork = this.deps.hostGit!({ requestRoot: root, home, cwd, operation: request.operation, argv, cli: trustedCli!, lease, gitHost: request.authority.gitHost,
+            signal: controller.signal, timeoutMs: remainingMs,
+            outputLimitBytes: request.operation.outputLimitBytes, onDispatch, reserveOutput,
+            recheck: async () => { await this.check(active); } });
+        } else if (api) {
+          childWork = this.deps.hostApi!({ requestRoot: root, home, cwd, descriptor: api, lease, signal: controller.signal,
+            outputLimitBytes: request.operation.outputLimitBytes, onDispatch, reserveOutput });
+        } else {
+          const invocation = { executable: cli!.executable!, argv: [...(cli!.prefixArgs ?? []), ...argv], cwd,
+            env: { ...bytedcliMinimalEnv(home, cwd, cli!.path!, this.deps.networkEnv), ...(dbRuntime ? { DB_CLI_BINARY: dbRuntime.executable } : {}),
+              ...(officialPackRuntime ? { BYTECLOUD_OFFICIAL_PACK_PATH: officialPackRuntime.executable } : {}),
+              ...(pythonRuntime ? { BYTEDCLI_MINDAI_PYTHON: pythonRuntime.executable, PYTHONNOUSERSITE: '1', PYTHONDONTWRITEBYTECODE: '1' } : {}) }, signal: controller.signal,
+            timeoutMs: remainingMs, outputLimitBytes: request.operation.outputLimitBytes,
+            onDispatch, reserveOutput };
+          const prepared = request.operation.execution === 'isolated-native' ? isolateBytedcliInvocation(invocation, cli! as BytedcliTrustedCli, root) : invocation;
+          if (this.deps.run) onDispatch();
+          childWork = (this.deps.run ?? runBoundedBytedcliChild)(prepared);
+        }
+      } catch (dispatchError) {
+        if (jwtPath) { try { rmSync(jwtPath, { force: true }); } catch { /* private root cleanup follows */ } }
+        throw dispatchError;
       }
-      const result = await bounded(childWork);
+      const trackedChild = jwtPath
+        ? Promise.resolve(childWork).finally(() => { try { rmSync(jwtPath!, { force: true }); } catch { /* private root cleanup follows */ } })
+        : childWork;
+      const result = await bounded(trackedChild);
+      outputReleased = true;
       enterStage('output_validation');
       if (isBytedcliWriteLike(request.operation.effect) && result.exitCode !== 0
         && !(git && (result as GitPushHostResult).writeRejected)) throw new BytedcliBrokerError('upstream_failed');
@@ -584,9 +696,7 @@ export class BytedcliExecutor {
       const unknown = dispatched && isBytedcliWriteLike(request.operation.effect);
       let upstream: BytedcliUpstreamDiagnostics | undefined;
       if (error instanceof BytedcliBrokerError && error.upstream) {
-        try { upstream = parseBytedcliUpstreamDiagnostics(JSON.parse(redactBytedcliOutput(
-          Buffer.from(JSON.stringify(error.upstream)), [lease?.jwt ?? '']).toString('utf8'))); }
-        catch { /* invalid diagnostic metadata cannot change the failure outcome */ }
+        upstream = redactUpstreamDiagnostics(error.upstream, [lease?.jwt ?? '']);
       }
       const response = rejectResponse(request, code, identity, unknown, upstream);
       if (auditBase) {
@@ -601,7 +711,9 @@ export class BytedcliExecutor {
       try { controller.abort(); clearTimeout(timer); request.signal?.removeEventListener('abort', abort); }
       finally {
         owner.finish(() => {
+          outputReleased = true;
           this.outputBytes -= heldOutput;
+          heldOutput = 0;
           if (root) { try { rmSync(root, { recursive: true, force: true }); } catch { /* private root remains inaccessible to Agent */ } }
           release?.();
           this.admissions--;

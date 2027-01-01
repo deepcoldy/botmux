@@ -50,10 +50,12 @@ const hostedConnections: HostedConnection[] = [];
 beforeEach(() => {
   vi.useFakeTimers();
   FakeSocket.instances.length = 0;
+  vi.stubEnv('no_proxy', '*'); // a developer's own proxy would add proxied dial rounds
   clearPlatformBinding();
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const handle of handles.splice(0)) handle.stop();
   for (const connection of hostedConnections.splice(0)) connection.close();
   clearPlatformBinding();
@@ -317,6 +319,89 @@ describe('platform tunnel companion failover', () => {
     } finally {
       handle.stop();
       server.close();
+    }
+  });
+
+  it('propagates an explicit separator through the reciprocal group on the shared control', () => {
+    upsertPlatformBinding({
+      platformUrl: TUNNEL, machineId: MACHINE, machineToken: 'token-owner', companionOrigins: [WEB],
+    });
+    upsertPlatformBinding({
+      platformUrl: WEB, machineId: MACHINE, machineToken: 'token-alias', companionOrigins: [TUNNEL],
+    });
+    const owner = readPlatformBindingByUrl(TUNNEL)!;
+    const alias = readPlatformBindingByUrl(WEB)!;
+    const selector = new PlatformOriginFailover(TUNNEL, [WEB], { log: () => {} });
+    const { handle } = startTunnel(selector, vi.fn(), [owner, alias]);
+    try {
+      const control = FakeSocket.instances[0]!;
+      control.readyState = 1;
+      control.emit('open');
+      control.emit('message', JSON.stringify({ type: 'registered', machineId: MACHINE, subdomainSeparator: '-' }));
+      expect(readPlatformBindingByUrl(TUNNEL)?.subdomainSeparator).toBe('-');
+      expect(readPlatformBindingByUrl(WEB)?.subdomainSeparator).toBe('-');
+    } finally {
+      handle.stop();
+    }
+  });
+
+  it('clears only the active legacy alias when its ACK omits the separator', async () => {
+    upsertPlatformBinding({
+      platformUrl: TUNNEL, machineId: MACHINE, machineToken: 'token-owner', companionOrigins: [WEB], subdomainSeparator: '-',
+    });
+    upsertPlatformBinding({
+      platformUrl: WEB, machineId: MACHINE, machineToken: 'token-alias', companionOrigins: [TUNNEL], subdomainSeparator: '-',
+    });
+    const owner = readPlatformBindingByUrl(TUNNEL)!;
+    const alias = readPlatformBindingByUrl(WEB)!;
+    const selector = new PlatformOriginFailover(TUNNEL, [WEB], {
+      failureThreshold: 1,
+      probe: async () => ({ ok: true, reason: 'verified' }),
+      log: () => {},
+    });
+    await selector.noteTransportFailure(TUNNEL, 'ECONNRESET');
+    const { handle } = startTunnel(selector, vi.fn(), [owner, alias]);
+    try {
+      const control = FakeSocket.instances[0]!;
+      expect(new URL(control.url).origin).toBe(WEB.replace('https://', 'wss://'));
+      control.readyState = 1;
+      control.emit('open');
+      control.emit('message', JSON.stringify({ type: 'registered', machineId: MACHINE }));
+      expect(readPlatformBindingByUrl(TUNNEL)?.subdomainSeparator).toBe('-');
+      expect(readPlatformBindingByUrl(WEB)?.subdomainSeparator).toBeUndefined();
+    } finally {
+      handle.stop();
+    }
+  });
+
+  it('attributes a delayed legacy ACK to its socket origin after a selector failover', async () => {
+    upsertPlatformBinding({
+      platformUrl: TUNNEL, machineId: MACHINE, machineToken: 'token-owner', companionOrigins: [WEB], subdomainSeparator: '-',
+    });
+    upsertPlatformBinding({
+      platformUrl: WEB, machineId: MACHINE, machineToken: 'token-alias', companionOrigins: [TUNNEL], subdomainSeparator: '-',
+    });
+    const owner = readPlatformBindingByUrl(TUNNEL)!;
+    const alias = readPlatformBindingByUrl(WEB)!;
+    const selector = new PlatformOriginFailover(TUNNEL, [WEB], {
+      failureThreshold: 1,
+      probe: async () => ({ ok: true, reason: 'verified' }),
+      log: () => {},
+    });
+    const { handle } = startTunnel(selector, vi.fn(), [owner, alias]);
+    try {
+      const control = FakeSocket.instances[0]!;
+      control.readyState = 1;
+      control.emit('open');
+      await selector.noteTransportFailure(TUNNEL, 'WS_DATA_HANDSHAKE_HTTP_503');
+      expect(selector.activeOrigin()).toBe(WEB);
+
+      // The old TUNNEL socket is still live. Its delayed ACK must not clear WEB.
+      control.emit('message', JSON.stringify({ type: 'registered', machineId: MACHINE }));
+      expect(readPlatformBindingByUrl(TUNNEL)?.subdomainSeparator).toBeUndefined();
+      expect(readPlatformBindingByUrl(WEB)?.subdomainSeparator).toBe('-');
+    } finally {
+      handle.stop();
     }
   });
 

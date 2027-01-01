@@ -91,8 +91,10 @@ it.skipIf(!executable).each([false, true])('real native runtime has no host tool
   for (const request of h.requests) {
     expect(request.tools ?? []).toEqual([]);
     const toolItems = request.input.filter((item: any) => item.type === 'additional_tools');
-    expect(toolItems).toHaveLength(responsesLite ? 1 : 0);
-    expect(toolItems.every((item: any) => item.tools.length === 0)).toBe(true);
+    // Some native versions omit the empty additional_tools envelope.
+    // Assert the effective capability set in both encodings.
+    expect(toolItems.length).toBeLessThanOrEqual(responsesLite ? 1 : 0);
+    for (const item of toolItems) expect(item.tools).toEqual([]);
   }
   expect(existsSync(marker)).toBe(false);
   expect(JSON.stringify(h.requests[1])).toMatch(/unknown|unsupported|unrecognized|not found/i);

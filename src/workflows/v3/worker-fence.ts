@@ -29,7 +29,8 @@ import { randomBytes } from 'node:crypto';
 import { basename, isAbsolute, join } from 'node:path';
 
 import { readProcessStartIdentity } from '../../core/session-marker.js';
-import { fsyncDirectorySyncPortable, fsyncRegularFileSync } from '../../utils/fs-durability.js';
+import type { PersistentBackendTarget } from '../../adapters/backend/types.js';
+import { fsyncDirectorySyncPortable, fsyncDirectorySyncStrict, fsyncRegularFileSync } from '../../utils/fs-durability.js';
 import { withFileLockSync } from '../../utils/file-lock.js';
 
 export const V3_ATTEMPT_WORKER_FENCE_FILE = '.worker-fence.json';
@@ -41,6 +42,7 @@ const MAX_ATTEMPT_ID_LENGTH = 1_024;
 const MAX_PROC_START_LENGTH = 256;
 const ARMED_KEYS = ['attemptId', 'ownerPid', 'ownerProcStart', 'phase', 'runId', 'schemaVersion'] as const;
 const ACTIVE_KEYS = [...ARMED_KEYS, 'workerPid', 'workerProcStart'].sort();
+const ACTIVE_WITH_TARGET_KEYS = [...ACTIVE_KEYS, 'persistentBackendTarget'].sort();
 const CLOSED_NO_SPAWN_KEYS = [...ARMED_KEYS, 'reason'].sort();
 const NO_WORKER_SPAWN_REASONS = new Set<V3NoWorkerSpawnReason>([
   'pre_aborted',
@@ -72,12 +74,16 @@ export interface V3ActiveAttemptWorkerFence extends V3AttemptWorkerFenceBase {
   phase: 'active';
   workerPid: number;
   workerProcStart: string;
+  /** Effective backend identity reported before the worker may spawn its CLI. */
+  persistentBackendTarget?: PersistentBackendTarget;
 }
 
 export interface V3ClosedAttemptWorkerFence extends V3AttemptWorkerFenceBase {
   phase: 'closed';
   workerPid: number;
   workerProcStart: string;
+  /** Retained in the closed tombstone until exact-identity settled cleanup. */
+  persistentBackendTarget?: PersistentBackendTarget;
 }
 
 export type V3AttemptWorkerFence =
@@ -174,6 +180,49 @@ function hasExactKeys(record: Record<string, unknown>, expected: readonly string
   return keys.length === expected.length && keys.every((key, index) => key === expected[index]);
 }
 
+const PERSISTENT_TARGET_FIELDS: Record<PersistentBackendTarget['backendType'], { required: readonly string[]; optional: readonly string[] }> = {
+  tmux: { required: ['backendType', 'sessionName'], optional: ['socketName', 'socketRoot'] },
+  zellij: { required: ['backendType', 'sessionName'], optional: [] },
+  zmx: { required: ['backendType', 'sessionName'], optional: ['socketDir'] },
+  hc: { required: ['backendType', 'sessionName', 'hcSession', 'socket'], optional: [] },
+  herdr: { required: ['backendType', 'sessionName'], optional: ['agentName', 'sessionId'] },
+};
+
+/** Parse the IPC/JSON boundary into a fresh object; never persist unknown fields. */
+function parsePersistentBackendTarget(value: unknown): PersistentBackendTarget {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new V3AttemptWorkerFenceIntegrityError('invalid v3 attempt persistent backend target');
+  }
+  const record = value as Record<string, unknown>;
+  const backendType = record.backendType;
+  if (typeof backendType !== 'string' || !Object.prototype.hasOwnProperty.call(PERSISTENT_TARGET_FIELDS, backendType)) {
+    throw new V3AttemptWorkerFenceIntegrityError('invalid v3 attempt persistent backend type');
+  }
+  const schema = PERSISTENT_TARGET_FIELDS[backendType as PersistentBackendTarget['backendType']];
+  const allowed = [...schema.required, ...schema.optional];
+  if (Object.keys(record).some(key => !allowed.includes(key))
+    || schema.required.some(key => !Object.prototype.hasOwnProperty.call(record, key))) {
+    throw new V3AttemptWorkerFenceIntegrityError('unknown or missing v3 attempt persistent backend target field');
+  }
+  const normalized: Record<string, string> = {};
+  for (const key of allowed) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) {
+      if (schema.required.includes(key)) {
+        throw new V3AttemptWorkerFenceIntegrityError('unknown or missing v3 attempt persistent backend target field');
+      }
+      continue;
+    }
+    if (record[key] === undefined) {
+      if (schema.required.includes(key)) {
+        throw new V3AttemptWorkerFenceIntegrityError('invalid v3 attempt persistent backend target field');
+      }
+      continue;
+    }
+    normalized[key] = validateBoundedString(record[key], `target.${key}`, 4_096);
+  }
+  return normalized as unknown as PersistentBackendTarget;
+}
+
 function parseFence(raw: string, filePath: string): V3AttemptWorkerFence {
   let parsed: unknown;
   try {
@@ -185,12 +234,14 @@ function parseFence(raw: string, filePath: string): V3AttemptWorkerFence {
     throw new V3AttemptWorkerFenceIntegrityError(`invalid v3 attempt worker fence object: ${filePath}`);
   }
   const record = parsed as Record<string, unknown>;
+  const carriesTarget = (record.phase === 'active' || record.phase === 'closed')
+    && Object.prototype.hasOwnProperty.call(record, 'persistentBackendTarget');
   const expectedKeys = record.phase === 'armed'
     ? ARMED_KEYS
     : record.phase === 'closed_no_spawn'
       ? CLOSED_NO_SPAWN_KEYS
     : record.phase === 'active' || record.phase === 'closed'
-      ? ACTIVE_KEYS
+      ? (carriesTarget ? ACTIVE_WITH_TARGET_KEYS : ACTIVE_KEYS)
       : [];
   if (!hasExactKeys(record, expectedKeys)) {
     throw new V3AttemptWorkerFenceIntegrityError(`unknown or missing v3 attempt worker fence field: ${filePath}`);
@@ -221,6 +272,7 @@ function parseFence(raw: string, filePath: string): V3AttemptWorkerFence {
     phase: record.phase,
     workerPid: validatePid(record.workerPid, 'workerPid'),
     workerProcStart: validateBoundedString(record.workerProcStart, 'workerProcStart', MAX_PROC_START_LENGTH),
+    ...(carriesTarget ? { persistentBackendTarget: parsePersistentBackendTarget(record.persistentBackendTarget) } : {}),
   };
 }
 
@@ -236,6 +288,9 @@ function sameFence(a: V3AttemptWorkerFence, b: V3AttemptWorkerFence): boolean {
       : a.phase === 'closed_no_spawn'
         ? b.phase === 'closed_no_spawn' && a.reason === b.reason
       : b.phase === a.phase
+        // The target is mutable attempt metadata, not process identity. A close
+        // or exact-worker cleanup holding the pre-target active token must still
+        // match, while owner/run/attempt/PID/start identity all stay exact.
         && a.workerPid === b.workerPid
         && a.workerProcStart === b.workerProcStart);
 }
@@ -315,6 +370,12 @@ export function readV3AttemptWorkerFence(
 
 function writeFsyncedTemp(filePath: string, fence: V3AttemptWorkerFence): string {
   const tmpPath = `${filePath}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+  const payload = `${JSON.stringify(fence, null, 2)}\n`;
+  // Length limits count UTF-16 code units, while the reader caps UTF-8 bytes.
+  // Never publish a target that the same fence reader would reject as oversized.
+  if (Buffer.byteLength(payload, 'utf8') > MAX_FENCE_BYTES) {
+    throw new V3AttemptWorkerFenceIntegrityError(`v3 attempt worker fence is too large: ${filePath}`);
+  }
   let fd: number | undefined;
   try {
     fd = openSync(
@@ -323,7 +384,7 @@ function writeFsyncedTemp(filePath: string, fence: V3AttemptWorkerFence): string
       0o600,
     );
     fchmodSync(fd, 0o600);
-    writeFileSync(fd, `${JSON.stringify(fence, null, 2)}\n`, 'utf8');
+    writeFileSync(fd, payload, 'utf8');
     fsyncSync(fd);
     closeSync(fd);
     fd = undefined;
@@ -361,7 +422,11 @@ function publishCreateOnce(attemptDir: string, fence: V3AttemptWorkerFence): V3A
   });
 }
 
-function replaceFence(attemptDir: string, fence: V3AttemptWorkerFence): void {
+function replaceFence(
+  attemptDir: string,
+  fence: V3AttemptWorkerFence,
+  fsyncDirectory: (directoryPath: string) => void = fsyncDirectorySyncPortable,
+): void {
   const filePath = v3AttemptWorkerFencePath(attemptDir);
   const before = lstatSync(filePath);
   if (!before.isFile() || before.isSymbolicLink()) {
@@ -376,7 +441,7 @@ function replaceFence(attemptDir: string, fence: V3AttemptWorkerFence): void {
       throw new V3AttemptWorkerFenceIntegrityError(`v3 attempt worker fence changed before transition: ${filePath}`);
     }
     renameSync(tmpPath, filePath);
-    fsyncDirectorySyncPortable(attemptDir);
+    fsyncDirectory(attemptDir);
   } catch (err) {
     try { unlinkSync(tmpPath); } catch { /* best-effort */ }
     throw err;
@@ -451,6 +516,36 @@ export function activateV3AttemptWorkerFence(input: {
     };
     replaceFence(input.attemptDir, active);
     return active;
+  });
+}
+
+/** Persist the exact effective target on the current active attempt before the
+ * pool acknowledges it. Lifecycle comparisons intentionally ignore this mutable
+ * metadata, so duplicate reports and later close/cleanup keep the same worker
+ * identity. Every write retains the fence's regular-file, 0600, fsync and atomic
+ * rename guarantees; a closed/replaced fence fails closed. */
+export function persistV3AttemptBackendTarget(input: {
+  attemptDir: string;
+  expected: V3ActiveAttemptWorkerFence;
+  target: PersistentBackendTarget;
+}): V3ActiveAttemptWorkerFence {
+  const target = parsePersistentBackendTarget(input.target);
+  const filePath = v3AttemptWorkerFencePath(input.attemptDir);
+  return withFileLockSync(filePath, () => {
+    const current = readV3AttemptWorkerFence(input.attemptDir, input.expected);
+    if (!current || current.phase !== 'active' || !sameFence(current, input.expected)) {
+      throw new V3AttemptWorkerFenceIntegrityError('v3 attempt backend target belongs to a stale or inactive worker');
+    }
+    if (JSON.stringify(current.persistentBackendTarget) === JSON.stringify(target)) {
+      // A prior rename may have succeeded before its directory fsync failed.
+      // Replaying the same report must confirm durability before another ACK.
+      fsyncRegularFileSync(filePath);
+      fsyncDirectorySyncStrict(input.attemptDir);
+      return current;
+    }
+    const updated: V3ActiveAttemptWorkerFence = { ...current, persistentBackendTarget: target };
+    replaceFence(input.attemptDir, updated, fsyncDirectorySyncStrict);
+    return updated;
   });
 }
 

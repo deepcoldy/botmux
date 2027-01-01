@@ -3,6 +3,10 @@
  *
  * Path: `$GROK_HOME/sessions/<url-encoded-cwd>/<sessionId>/updates.jsonl`
  *
+ * Grok 2.x unified instead uses agent-host/sessions/<id>/session.sqlite;
+ * drainGrokTranscript dispatches that layout to grok-unified-transcript.ts.
+ * Everything below the dispatcher remains the legacy ACP reader.
+ *
  * Bridge contract (same as Codex/CoCo/Pi): emit only
  *   - `user`            — real user prompt (`user_message_chunk`)
  *   - `assistant_final` — the LAST contiguous run of `agent_message_chunk`s
@@ -34,6 +38,7 @@
  */
 import {
   existsSync, statSync, openSync, readSync, closeSync, readdirSync, readFileSync,
+  realpathSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { BackgroundTaskSignals, CodexBridgeEvent, CodexDrainResult } from './codex-transcript.js';
@@ -41,8 +46,18 @@ import { boundSubjectForTransport, subjectFromInputObject } from './cot-subject.
 import { beginJsonlDrain, iterateJsonlLines } from './jsonl-cursor.js';
 import {
   encodeGrokCwd, grokSessionsRoot, grokUpdatesPath, grokSummaryPath,
-  resolveGrokCwdBucketDir,
+  resolveGrokCwdBucketDir, grokUnifiedSessionsRoot, grokUnifiedSqlitePath,
+  grokUnifiedSessionLeasesRoot, grokAgentHostRoot, grokSameWorkspace,
 } from './grok-paths.js';
+import {
+  drainGrokUnifiedTranscript,
+  grokUnifiedSessionIdFromPath,
+  inspectGrokUnifiedSession,
+  isGrokUnifiedTranscriptPath,
+  locateGrokUnifiedTranscript,
+} from './grok-unified-transcript.js';
+import { grokTerminalOutcome } from './grok-turn-terminal.js';
+import { readSafeBoundedFileSync } from './safe-transcript-open.js';
 import { isBotmuxInjectedPrompt } from './resumable-session-discovery.js';
 import { listProcessOpenFiles } from '../utils/process-open-files.js';
 import { stripBotmuxDisplayBlocks } from '../utils/prompt-display-strip.js';
@@ -53,7 +68,7 @@ const GROK_SESSIONS_ANCHOR = '/.grok/sessions/';
 const TITLE_MAX = 80;
 
 export type GrokBridgeEvent = CodexBridgeEvent;
-export type GrokDrainResult = CodexDrainResult;
+export type GrokDrainResult = Omit<CodexDrainResult, 'state'> & { state?: unknown };
 
 function truncateTitle(text: string): string {
   const norm = text.replace(/\s+/g, ' ').trim();
@@ -69,12 +84,10 @@ function contentText(content: unknown): string {
   return '';
 }
 
-/** Locate updates.jsonl for a session id, optionally scoped to cwd. */
-export function findGrokUpdatesBySessionId(sessionId: string, cwd?: string): string | undefined {
-  if (!sessionId || !SESSION_UUID_RE.test(sessionId)) return undefined;
+function legacyTranscriptCandidate(sessionId: string, cwd?: string): string | undefined {
   if (cwd) {
-    const p = grokUpdatesPath(sessionId, cwd);
-    if (existsSync(p)) return p;
+    const preferred = grokUpdatesPath(sessionId, cwd);
+    if (existsSync(preferred)) return preferred;
   }
   const root = grokSessionsRoot();
   if (!existsSync(root)) return undefined;
@@ -82,10 +95,39 @@ export function findGrokUpdatesBySessionId(sessionId: string, cwd?: string): str
   try { entries = readdirSync(root); } catch { return undefined; }
   for (const name of entries) {
     if (name.endsWith('.sqlite') || name.endsWith('.lock')) continue;
-    const p = join(root, name, sessionId, 'updates.jsonl');
-    if (existsSync(p)) return p;
+    const candidate = join(root, name, sessionId, 'updates.jsonl');
+    if (existsSync(candidate)) return candidate;
   }
   return undefined;
+}
+
+/** Resolve either native layout while retaining the historical function name
+ *  for callers that still refer to the bridge source as "updates". */
+export function findGrokTranscriptBySessionId(sessionId: string, cwd?: string): string | undefined {
+  if (!sessionId || !SESSION_UUID_RE.test(sessionId)) return undefined;
+  const legacy = legacyTranscriptCandidate(sessionId, cwd);
+  const unified = locateGrokUnifiedTranscript(sessionId, cwd);
+  if (!legacy) return unified?.path;
+  if (!unified) return legacy;
+  let legacyFreshness = 0;
+  let legacyEmpty = false;
+  try {
+    const stat = statSync(legacy);
+    legacyFreshness = stat.mtimeMs;
+    legacyEmpty = stat.size === 0;
+  } catch {
+    return unified.path;
+  }
+  if (unified.empty && !legacyEmpty) return legacy;
+  if (legacyEmpty && !unified.empty) return unified.path;
+  // Agent-host rewrites whole files, so their mtimes are not trustworthy.
+  // updatedAtMs + the non-empty root above are the unified freshness evidence.
+  return unified.freshnessMs >= legacyFreshness ? unified.path : legacy;
+}
+
+/** Locate updates.jsonl or unified session.sqlite for a session id. */
+export function findGrokUpdatesBySessionId(sessionId: string, cwd?: string): string | undefined {
+  return findGrokTranscriptBySessionId(sessionId, cwd);
 }
 
 export function findGrokSummaryBySessionId(sessionId: string, cwd?: string): string | undefined {
@@ -106,11 +148,13 @@ export function findGrokSummaryBySessionId(sessionId: string, cwd?: string): str
   return undefined;
 }
 
-/** True when a session dir with summary.json exists (resume preflight). */
+/** True when either a legacy summary.json or a legal unified meta+SQLite pair
+ *  exists (resume preflight). Empty unified roots are still real sessions. */
 export function grokSessionExists(sessionId: string, cwd?: string): boolean | undefined {
   if (!sessionId) return false;
   try {
-    // findGrokSummaryBySessionId already prefers cwd then scans every bucket.
+    if (SESSION_UUID_RE.test(sessionId) && locateGrokUnifiedTranscript(sessionId, cwd)) return true;
+    // Legacy lookup still prefers cwd then scans every bucket.
     return !!findGrokSummaryBySessionId(sessionId, cwd);
   } catch {
     return undefined;
@@ -125,6 +169,7 @@ export function grokSessionExists(sessionId: string, cwd?: string): boolean | un
 export function grokSessionDirExists(sessionId: string, cwd?: string): boolean {
   if (!sessionId || !SESSION_UUID_RE.test(sessionId)) return false;
   try {
+    if (locateGrokUnifiedTranscript(sessionId)) return true;
     if (cwd && existsSync(join(resolveGrokCwdBucketDir(cwd), sessionId))) return true;
     const root = grokSessionsRoot();
     if (!existsSync(root)) return false;
@@ -138,30 +183,78 @@ export function grokSessionDirExists(sessionId: string, cwd?: string): boolean {
   }
 }
 
-function matchGrokSessionPath(target: string): { sessionId: string; updatesPath: string } | undefined {
-  // Try the CONFIGURED sessions root first so a custom GROK_HOME is honored,
-  // then fall back to the default `/.grok/sessions/` anchor.
-  const root = grokSessionsRoot();
-  let base: string | undefined;
-  let rest: string | undefined;
-  if (target.startsWith(root + '/')) {
-    base = root;
-    rest = target.slice(root.length + 1);
-  } else {
-    const idx = target.indexOf(GROK_SESSIONS_ANCHOR);
-    if (idx >= 0) {
-      base = target.slice(0, idx + GROK_SESSIONS_ANCHOR.length - 1);
-      rest = target.slice(idx + GROK_SESSIONS_ANCHOR.length);
+export interface GrokSessionPathHit {
+  sessionId: string;
+  /** Historical public field name; unified stores session.sqlite here. */
+  updatesPath: string;
+}
+
+function pathRestUnderRoots(target: string, roots: readonly string[]): { base: string; rest: string } | undefined {
+  for (const root of roots) {
+    if (target.startsWith(`${root}/`)) return { base: root, rest: target.slice(root.length + 1) };
+  }
+  return undefined;
+}
+
+function physicalPathVariants(path: string): string[] {
+  try {
+    const real = realpathSync(path);
+    return real === path ? [path] : [path, real];
+  } catch {
+    return [path];
+  }
+}
+
+function matchUnifiedGrokSessionPath(target: string): GrokSessionPathHit | undefined {
+  const sqliteTarget = target.replace(/-(?:wal|shm)$/, '');
+  const sessionId = grokUnifiedSessionIdFromPath(sqliteTarget);
+  if (!sessionId) return undefined;
+  const root = grokUnifiedSessionsRoot();
+  let matched = pathRestUnderRoots(sqliteTarget, physicalPathVariants(root));
+  if (!matched) {
+    const anchor = '/.grok/agent-host/sessions/';
+    const index = sqliteTarget.indexOf(anchor);
+    if (index >= 0) {
+      matched = {
+        base: sqliteTarget.slice(0, index + anchor.length - 1),
+        rest: sqliteTarget.slice(index + anchor.length),
+      };
     }
   }
-  if (!base || !rest) return undefined;
+  if (!matched || matched.rest !== `${sessionId}/session.sqlite`) return undefined;
+  return { sessionId, updatesPath: sqliteTarget };
+}
+
+function matchGrokSessionPath(target: string): GrokSessionPathHit | undefined {
+  const unified = matchUnifiedGrokSessionPath(target);
+  if (unified) return unified;
+  // Try the CONFIGURED sessions root first so a custom GROK_HOME is honored,
+  // then fall back to the default `/.grok/sessions/` anchor. Physical variants
+  // cover procfs/lsof resolving a symlinked HOME before reporting an fd.
+  const root = grokSessionsRoot();
+  let matched = pathRestUnderRoots(target, physicalPathVariants(root));
+  if (!matched) {
+    const idx = target.indexOf(GROK_SESSIONS_ANCHOR);
+    if (idx >= 0) {
+      matched = {
+        base: target.slice(0, idx + GROK_SESSIONS_ANCHOR.length - 1),
+        rest: target.slice(idx + GROK_SESSIONS_ANCHOR.length),
+      };
+    }
+  }
+  if (!matched) return undefined;
   // …/sessions/<encoded-cwd>/<sessionId>/…
-  const parts = rest.split('/').filter(Boolean);
+  const parts = matched.rest.split('/').filter(Boolean);
   if (parts.length < 2) return undefined;
   const sessionId = parts[1];
   if (!sessionId || !SESSION_UUID_RE.test(sessionId)) return undefined;
   // Prefer the session dir + updates.jsonl even if the open fd is another file.
-  const updatesPath = join(base, parts[0], sessionId, 'updates.jsonl');
+  // Return the configured logical root when it names the same live stream; the
+  // physical procfs spelling is only discovery evidence, not a public path change.
+  const logicalPath = join(root, parts[0]!, sessionId, 'updates.jsonl');
+  const updatesPath = matched.base !== root && existsSync(logicalPath)
+    ? logicalPath
+    : join(matched.base, parts[0]!, sessionId, 'updates.jsonl');
   return { sessionId, updatesPath };
 }
 
@@ -172,34 +265,126 @@ export function grokSessionIdFromPath(path: string): string | undefined {
   return matchGrokSessionPath(path)?.sessionId;
 }
 
-/** Bind a live Grok pid to its session via open fds (Linux /proc or lsof). */
+type GrokPidHit = {
+  hit: GrokSessionPathHit;
+  via: 'client' | 'fd' | 'daemon';
+  freshnessMs: number;
+};
+
+function normalizedGrokPidHit(
+  hit: GrokSessionPathHit,
+  via: GrokPidHit['via'],
+  cwd?: string,
+): GrokPidHit | undefined {
+  if (isGrokUnifiedTranscriptPath(hit.updatesPath)) {
+    const unified = locateGrokUnifiedTranscript(hit.sessionId, cwd);
+    if (!unified) return undefined;
+    // A shared agent-host may hold child-agent stores beside the TUI's own.
+    // A lease client match is already strong, but still reject a native child.
+    const inspection = inspectGrokUnifiedSession(unified.path);
+    if (!inspection || inspection.isSubagent) return undefined;
+    return { hit: { sessionId: hit.sessionId, updatesPath: unified.path }, via, freshnessMs: unified.freshnessMs };
+  }
+  if (cwd) {
+    try {
+      const summary = JSON.parse(readFileSync(join(dirname(hit.updatesPath), 'summary.json'), 'utf8'));
+      const summaryCwd = summary?.info?.cwd;
+      if (typeof summaryCwd === 'string' && summaryCwd && !grokSameWorkspace(summaryCwd, cwd)) return undefined;
+    } catch { /* the fd itself remains legacy ownership evidence */ }
+  }
+  let freshnessMs = 0;
+  try { freshnessMs = statSync(hit.updatesPath).mtimeMs; } catch {
+    try { freshnessMs = statSync(dirname(hit.updatesPath)).mtimeMs; } catch { return undefined; }
+  }
+  return { hit, via, freshnessMs };
+}
+
+function grokLeasePidHits(pid: number, cwd?: string): GrokPidHit[] {
+  const root = grokUnifiedSessionLeasesRoot();
+  const hits: GrokPidHit[] = [];
+  let entries: string[];
+  try { entries = readdirSync(root); } catch { return hits; }
+  for (const name of entries) {
+    if (!name.endsWith('.lock')) continue;
+    const sessionId = name.slice(0, -5);
+    if (!SESSION_UUID_RE.test(sessionId)) continue;
+    try {
+      const read = readSafeBoundedFileSync(join(root, name), 4096, grokAgentHostRoot());
+      if (!read) continue;
+      const lines = read.content.toString('utf8').split(/\r?\n/).map(line => line.trim());
+      const daemonPid = Number(lines[0]);
+      const clientPid = Number(lines[2]);
+      const via = clientPid === pid ? 'client' : daemonPid === pid ? 'daemon' : undefined;
+      if (!via) continue;
+      const hit = normalizedGrokPidHit({ sessionId, updatesPath: grokUnifiedSqlitePath(sessionId) }, via, cwd);
+      if (hit) hits.push(hit);
+    } catch { /* partial / replaced lease: retry on the next probe */ }
+  }
+  return hits;
+}
+
+function grokDescendantPids(pid: number): number[] {
+  if (process.platform !== 'linux') return [];
+  const result: number[] = [];
+  let frontier = [pid];
+  for (let depth = 0; depth < 4 && frontier.length > 0 && result.length < 64; depth++) {
+    const next: number[] = [];
+    for (const parent of frontier) {
+      let text: string;
+      try { text = readFileSync(`/proc/${parent}/task/${parent}/children`, 'utf8'); } catch { continue; }
+      for (const token of text.trim().split(/\s+/)) {
+        const child = Number(token);
+        if (!Number.isSafeInteger(child) || child <= 0 || child === pid || result.includes(child)) continue;
+        result.push(child);
+        next.push(child);
+        if (result.length >= 64) break;
+      }
+    }
+    frontier = next;
+  }
+  return result;
+}
+
+/** Bind a live Grok pid to its session via the exact lease client, TUI/agent-host
+ *  descendant open fds, or (only when workspace filtering leaves one session)
+ *  the shared daemon's lease. Legacy fd rotation keeps newest-stream behavior. */
 export function findGrokSessionByPid(
   pid: number,
-): { sessionId: string; updatesPath: string } | undefined {
+  cwd?: string,
+): GrokSessionPathHit | undefined {
   if (!Number.isInteger(pid) || pid <= 0) return undefined;
-  const hits: Array<{ sessionId: string; updatesPath: string }> = [];
-  const newestHit = () => {
-    let best: { hit: { sessionId: string; updatesPath: string }; mtimeMs: number } | undefined;
-    for (const hit of hits) {
-      let mtimeMs = 0;
-      try { mtimeMs = statSync(hit.updatesPath).mtimeMs; } catch {
-        try { mtimeMs = statSync(dirname(hit.updatesPath)).mtimeMs; } catch { /* keep zero */ }
-      }
-      if (!best || mtimeMs > best.mtimeMs) best = { hit, mtimeMs };
+  const hits: GrokPidHit[] = [...grokLeasePidHits(pid, cwd)];
+  const seen = new Set(hits.map(hit => `${hit.hit.sessionId.toLowerCase()}:${hit.via}`));
+  const addFdHits = (targetPid: number) => {
+    const targets = listProcessOpenFiles(targetPid, { skipDeleted: true });
+    if (!targets) return;
+    for (const target of targets) {
+      const matched = matchGrokSessionPath(target);
+      if (!matched) continue;
+      const normalized = normalizedGrokPidHit(matched, 'fd', cwd);
+      if (!normalized) continue;
+      const key = `${normalized.hit.sessionId.toLowerCase()}:fd`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      hits.push(normalized);
     }
-    return best?.hit;
   };
-  // During `/new` Grok can briefly retain descriptors for both session
-  // directories. Prefer the stream most recently appended instead of
-  // depending on fd enumeration order (which could rotate the worker bridge
-  // backwards to the retired session).
-  const targets = listProcessOpenFiles(pid, { skipDeleted: true });
-  if (!targets) return undefined;
-  for (const target of targets) {
-    const hit = matchGrokSessionPath(target);
-    if (hit && !hits.some((seen) => seen.sessionId === hit.sessionId)) hits.push(hit);
+  addFdHits(pid);
+  for (const child of grokDescendantPids(pid)) addFdHits(child);
+
+  const clientHits = hits.filter(hit => hit.via === 'client');
+  const fdHits = hits.filter(hit => hit.via === 'fd');
+  const daemonHits = hits.filter(hit => hit.via === 'daemon');
+  if (daemonHits.length > 1 && clientHits.length === 0 && fdHits.length === 0) return undefined;
+  const candidates = clientHits.length > 0 ? clientHits : fdHits.length > 0 ? fdHits : daemonHits;
+  let best: GrokPidHit | undefined;
+  for (const hit of candidates) {
+    if (!best || hit.freshnessMs > best.freshnessMs
+      || (hit.freshnessMs === best.freshnessMs
+        && isGrokUnifiedTranscriptPath(hit.hit.updatesPath)
+        && !isGrokUnifiedTranscriptPath(best.hit.updatesPath))) best = hit;
   }
-  return newestHit();
+  return best?.hit;
 }
 
 function parseTimestampMs(obj: any, update: any): number {
@@ -230,46 +415,6 @@ function grokCancelTrigger(update: any, obj: any): string {
     if (typeof trigger === 'string' && trigger.trim()) return trigger.trim().toLowerCase();
   }
   return '';
-}
-
-/** Map Grok's authoritative turn boundary to the durable terminal contract.
- * `end_turn` means the submitted turn finished, even when its visible final is
- * empty (for example a tool-only turn). Explicit errors are retryable.
- * `cancelled` + `cancelTrigger=send_now` means a newer prompt aborted the
- * previous active turn: the new turn already owns delivery, so this maps to
- * `ambiguous` like Codex `turn_aborted` instead of a user-visible failed card.
- * Other cancellations stay retryable failures after the receiver fences the
- * old attempt. Unknown reasons fail closed instead of being reported as a
- * successful delivery. */
-function grokTerminalOutcome(
-  stopReason: unknown,
-  cancelTrigger = '',
-): Pick<GrokBridgeEvent, 'terminalStatus' | 'terminalErrorCode' | 'terminalErrorSummary'> {
-  const raw = typeof stopReason === 'string' ? stopReason.trim().toLowerCase() : '';
-  if (raw === 'end_turn') return { terminalStatus: 'completed' };
-  if (raw === 'cancelled' || raw === 'canceled') {
-    if (cancelTrigger === 'send_now') {
-      return { terminalStatus: 'ambiguous', terminalErrorCode: 'grok_turn_cancelled' };
-    }
-    return {
-      terminalStatus: 'failed',
-      terminalErrorCode: 'grok_turn_cancelled',
-      terminalErrorSummary: 'turn cancelled',
-    };
-  }
-  if (raw === 'error') {
-    return {
-      terminalStatus: 'failed',
-      terminalErrorCode: 'grok_turn_error',
-      terminalErrorSummary: 'turn error',
-    };
-  }
-  const normalized = raw.replace(/[^a-z0-9_.-]+/g, '_').slice(0, 80) || 'missing';
-  return {
-    terminalStatus: 'failed',
-    terminalErrorCode: `grok_stop_reason:${normalized}`,
-    terminalErrorSummary: `stop reason: ${normalized}`,
-  };
 }
 
 function activityPreview(text: string, maxChars: number): string {
@@ -496,6 +641,16 @@ export function drainGrokUpdates(
   return { events, newOffset, pendingTail, ...(backgroundTasks ? { backgroundTasks } : {}) };
 }
 
+export function drainGrokTranscript(
+  path: string,
+  fromOffset: number,
+  options: { includePublicActivity?: boolean; adoptMode?: boolean; state?: unknown } = {},
+): GrokDrainResult {
+  return isGrokUnifiedTranscriptPath(path)
+    ? drainGrokUnifiedTranscript(path, fromOffset, options)
+    : drainGrokUpdates(path, fromOffset, options);
+}
+
 /** Current file size helper for submit-verify baseByte. */
 export function grokFileSize(path: string): number {
   if (!existsSync(path)) return 0;
@@ -685,13 +840,13 @@ export async function discoverGrokSessions(
   exclude?: ReadonlySet<string>,
 ): Promise<ResumableSession[]> {
   const root = grokSessionsRoot();
-  if (!existsSync(root) || limit <= 0) return [];
+  if (limit <= 0) return [];
 
   type Cand = { sessionId: string; cwd: string; mtimeMs: number; title: string };
   const cands: Cand[] = [];
 
-  let cwdBuckets: string[];
-  try { cwdBuckets = readdirSync(root); } catch { return []; }
+  let cwdBuckets: string[] = [];
+  try { cwdBuckets = existsSync(root) ? readdirSync(root) : []; } catch { /* unified may still exist */ }
 
   for (const bucket of cwdBuckets) {
     if (bucket.endsWith('.sqlite') || bucket.endsWith('.lock')) continue;
@@ -739,6 +894,31 @@ export async function discoverGrokSessions(
         title: title || sessionId.slice(0, 8),
       });
     }
+  }
+
+  const unifiedRoot = grokUnifiedSessionsRoot();
+  let unifiedIds: string[] = [];
+  try { unifiedIds = readdirSync(unifiedRoot); } catch { /* no unified store */ }
+  for (const sessionId of unifiedIds) {
+    if (!SESSION_UUID_RE.test(sessionId) || exclude?.has(sessionId)) continue;
+    const location = locateGrokUnifiedTranscript(sessionId);
+    if (!location || location.empty || location.meta.isArchived) continue;
+    const inspection = inspectGrokUnifiedSession(location.path);
+    if (!inspection || inspection.isSubagent) continue;
+    if (inspection.firstUserText) {
+      if (looksLikeBotmuxPrompt(inspection.firstUserText)) continue;
+    }
+    const cwd = location.meta.workspacePaths[0] ?? '';
+    const cand: Cand = {
+      sessionId,
+      cwd,
+      mtimeMs: location.freshnessMs,
+      title: truncateTitle(stripBotmuxDisplayBlocks(location.meta.title || inspection.firstUserText || ''))
+        || sessionId.slice(0, 8),
+    };
+    const old = cands.findIndex(candidate => candidate.sessionId === sessionId);
+    if (old < 0) cands.push(cand);
+    else if (cand.mtimeMs >= cands[old]!.mtimeMs) cands[old] = cand;
   }
 
   cands.sort((a, b) => b.mtimeMs - a.mtimeMs);

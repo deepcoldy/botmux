@@ -58,6 +58,7 @@ macOS 上用 Codex / Codex App 时，如果 PATH 里找不到 `codex`，botmux �
 | `atomcode` | AtomCode（通过 `atomcode acp` 常驻 runner 接入） | `atomcode` | 本地进程 | ✅ |
 | `codebuddy` | CodeBuddy Code（npm `@tencent-ai/codebuddy-code`） | `codebuddy` | 本地进程 | ✅ |
 | `onlyloops` | [OnlyLoops](https://github.com/onlyloops/onlyloops) | `onlyloops` | 本地进程（ACP v1） | ✅ |
+| `arkloop` | ArkLoop CLI（`@byted/arkloop`，通过 `arkloop acp` 常驻 runner 接入） | `arkloop` | 本地进程（ACP v1） | ✅ |
 | `pi` | Pi | `pi` | 本地进程 | ✅ |
 | `oh-my-pi` | Oh My Pi（Pi 的分支） | `omp` | 本地进程 | ✅ |
 | `aiden` | Aiden（原生 agent） | `aiden` | 本地进程 | |
@@ -158,6 +159,7 @@ Relay（`cliId: "relay"`）是 Seed 的新版 Claude Code 分支，模型由你�
 
 - 第一个词按 PATH 查找，并取代该 CLI 的默认命令；设了 `wrapperCli` 后 `cliPathOverride` 不再生效。
 - `aiden x claude` 不接受 botmux 注入的 `--settings`，botmux 会自动去掉；其它启动器原样透传。
+- 如果自定义启动命令是 `cjadk pi`，请把 CJADK 接受的模型名填入 `model`。Botmux 会按原值传给 `--model`。短名不会自动加上 Pi 的 `defaultProvider` 前缀，显式填写的 `provider/id` 也会保留。直接启动原生 Pi 时，短名仍按 Pi 配置补齐。
 - TTADK 组合的模型取机器人的 `model` 字段，由 botmux 作为 `ttadk -m <模型>` 传入，不填时默认 `glm-5.1`（TTADK × CoCo 不接受模型）。
 - 也能承载 `ccr` 等任意启动器。
 - `wrapperCli` 不能和 `cliRuntime` 同时用。

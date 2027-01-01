@@ -204,20 +204,10 @@ function expectLargeDeltaBoundedTailRead(baseOffset: number): void {
   );
 }
 
-function expectCodexTrackedReplayRead(replayOffset: number, replayBytes: number): void {
+function expectCodexFullRead(size: number): void {
   const calls = vi.mocked(readSync).mock.calls;
-  expect(calls.length).toBeGreaterThan(0);
-  const requestedBytes = calls.reduce((sum, call) => sum + Number(call[3]), 0);
-  if (replayOffset > 0) {
-    expect(calls.some((call) => Number(call[3]) === 1 && Number(call[4]) === replayOffset - 1)).toBe(true);
-  }
-  const positions = calls.map((call) => Number(call[4])).filter(Number.isFinite);
-  expect(Math.min(...positions)).toBe(replayOffset > 0 ? replayOffset - 1 : replayOffset);
-  expect(calls.some((call) => Number(call[4]) === replayOffset && Number(call[3]) > 1)).toBe(true);
-  expect(requestedBytes).toBeLessThanOrEqual(
-    (replayOffset > 0 ? 1 : 0)
-    + replayBytes,
-  );
+  expect(calls.some((call: readonly unknown[]) => Number(call[4]) === 0 && Number(call[3]) > 1)).toBe(true);
+  expect(requestedBytes()).toBe(size);
 }
 
 function requestedBytes(): number {
@@ -248,8 +238,11 @@ function writeBytesAt(path: string, offset: number, content: string): void {
   }
 }
 
-function sleepSync(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+// Give the cached bytes a distinct mtime even if both writes happen in
+// one filesystem clock tick. Advancing the throttle clock cannot do this.
+function pinSnapshotTime(path: string) {
+  utimesSync(path, 1_000, 1_000);
+  return statSync(path);
 }
 
 let dir: string;
@@ -536,7 +529,7 @@ describe('readSessionTokenUsageFile caching', () => {
     });
   });
 
-  it('keeps normal-size Codex appends incremental instead of rereading from byte zero', () => {
+  it('replays a changed small Codex transcript in a single bounded pass', () => {
     const p = join(dir, 'codex-normal-size-incremental.jsonl');
     const initialLine = `${codexCountLine(100, 10, 20, { used: 30, window: 1_000 })}\n`;
     writeFileSync(p, initialLine);
@@ -572,7 +565,7 @@ describe('readSessionTokenUsageFile caching', () => {
       },
       turnTokens: null,
     });
-    expectCodexTrackedReplayRead(0, fileSize(p));
+    expectCodexFullRead(fileSize(p));
   });
 
   it('cold reads an oversized Codex transcript from a bounded tail window', () => {
@@ -909,9 +902,8 @@ describe('readSessionTokenUsageFile caching', () => {
       expect(second.tokens).toMatchObject({ in: 500, out: 60, cacheReadTokens: 200, model: 'current-model' });
       expect(second.context).toMatchObject({ usedTokens: 240 });
       expect(requestedBytes()).toBeGreaterThan(0);
-      // Three 1-byte boundary probes: the rejected replay candidate, the tail
-      // window, and the widened window; window reads sum to tail + back-scan.
-      expect(requestedBytes()).toBeLessThanOrEqual(CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 3);
+      // Allow a line-boundary probe for each of the two windows.
+      expect(requestedBytes()).toBeLessThanOrEqual(CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 2);
 
       // Recovery is complete: the next unchanged read is served from cache.
       vi.mocked(readSync).mockClear();
@@ -924,11 +916,7 @@ describe('readSessionTokenUsageFile caching', () => {
   });
 
   it('recovers the model after a small append following a one-shot EIO', () => {
-    // Cache-semantics sequence 2: after the degraded fallback is cached, a small
-    // append updates cumulative tokens through the tracked replay, but the replay
-    // window cannot reach the model line in the back-scan region. The pending
-    // recovery marker must force the bounded widen on the appended read so the
-    // model is recovered together with the new totals.
+    // The new totals fit in the tail, but the model still requires a widen.
     const p = join(dir, 'codex-eio-seq-append.jsonl');
     const finalSize = MAX_USAGE_TRANSCRIPT_BYTES + 8 * 1024 * 1024;
     writeFileSync(p, '');
@@ -1094,7 +1082,7 @@ describe('readSessionTokenUsageFile caching', () => {
     expect(estimateCostUsd(after, resolveCardPricingConfig())).toBe(2.5);
   });
 
-  it('keeps the confirmed latch across a tracked replay before a later oversized EIO recovery', () => {
+  it('keeps the confirmed latch across a small append before a later oversized EIO recovery', () => {
     const MiB = 1024 * 1024;
     const p = join(dir, 'codex-tracked-confirmed-latch-eio.jsonl');
     writeFileSync(p, [
@@ -1106,9 +1094,7 @@ describe('readSessionTokenUsageFile caching', () => {
     ].join('\n') + '\n');
     expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })?.modelAttributionIncomplete).toBe(true);
 
-    // A small non-usage append is served by tracked replay; the current result
-    // stays incomplete through inheritance, but the durable confirmed bit must
-    // survive that replay instead of being reset to fresh-only evidence.
+    // A small non-usage append must preserve the confirmed mixed history.
     appendFileSync(p, JSON.stringify({ type: 'event_msg', payload: { type: 'user_message' } }) + '\n');
     expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })?.modelAttributionIncomplete).toBe(true);
 
@@ -1454,6 +1440,377 @@ describe('readSessionTokenUsageFile caching', () => {
     expect(estimateCostUsd(rewritten, resolveCardPricingConfig())).toBe(1.25);
   });
 
+  describe('same-inode Codex attribution (#6209)', () => {
+    const a = codexModelLine('gpt-5-mini');
+    const b = codexModelLine('gpt-5');
+    const count = (n: number) => codexCountLine(n, 0, 0, { used: n, window: 1_000_000 });
+    const read = (p: string) => readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    function writeOversized(p: string, tail: string): void {
+      writeFileSync(p, '');
+      truncateSync(p, MAX_USAGE_TRANSCRIPT_BYTES + 1);
+      appendFileSync(p, '\n' + tail);
+    }
+
+    it.each(['model', 'long model', 'intervening context'] as const)(
+      'rechecks the earlier %s even if the final usage and all offsets are unchanged', part => {
+        const p = join(dir, 'rewrite-model.jsonl');
+        const firstModel = a.padEnd(part === 'long model' ? 70 * 1024 : a.length);
+        const tail = [count(500_000), b, count(1_000_000), ''].join('\n');
+        writeOversized(p, [firstModel, '{}'.padEnd(200), tail].join('\n'));
+        utimesSync(p, 1000, 1000);
+        const before = statSync(p);
+        expect(read(p).modelAttributionIncomplete).toBe(true);
+
+        const prefix = part === 'intervening context'
+          ? [firstModel, b.padEnd(200)]
+          : [b.padEnd(firstModel.length), '{}'.padEnd(200)];
+        writeOversized(p, [...prefix, tail].join('\n'));
+        expect(statSync(p)).toMatchObject({ ino: before.ino, size: before.size });
+        const rewritten = read(p);
+        expect(rewritten.modelAttributionIncomplete).toBeUndefined();
+        expect(estimateCostUsd(rewritten, resolveCardPricingConfig())).toBe(1.25);
+      },
+    );
+
+    it.each(['codex', 'traex'] as const)('drops %s attribution on a growing rewrite', cliId => {
+      const p = join(dir, 'rewritten-usage.jsonl');
+      writeFileSync(p, [b, count(400), a, count(cliId === 'codex' ? 800 : 400), ''].join('\n'));
+      vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path: p } as any);
+      const query = { cliId, sessionId: 'bot', fresh: true };
+      const first = getSessionTokenUsage(query, true)!;
+      expect(first.modelAttributionIncomplete).toBe(true);
+      expect(first.nativeCheckpoint).toBeTruthy();
+      const before = statSync(p);
+
+      writeOversized(p, [b, count(1_000_000), ''].join('\n'));
+      expect(statSync(p).ino).toBe(before.ino);
+      const rewritten = getSessionTokenUsage(query, true)!;
+      expect(rewritten.nativeCheckpoint).toBeTruthy();
+      expect(rewritten.nativeCheckpoint).not.toBe(first.nativeCheckpoint);
+      expect(rewritten.modelAttributionIncomplete).toBeUndefined();
+      expect(estimateCostUsd(rewritten, resolveCardPricingConfig())).toBe(1.25);
+    });
+
+    it('detects a newly mixed model before an unchanged last turn', () => {
+      const p = join(dir, 'new-mix.jsonl');
+      const tail = [count(500_000), b, count(1_000_000), ''].join('\n');
+      writeFileSync(p, b.padEnd(a.length) + '\n' + tail);
+      utimesSync(p, 1000, 1000);
+      expect(read(p).modelAttributionIncomplete).toBeUndefined();
+      writeFileSync(p, a + '\n' + tail);
+      expect(read(p).modelAttributionIncomplete).toBe(true);
+    });
+
+    it.each(['codex', 'traex'] as const)('rechecks a clean %s prefix on a growing rewrite (#6843)', cliId => {
+      const p = join(dir, `${cliId}-new-prefix.jsonl`);
+      const earlier = [a, count(500_000)].join('\n');
+      const tail = [b, count(1_000_000), ''].join('\n');
+      const original = '{}'.padEnd(earlier.length) + '\n' + tail;
+      writeFileSync(p, original);
+      vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path: p } as any);
+      const query = { cliId, sessionId: 'bot', fresh: true };
+      const first = getSessionTokenUsage(query)!;
+      expect(estimateCostUsd(first, resolveCardPricingConfig())).toBe(1.25);
+      const before = statSync(p);
+
+      // Keep the old model and cumulative count at exactly the same offsets.
+      // The new first turn is entirely before the old tracked replay window.
+      // Exercise both a short file and the previous 4 MiB cutoff.
+      const rewritten = earlier + '\n' + tail + '{}';
+      const targetSize = cliId === 'traex' ? 4 * 1024 * 1024 : rewritten.length + 1;
+      writeFileSync(p, rewritten.padEnd(targetSize - 1) + '\n');
+      expect(statSync(p).ino).toBe(before.ino);
+      expect(fileSize(p)).toBe(targetSize);
+      expect(fileSize(p)).toBeGreaterThan(before.size);
+      vi.mocked(readSync).mockClear();
+      const changed = getSessionTokenUsage(query)!;
+      expect(requestedBytes()).toBeLessThanOrEqual(fileSize(p));
+      expect(changed).toMatchObject({ in: 1_000_000, modelAttributionIncomplete: true });
+      expect(estimateCostUsd(changed, resolveCardPricingConfig())).toBeNull();
+
+      writeFileSync(p, original + '{}\n{}\n');
+      expect(estimateCostUsd(getSessionTokenUsage(query)!, resolveCardPricingConfig())).toBe(1.25);
+    });
+
+    it.each(['codex', 'traex'] as const)('detects a %s model inserted before a tracked interval beyond 4 MiB (#6861)', cliId => {
+      const p = join(dir, `${cliId}-medium-rewrite.jsonl`);
+      const before = cliId === 'traex' ? '{}\n'.repeat(91) : '';
+      const size = 4 * 1024 * 1024;
+      const suffix = [b, count(1_000_000), ''].join('\n');
+      const prefix = (contents: string) => before + contents.padEnd(size - before.length) + '\n';
+      writeFileSync(p, prefix('{}') + suffix);
+      vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path: p } as any);
+      const query = { cliId, sessionId: 'bot', fresh: true };
+      const price = resolveCardPricingConfig();
+      expect(estimateCostUsd(getSessionTokenUsage(query)!, price)).toBe(1.25);
+      const original = statSync(p);
+
+      writeFileSync(p, prefix(a + '\n' + count(500_000)) + suffix + '{}\n');
+      expect(statSync(p).ino).toBe(original.ino);
+      expect(fileSize(p)).toBe(original.size + 3);
+      vi.mocked(readSync).mockClear();
+      const warm = getSessionTokenUsage(query)!;
+      const bytes = requestedBytes();
+      __resetSessionUsageCachesForTest();
+      const cold = getSessionTokenUsage(query)!;
+      expect(cold.modelAttributionIncomplete).toBe(true);
+      expect(estimateCostUsd(cold, price)).toBeNull();
+      expect(warm.modelAttributionIncomplete).toBe(cold.modelAttributionIncomplete);
+      expect(estimateCostUsd(warm, price)).toBeNull();
+      expect(bytes).toBeLessThanOrEqual(fileSize(p));
+    });
+
+    it('also detects an inserted model inside the oversized tail without widening (#6861)', () => {
+      const p = join(dir, 'oversized-prefix-rewrite.jsonl');
+      const inserted = [a, count(500_000), ''].join('\n');
+      const tail = [b, count(1_000_000), ''].join('\n');
+      writeOversized(p, '{}'.padEnd(inserted.length - 1) + '\n' + tail);
+      const price = resolveCardPricingConfig();
+      expect(estimateCostUsd(read(p), price)).toBe(1.25);
+
+      writeBytesAt(p, fileSize(p) - tail.length - inserted.length, inserted);
+      appendFileSync(p, '{}\n');
+      vi.mocked(readSync).mockClear();
+      const warm = read(p);
+      expectBoundedTailRead(fileSize(p) - CODEX_USAGE_TRANSCRIPT_TAIL_BYTES);
+      __resetSessionUsageCachesForTest();
+      expect(read(p).modelAttributionIncomplete).toBe(true);
+      expect(warm.modelAttributionIncomplete).toBe(true);
+      expect(estimateCostUsd(warm, price)).toBeNull();
+    });
+
+    it('verifies a clean prefix on a growing rewrite at an explicit usage boundary', () => {
+      const p = join(dir, 'verify-content.jsonl');
+      const tail = [count(500_000), b, count(1_000_000), ''].join('\n');
+      vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path: p } as any);
+      const query = { cliId: 'codex' as const, sessionId: 'bot', fresh: true, verifyContent: true };
+      writeFileSync(p, b.padEnd(a.length) + '\n' + tail);
+      expect(getSessionTokenUsage(query)?.modelAttributionIncomplete).toBeUndefined();
+      writeFileSync(p, a + '\n' + tail + '{}\n');
+      expect(getSessionTokenUsage(query)?.modelAttributionIncomplete).toBe(true);
+    });
+
+    it('checks the first source even when all original records exceed the native checkpoint cap', () => {
+      const p = join(dir, 'large-sources.jsonl');
+      const records = [a, count(500_000), b, count(1_000_000)].map(line => line.padEnd(70 * 1024));
+      writeFileSync(p, records.join('\n') + '\n');
+      expect(read(p).modelAttributionIncomplete).toBe(true);
+      truncateSync(p, MAX_USAGE_TRANSCRIPT_BYTES + 1);
+      appendFileSync(p, ['', b, count(1_200_000), ''].join('\n'));
+      expect(read(p).modelAttributionIncomplete).toBe(true);
+      const frontier = fileSize(p);
+      writeFileSync(p, '');
+      truncateSync(p, frontier);
+      appendFileSync(p, ['', b, count(1_500_000), ''].join('\n'));
+      expect(read(p).modelAttributionIncomplete).toBeUndefined();
+    });
+
+    it('does not price a mixed rewrite starting at the very edge of the tail', () => {
+      const p = join(dir, 'rewrite-edge.jsonl');
+      writeFileSync(p, [a, count(500_000), b, count(1_000_000), ''].join('\n'));
+      expect(read(p).modelAttributionIncomplete).toBe(true);
+      const lines = [a, count(500_000), ''.padEnd(2048), b, count(1_000_000), ''].join('\n');
+      writeOversizedCodexSnapshot(p, lines);
+      vi.mocked(readSync).mockClear();
+      expect(read(p).modelAttributionIncomplete).toBe(true);
+      expect(requestedBytes()).toBeLessThanOrEqual(CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 2);
+    });
+
+    function primeMixedHistory(p: string, gapMiB: number): void {
+      expect(read(p).modelAttributionIncomplete).toBe(true);
+      truncateSync(p, fileSize(p) + gapMiB * 1024 * 1024);
+      appendFileSync(p, ['', b, count(2_000_000), ''].join('\n'));
+      // Even a fresh read can reuse unchanged stat metadata. Give the cached
+      // version a distinct mtime before the same-size edit on coarse clocks.
+      utimesSync(p, 1_000, 1_000);
+      expect(read(p).modelAttributionIncomplete).toBe(true);
+    }
+
+    it.each(['model', 'count'] as const)(
+      'keeps a mixed history when a %s edit is beyond the back-scan', part => {
+        const p = join(dir, 'outside-window.jsonl');
+        const prefix = [a, count(500_000), ''].join('\n');
+        writeOversized(p, prefix + [b, count(1_000_000), ''].join('\n'));
+        const second = fileSize(p) - Buffer.byteLength(b + '\n' + count(1_000_000) + '\n');
+        primeMixedHistory(p, 40);
+
+        const size = fileSize(p);
+        if (part === 'model') writeBytesAt(p, second, b.replace('gpt-5', 'gpt-4'));
+        else writeBytesAt(p, second + Buffer.byteLength(b + '\n'), count(1_100_000));
+        expect(fileSize(p)).toBe(size);
+        for (const total of [2_000_000, 2_500_000]) {
+          if (total > 2_000_000) appendFileSync(p, count(total) + '\n');
+          vi.mocked(readSync).mockClear();
+          const usage = read(p);
+          expect(usage.inputTokens).toBe(total);
+          expect(usage.modelAttributionIncomplete).toBe(true);
+          expect(estimateCostUsd(usage, resolveCardPricingConfig())).toBeNull();
+          expect(requestedBytes()).toBeGreaterThan(0);
+          expect(requestedBytes()).toBeLessThanOrEqual(CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 2);
+        }
+      },
+    );
+
+    it('rebuilds a changed attribution when the wider scan reaches it', () => {
+      const p = join(dir, 'inside-widen.jsonl');
+      writeOversized(p, [a, count(500_000), b, count(1_000_000), ''].join('\n'));
+      primeMixedHistory(p, 6);
+
+      writeBytesAt(p, MAX_USAGE_TRANSCRIPT_BYTES + 2, b.padEnd(a.length));
+      vi.mocked(readSync).mockClear();
+      const clean = read(p);
+      expect(clean.modelAttributionIncomplete).toBeUndefined();
+      expect(estimateCostUsd(clean, resolveCardPricingConfig())).toBe(2.5);
+      expect(requestedBytes()).toBeLessThanOrEqual(CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 2);
+    });
+
+    it('keeps the first model across a partial widen and a second refresh', () => {
+      const p = join(dir, 'partial-widen.jsonl');
+      writeOversized(p, [a, count(500_000), ''.padEnd(64 * 1024), b, count(1_000_000), ''].join('\n'));
+      expect(read(p).modelAttributionIncomplete).toBe(true);
+      const final = '\n' + count(2_000_000) + '\n';
+      truncateSync(p, MAX_USAGE_TRANSCRIPT_BYTES + 32 * 1024 + CODEX_USAGE_MAX_BACKSCAN_BYTES - final.length);
+      appendFileSync(p, final);
+      expect(read(p).modelAttributionIncomplete).toBe(true);
+      appendFileSync(p, '{}\n');
+      const again = read(p);
+      expect(again.modelAttributionIncomplete).toBe(true);
+      expect(estimateCostUsd(again, resolveCardPricingConfig())).toBeNull();
+    });
+
+    it.each(['\r\n', ' \t\n'])('accepts %j after a pending record outside the back-scan', ending => {
+      const p = join(dir, 'pending-whitespace.jsonl');
+      writeOversized(p, [a, count(500_000), b, count(1_000_000)].join('\r\n'));
+      expect(read(p).modelAttributionIncomplete).toBe(true);
+      appendFileSync(p, ending);
+      truncateSync(p, fileSize(p) + CODEX_USAGE_MAX_BACKSCAN_BYTES + 1);
+      appendFileSync(p, ['', b, count(1_500_000), ''].join('\r\n'));
+      expect(read(p).modelAttributionIncomplete).toBe(true);
+    });
+
+    it.each([0, MAX_USAGE_TRANSCRIPT_BYTES + 2])(
+      'retains independent mixed evidence after a rewrite at offset %i', offset => {
+        const p = join(dir, 'second-mix.jsonl');
+        writeFileSync(p, [a, count(500_000), b, count(1_000_000), ''].join('\n'));
+        expect(read(p).modelAttributionIncomplete).toBe(true);
+        truncateSync(p, MAX_USAGE_TRANSCRIPT_BYTES + 1);
+        appendFileSync(p, ['', a, count(1_200_000), b, count(1_500_000), ''].join('\n'));
+        expect(read(p).modelAttributionIncomplete).toBe(true);
+        writeBytesAt(p, offset, b.padEnd(a.length));
+        truncateSync(p, fileSize(p) + CODEX_USAGE_MAX_BACKSCAN_BYTES + 1);
+        appendFileSync(p, ['', b, count(2_000_000), ''].join('\n'));
+        expect(read(p).modelAttributionIncomplete).toBe(true);
+      },
+    );
+
+    it('recovers a new model before the old replay start on a small growing rewrite', () => {
+      const p = join(dir, 'new-prefix.jsonl');
+      const tail = [count(500_000), b, count(1_000_000), ''].join('\n');
+      writeFileSync(p, ['{}'.padEnd(180), a, tail].join('\n'));
+      expect(read(p).modelAttributionIncomplete).toBe(true);
+      writeFileSync(p, [b.padEnd(180), '{}'.padEnd(a.length), tail + '{}\n'].join('\n'));
+      expect(estimateCostUsd(read(p), resolveCardPricingConfig())).toBe(1.25);
+    });
+
+    function expectFailedRead(p: string, failedOffset: number): void {
+      const mock = vi.mocked(readSync);
+      const original = mock.getMockImplementation()!;
+      const readOriginal = original as unknown as (
+        fd: number, buffer: Buffer, offset: number, length: number, position: number | null,
+      ) => number;
+      let injected = false;
+      mock.mockImplementation(((fd: number, buffer: Buffer, offset: number, length: number, position: number | null) => {
+        if (position === failedOffset && length > 1) {
+          injected = true;
+          throw new Error('probe EIO');
+        }
+        return readOriginal(fd, buffer, offset, length, position);
+      }) as typeof readSync);
+      try {
+        const failed = read(p);
+        expect(injected).toBe(true);
+        expect(failed).toBeNull();
+      } finally {
+        mock.mockImplementation(original);
+      }
+    }
+
+    it.each(['stat error', 'read error', 'mid-read append', 'two open races'] as const)(
+      'rechecks mixed evidence beyond the tail after a %s (#6861)', failure => {
+        const p = join(dir, 'tail-retry.jsonl');
+        writeOversized(p, [a, count(500_000), b, count(1_000_000), ''].join('\n'));
+        primeMixedHistory(p, 40);
+        const append = () => appendFileSync(p, '{}\n');
+        append();
+
+        if (failure === 'stat error') {
+          vi.mocked(statSync).mockImplementationOnce(() => { throw new Error('stat EIO'); });
+          expect(read(p)).toBeNull();
+        } else if (failure === 'read error') {
+          // The tail starts with a one-byte boundary probe and then a data read.
+          const reader = vi.mocked(readSync);
+          reader.mockImplementationOnce(reader.getMockImplementation()!);
+          reader.mockImplementationOnce(() => { throw new Error('tail EIO'); });
+          expect(read(p)).toBeNull();
+        } else if (failure === 'two open races') {
+          const opener = vi.mocked(openSync);
+          const open = opener.getMockImplementation()!;
+          for (let i = 0; i < 2; i++) {
+            opener.mockImplementationOnce((...args) => {
+              append();
+              return open(...args);
+            });
+          }
+          expect(read(p)).toBeNull();
+        } else {
+          const readBytes = vi.mocked(readSync).getMockImplementation()!;
+          vi.mocked(readSync).mockImplementationOnce((...args) => {
+            const bytes = readBytes(...args);
+            append();
+            return bytes;
+          });
+        }
+
+        const retry = read(p);
+        expect(retry).toMatchObject({ inputTokens: 2_000_000, modelAttributionIncomplete: true });
+        expect(estimateCostUsd(retry, resolveCardPricingConfig())).toBeNull();
+      },
+    );
+
+    it('retries a failed attribution rebuild without losing the mixed history', () => {
+      const p = join(dir, 'rebuild-error.jsonl');
+      writeOversized(p, [a, count(500_000), b, count(1_000_000), ''].join('\n'));
+      const last = fileSize(p) - Buffer.byteLength(count(1_000_000) + '\n');
+      primeMixedHistory(p, 8);
+
+      writeBytesAt(p, last, count(1_100_000));
+      const rebuildStart = fileSize(p) - CODEX_USAGE_MAX_BACKSCAN_BYTES;
+      expectFailedRead(p, rebuildStart);
+      vi.mocked(readSync).mockClear();
+      const retry = read(p);
+      expect(vi.mocked(readSync).mock.calls.some(
+        (call: readonly unknown[]) => call[4] === rebuildStart && Number(call[3]) > 1,
+      )).toBe(true);
+      expect(retry.modelAttributionIncomplete).toBe(true);
+      expect(estimateCostUsd(retry, resolveCardPricingConfig())).toBeNull();
+    });
+
+    it('does not discard a mixed history on a failed probe', () => {
+      const p = join(dir, 'probe-error.jsonl');
+      writeFileSync(p, [a, count(500_000), b, count(1_000_000), ''].join('\n'));
+      expect(read(p).modelAttributionIncomplete).toBe(true);
+      truncateSync(p, MAX_USAGE_TRANSCRIPT_BYTES + 7);
+      appendFileSync(p, ['', b, count(1_500_000), ''].join('\n'));
+      expectFailedRead(p, 0);
+      now += 14_999;
+      expect(readSessionTokenUsageFile(p, 'codex')?.inputTokens).toBe(1_000_000);
+      now += 1;
+      expect(readSessionTokenUsageFile(p, 'codex')).toMatchObject({
+        inputTokens: 1_500_000, modelAttributionIncomplete: true,
+      });
+    });
+  });
+
   it('keeps serving the retained tail on throttled non-fresh reads while model recovery is pending', () => {
     // P2-2: under a persistent back-scan failure the pending marker must not
     // cancel the 15s reparse throttle for ordinary non-fresh dashboard reads.
@@ -1753,7 +2110,7 @@ describe('readSessionTokenUsageFile caching', () => {
   it('re-bootstraps oversized Codex transcripts when the unread cache delta exceeds the tail budget', () => {
     const p = join(dir, 'codex-cache-large-delta.jsonl');
     const initialLine = `${codexCountLine(100, 10, 20, { used: 30, window: 1_000 })}\n`;
-    writeOversizedCodexSnapshot(p, initialLine);
+    const { baseOffset: firstUsage } = writeOversizedCodexSnapshot(p, initialLine);
     vi.mocked(findCodexRolloutBySessionId).mockReturnValue(p);
     expect(getSessionUsageSnapshot({
       cliId: 'codex',
@@ -1779,10 +2136,15 @@ describe('readSessionTokenUsageFile caching', () => {
       context: { usedTokens: 240, windowTokens: 1_000, percentUsed: 24 },
       tokens: { in: 500, out: 60, inputTokens: 300, cacheReadTokens: 200 },
     });
-    expectLargeDeltaBoundedTailRead(baseOffset);
+    // Rechecking the old model-less usage (including its newline and
+    // preceding boundary) comes out of the same 4 MiB budget.
+    const probeBytes = Buffer.byteLength(initialLine) + 1;
+    expect(vi.mocked(readSync).mock.calls.some(call =>
+      Number(call[4]) === firstUsage - 1 && Number(call[3]) === probeBytes)).toBe(true);
+    expectLargeDeltaBoundedTailRead(baseOffset + probeBytes);
   });
 
-  it('continues incrementally after an oversized Codex cold tail bootstrap when the append is small', () => {
+  it('keeps a small append bounded after an oversized Codex cold tail bootstrap', () => {
     const p = join(dir, 'codex-small-append-after-tail.jsonl');
     const initialLine = `${codexCountLine(100, 10, 20, { used: 30, window: 1_000 })}\n`;
     writeSparsePrefix(p, MAX_USAGE_TRANSCRIPT_BYTES + 1, '\n');
@@ -1812,19 +2174,18 @@ describe('readSessionTokenUsageFile caching', () => {
       context: { usedTokens: 70, windowTokens: 1_000, percentUsed: 7 },
       tokens: { in: 150, out: 20, inputTokens: 100, cacheReadTokens: 50 },
     });
-    const replayOffset = fileSize(p) - Buffer.byteLength(initialLine) - Buffer.byteLength(appended);
-    expectCodexTrackedReplayRead(replayOffset, fileSize(p) - replayOffset);
+    // Missing model: both cold and warm reads need the one bounded widen.
+    expect(requestedBytes()).toBe(CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 2);
   });
 
   it.each(['codex', 'traex'] as const)(
-    'includes the governing model line in %s tracked replay across multi-turn appends and advances the window once updated',
+    'keeps the governing %s model across multi-turn appends in one tail window',
     (cliId) => {
       const p = join(dir, `${cliId}-multiturn-replay-model.jsonl`);
-      const prefix = `${JSON.stringify({ type: 'session_meta', payload: { id: 'sid', pad: 'p'.repeat(2048) } })}\n`;
       const turn1Model = `${codexModelLine('gpt-5-codex')}\n`;
       const turn1Usage = `${codexCountLine(100, 10, 20, { used: 30, window: 1_000 })}\n`;
-      const turn1ModelOffset = Buffer.byteLength(prefix, 'utf8');
-      writeFileSync(p, prefix + turn1Model + turn1Usage);
+      writeSparsePrefix(p, MAX_USAGE_TRANSCRIPT_BYTES + 1, '\n');
+      appendFileSync(p, turn1Model + turn1Usage);
       vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path: p } as any);
 
       expect(getSessionUsageSnapshot({ cliId, sessionId: 'bot', fresh: true }).tokens).toMatchObject({
@@ -1835,7 +2196,6 @@ describe('readSessionTokenUsageFile caching', () => {
 
       // Turn 2 writes turn_context before its first token_count; an intermediate
       // read moves modelSource past turn1Usage.
-      const turn2ModelOffset = fileSize(p);
       const turn2Model = `${codexModelLine('gpt-5-codex')}\n`;
       appendFileSync(p, turn2Model);
       now += 20_000;
@@ -1843,38 +2203,35 @@ describe('readSessionTokenUsageFile caching', () => {
       expect(midTurn2.tokens?.model).toBe('gpt-5-codex');
       expect(midTurn2.tokens?.modelAttributionIncomplete).toBeUndefined();
 
-      // Turn 2 emits token_count: replay starts at turn1ModelOffset (skipping
-      // prefix, keeping turn1Model ahead of turn1Usage) and preserves attribution.
+      // The governing model precedes the old usage, even after another turn_context.
       vi.mocked(readSync).mockClear();
       appendFileSync(p, `${codexCountLine(200, 20, 40, { used: 60, window: 1_000 })}\n`);
       now += 20_000;
       const endTurn2 = getSessionUsageSnapshot({ cliId, sessionId: 'bot', fresh: true });
       expect(endTurn2.tokens).toMatchObject({ in: 200, out: 20, model: 'gpt-5-codex' });
       expect(endTurn2.tokens?.modelAttributionIncomplete).toBeUndefined();
-      expectCodexTrackedReplayRead(turn1ModelOffset, fileSize(p) - turn1ModelOffset);
+      expectBoundedTailRead(fileSize(p) - CODEX_USAGE_TRANSCRIPT_TAIL_BYTES);
 
-      // Turn 3: codexUsageModelSource has advanced to turn2ModelOffset, so replay
-      // no longer rereads Turn 1.
+      // Complete metrics still fit in one tail window after another turn.
       vi.mocked(readSync).mockClear();
       appendFileSync(p, `${codexModelLine('gpt-5-codex')}\n${codexCountLine(300, 30, 60, { used: 90, window: 1_000 })}\n`);
       now += 20_000;
       const endTurn3 = getSessionUsageSnapshot({ cliId, sessionId: 'bot', fresh: true });
       expect(endTurn3.tokens).toMatchObject({ in: 300, out: 30, model: 'gpt-5-codex' });
       expect(endTurn3.tokens?.modelAttributionIncomplete).toBeUndefined();
-      expectCodexTrackedReplayRead(turn2ModelOffset, fileSize(p) - turn2ModelOffset);
+      expectBoundedTailRead(fileSize(p) - CODEX_USAGE_TRANSCRIPT_TAIL_BYTES);
     },
   );
 
-  it('keeps the model line ahead of an older context-bearing Codex token_count during tracked replay', () => {
+  it('keeps the governing model for an older context-bearing Codex token_count beyond 4 MiB', () => {
     const p = join(dir, 'codex-older-context-model-source.jsonl');
-    const prefix = `${JSON.stringify({ type: 'session_meta', payload: { id: 'sid', pad: 'p'.repeat(1024) } })}\n`;
     const turn1Model = `${codexModelLine('gpt-5-codex')}\n`;
     const turn1UsageWithContext = `${codexCountLine(100, 10, 20, { used: 30, window: 1_000 })}\n`;
     const turn2Model = `${codexModelLine('gpt-5-codex')}\n`;
     // Cumulative-only token_count (no last_token_usage), so latestContextUsageSource
     // stays pinned on turn1UsageWithContext while codexUsageModelSource moves to turn2Model.
     const turn2UsageNoContext = `${codexCountLine(200, 20, 40)}\n`;
-    const turn1ModelOffset = Buffer.byteLength(prefix, 'utf8');
+    const prefix = '{}'.padEnd(4 * 1024 * 1024) + '\n';
     writeFileSync(p, prefix + turn1Model + turn1UsageWithContext + turn2Model + turn2UsageNoContext);
     vi.mocked(findCodexRolloutBySessionId).mockReturnValue(p);
 
@@ -1901,7 +2258,7 @@ describe('readSessionTokenUsageFile caching', () => {
     expect(second.context).toMatchObject({ usedTokens: 30 });
     expect(second.tokens).toMatchObject({ in: 250, out: 25, model: 'gpt-5-codex' });
     expect(second.tokens?.modelAttributionIncomplete).toBeUndefined();
-    expectCodexTrackedReplayRead(turn1ModelOffset, fileSize(p) - turn1ModelOffset);
+    expectCodexFullRead(fileSize(p));
   });
 
   it('widens an oversized Codex tail read when a token_count precedes the first model line in the tail', () => {
@@ -2042,20 +2399,32 @@ describe('readSessionTokenUsageFile caching', () => {
     const newLine = oldLine.replace('"input_tokens":100', '"input_tokens":999');
     expect(Buffer.byteLength(newLine)).toBe(Buffer.byteLength(oldLine));
     writeFileSync(p, oldLine);
-    expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })).toMatchObject({ in: 100, out: 10 });
-    const firstStat = statSync(p);
+    const firstStat = pinSnapshotTime(p);
 
-    let secondStat = firstStat;
-    for (let attempt = 0; attempt < 10 && secondStat.ctimeMs === firstStat.ctimeMs; attempt++) {
-      sleepSync(10);
-      writeFileSync(p, oldLine);
-      writeFileSync(p, newLine);
-      utimesSync(p, firstStat.atime, firstStat.mtime);
-      secondStat = statSync(p);
+    // utimes cannot set ctime. Model the earlier ctime on both the path
+    // and the open file, and keep the actual reads and rewrite on disk.
+    const stat = vi.mocked(statSync).getMockImplementation()!;
+    const fstat = vi.mocked(fstatSync).getMockImplementation()!;
+    const initialCtimeMs = firstStat.mtimeMs;
+    const initialTime = <T extends { ino: number | bigint } | undefined>(entry: T): T => {
+      if (entry?.ino === firstStat.ino) Object.assign(entry, { ctimeMs: initialCtimeMs });
+      return entry;
+    };
+    try {
+      vi.mocked(statSync).mockImplementation((name, options) => initialTime(stat(name, options)));
+      vi.mocked(fstatSync).mockImplementation(fd => initialTime(fstat(fd)));
+      expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })).toMatchObject({ in: 100, out: 10 });
+    } finally {
+      vi.mocked(statSync).mockImplementation(stat);
+      vi.mocked(fstatSync).mockImplementation(fstat);
     }
+
+    writeFileSync(p, newLine);
+    const secondStat = pinSnapshotTime(p);
     expect(secondStat.ino).toBe(firstStat.ino);
     expect(secondStat.size).toBe(firstStat.size);
-    expect(secondStat.ctimeMs).not.toBe(firstStat.ctimeMs);
+    expect(secondStat.mtimeMs).toBe(firstStat.mtimeMs);
+    expect(secondStat.ctimeMs).not.toBe(initialCtimeMs);
     now += 20_000;
 
     expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })).toMatchObject({
@@ -2230,21 +2599,24 @@ describe('readSessionTokenUsageFile caching', () => {
     const p = join(dir, 'codex-same-inode-same-size.jsonl');
     const firstLine = `${codexCountLine(100, 10, 20, { used: 30, window: 1_000 })}\n`;
     const { finalSize } = writeOversizedCodexSnapshot(p, firstLine);
-    const firstStat = statSync(p);
+    const firstStat = pinSnapshotTime(p);
     expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })).toMatchObject({ in: 100, out: 10 });
 
     codexSnapshotAtTail(p, `${codexCountLine(777, 70, 300, { used: 400, window: 1_000 })}\n`);
     truncateSync(p, finalSize);
     const secondStat = statSync(p);
     expect(secondStat.ino).toBe(firstStat.ino);
+    expect(secondStat.size).toBe(firstStat.size);
     now += 20_000;
 
+    vi.mocked(readSync).mockClear();
     expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })).toMatchObject({
       in: 777,
       out: 70,
       inputTokens: 477,
       cacheReadTokens: 300,
     });
+    expect(requestedBytes()).toBeGreaterThan(0);
   });
 
   it('rebuilds Codex usage when only the front of the cached source record changes and its frontier stays unchanged', () => {
@@ -2255,21 +2627,24 @@ describe('readSessionTokenUsageFile caching', () => {
       Buffer.from(oldLine).subarray(-TEST_FRONTIER_BYTES),
     )).toBe(true);
     const { finalSize } = writeOversizedCodexSnapshot(p, oldLine);
-    const firstStat = statSync(p);
+    const firstStat = pinSnapshotTime(p);
     expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })).toMatchObject({ in: 100, out: 10 });
 
     codexSnapshotAtTail(p, newLine);
     truncateSync(p, finalSize);
     const secondStat = statSync(p);
     expect(secondStat.ino).toBe(firstStat.ino);
+    expect(secondStat.size).toBe(firstStat.size);
     now += 20_000;
 
+    vi.mocked(readSync).mockClear();
     expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })).toMatchObject({
       in: 999,
       out: 10,
       inputTokens: 979,
       cacheReadTokens: 20,
     });
+    expect(requestedBytes()).toBeGreaterThan(0);
   });
 
   it('replays the scanned Codex interval when a later metric is written between an unchanged source and frontier', () => {
@@ -2302,7 +2677,7 @@ describe('readSessionTokenUsageFile caching', () => {
       '',
     ].join('\n'));
     vi.mocked(findCodexRolloutBySessionId).mockReturnValue(p);
-    const firstStat = statSync(p);
+    const firstStat = pinSnapshotTime(p);
     expect(getSessionUsageSnapshot({
       cliId: 'codex',
       sessionId: 'botmux-sid',
@@ -2329,7 +2704,6 @@ describe('readSessionTokenUsageFile caching', () => {
       fileSize(p) - TEST_FRONTIER_BYTES,
       TEST_FRONTIER_BYTES,
     );
-    sleepSync(5);
     writeBytesAt(p, newTokenOffset, newTokenLine);
     writeBytesAt(p, newModelOffset, newModelLine);
     const secondStat = statSync(p);
@@ -2361,7 +2735,7 @@ describe('readSessionTokenUsageFile caching', () => {
       },
       turnTokens: null,
     });
-    expectCodexTrackedReplayRead(0, fileSize(p));
+    expectCodexFullRead(fileSize(p));
     vi.mocked(readSync).mockClear();
     expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })).toMatchObject({
       in: 999,
@@ -2404,7 +2778,7 @@ describe('readSessionTokenUsageFile caching', () => {
     });
   });
 
-  it('replays a tracked Codex interval when a middle rewrite is followed by a small append', () => {
+  it('rechecks the middle of a Codex transcript after a rewrite and a small append', () => {
     const p = join(dir, 'codex-middle-rewrite-small-append.jsonl');
     const oldTokenLine = codexCountLine(100, 10, 20, { used: 30, window: 1_000 });
     const newTokenLine = codexCountLine(999, 11, 30, { used: 240, window: 1_000 });
@@ -2424,7 +2798,6 @@ describe('readSessionTokenUsageFile caching', () => {
       fileSize(p) - TEST_FRONTIER_BYTES,
       TEST_FRONTIER_BYTES,
     );
-    sleepSync(5);
     const newTokenOffset = Buffer.byteLength(`${oldTokenLine}\n`, 'utf8');
     writeBytesAt(p, newTokenOffset, newTokenLine);
     const appended = `${codexModelLine('new-model')}\n`;
@@ -2447,12 +2820,12 @@ describe('readSessionTokenUsageFile caching', () => {
       cacheReadTokens: 30,
       model: 'new-model',
     });
-    expectCodexTrackedReplayRead(0, fileSize(p));
+    expectCodexFullRead(fileSize(p));
   });
 
-  it('falls back to a normal rebuild when the tracked replay boundary is rejected', () => {
+  it('rebuilds a normal transcript in one pass when the old metric boundary is gone', () => {
     const p = join(dir, 'codex-normal-boundary-rejected.jsonl');
-    const prefixLine = JSON.stringify({ type: 'event_msg', payload: { type: 'notice', message: 'prefix' } });
+    const prefixLine = '{}'.padEnd(4 * 1024 * 1024);
     const oldTokenLine = codexCountLine(100, 10, 20, { used: 30, window: 1_000 });
     const newTokenLine = codexCountLine(999, 11, 30, { used: 240, window: 1_000 });
     const oldSourceOffset = Buffer.byteLength(`${prefixLine}\n`, 'utf8');
@@ -2470,10 +2843,10 @@ describe('readSessionTokenUsageFile caching', () => {
       inputTokens: 969,
       cacheReadTokens: 30,
     });
-    expect(requestedBytes()).toBe(fileSize(p) + 1);
+    expect(requestedBytes()).toBe(fileSize(p));
   });
 
-  it('falls back to an oversized tail rebuild when the tracked replay boundary is rejected', () => {
+  it('rechecks the oversized tail after a former metric boundary disappears', () => {
     const p = join(dir, 'codex-oversized-boundary-rejected.jsonl');
     const prefixLine = JSON.stringify({ type: 'event_msg', payload: { type: 'notice', padding: 'p'.repeat(1024) } });
     const oldTokenLine = `${codexCountLine(100, 10, 20, { used: 30, window: 1_000 })}\n`;
@@ -2500,10 +2873,9 @@ describe('readSessionTokenUsageFile caching', () => {
       inputTokens: 969,
       cacheReadTokens: 30,
     });
-    expect(vi.mocked(readSync).mock.calls.some((call) => Number(call[3]) === 1 && Number(call[4]) === oldSourceOffset - 1)).toBe(true);
     expect(vi.mocked(readSync).mock.calls.some((call) => Number(call[3]) === 1 && Number(call[4]) === tailBaseOffset - 1)).toBe(true);
     // No model exists in this fixture, so the rebuild also tries the bounded back-scan.
-    expect(requestedBytes()).toBe(CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 3);
+    expect(requestedBytes()).toBe(CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 2);
   });
 
   it('rebuilds Codex usage when the same inode is rewritten and grows slightly', () => {

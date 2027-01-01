@@ -48,6 +48,8 @@ export const CONFIG_INVARIANT_TEXT_KEYS: Readonly<Record<ConfigInvariantErrorCod
   qoder_permission_mode_blocked_by_disable_cli_bypass: 'botDefaults.qoderPermissionModeBypassDisabledNote',
   invalid_compiled_wiki: 'botDefaults.compiledWikiInvalid',
   compiled_wiki_denied_root: 'botDefaults.compiledWikiDeniedRoot',
+  guest_tool_policy_confirm_access_expansion: 'botDefaults.guestToolPolicyConfirmRequired',
+  guest_tool_policy_tiered_removed: 'botDefaults.guestToolPolicyTieredRemoved',
 };
 
 /** {@link responseErrorText}, with known config-invariant codes translated. */

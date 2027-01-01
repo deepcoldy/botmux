@@ -14,7 +14,7 @@
 
 import MarkdownIt from 'markdown-it';
 
-const cardMarkdownParser = new MarkdownIt();
+const cardMarkdownParser = new MarkdownIt({ html: true });
 
 export const SUPERAGENT_TICKET_STATUSES = ['open', 'running', 'waiting', 'done', 'closed'] as const;
 export type SuperAgentTicketStatus = typeof SUPERAGENT_TICKET_STATUSES[number];
@@ -74,6 +74,9 @@ export type SuperAgentGlobalScope = typeof SUPERAGENT_GLOBAL_SCOPES[number];
 export const SUPERAGENT_ROUTER_SESSION_MODES = ['unified', 'per_chat'] as const;
 export type SuperAgentRouterSessionMode = typeof SUPERAGENT_ROUTER_SESSION_MODES[number];
 
+export const SUPERAGENT_ROUTER_PROMPT_MODES = ['append', 'replace'] as const;
+export type SuperAgentRouterPromptMode = typeof SUPERAGENT_ROUTER_PROMPT_MODES[number];
+
 export interface SuperAgentConfig {
   /** 总开关，缺省或非 true 彻底关闭（对现有 bot 零行为变化）。 */
   enabled: boolean;
@@ -111,6 +114,12 @@ export interface SuperAgentConfig {
   defaultWorkerAppId?: string;
   /** 追加注入给全局 Router 会话的自定义路由偏好提示。 */
   routerPrompt?: string;
+  /**
+   * `routerPrompt` 的注入方式：
+   *   - `'append'`（默认）：在内置路由提示之后追加「用户附加路由规则」；
+   *   - `'replace'`：用 `routerPrompt` 替换内置静态路由提示（动态上下文与 finalOnly 提醒仍保留）。
+   */
+  routerPromptMode?: SuperAgentRouterPromptMode;
   /** 注入给全局 Router 的活跃 Ticket 摘要条数上限（DeepSeek Inline vs Spill）。 */
   maxInlineTickets?: number;
   /** 单条用户消息允许 Worker Handback 退回 Router 的最大次数（防 ping-pong 死循环）。 */
@@ -138,6 +147,8 @@ export interface SuperAgentTicket {
   status: SuperAgentTicketStatus;
   originChatId: string;
   originMessageId?: string;
+  /** 发起路由时所处的原话题根消息 ID（话题群 / 线程入口），用于 relay 回传到原发起话题。 */
+  originRootMessageId?: string;
   ownerOpenId?: string;
   workerAppId?: string;
   workerChatId?: string;
@@ -178,6 +189,8 @@ export interface SuperAgentRoutingEvent {
   sourcePreview?: string;
   parentMessageId?: string;
   rootMessageId?: string;
+  /** 已确认属于话题群话题根的锚点；普通群引用 root 不写入此字段。 */
+  originRootMessageId?: string;
   path: SuperAgentRoutingPath;
   ticketId?: string;
   targetAppId?: string;
@@ -321,24 +334,45 @@ export function isTicketActiveStatus(status: SuperAgentTicketStatus): boolean {
   return status === 'open' || status === 'running' || status === 'waiting';
 }
 
-/** 非人工终结（closed）的工单均可在原线程无缝续接（done 态追问自动重开为 running）。 */
+/** 非人工终结（closed）的有效工单状态均可在原线程无缝续接（done 态追问自动重开为 running）；非法状态 fail-closed。 */
 export function isTicketReusableStatus(status: SuperAgentTicketStatus): boolean {
-  return status !== 'closed';
+  return status === 'open' || status === 'running' || status === 'waiting' || status === 'done';
+}
+
+function hasNonEmptyString(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0;
 }
 
 export function isTicketBoundToWorker(
   ticket: Pick<SuperAgentTicket, 'workerChatId' | 'workerThreadRoot' | 'workerSessionId'>,
 ): boolean {
-  return Boolean(ticket.workerChatId && (ticket.workerThreadRoot || ticket.workerSessionId));
+  if (!ticket || typeof ticket !== 'object') return false;
+  return hasNonEmptyString(ticket.workerChatId)
+    && (hasNonEmptyString(ticket.workerThreadRoot) || hasNonEmptyString(ticket.workerSessionId));
 }
 
-/** 归一化 Ticket ID：`t-12` / `#T12` / `T-12` → `T-12`；非法返回 null。 */
+const MAX_SAFE_TICKET_SEQ_DIGITS = 16;
+/** 建单/寻址共享的工单序号安全上限（SQLite INTEGER 经 JS Number 读取）。 */
+export const MAX_SAFE_TICKET_SEQ = Number.MAX_SAFE_INTEGER;
+
+function parseSafeTicketSeq(digits: string | undefined): string | null {
+  if (typeof digits !== 'string' || digits.length === 0 || digits.length > MAX_SAFE_TICKET_SEQ_DIGITS) {
+    return null;
+  }
+  if (!/^[1-9][0-9]*$/.test(digits)) return null;
+  const n = Number(digits);
+  if (!Number.isSafeInteger(n) || n < 1 || String(n) !== digits) return null;
+  return digits;
+}
+
+/** 归一化 Ticket ID：`t-12` / `#T12` / `T-12` → `T-12`；非法或超出 JS 安全整数上限返回 null。 */
 export function normalizeTicketId(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim().replace(/^#/, '');
   const m = /^t-?([1-9][0-9]*)$/i.exec(trimmed);
   if (!m) return null;
-  return `T-${m[1]}`;
+  const seq = parseSafeTicketSeq(m[1]);
+  return seq ? `T-${seq}` : null;
 }
 
 /**
@@ -353,14 +387,29 @@ export function normalizeTicketId(raw: unknown): string | null {
  *   - 不匹配代码块或正文中间的 `#T-3`。
  */
 export function parseExplicitTicketTag(text: string): { ticketId: string; strippedText: string } | null {
+  if (typeof text !== 'string') return null;
   const trimmed = text.trim();
   if (!trimmed || trimmed.startsWith('```') || trimmed.startsWith('/')) return null;
   const match = /^(?:(?:#[tT]-?([1-9][0-9]*)|\[[tT]-?([1-9][0-9]*)\])\s+|[tT]-([1-9][0-9]*)[:：]\s*)([\s\S]+)$/.exec(trimmed);
   if (!match) return null;
-  const seq = match[1] ?? match[2] ?? match[3];
+  const seq = parseSafeTicketSeq(match[1] ?? match[2] ?? match[3]);
   const rest = (match[4] ?? '').trim();
   if (!seq || !rest) return null;
   return { ticketId: `T-${seq}`, strippedText: rest };
+}
+
+function normalizeLookupId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function hasChatId(list: readonly unknown[] | undefined, target: string): boolean {
+  if (!Array.isArray(list)) return false;
+  for (const item of list) {
+    if (typeof item === 'string' && item.trim() === target) return true;
+  }
+  return false;
 }
 
 /** 开启 Super-Agent 对话模式且当前已认证发送者确属 Router DM 面时，才折叠为连续会话。 */
@@ -388,18 +437,21 @@ export function isGlobalRouterSurface(
    */ dmOpen?: boolean },
 ): boolean {
   if (config?.enabled !== true) return false;
-  if (chatId && Array.isArray(config.excludedChatIds) && config.excludedChatIds.includes(chatId)) {
+  if (chatType !== 'p2p' && chatType !== 'group') return false;
+  const normalizedChatId = normalizeLookupId(chatId);
+  if (isExcludedChatId(config, chatId)) {
     return false;
   }
   if (chatType === 'p2p') {
+    if (!normalizedChatId) return false;
     if (config.includeDm === false) return false;
     // 默认白名单 bot 的私聊只可能来自 allowedUsers/授权者；一旦私聊对所有人开放
     // （p2pOpen / 无白名单 open），就必须确认是已认证 Owner/管理员。
     if (opts?.dmOpen === true) return opts?.isOwner === true;
     return true;
   }
-  if (!chatId) return false;
-  if (Array.isArray(config.globalChatIds) && config.globalChatIds.includes(chatId)) {
+  if (!normalizedChatId) return false;
+  if (hasChatId(config.globalChatIds, normalizedChatId)) {
     return true;
   }
   if (config.globalScope === 'all_chats') {
@@ -410,10 +462,17 @@ export function isGlobalRouterSurface(
 
 /** 当前来源会话是否启用「只交付最终结果」：抑制路由回执/relay 卡片并走内部完成事件。 */
 export function isFinalOnlyOrigin(config: SuperAgentConfig | undefined, chatId: string | undefined): boolean {
-  return config?.enabled === true
-    && typeof chatId === 'string'
-    && Array.isArray(config.finalOnlyOriginChats)
-    && config.finalOnlyOriginChats.includes(chatId);
+  if (config?.enabled !== true) return false;
+  const normalizedChatId = normalizeLookupId(chatId);
+  if (!normalizedChatId) return false;
+  return hasChatId(config.finalOnlyOriginChats, normalizedChatId);
+}
+
+/** 当前会话是否命中 excludedChatIds（入参与配置元素统一 trim 后精确匹配，避免空白差异绕过黑名单）。 */
+export function isExcludedChatId(config: SuperAgentConfig | undefined, chatId: string | undefined): boolean {
+  if (config?.enabled !== true) return false;
+  const normalizedChatId = normalizeLookupId(chatId);
+  return normalizedChatId !== null && hasChatId(config.excludedChatIds, normalizedChatId);
 }
 
 /** 当前群是否属于 `all_chats` 泛化覆盖到的外部群（不在显式 `globalChatIds` 中且非私聊）。 */
@@ -423,14 +482,32 @@ export function isExternalAllChatsGroup(
   chatType: 'group' | 'p2p' | undefined,
 ): boolean {
   if (config?.enabled !== true || config.globalScope !== 'all_chats') return false;
-  if (chatType === 'p2p' || !chatId) return false;
-  if (Array.isArray(config.excludedChatIds) && config.excludedChatIds.includes(chatId)) return false;
-  return !(Array.isArray(config.globalChatIds) && config.globalChatIds.includes(chatId));
+  if (chatType !== 'group') return false;
+  const normalizedChatId = normalizeLookupId(chatId);
+  if (!normalizedChatId) return false;
+  if (isExcludedChatId(config, chatId)) return false;
+  return !hasChatId(config.globalChatIds, normalizedChatId);
 }
 
 export type NormalizeSuperAgentConfigResult =
   | { ok: true; value: SuperAgentConfig | null }
   | { ok: false; reason: string };
+
+const FORBIDDEN_CONFIG_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function hasOwnKey(obj: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function own(obj: Record<string, unknown>, key: string): unknown {
+  return hasOwnKey(obj, key) ? obj[key] : undefined;
+}
 
 /**
  * 严格校验并归一化 `superAgent` 配置；缺省或 `enabled: false` 返回 `{ ok: true, value: null }`，
@@ -438,46 +515,56 @@ export type NormalizeSuperAgentConfigResult =
  */
 export function normalizeSuperAgentConfig(raw: unknown): NormalizeSuperAgentConfigResult {
   if (raw === undefined || raw === null) return { ok: true, value: null };
-  if (typeof raw !== 'object' || Array.isArray(raw)) {
+  if (!isPlainObject(raw)) {
     return { ok: false, reason: 'superAgent 必须是 JSON 对象' };
   }
-  const obj = raw as Record<string, unknown>;
-  if (obj.enabled !== undefined && typeof obj.enabled !== 'boolean') {
+  const obj = raw;
+  for (const key of FORBIDDEN_CONFIG_KEYS) {
+    if (hasOwnKey(obj, key)) {
+      return { ok: false, reason: `superAgent 包含非法保留键：${key}` };
+    }
+  }
+  const rawEnabled = own(obj, 'enabled');
+  if (rawEnabled !== undefined && typeof rawEnabled !== 'boolean') {
     return { ok: false, reason: 'enabled 必须是布尔值' };
   }
-  if (obj.enabled !== true) return { ok: true, value: null };
+  if (rawEnabled !== true) return { ok: true, value: null };
 
   let routerSessionMode: SuperAgentRouterSessionMode = 'unified';
-  if (obj.routerSessionMode !== undefined) {
-    if (obj.routerSessionMode !== 'unified' && obj.routerSessionMode !== 'per_chat') {
+  const rawRouterSessionMode = own(obj, 'routerSessionMode');
+  if (rawRouterSessionMode !== undefined) {
+    if (rawRouterSessionMode !== 'unified' && rawRouterSessionMode !== 'per_chat') {
       return { ok: false, reason: 'routerSessionMode 必须是 unified 或 per_chat' };
     }
-    routerSessionMode = obj.routerSessionMode;
+    routerSessionMode = rawRouterSessionMode;
   }
 
   let routerHomeChatId: string | undefined;
-  if (obj.routerHomeChatId !== undefined && obj.routerHomeChatId !== null && obj.routerHomeChatId !== '') {
-    if (!isValidChatId(obj.routerHomeChatId)) {
+  const rawRouterHomeChatId = own(obj, 'routerHomeChatId');
+  if (rawRouterHomeChatId !== undefined && rawRouterHomeChatId !== null && rawRouterHomeChatId !== '') {
+    if (!isValidChatId(rawRouterHomeChatId)) {
       return { ok: false, reason: 'routerHomeChatId 必须是合法群/会话 ID（oc_...）' };
     }
-    routerHomeChatId = obj.routerHomeChatId.trim();
+    routerHomeChatId = rawRouterHomeChatId.trim();
   }
 
   let globalScope: SuperAgentGlobalScope = 'allowlist';
-  if (obj.globalScope !== undefined) {
-    if (obj.globalScope !== 'allowlist' && obj.globalScope !== 'all_chats') {
+  const rawGlobalScope = own(obj, 'globalScope');
+  if (rawGlobalScope !== undefined) {
+    if (rawGlobalScope !== 'allowlist' && rawGlobalScope !== 'all_chats') {
       return { ok: false, reason: 'globalScope 必须是 allowlist 或 all_chats' };
     }
-    globalScope = obj.globalScope;
+    globalScope = rawGlobalScope;
   }
 
   let globalChatIds: string[] | undefined;
-  if (obj.globalChatIds !== undefined) {
-    if (!Array.isArray(obj.globalChatIds)) {
+  const rawGlobalChatIds = own(obj, 'globalChatIds');
+  if (rawGlobalChatIds !== undefined) {
+    if (!Array.isArray(rawGlobalChatIds)) {
       return { ok: false, reason: 'globalChatIds 必须是群 ID 数组' };
     }
     const dedup = new Set<string>();
-    for (const item of obj.globalChatIds) {
+    for (const item of rawGlobalChatIds) {
       if (!isValidChatId(item)) {
         return { ok: false, reason: `globalChatIds 包含非法群 ID：${String(item)}` };
       }
@@ -490,12 +577,13 @@ export function normalizeSuperAgentConfig(raw: unknown): NormalizeSuperAgentConf
   }
 
   let excludedChatIds: string[] | undefined;
-  if (obj.excludedChatIds !== undefined) {
-    if (!Array.isArray(obj.excludedChatIds)) {
+  const rawExcludedChatIds = own(obj, 'excludedChatIds');
+  if (rawExcludedChatIds !== undefined) {
+    if (!Array.isArray(rawExcludedChatIds)) {
       return { ok: false, reason: 'excludedChatIds 必须是群 ID 数组' };
     }
     const dedup = new Set<string>();
-    for (const item of obj.excludedChatIds) {
+    for (const item of rawExcludedChatIds) {
       if (!isValidChatId(item)) {
         return { ok: false, reason: `excludedChatIds 包含非法群 ID：${String(item)}` };
       }
@@ -511,12 +599,13 @@ export function normalizeSuperAgentConfig(raw: unknown): NormalizeSuperAgentConf
   }
 
   let finalOnlyOriginChats: string[] | undefined;
-  if (obj.finalOnlyOriginChats !== undefined) {
-    if (!Array.isArray(obj.finalOnlyOriginChats)) {
+  const rawFinalOnlyOriginChats = own(obj, 'finalOnlyOriginChats');
+  if (rawFinalOnlyOriginChats !== undefined) {
+    if (!Array.isArray(rawFinalOnlyOriginChats)) {
       return { ok: false, reason: 'finalOnlyOriginChats 必须是群 ID 数组' };
     }
     const dedup = new Set<string>();
-    for (const item of obj.finalOnlyOriginChats) {
+    for (const item of rawFinalOnlyOriginChats) {
       if (!isValidChatId(item)) {
         return { ok: false, reason: `finalOnlyOriginChats 包含非法群 ID：${String(item)}` };
       }
@@ -529,91 +618,115 @@ export function normalizeSuperAgentConfig(raw: unknown): NormalizeSuperAgentConf
   }
 
   let includeDm = true;
-  if (obj.includeDm !== undefined) {
-    if (typeof obj.includeDm !== 'boolean') {
+  const rawIncludeDm = own(obj, 'includeDm');
+  if (rawIncludeDm !== undefined) {
+    if (typeof rawIncludeDm !== 'boolean') {
       return { ok: false, reason: 'includeDm 必须是布尔值' };
     }
-    includeDm = obj.includeDm;
+    includeDm = rawIncludeDm;
   }
 
-  if (globalScope === 'allowlist' && !includeDm && (!globalChatIds || globalChatIds.length === 0)) {
-    return { ok: false, reason: 'includeDm 为 false 且 globalScope=allowlist 时必须至少配置一个 globalChatIds' };
+  const excludedSet = new Set(excludedChatIds ?? []);
+  const effectiveGlobalChatIds = (globalChatIds ?? []).filter(id => !excludedSet.has(id));
+  if (globalScope === 'allowlist' && !includeDm && effectiveGlobalChatIds.length === 0) {
+    return { ok: false, reason: 'includeDm 为 false 且 globalScope=allowlist 时必须至少配置一个未被 excludedChatIds 排除的 globalChatIds' };
   }
 
   let defaultWorkerChatId: string | undefined;
-  if (obj.defaultWorkerChatId !== undefined && obj.defaultWorkerChatId !== null && obj.defaultWorkerChatId !== '') {
-    if (!isValidChatId(obj.defaultWorkerChatId)) {
+  const rawDefaultWorkerChatId = own(obj, 'defaultWorkerChatId');
+  if (rawDefaultWorkerChatId !== undefined && rawDefaultWorkerChatId !== null && rawDefaultWorkerChatId !== '') {
+    if (!isValidChatId(rawDefaultWorkerChatId)) {
       return { ok: false, reason: `defaultWorkerChatId 必须是合法群 ID（oc_...）` };
     }
-    defaultWorkerChatId = obj.defaultWorkerChatId.trim();
+    defaultWorkerChatId = rawDefaultWorkerChatId.trim();
   }
 
   let defaultWorkerAppId: string | undefined;
-  if (obj.defaultWorkerAppId !== undefined && obj.defaultWorkerAppId !== null && obj.defaultWorkerAppId !== '') {
-    if (!isValidAppId(obj.defaultWorkerAppId)) {
+  const rawDefaultWorkerAppId = own(obj, 'defaultWorkerAppId');
+  if (rawDefaultWorkerAppId !== undefined && rawDefaultWorkerAppId !== null && rawDefaultWorkerAppId !== '') {
+    if (!isValidAppId(rawDefaultWorkerAppId)) {
       return { ok: false, reason: `defaultWorkerAppId 必须是合法 Bot App ID（cli_...）` };
     }
-    defaultWorkerAppId = obj.defaultWorkerAppId.trim();
+    defaultWorkerAppId = rawDefaultWorkerAppId.trim();
   }
 
   let routerPrompt: string | undefined;
-  if (obj.routerPrompt !== undefined && obj.routerPrompt !== null && obj.routerPrompt !== '') {
-    if (typeof obj.routerPrompt !== 'string') {
+  const rawRouterPrompt = own(obj, 'routerPrompt');
+  if (rawRouterPrompt !== undefined && rawRouterPrompt !== null && rawRouterPrompt !== '') {
+    if (typeof rawRouterPrompt !== 'string') {
       return { ok: false, reason: 'routerPrompt 必须是字符串' };
     }
-    const trimmed = obj.routerPrompt.trim();
+    const trimmed = rawRouterPrompt.trim();
     if (trimmed.length > SUPERAGENT_LIMITS.maxRouterPromptChars) {
       return { ok: false, reason: `routerPrompt 不能超过 ${SUPERAGENT_LIMITS.maxRouterPromptChars} 字符` };
     }
     if (trimmed) routerPrompt = trimmed;
   }
 
-  let maxInlineTickets: number = SUPERAGENT_LIMITS.defaultInlineTickets;
-  if (obj.maxInlineTickets !== undefined) {
+  let routerPromptMode: SuperAgentRouterPromptMode = 'append';
+  const rawRouterPromptMode = own(obj, 'routerPromptMode');
+  if (rawRouterPromptMode !== undefined) {
     if (
-      typeof obj.maxInlineTickets !== 'number'
-      || !Number.isInteger(obj.maxInlineTickets)
-      || obj.maxInlineTickets < SUPERAGENT_LIMITS.minInlineTickets
-      || obj.maxInlineTickets > SUPERAGENT_LIMITS.maxInlineTickets
+      typeof rawRouterPromptMode !== 'string'
+      || !(SUPERAGENT_ROUTER_PROMPT_MODES as readonly string[]).includes(rawRouterPromptMode)
+    ) {
+      return { ok: false, reason: `routerPromptMode 必须是 ${SUPERAGENT_ROUTER_PROMPT_MODES.join(' | ')}` };
+    }
+    routerPromptMode = rawRouterPromptMode as SuperAgentRouterPromptMode;
+  }
+  if (routerPromptMode === 'replace' && !routerPrompt) {
+    return { ok: false, reason: 'routerPromptMode=replace 时必须配置 routerPrompt' };
+  }
+
+  let maxInlineTickets: number = SUPERAGENT_LIMITS.defaultInlineTickets;
+  const rawMaxInlineTickets = own(obj, 'maxInlineTickets');
+  if (rawMaxInlineTickets !== undefined) {
+    if (
+      typeof rawMaxInlineTickets !== 'number'
+      || !Number.isInteger(rawMaxInlineTickets)
+      || rawMaxInlineTickets < SUPERAGENT_LIMITS.minInlineTickets
+      || rawMaxInlineTickets > SUPERAGENT_LIMITS.maxInlineTickets
     ) {
       return {
         ok: false,
         reason: `maxInlineTickets 必须是 ${SUPERAGENT_LIMITS.minInlineTickets}..${SUPERAGENT_LIMITS.maxInlineTickets} 的整数`,
       };
     }
-    maxInlineTickets = obj.maxInlineTickets;
+    maxInlineTickets = rawMaxInlineTickets;
   }
 
   let maxHandbacksPerMessage: number = SUPERAGENT_LIMITS.defaultHandbacksPerMessage;
-  if (obj.maxHandbacksPerMessage !== undefined) {
+  const rawMaxHandbacksPerMessage = own(obj, 'maxHandbacksPerMessage');
+  if (rawMaxHandbacksPerMessage !== undefined) {
     if (
-      typeof obj.maxHandbacksPerMessage !== 'number'
-      || !Number.isInteger(obj.maxHandbacksPerMessage)
-      || obj.maxHandbacksPerMessage < SUPERAGENT_LIMITS.minHandbacksPerMessage
-      || obj.maxHandbacksPerMessage > SUPERAGENT_LIMITS.maxHandbacksPerMessage
+      typeof rawMaxHandbacksPerMessage !== 'number'
+      || !Number.isInteger(rawMaxHandbacksPerMessage)
+      || rawMaxHandbacksPerMessage < SUPERAGENT_LIMITS.minHandbacksPerMessage
+      || rawMaxHandbacksPerMessage > SUPERAGENT_LIMITS.maxHandbacksPerMessage
     ) {
       return {
         ok: false,
         reason: `maxHandbacksPerMessage 必须是 ${SUPERAGENT_LIMITS.minHandbacksPerMessage}..${SUPERAGENT_LIMITS.maxHandbacksPerMessage} 的整数`,
       };
     }
-    maxHandbacksPerMessage = obj.maxHandbacksPerMessage;
+    maxHandbacksPerMessage = rawMaxHandbacksPerMessage;
   }
 
   let stickySingleActiveWindowMs = 0;
-  if (obj.stickySingleActiveWindowMs !== undefined) {
+  const rawStickySingleActiveWindowMs = own(obj, 'stickySingleActiveWindowMs');
+  if (rawStickySingleActiveWindowMs !== undefined) {
     if (
-      typeof obj.stickySingleActiveWindowMs !== 'number'
-      || !Number.isInteger(obj.stickySingleActiveWindowMs)
-      || obj.stickySingleActiveWindowMs < 0
-      || obj.stickySingleActiveWindowMs > SUPERAGENT_LIMITS.maxStickyWindowMs
+      typeof rawStickySingleActiveWindowMs !== 'number'
+      || !Number.isInteger(rawStickySingleActiveWindowMs)
+      || rawStickySingleActiveWindowMs < 0
+      || rawStickySingleActiveWindowMs > SUPERAGENT_LIMITS.maxStickyWindowMs
     ) {
       return {
         ok: false,
         reason: `stickySingleActiveWindowMs 必须是 0..${SUPERAGENT_LIMITS.maxStickyWindowMs} 的整数毫秒`,
       };
     }
-    stickySingleActiveWindowMs = obj.stickySingleActiveWindowMs;
+    stickySingleActiveWindowMs = rawStickySingleActiveWindowMs;
   }
 
   return {
@@ -630,6 +743,7 @@ export function normalizeSuperAgentConfig(raw: unknown): NormalizeSuperAgentConf
       ...(defaultWorkerChatId ? { defaultWorkerChatId } : {}),
       ...(defaultWorkerAppId ? { defaultWorkerAppId } : {}),
       ...(routerPrompt ? { routerPrompt } : {}),
+      routerPromptMode,
       maxInlineTickets,
       maxHandbacksPerMessage,
       stickySingleActiveWindowMs,
@@ -662,10 +776,19 @@ export function mapRelayStatusToTicketStatus(
   }
 }
 
+function normalizeMaxLength(max: number): number {
+  if (typeof max !== 'number' || Number.isNaN(max) || max <= 0) return 0;
+  if (max === Infinity) return Infinity;
+  return Math.floor(max);
+}
+
 export function truncateField(text: string | undefined, max: number): string {
-  const clean = (text ?? '').replace(/\s+/g, ' ').trim();
-  if (clean.length <= max) return clean;
-  return `${clean.slice(0, Math.max(0, max - 1))}…`;
+  const limit = normalizeMaxLength(max);
+  if (limit <= 0) return '';
+  const clean = (typeof text === 'string' ? text : '').replace(/\s+/g, ' ').trim();
+  if (clean.length <= limit) return clean;
+  if (limit === 1) return TRUNCATE_MARK;
+  return `${safePrefix(clean, limit - 1)}${TRUNCATE_MARK}`;
 }
 
 /** 去掉首尾空行与末尾行尾空白，保留段落、缩进和代码块结构。 */
@@ -678,7 +801,8 @@ function trimOuterBlankLines(text: string): string {
 
 /** 归一化卡片 Markdown：统一 LF，去掉首尾空行/行尾空白，但保留段落、缩进和代码块。 */
 export function normalizeCardMarkdown(text: string | undefined): string {
-  return trimOuterBlankLines((text ?? '').replace(/\r\n?/g, '\n'));
+  if (typeof text !== 'string') return '';
+  return trimOuterBlankLines(text.replace(/\r\n?/g, '\n'));
 }
 
 function isLowSurrogate(code: number): boolean {
@@ -758,12 +882,34 @@ function appendedSuffixIsSeparateParagraph(src: string): boolean {
     && tokens[n - 3]!.type === 'paragraph_open';
 }
 
-/** 若 src 的最后一个 token 是 fence（说明新增后缀被吞进未闭合代码块），返回该 fence 开围栏行起始偏移。 */
-function trailingFenceOpenOffset(src: string): number | undefined {
+const CONTAINER_CLOSE_TOKENS = new Set([
+  'blockquote_close',
+  'list_item_close',
+  'bullet_list_close',
+  'ordered_list_close',
+]);
+
+const SWALLOWING_BLOCK_TOKENS = new Set(['fence', 'html_block']);
+
+function lastBlockTokenIndex(tokens: ReturnType<MarkdownIt['parse']>): number {
+  let ti = tokens.length - 1;
+  while (ti >= 0 && CONTAINER_CLOSE_TOKENS.has(tokens[ti]!.type)) {
+    ti -= 1;
+  }
+  return ti;
+}
+
+/**
+ * 若 src 末尾的真实块（跳过尾部容器 *_close token）是会吞噬后缀的 fence 或 html_block，
+ * 返回该块开行（map[0]）的起始偏移，以便一次大跳回退。
+ */
+function trailingSwallowingBlockOpenOffset(src: string): number | undefined {
   const lineIndex = buildLineIndex(src);
   const tokens = cardMarkdownParser.parse(src, {});
-  const last = tokens[tokens.length - 1];
-  if (last?.type === 'fence' && last.map) {
+  const ti = lastBlockTokenIndex(tokens);
+  if (ti < 0) return undefined;
+  const last = tokens[ti]!;
+  if (SWALLOWING_BLOCK_TOKENS.has(last.type) && last.map) {
     return lineIndex.starts[last.map[0]!] ?? 0;
   }
   return undefined;
@@ -782,40 +928,157 @@ interface OpenFenceInfo {
 const MAX_SANE_FENCE_MARKER = 10_000;
 
 /**
+ * 解析开围栏行，提取围栏标记与可直接用于闭合行的前导缩进/容器前缀：
+ * - 支持顶层缩进（`   ```ts`）
+ * - 支持引用前缀（`> ```ts`）与列表项首行（`- ```ts`、`1. ```ts`，含 Tab 分隔）
+ * - 列表标记被等宽空格替换；Tab 按 CommonMark 四列 Tab stop 展开为空格；
+ *   引用前缀先剥离再按引用内容列计算，避免 `> -\t` 这类结构算错缩进导致闭合不被承认。
+ */
+function parseFenceOpenLine(line: string): { closePrefix: string; marker: string } | null {
+  // 第一阶段：消费前导空白与引用前缀（`>` 链），quotePrefix 用空格/`>` 原样重建。
+  let pos = 0;
+  let col = 0;
+  let quotePrefix = '';
+  const advanceAbsolute = (ch: string): void => {
+    pos += 1;
+    col = ch === '\t' ? (Math.floor(col / 4) + 1) * 4 : col + 1;
+  };
+  while (pos < line.length && (line[pos] === ' ' || line[pos] === '\t')) {
+    const startCol = col;
+    advanceAbsolute(line[pos]!);
+    quotePrefix += ' '.repeat(col - startCol);
+  }
+  while (line[pos] === '>') {
+    quotePrefix += '>';
+    pos += 1;
+    col += 1;
+    // CommonMark 引用标记后最多跟一个空格；保留为单个空格前缀。
+    if (line[pos] === ' ') {
+      quotePrefix += ' ';
+      pos += 1;
+      col += 1;
+    }
+  }
+
+  // 第二阶段：引用内容列从 0 重新计算（Tab stop 相对剥离引用前缀后的内容）。
+  let contentCol = 0;
+  const advanceContent = (ch: string): void => {
+    pos += 1;
+    contentCol = ch === '\t' ? (Math.floor(contentCol / 4) + 1) * 4 : contentCol + 1;
+  };
+  let indentPrefix = '';
+  while (pos < line.length) {
+    const wsStartCol = contentCol;
+    while (pos < line.length && (line[pos] === ' ' || line[pos] === '\t')) {
+      advanceContent(line[pos]!);
+    }
+    indentPrefix += ' '.repeat(contentCol - wsStartCol);
+
+    if (line[pos] === '`' || line[pos] === '~') {
+      const ch = line[pos]!;
+      let end = pos;
+      while (end < line.length && line[end] === ch) end += 1;
+      if (end - pos >= 3) {
+        return { closePrefix: quotePrefix + indentPrefix, marker: line.slice(pos, end) };
+      }
+      return null;
+    }
+
+    const markerStartCol = contentCol;
+    if ((line[pos] === '-' || line[pos] === '+' || line[pos] === '*')
+      && (line[pos + 1] === ' ' || line[pos + 1] === '\t')) {
+      advanceContent(line[pos]!); // 列表标记字符
+      advanceContent(line[pos]!); // 分隔空白（空格/Tab），Tab 按列展开
+      indentPrefix += ' '.repeat(contentCol - markerStartCol);
+      continue;
+    }
+
+    const olMatch = /^([0-9]{1,9}[.)])([ \t])/.exec(line.slice(pos));
+    if (olMatch) {
+      const consumed = olMatch[0]!;
+      for (const ch of consumed) advanceContent(ch);
+      indentPrefix += ' '.repeat(contentCol - markerStartCol);
+      continue;
+    }
+
+    return null;
+  }
+  return null;
+}
+
+/** 校验候选闭合行：剥离前导空白及可选引用前缀后，仅含与开围栏同字符且长度 >= 开围栏的标记。 */
+function isValidFenceCloseLine(line: string, fenceChar: string, minLen: number): boolean {
+  let pos = 0;
+  while (pos < line.length) {
+    while (pos < line.length && (line[pos] === ' ' || line[pos] === '\t')) pos += 1;
+    if (line[pos] === '>') {
+      pos += 1;
+      continue;
+    }
+    break;
+  }
+  let count = 0;
+  while (pos < line.length && line[pos] === fenceChar) {
+    pos += 1;
+    count += 1;
+  }
+  if (count < minLen) return false;
+  while (pos < line.length && (line[pos] === ' ' || line[pos] === '\t')) pos += 1;
+  return pos === line.length;
+}
+
+function countTokenContentLines(content: string): number {
+  if (content === '') return 0;
+  let lines = 0;
+  for (let i = 0; i < content.length; i += 1) {
+    if (content[i] === '\n') lines += 1;
+  }
+  return content.endsWith('\n') ? lines : lines + 1;
+}
+
+/**
  * 若 prefix 结尾停在一个未闭合围栏里，返回开围栏位置与一个候选闭合串。
- * 用 markdown-it 的 block token + 行映射判定，容器（列表/引用）缩进规则交给解析器。
+ * 仅检查跳过尾部容器 *_close token 后的最后一个真实块，绝不误回溯更早的块。
  *
- * 注意 token.map = [开围栏行, 独占端行]：闭合 fence 的 map[1] 是关闭行的下一行，
- * 因此实际最后一行下标是 map[1] - 1；单行未闭合围栏的最后一行就是开围栏行本身
- * （其内容恰为一串标记，不能据此误判成关闭），故还要求关闭行严格晚于开围栏行。
+ * 闭合判定采用双重校验：
+ * 1) 关闭行严格晚于开围栏行，且满足同字符 + 长度 >= 开围栏标记；
+ * 2) token.map 跨度比 token.content 行数至少多 2（开行 + 关行），排除 4 空格/深缩进伪关闭。
  */
 function openFenceAtEnd(prefix: string): OpenFenceInfo | undefined {
   const lineIndex = buildLineIndex(prefix);
   const tokens = cardMarkdownParser.parse(prefix, {});
-  for (let ti = tokens.length - 1; ti >= 0; ti -= 1) {
-    const token = tokens[ti]!;
-    if (token.type !== 'fence' || !token.map) continue;
-    const [openLine, exclusiveEndLine] = token.map;
-    const lastLine = exclusiveEndLine - 1;
-    const lastLineStart = lineIndex.starts[lastLine] ?? 0;
-    const lastLineEnd = lineEndOffset(prefix, lineIndex, lastLine);
-    const lastLineSrc = prefix.slice(lastLineStart, lastLineEnd);
-    const closeMarkerRe = /^[ \t]*(`{3,}|~{3,})[ \t]*$/;
-    const closed = lastLine > openLine && closeMarkerRe.test(lastLineSrc);
-    if (closed) return undefined;
-    const openStart = lineIndex.starts[openLine] ?? 0;
-    const openEnd = lineEndOffset(prefix, lineIndex, openLine);
-    const openLineSrc = prefix.slice(openStart, openEnd);
-    const openMatch = /^([ \t]*)(`{3,}|~{3,})/.exec(openLineSrc);
-    if (!openMatch) return undefined;
-    const indent = openMatch[1]!;
-    const marker = token.markup && token.markup.length >= openMatch[2]!.length ? token.markup : openMatch[2]!;
-    if (marker.length > MAX_SANE_FENCE_MARKER) {
-      return { openOffset: openStart, closeSuffix: '', oversized: true };
-    }
-    return { openOffset: openStart, closeSuffix: `\n${indent}${marker}` };
+  const ti = lastBlockTokenIndex(tokens);
+  if (ti < 0) return undefined;
+  const token = tokens[ti]!;
+  if (token.type !== 'fence' || !token.map) return undefined;
+
+  const [openLine, exclusiveEndLine] = token.map;
+  const openStart = lineIndex.starts[openLine] ?? 0;
+  const openEnd = lineEndOffset(prefix, lineIndex, openLine);
+  const openLineSrc = prefix.slice(openStart, openEnd);
+  const openInfo = parseFenceOpenLine(openLineSrc);
+  if (!openInfo) return undefined;
+
+  const fenceChar = openInfo.marker[0]!;
+  const marker = token.markup && token.markup.length >= openInfo.marker.length && token.markup[0] === fenceChar
+    ? token.markup
+    : openInfo.marker;
+
+  const lastLine = exclusiveEndLine - 1;
+  const lastLineStart = lineIndex.starts[lastLine] ?? 0;
+  const lastLineEnd = lineEndOffset(prefix, lineIndex, lastLine);
+  const lastLineSrc = prefix.slice(lastLineStart, lastLineEnd);
+  const mapSpan = exclusiveEndLine - openLine;
+  const contentLines = countTokenContentLines(token.content);
+  const closed = lastLine > openLine
+    && mapSpan - contentLines >= 2
+    && isValidFenceCloseLine(lastLineSrc, fenceChar, marker.length);
+  if (closed) return undefined;
+
+  if (marker.length > MAX_SANE_FENCE_MARKER) {
+    return { openOffset: openStart, closeSuffix: '', oversized: true };
   }
-  return undefined;
+  return { openOffset: openStart, closeSuffix: `\n${openInfo.closePrefix}${marker}` };
 }
 
 /**
@@ -824,26 +1087,30 @@ function openFenceAtEnd(prefix: string): OpenFenceInfo | undefined {
  * 结构安全策略（不再逐例补内联标记）：
  * - 后缀是独立段落（`\n\n…`），因此上一段未闭合的 `**`/反引号无法跨过空行影响省略号；
  *   切在块中间时，源文未配对的行内标记按 CommonMark 作为字面量保留，不追加可能错位的闭合符。
- * - 唯一会吞掉后缀的是未闭合围栏：用 markdown-it 权威判定，优先复制开围栏缩进补闭合符；
- *   若补闭合后解析器仍认为省略号在代码块内（复杂列表容器等），保守把切点回退到开围栏行首。
+ * - 唯一会吞掉后缀的是未闭合围栏或未闭合 HTML 块：用 markdown-it 权威判定，优先复制开围栏缩进补闭合符；
+ *   若补闭合后解析器仍认为省略号被吞噬，一步跳回该吞噬块开行首；极端结构走按行/折半回退保证对数收敛。
  * - 长度（含后缀与闭合符）一定 ≤ max，且不含孤立代理项；cut 每轮严格减小，必然收敛。
  */
 export function truncateMarkdown(text: string | undefined, max: number): string {
+  const limit = normalizeMaxLength(max);
+  if (limit <= 0) return '';
   const normalized = normalizeCardMarkdown(text);
-  if (max <= 0) return '';
-  if (normalized.length <= max) return normalized;
-  if (max <= CARD_TRUNCATE_SUFFIX.length) return safePrefix(normalized, max);
+  if (normalized.length <= limit) return normalized;
+  if (limit <= CARD_TRUNCATE_SUFFIX.length) return safePrefix(normalized, limit);
 
-  const headBudget = max - CARD_TRUNCATE_SUFFIX.length;
+  const headBudget = limit - CARD_TRUNCATE_SUFFIX.length;
   let cut = surrogateAwareCut(normalized, chooseMarkdownBoundaryCut(normalized, headBudget));
+  let fallbackSteps = 0;
 
-  for (let iter = 0; iter < 100_000; iter += 1) {
+  for (let iter = 0; iter < 256; iter += 1) {
     const head = normalized.slice(0, cut).replace(/[ \t\n]+$/, '');
     const openFence = openFenceAtEnd(head);
 
     // 病态超长标记：不构造等长闭合串，直接回退到开围栏行之前。
     if (openFence?.oversized) {
-      cut = surrogateAwareCut(normalized, openFence.openOffset);
+      const nextCut = Math.min(openFence.openOffset, Math.max(0, cut - 1));
+      cut = surrogateAwareCut(normalized, nextCut);
+      fallbackSteps = 0;
       continue;
     }
 
@@ -851,22 +1118,40 @@ export function truncateMarkdown(text: string | undefined, max: number): string 
     const base = openFence ? head + openFence.closeSuffix : head;
     const result = `${base}${CARD_TRUNCATE_SUFFIX}`;
 
-    if (result.length > max) {
-      const overflow = result.length - max;
-      // cut 每轮严格减小；长围栏闭合符也会随 cut 回退而消失，不存在不动点。
-      cut = surrogateAwareCut(normalized, Math.max(0, cut - overflow));
+    if (result.length > limit) {
+      const overflow = result.length - limit;
+      // cut 每轮严格减小，并一步跳过末尾已被剥离的空白。
+      const target = Math.max(0, Math.min(cut - 1, head.length - overflow));
+      cut = surrogateAwareCut(normalized, target);
       continue;
     }
     if (appendedSuffixIsSeparateParagraph(result)) return result;
 
-    // 后缀仍被吞在代码块里（常见于列表容器缩进导致补的闭合符不被承认）：
-    // 直接把切点跳到末尾 fence 的开围栏行首，整段丢弃，保证一次大跳而非逐字符收缩。
-    const fenceOffset = trailingFenceOpenOffset(result);
-    if (fenceOffset !== undefined && fenceOffset < cut) {
-      cut = surrogateAwareCut(normalized, fenceOffset);
+    // 后缀仍被吞在代码块/HTML 块里（包括嵌套列表/引用容器中的未闭合块）：
+    // 直接把切点跳到末尾吞噬块的开行首，整段丢弃，保证一次大跳而非逐字符收缩。
+    const blockOffset = trailingSwallowingBlockOpenOffset(result);
+    if (blockOffset !== undefined && blockOffset < cut) {
+      cut = surrogateAwareCut(normalized, blockOffset);
+      fallbackSteps = 0;
       continue;
     }
-    cut = surrogateAwareCut(normalized, Math.max(0, cut - 1));
+    if (openFence && openFence.openOffset < cut) {
+      cut = surrogateAwareCut(normalized, openFence.openOffset);
+      fallbackSteps = 0;
+      continue;
+    }
+
+    if (cut === 0) break;
+    // 兜底保护：先尝试回退到当前行首，再走折半收敛，彻底杜绝 20k 级逐字符重解析 DoS。
+    fallbackSteps += 1;
+    if (fallbackSteps === 1) {
+      const prevNl = normalized.lastIndexOf('\n', cut - 1);
+      if (prevNl >= 0 && prevNl < cut) {
+        cut = surrogateAwareCut(normalized, prevNl);
+        continue;
+      }
+    }
+    cut = surrogateAwareCut(normalized, Math.floor(cut / 2));
   }
-  return safePrefix(normalized, max);
+  return safePrefix(normalized, limit);
 }

@@ -6,6 +6,7 @@
  */
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CreateDialog, GroupListRow, ManageDialog, renderGroupsPage } from '../src/dashboard/web/groups-page.js';
 import { __testOnly_resetGroupsSnapshotCache } from '../src/dashboard/web/groups-api.js';
@@ -58,6 +59,14 @@ async function flush(): Promise<void> {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+// 源码结构护栏(K4)：独立 Dashboard 的 buildGroupsMatrix 与 daemon IPC 是两个投影入口；
+// 三态配置必须经同一 helper 原样透传，避免其中一处回退成布尔比较而静默丢掉 "others"。
+it('wires tri-state serial input through the standalone groups matrix', () => {
+  const source = readFileSync(new URL('../src/dashboard.ts', import.meta.url), 'utf8');
+  expect(source).toContain('serialInput: groupSerialInputOrOff(serialInput)');
+  expect(source).not.toContain('serialInput: serialInput === true');
 });
 
 describe('filterGroupChats — bot filter', () => {
@@ -173,6 +182,25 @@ describe('summarizeBotSettings — overview matrix cells', () => {
     const cells = summarizeBotSettings(member('cli_a', {
       hasRole: true,
       replyMode: { override: 'chat', default: 'chat-topic', effective: 'chat', inherited: false },
+      groupChatPolicy: {
+        chatId: 'oc_src',
+        override: { humans: 'open', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 10 } },
+        botDefault: null,
+        resolved: {
+          humans: { effective: 'open', source: 'chat', override: 'open', botDefault: 'restricted' },
+          bots: { effective: 'open', source: 'chat', override: 'open', botDefault: 'restricted' },
+          botRounds: {
+            effective: { mode: 'confirm', maxRounds: 10 },
+            source: 'chat',
+            override: { mode: 'confirm', maxRounds: 10 },
+            botDefault: { mode: 'unlimited', maxRounds: 10 },
+          },
+        },
+        isSessionGroup: false,
+        legacyWholeChatGranted: false,
+        isOncallChat: false,
+        botLoopBreaker: { enabled: true, limit: 100 },
+      },
       oncallChat: { workingDir: '/srv/repo' },
       agentCliId: 'codex',
       defaultModels: { codex: { model: 'gpt-x', reasoningEffort: 'high' } },

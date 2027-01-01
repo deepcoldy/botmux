@@ -243,6 +243,7 @@ import {
 import { noteReforkTurnStarted } from '../src/core/refork-turn-start.js';
 import { XpiSharedCwdQueueFullError } from '../src/core/xpi-shared-cwd-admission.js';
 import { MissingWorkingDirError } from '../src/core/working-dir-recovery.js';
+import { markTransientWorkerSpawnError } from '../src/core/worker-spawn-retry.js';
 import { ExistingAppServerAdoptRequiredError } from '../src/core/existing-app-server.js';
 import {
   findPendingAskByAnchor,
@@ -253,6 +254,7 @@ import {
 import { createLarkAskCardDispatcher } from '../src/im/lark/ask-card.js';
 import { t as tr, localeForBot } from '../src/i18n/index.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { messageAckRegistry } from '../src/core/steward/message-ack.js';
 import {
   nextStepIdle,
   noteNextStepCard,
@@ -432,6 +434,7 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
       openId: `ou_target_${unionId.slice(3)}`,
     }));
     mocks.sessions.clear();
+    messageAckRegistry.clear();
     mocks.forkWorker.mockImplementation((ds: any) => {
       ds.worker = { killed: false, send: vi.fn() };
     });
@@ -562,7 +565,8 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
     ]] } });
     await handleThreadReply(event, makeCtx(anchor, 'om_effort_image_task'));
     expect(mocks.downloadResources).toHaveBeenCalledWith(APP, 'om_effort_image_task',
-      expect.arrayContaining([expect.objectContaining({ type: 'image', key: 'img_effort' })]), OWNER);
+      expect.arrayContaining([expect.objectContaining({ type: 'image', key: 'img_effort' })]), OWNER,
+      undefined, 'host', expect.objectContaining({ senderType: 'user', senderIsBot: false }));
     expect(mocks.sendWorkerInput).toHaveBeenCalledOnce();
   });
 
@@ -1050,6 +1054,66 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
     await handleThreadReply(makeEventData('om_msg_4', 'all good'), makeCtx(anchor, 'om_msg_4'));
 
     expect(repliedText()).not.toContain(expectedNotice());
+  });
+
+  it('waits through an executable replacement and admits the same refork input once', async () => {
+    vi.useFakeTimers();
+    try {
+      const anchor = 'om_thread_transient_spawn_success';
+      const ds = seedThreadSession(anchor, 'seeded');
+      ds.hasHistory = true;
+      const error = Object.assign(new Error("ENOEXEC: posix_spawn '/tmp/botmux'"), { code: 'ENOEXEC' });
+      markTransientWorkerSpawnError(error);
+      const inputs: any[] = [];
+      mocks.forkWorker.mockImplementationOnce(() => { throw error; });
+      mocks.forkWorker.mockImplementationOnce((target: any, input: any, _turn: any, options: any) => {
+        inputs.push(input);
+        target.worker = { killed: false, send: vi.fn() };
+        options.onAdmission('accepted');
+        return true;
+      });
+      const ctx = makeCtx(anchor, 'om_transient_spawn_success');
+      const pending = handleThreadReply(makeEventData(ctx.messageId, 'resume after upgrade', anchor), ctx);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+      expect(ctx.ingressAdmission?.admitted).not.toBe(true);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      await pending;
+
+      expect(mocks.forkWorker).toHaveBeenCalledTimes(2);
+      expect(inputs).toHaveLength(1);
+      expect(mocks.forkWorker.mock.calls[1][1]).toEqual(mocks.forkWorker.mock.calls[0][1]);
+      expect(ctx.ingressAdmission.admitted).toBe(true);
+      expect(repliedText()).not.toContain(expectedNotice());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('uses the original resend notice only after the bounded spawn retries are exhausted', async () => {
+    vi.useFakeTimers();
+    try {
+      const anchor = 'om_thread_transient_spawn_exhausted';
+      const ds = seedThreadSession(anchor, 'seeded');
+      ds.hasHistory = true;
+      const error = Object.assign(new Error("ETXTBSY: posix_spawn '/tmp/botmux'"), { code: 'ETXTBSY' });
+      markTransientWorkerSpawnError(error);
+      mocks.forkWorker.mockImplementation(() => { throw error; });
+      const ctx = makeCtx(anchor, 'om_transient_spawn_exhausted');
+      const pending = handleThreadReply(makeEventData(ctx.messageId, 'still upgrading', anchor), ctx);
+      const rejection = expect(pending).rejects.toBe(error);
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await rejection;
+
+      expect(mocks.forkWorker.mock.calls.length).toBeGreaterThan(1);
+      expect(mocks.forkWorker.mock.calls.length).toBeLessThanOrEqual(10);
+      expect(ctx.ingressAdmission?.admitted).not.toBe(true);
+      expect(repliedText()).toContain(expectedNotice());
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('freezes a blocked primary reply for post-admission durable delivery', async () => {
@@ -1665,7 +1729,7 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
     }
   });
 
-  it('creates an independent bot task without addressing the proposer bot in the child root', async () => {
+  it.each(['请另开任务处理', '请更新任务 t8ed2 的进展。'])('creates an independent bot task while busy without addressing the proposer: %s', async body => {
     const previousXpi = process.env.BOTMUX_XPI_ENABLED;
     process.env.BOTMUX_XPI_ENABLED = 'true';
     const anchor = 'om_thread_xpi_bot_independent';
@@ -1686,7 +1750,7 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
       await handleThreadReply(
         makeBotEventData(
           'om_bot_independent_choice',
-          '请另开任务处理\n[botmux-as:v1:independent]',
+          `${body}\n[botmux-as:v1:independent]`,
           anchor,
         ),
         makeCtx(anchor, 'om_bot_independent_choice'),
@@ -3330,6 +3394,7 @@ describe('durable admission then failing status reply → no resend advice (PR #
     mocks.getChatMode.mockResolvedValue('group');
     mocks.getChatNameAndMode.mockResolvedValue({ name: null, mode: 'group' });
     mocks.sessions.clear();
+    messageAckRegistry.clear();
     mocks.forkWorker.mockImplementation((ds: any) => {
       ds.worker = { killed: false, send: vi.fn() };
     });
@@ -3676,6 +3741,9 @@ describe('durable admission then failing status reply → no resend advice (PR #
     await Promise.resolve();
     expect(resolved).toBe(false);
     expect(queuePostAdmissionOutput).not.toHaveBeenCalled();
+    expect(messageAckRegistry.get(anchor)).toMatchObject({
+      status: 'buffered', reason: 'worker_admission_deferred', botAppId: APP,
+    });
 
     forkOptions.onAdmissionBlocked({
       content: 'Memory pressure is critical',
@@ -3689,6 +3757,64 @@ describe('durable admission then failing status reply → no resend advice (PR #
       content: 'Memory pressure is critical',
       providerUuid: expect.stringMatching(/^admission_blocked_[a-f0-9]{24}$/),
     }));
+    expect(messageAckRegistry.get(anchor)).toMatchObject({
+      status: 'rejected', reason: 'worker_admission_rejected', botAppId: APP,
+    });
+  });
+
+  it.each(
+    (['pinned', 'no-projects'] as const).flatMap(branch => ([
+      { name: 'deferred then accepted', initial: 'deferred', terminal: 'accepted' },
+      { name: 'deferred then rejected', initial: 'deferred', terminal: 'rejected' },
+      { name: 'pending then accepted', initial: undefined, terminal: 'accepted' },
+      { name: 'pending then rejected', initial: undefined, terminal: 'rejected' },
+      { name: 'immediately accepted', initial: 'accepted', terminal: undefined },
+      { name: 'immediately rejected', initial: 'rejected', terminal: undefined },
+    ] as const).map(test => ({ branch, ...test }))),
+  )('records $branch reserved opening admission: $name', async scenario => {
+    const bot = getBot(APP);
+    if (scenario.branch === 'pinned') {
+      bot.config.defaultWorkingDir = mocks.dataDir;
+    } else {
+      // workingDir supplies the fallback cwd without pinning it; dsh-tui skips
+      // the no-project confirmation and reaches the second production call site.
+      bot.config.workingDir = mocks.dataDir;
+      bot.config.cliId = 'dsh-tui';
+    }
+    const anchor = `om_reserved_${scenario.branch}_${scenario.initial ?? 'pending'}_${scenario.terminal ?? 'sync'}`;
+    let forkOptions: any;
+    mocks.forkWorker.mockImplementationOnce((target: any, _input: unknown, _turn: unknown, options: any) => {
+      forkOptions = options;
+      if (scenario.initial === 'accepted') target.worker = { killed: false, send: vi.fn() };
+      if (scenario.initial) options.onAdmission?.(scenario.initial);
+      return true;
+    });
+
+    await handleNewTopic(makeEventData(anchor, 'observe reserved admission'), makeCtx(anchor, anchor));
+
+    expect(forkOptions).toBeDefined();
+    const initialStatus = scenario.initial === 'accepted' ? 'consumed'
+      : scenario.initial === 'rejected' ? 'rejected' : 'buffered';
+    const initialReason = scenario.initial === 'deferred' ? 'worker_admission_deferred'
+      : scenario.initial === 'rejected' ? 'worker_admission_rejected'
+        : scenario.initial === undefined ? 'worker_admission_pending' : undefined;
+    expect(messageAckRegistry.get(anchor)).toMatchObject({
+      status: initialStatus,
+      ...(initialReason ? { reason: initialReason } : {}),
+      ...(initialStatus === 'consumed' ? { stage: 'enqueued_to_worker' } : {}),
+      botAppId: APP,
+    });
+
+    if (scenario.terminal) {
+      forkOptions.onAdmission(scenario.terminal);
+      expect(messageAckRegistry.get(anchor)).toMatchObject({
+        status: scenario.terminal === 'accepted' ? 'consumed' : 'rejected',
+        ...(scenario.terminal === 'accepted'
+          ? { stage: 'enqueued_to_worker' }
+          : { reason: 'worker_admission_rejected' }),
+        botAppId: APP,
+      });
+    }
   });
 
   it('initial raw passthrough: a failing startup form retains the command for confirmation', async () => {

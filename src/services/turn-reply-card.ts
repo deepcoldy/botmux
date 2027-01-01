@@ -1,4 +1,10 @@
 import { createHash } from 'node:crypto';
+import { getLarkGatePriorAttemptErrors } from '../im/lark/api-gate.js';
+import {
+  isLarkOutboundCancelledError,
+  isLarkTransportDisabledError,
+  wireRejectionMayHaveCommitted,
+} from '../im/lark/outbound-cancel.js';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -195,7 +201,7 @@ export function replyCardAskSnapshotMatches(
 export type TurnReplyCardEvent =
   | { kind: 'start' }
   | { kind: 'tools'; tools: ReplyCardTool[]; activity?: ReplyCardActivity[]; allowWhileTerminal?: boolean }
-  | { kind: 'ask'; entry: ReplyCardAsk }
+  | { kind: 'ask'; entry: ReplyCardAsk; existingOnly?: boolean }
   | { kind: 'progress'; text: string; requireMessageId?: boolean }
   | { kind: 'final'; text: string; card: string; source: 'explicit' | 'bridge'; feedback?: TurnReplyCardRecord['feedback']; /** Attributed sending plugin for the authoritative final delivery (crash-recovery owner evidence). */ senderPluginId?: string; /** The final is a failure diagnostic (e.g. a turnFailed card that precedes its failed terminal). It must not eagerly settle the phase to completed; the authoritative terminal owns the outcome. */ failure?: boolean }
   | { kind: 'phase'; phase: 'working' | 'waiting' | 'stopping'; existingOnly?: boolean }
@@ -288,6 +294,10 @@ export interface TurnReplyCardTransport {
    * carries this turn. A retired display hands progress back to the card. */
   nativeThinkingLive?(): boolean;
   isWithdrawn(error: unknown): boolean;
+  /** Returns true when `error` proves this update cancelled before any message
+   *  POST/PATCH may have committed on Feishu, allowing clean pre-mutation
+   *  rollback so later daemon recovery never publishes the cancelled state. */
+  isPreWireCancellation?(error: unknown): boolean;
   /** A full answer that does not fit is delivered once as a native file. */
   sendOverflow?(text: string, uuid: string): Promise<string>;
   forceVisible?: boolean;
@@ -616,11 +626,19 @@ export class TurnReplyCardStore {
     return withFileLock(this.path(key), async () => {
       const record = this.read(key);
       if (!record) throw new Error('Reply-card turn was not prepared by the daemon');
+      const preMutationSnapshot = structuredClone(record);
       await io.beforeEffect();
       let event = typeof inputEvent === 'function' ? inputEvent() : inputEvent;
       if (event.kind === 'next_step_sent' && (record.messageId !== event.messageId
         || record.nextStep?.payload !== event.payload || record.nextStep?.sig !== event.sig)) {
         return { messageId: record.messageId, delivered: false, record };
+      }
+      // Settlement of an Ask may only repaint a confirmed card or reconcile an
+      // unresolved pendingCreate whose prior wire POST may have committed —
+      // never mint a brand-new card after a pre-wire cancel rolled back
+      // pendingCreate while holding this same lock.
+      if (event.kind === 'ask' && event.existingOnly && !record.messageId && !record.pendingCreate) {
+        return { messageId: undefined, delivered: false, record };
       }
       // Quiet-window ticks may only repaint an existing live message. Check
       // inside the writer lock so a racing terminal or Ask always wins.
@@ -1115,20 +1133,6 @@ export class TurnReplyCardStore {
       // An answer sent apart is complete there, whatever the size of the progress kept here.
       const completeRecordNeedsFile = replyCardIsTerminal(record) && !record.disconnected && !record.finalCard && !record.answerApart
         && Buffer.byteLength(record.progress.join('\n\n'), 'utf8') > 6000;
-      if (turnReplyCardRequestBytes(card, record.chatId) > TURN_REPLY_CARD_MAX_BYTES || completeRecordNeedsFile) {
-        if (!io.sendOverflow) throw new Error('Reply exceeds card size limit');
-        if (!record.overflowMessageId) {
-          await io.beforeEffect();
-          // Same content retries share a UUID; different content must not be
-          // deduplicated by Feishu to the previously uploaded attachment.
-          const digest = createHash('sha256').update(JSON.stringify([this.id(key), overflowText])).digest('hex').slice(0, 32);
-          record.overflowMessageId = await io.sendOverflow(overflowText, `brf_${digest}`);
-          this.write(key, record);
-        }
-        card = render();
-        if (turnReplyCardRequestBytes(card, record.chatId) > TURN_REPLY_CARD_MAX_BYTES) throw new Error('Reply-card summary exceeds size limit');
-      }
-
       const imageFallback = replyImageState(record);
       const publish = <T>(content: string, effect: (body: string) => Promise<T>): Promise<T> =>
         replyWithImageFallback(content, 'interactive', async body => {
@@ -1142,6 +1146,19 @@ export class TurnReplyCardStore {
 
       const delivery: ReplyCardDeliveryEvidence = { action: 'none' };
       try {
+        if (turnReplyCardRequestBytes(card, record.chatId) > TURN_REPLY_CARD_MAX_BYTES || completeRecordNeedsFile) {
+          if (!io.sendOverflow) throw new Error('Reply exceeds card size limit');
+          if (!record.overflowMessageId) {
+            await io.beforeEffect();
+            // Same content retries share a UUID; different content must not be
+            // deduplicated by Feishu to the previously uploaded attachment.
+            const digest = createHash('sha256').update(JSON.stringify([this.id(key), overflowText])).digest('hex').slice(0, 32);
+            record.overflowMessageId = await io.sendOverflow(overflowText, `brf_${digest}`);
+            this.write(key, record);
+          }
+          card = render();
+          if (turnReplyCardRequestBytes(card, record.chatId) > TURN_REPLY_CARD_MAX_BYTES) throw new Error('Reply-card summary exceeds size limit');
+        }
         if (!record.messageId) {
           // Reuse the exact first POST body and provider UUID after an unknown
           // send result. Beyond Feishu's dedupe window we fail rather than mint
@@ -1225,6 +1242,17 @@ export class TurnReplyCardStore {
           record.withdrawn = true;
           this.write(key, record);
           throw new ReplyCardWithdrawnError();
+        }
+        const preWireCancel = io.isPreWireCancellation
+          ? io.isPreWireCancellation(error)
+          : (isLarkOutboundCancelledError(error) || isLarkTransportDisabledError(error))
+            && !getLarkGatePriorAttemptErrors(error).some(wireRejectionMayHaveCommitted);
+        if (
+          preWireCancel
+          && record.messageId === preMutationSnapshot.messageId
+          && record.overflowMessageId === preMutationSnapshot.overflowMessageId
+        ) {
+          this.write(key, preMutationSnapshot);
         }
         throw error;
       }

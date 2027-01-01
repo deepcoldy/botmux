@@ -163,10 +163,10 @@ function validPeerEndpoint(replicaId: string, expiresAt: number, status: 'online
   };
 }
 
-function validTriggerSession(sessionId: string, expiresAt: number): DurableJson {
+function validTriggerSession(sessionId: string, expiresAt: number, ownerReplicaId = 'r-a'): DurableJson {
   return {
     version: 1, type: 'botmux.replica-pool.trigger-session',
-    sessionId, ownerReplicaId: 'r-a', larkAppId: 'cli_a',
+    sessionId, ownerReplicaId, larkAppId: 'cli_a',
     updatedAt: expiresAt, expiresAt,
   };
 }
@@ -300,6 +300,25 @@ describe('unified durable auxiliary retention GC', () => {
     const secondPass = await gc.sweepOnce();
     expect(deletedKeys.has(`${TERMINAL_ROUTE_GC_PREFIX}sess-future-v2`)).toBe(true);
     expect(secondPass.deleted).toBeGreaterThanOrEqual(1);
+  });
+
+  it('applies normal legacy identity expiry instead of quarantining trailing-colon peer and owner rows', async () => {
+    let nowMs = 10_000_000;
+    const { store, deletedKeys } = createDeletableTestStore(() => nowMs);
+    const expiredAt = nowMs - 20 * 60_000;
+    await seedAux(store, `${PEER_ENDPOINT_GC_PREFIX}r-legacy:`, validPeerEndpoint('r-legacy:', expiredAt));
+    await seedAux(store, `${TRIGGER_SESSION_GC_PREFIX}sess-legacy-expired`, validTriggerSession('sess-legacy-expired', expiredAt, 'r-legacy:'));
+    await seedAux(store, `${PEER_ENDPOINT_GC_PREFIX}r-legacy-live:`, validPeerEndpoint('r-legacy-live:', nowMs + 30_000));
+    await seedAux(store, `${TRIGGER_SESSION_GC_PREFIX}sess-legacy-live`, validTriggerSession('sess-legacy-live', nowMs + 30_000, 'r-legacy:'));
+
+    const gc = createDurableAuxiliaryGc({ store, ownerId: 'gc-legacy-reader', now: () => nowMs });
+    const res = await gc.sweepOnce();
+    expect(res.deleted).toBe(2);
+    expect(res.skippedLive).toBe(2);
+    expect(deletedKeys.has(`${PEER_ENDPOINT_GC_PREFIX}r-legacy:`)).toBe(true);
+    expect(deletedKeys.has(`${TRIGGER_SESSION_GC_PREFIX}sess-legacy-expired`)).toBe(true);
+    expect(deletedKeys.has(`${PEER_ENDPOINT_GC_PREFIX}r-legacy-live:`)).toBe(false);
+    expect(deletedKeys.has(`${TRIGGER_SESSION_GC_PREFIX}sess-legacy-live`)).toBe(false);
   });
 
   it('skips pass when GC lease is occupied, skips concurrently refreshed rows, and shares budget fairly across namespaces', async () => {

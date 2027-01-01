@@ -4,42 +4,7 @@
  * it is no longer an execution or recovery entrypoint.
  */
 
-import type {
-  ActivityCanceledEvent,
-  ActivityFailedEvent,
-  ActivityRunningEvent,
-  ActivitySucceededEvent,
-  ActivityTimedOutEvent,
-  ActivityWaitingEvent,
-  AttemptCreatedEvent,
-  BackoffElapsedEvent,
-  BackoffScheduledEvent,
-  CancelDeliveredEvent,
-  CancelRequestedEvent,
-  ConditionEvaluatedEvent,
-  EffectAttemptedEvent,
-  LeaseSignedEvent,
-  LoopFinishedEvent,
-  LoopIterationFinishedEvent,
-  LoopIterationStartedEvent,
-  LoopStartedEvent,
-  NodeCanceledEvent,
-  NodeFailedEvent,
-  NodeRetryingEvent,
-  NodeSkippedEvent,
-  NodeSucceededEvent,
-  NodeWaitingEvent,
-  ReconcileResultEvent,
-  ResumeStartedEvent,
-  RunCanceledEvent,
-  RunCreatedEvent,
-  RunFailedEvent,
-  RunSucceededEvent,
-  WaitCreatedEvent,
-  WaitDeadlineExceededEvent,
-  WaitResolvedEvent,
-  WorkerLostEvent,
-} from './types.js';
+import type { ResumeStartedEvent, WorkerLostEvent } from './types.js';
 import type { WorkflowEvent } from './schema.js';
 import type { ErrorClass, ErrorPayload, OutputRef } from './payloads.js';
 import { workActivityId } from '../migration/v2-read-only-ids.js';
@@ -331,6 +296,370 @@ export type Snapshot = {
   >;
 };
 
+export type ReplayOptions = {
+  maxEvents?: number;
+  maxAttemptsPerActivity?: number;
+  maxLoopIterations?: number;
+  maxCloneDepth?: number;
+};
+
+export const DEFAULT_MAX_EVENTS = 100_000;
+export const DEFAULT_MAX_ATTEMPTS_PER_ACTIVITY = 1_000;
+export const DEFAULT_MAX_LOOP_ITERATIONS = 10_000;
+export const DEFAULT_MAX_CLONE_DEPTH = 16;
+
+// ─── Validation & safe-cloning helpers ──────────────────────────────────────
+
+const POSITIVE_INT_RE = /^[1-9]\d*$/;
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const ERROR_CLASSES = new Set<ErrorClass>(['retryable', 'fatal', 'userFault', 'manual']);
+const WAIT_KINDS = new Set<'human-gate' | 'time' | 'condition'>([
+  'human-gate',
+  'time',
+  'condition',
+]);
+const WAIT_RESOLUTIONS = new Set<'approved' | 'rejected' | 'external'>([
+  'approved',
+  'rejected',
+  'external',
+]);
+const WAIT_ON_TIMEOUT = new Set<'fail' | 'success'>(['fail', 'success']);
+const LOOP_ITER_RESOLUTIONS = new Set<'approved' | 'rejected'>(['approved', 'rejected']);
+const LOOP_FINISH_RESOLUTIONS = new Set<
+  'approved' | 'max-iterations-exceeded' | 'body-failed' | 'cancelled' | 'timeout'
+>(['approved', 'max-iterations-exceeded', 'body-failed', 'cancelled', 'timeout']);
+const RECONCILE_DECISIONS = new Set<
+  'replayed' | 'completedByIdempotentSubmit' | 'manual' | 'freshRetry'
+>(['replayed', 'completedByIdempotentSubmit', 'manual', 'freshRetry']);
+const RECONCILE_CAPABILITIES = new Set<'readOnlyLookup' | 'idempotentSubmit' | 'none'>([
+  'readOnlyLookup',
+  'idempotentSubmit',
+  'none',
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isSpilledPayloadRef(p: Record<string, unknown>): boolean {
+  return (
+    typeof p.ref === 'string' &&
+    p.ref.length > 0 &&
+    typeof p.bytes === 'number' &&
+    Number.isSafeInteger(p.bytes) &&
+    p.bytes > 0 &&
+    typeof p.schemaVersion === 'number' &&
+    Number.isSafeInteger(p.schemaVersion) &&
+    p.schemaVersion > 0 &&
+    !('eventId' in p)
+  );
+}
+
+function isTerminalRunStatus(status: RunStatus): boolean {
+  return status === 'succeeded' || status === 'failed' || status === 'cancelled';
+}
+
+function isTerminalNodeStatus(status: NodeStatus): boolean {
+  return (
+    status === 'succeeded' ||
+    status === 'failed' ||
+    status === 'skipped' ||
+    status === 'cancelled'
+  );
+}
+
+function isTerminalAttemptStatus(status: ActivityStatus): boolean {
+  return (
+    status === 'succeeded' ||
+    status === 'failed' ||
+    status === 'timedOut' ||
+    status === 'cancelled'
+  );
+}
+
+function isTerminalLoopStatus(status: LoopState['status']): boolean {
+  return status === 'succeeded' || status === 'failed' || status === 'cancelled';
+}
+
+function resolvePositiveOption(
+  value: number | undefined,
+  fallback: number,
+  name: string,
+  allowInfinity = false,
+): number {
+  if (value === undefined) return fallback;
+  const validInteger = typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+  const validInfinity = allowInfinity && value === Number.POSITIVE_INFINITY;
+  if (!validInteger && !validInfinity) {
+    throw new Error(`replay: invalid option ${name} — expected positive safe integer`);
+  }
+  return value;
+}
+
+function requireNonEmptyString(value: unknown, field: string, eventId: string): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new Error(`replay: invalid ${field} at ${eventId} — expected non-empty string`);
+  }
+  return value;
+}
+
+function requireString(value: unknown, field: string, eventId: string): string {
+  if (typeof value !== 'string') {
+    throw new Error(`replay: invalid ${field} at ${eventId} — expected string`);
+  }
+  return value;
+}
+
+function requireOptionalString(value: unknown, field: string, eventId: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    throw new Error(`replay: invalid ${field} at ${eventId} — expected string`);
+  }
+  return value;
+}
+
+function requireOptionalBoolean(
+  value: unknown,
+  field: string,
+  eventId: string,
+): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'boolean') {
+    throw new Error(`replay: invalid ${field} at ${eventId} — expected boolean`);
+  }
+  return value;
+}
+
+function requirePositiveSafeInt(value: unknown, field: string, eventId: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`replay: invalid ${field} at ${eventId} — expected positive safe integer`);
+  }
+  return value;
+}
+
+function requireNonNegativeSafeInt(value: unknown, field: string, eventId: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`replay: invalid ${field} at ${eventId} — expected non-negative safe integer`);
+  }
+  return value;
+}
+
+function requireFiniteNumber(value: unknown, field: string, eventId: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new Error(`replay: invalid ${field} at ${eventId} — expected finite number`);
+  }
+  return value;
+}
+
+function requireOptionalFiniteNumber(
+  value: unknown,
+  field: string,
+  eventId: string,
+): number | undefined {
+  if (value === undefined) return undefined;
+  return requireFiniteNumber(value, field, eventId);
+}
+
+function requireEnum<T extends string>(
+  value: unknown,
+  allowed: ReadonlySet<T>,
+  field: string,
+  eventId: string,
+): T {
+  if (typeof value !== 'string' || !allowed.has(value as T)) {
+    throw new Error(`replay: invalid ${field} at ${eventId}`);
+  }
+  return value as T;
+}
+
+type CloneTask = {
+  source: object;
+  target: Record<string, unknown> | unknown[];
+  depth: number;
+};
+
+function assignCloneProperty(target: object, key: string, value: unknown): void {
+  if (DANGEROUS_KEYS.has(key)) {
+    // Define an own data property instead of invoking the __proto__ setter.
+    Object.defineProperty(target, key, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+    return;
+  }
+  (target as Record<string, unknown>)[key] = value;
+}
+
+function cloneSafeValue(
+  value: unknown,
+  maxDepth: number,
+  context: string,
+  depth = 0,
+): unknown {
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === 'boolean' ||
+    typeof value === 'number' ||
+    typeof value === 'string'
+  ) {
+    return value;
+  }
+  if (depth >= maxDepth) {
+    throw new Error(`replay: maximum nesting depth (${maxDepth}) exceeded in ${context}`);
+  }
+  if (typeof value !== 'object') {
+    throw new Error(`replay: unsupported value type '${typeof value}' in ${context}`);
+  }
+
+  const root: Record<string, unknown> | unknown[] = Array.isArray(value) ? [] : {};
+  const seen = new WeakSet<object>();
+  const stack: CloneTask[] = [{ source: value, target: root, depth }];
+
+  while (stack.length > 0) {
+    const task = stack.pop()!;
+    if (seen.has(task.source)) {
+      throw new Error(`replay: cyclic value encountered in ${context}`);
+    }
+    seen.add(task.source);
+
+    if (Array.isArray(task.source)) {
+      for (let i = 0; i < task.source.length; i += 1) {
+        if (!Object.prototype.hasOwnProperty.call(task.source, i)) continue;
+        const key = String(i);
+        const child = task.source[i];
+        const childDepth = task.depth + 1;
+        if (
+          child === null ||
+          child === undefined ||
+          typeof child === 'boolean' ||
+          typeof child === 'number' ||
+          typeof child === 'string'
+        ) {
+          assignCloneProperty(task.target, key, child);
+          continue;
+        }
+        if (childDepth >= maxDepth) {
+          throw new Error(`replay: maximum nesting depth (${maxDepth}) exceeded in ${context}`);
+        }
+        if (typeof child !== 'object') {
+          throw new Error(`replay: unsupported value type '${typeof child}' in ${context}`);
+        }
+        const childTarget = Array.isArray(child) ? [] : {};
+        assignCloneProperty(task.target, key, childTarget);
+        stack.push({ source: child, target: childTarget, depth: childDepth });
+      }
+    } else {
+      const sourceRecord = task.source as Record<string, unknown>;
+      for (const key of Object.keys(sourceRecord)) {
+        const child = sourceRecord[key];
+        const childDepth = task.depth + 1;
+        if (
+          child === null ||
+          child === undefined ||
+          typeof child === 'boolean' ||
+          typeof child === 'number' ||
+          typeof child === 'string'
+        ) {
+          assignCloneProperty(task.target, key, child);
+          continue;
+        }
+        if (childDepth >= maxDepth) {
+          throw new Error(`replay: maximum nesting depth (${maxDepth}) exceeded in ${context}`);
+        }
+        if (typeof child !== 'object') {
+          throw new Error(`replay: unsupported value type '${typeof child}' in ${context}`);
+        }
+        const childTarget = Array.isArray(child) ? [] : {};
+        assignCloneProperty(task.target, key, childTarget);
+        stack.push({ source: child, target: childTarget, depth: childDepth });
+      }
+    }
+  }
+
+  return root;
+}
+
+function cloneSafeRecord(
+  value: unknown,
+  maxDepth: number,
+  context: string,
+): Record<string, unknown> {
+  if (!isRecord(value)) {
+    throw new Error(`replay: invalid object in ${context}`);
+  }
+  return cloneSafeValue(value, maxDepth, context, 0) as Record<string, unknown>;
+}
+
+function cloneOutputRef(value: unknown, field: string, eventId: string): OutputRef {
+  if (!isRecord(value)) {
+    throw new Error(`replay: invalid ${field} at ${eventId} — expected OutputRef object`);
+  }
+  const outputHash = requireNonEmptyString(value.outputHash, `${field}.outputHash`, eventId);
+  const outputBytes = requireNonNegativeSafeInt(value.outputBytes, `${field}.outputBytes`, eventId);
+  const outputSchemaVersion = requirePositiveSafeInt(
+    value.outputSchemaVersion,
+    `${field}.outputSchemaVersion`,
+    eventId,
+  );
+  const outputPath = requireOptionalString(value.outputPath, `${field}.outputPath`, eventId);
+  const contentType = requireOptionalString(value.contentType, `${field}.contentType`, eventId);
+  const out: OutputRef = {
+    outputHash,
+    outputBytes,
+    outputSchemaVersion,
+  };
+  if (outputPath !== undefined) out.outputPath = outputPath;
+  if (contentType !== undefined) out.contentType = contentType;
+  return out;
+}
+
+function cloneErrorPayload(value: unknown, field: string, eventId: string): ErrorPayload {
+  if (!isRecord(value)) {
+    throw new Error(`replay: invalid ${field} at ${eventId} — expected ErrorPayload object`);
+  }
+  const errorCode = requireNonEmptyString(
+    value.errorCode,
+    `${field}.errorCode`,
+    eventId,
+  ) as ErrorPayload['errorCode'];
+  const errorClass = requireEnum(value.errorClass, ERROR_CLASSES, `${field}.errorClass`, eventId);
+  const errorMessage = requireString(value.errorMessage, `${field}.errorMessage`, eventId);
+  const stackRef = requireOptionalString(value.stackRef, `${field}.stackRef`, eventId);
+  const out: ErrorPayload = {
+    errorCode,
+    errorClass,
+    errorMessage,
+  };
+  if (stackRef !== undefined) out.stackRef = stackRef;
+  return out;
+}
+
+function parseStrictSeq(eventId: unknown, runId: string, index: number): number {
+  if (typeof eventId !== 'string' || eventId.length === 0) {
+    throw new Error(`replay: invalid eventId at index ${index}`);
+  }
+  const prefix = `${runId}-`;
+  if (!eventId.startsWith(prefix)) {
+    throw new Error(
+      `replay: eventId '${eventId}' does not match runId prefix '${prefix}'`,
+    );
+  }
+  const seqStr = eventId.slice(prefix.length);
+  if (!POSITIVE_INT_RE.test(seqStr)) {
+    throw new Error(
+      `replay: invalid sequence suffix in eventId '${eventId}' — expected positive integer without leading zeros`,
+    );
+  }
+  const seq = Number(seqStr);
+  if (!Number.isSafeInteger(seq) || String(seq) !== seqStr) {
+    throw new Error(`replay: sequence overflow in eventId '${eventId}'`);
+  }
+  return seq;
+}
+
 // ─── Replay ─────────────────────────────────────────────────────────────────
 
 /**
@@ -339,32 +668,60 @@ export type Snapshot = {
  * doc §5.2.
  *
  * Throws on:
- *   - empty event list (caller must supply at least the runCreated event
- *     to derive runId)
- *   - first event is not runCreated (state machine forbids — events doc §2.1)
- *   - event.runId mismatch (cross-contamination)
- *
- * Does NOT validate state-machine transitions semantically — the log is
- * authoritative.  If transitions look wrong (e.g. activitySucceeded without
- * attemptCreated), the resulting snapshot will simply have weird state;
- * verification is the producer's job.
+ *   - non-array or empty event list (caller must supply at least the
+ *     runCreated event to derive runId)
+ *   - invalid ReplayOptions bounds or exceeded event/attempt/loop limits
+ *   - first event is not runCreated or duplicate runCreated after index 0
+ *   - runId mismatch, invalid/forged eventId prefix, non-safe-integer seq,
+ *     or non-monotonic seq (seq <= lastSeq)
+ *   - malformed event envelopes, invalid inline payloads, unknown event types,
+ *     duplicate attemptId within an activity, or excessive nesting depth
  */
-export function replay(events: WorkflowEvent[]): Snapshot {
-  if (events.length === 0) {
+export function replay(events: WorkflowEvent[], options?: ReplayOptions): Snapshot {
+  const maxEvents = resolvePositiveOption(options?.maxEvents, DEFAULT_MAX_EVENTS, 'maxEvents');
+  const maxAttemptsPerActivity = resolvePositiveOption(
+    options?.maxAttemptsPerActivity,
+    DEFAULT_MAX_ATTEMPTS_PER_ACTIVITY,
+    'maxAttemptsPerActivity',
+  );
+  const maxLoopIterations = resolvePositiveOption(
+    options?.maxLoopIterations,
+    DEFAULT_MAX_LOOP_ITERATIONS,
+    'maxLoopIterations',
+  );
+  const maxCloneDepth = resolvePositiveOption(
+    options?.maxCloneDepth,
+    DEFAULT_MAX_CLONE_DEPTH,
+    'maxCloneDepth',
+    true,
+  );
+
+  if (!Array.isArray(events) || events.length === 0) {
     throw new Error('replay: cannot replay empty event log');
   }
-  const first = events[0];
-  if (first.type !== 'runCreated') {
-    throw new Error(`replay: first event must be runCreated, got ${first.type}`);
+  if (events.length > maxEvents) {
+    throw new Error(`replay: event count ${events.length} exceeds maxEvents (${maxEvents})`);
   }
-  const runId = first.runId;
+
+  const firstRaw: unknown = events[0];
+  if (!isRecord(firstRaw)) {
+    throw new Error('replay: malformed event at index 0');
+  }
+  if (firstRaw.type !== 'runCreated') {
+    throw new Error(`replay: first event must be runCreated, got ${String(firstRaw.type)}`);
+  }
+  if (typeof firstRaw.runId !== 'string' || firstRaw.runId.length === 0) {
+    throw new Error('replay: first event must carry a non-empty runId');
+  }
+  const runId = firstRaw.runId;
+  const loopActivityPrefix = `${runId}::loop::`;
 
   const run: RunState = { runId, status: 'pending' };
   const nodes = new Map<string, NodeState>();
   const activities = new Map<string, ActivityState>();
   const loops = new Map<string, LoopState>();
   const outputs = new Map<string, OutputRef>();
-  // Wait tracking: activityId -> resolved (true if waitResolved/Deadline seen)
+  // Wait tracking: activityId -> open (removed on waitResolved/Deadline or terminal)
   const waitsOpen = new Set<string>();
   // Step 9 finding 3: cancel intents — first request wins.
   let runCancelIntent:
@@ -374,6 +731,16 @@ export function replay(events: WorkflowEvent[]): Snapshot {
     string,
     { cancelOriginEventId: string; requestedBy: string; reason: string }
   >();
+
+  // O(1) auxiliary indexes to keep projection strictly linear.
+  const attemptsByActivity = new Map<string, Map<string, AttemptState>>();
+  const attemptByIdempotencyKey = new Map<string, AttemptState>();
+  const loopIterationsById = new Map<string, Map<number, LoopIterationState>>();
+  const loopNeedsSort = new Set<string>();
+  const bodyActivitySets = new WeakMap<LoopIterationState, Set<string>>();
+  // Active (non-terminal and not yet cancel-marked) activities for O(1) amortized cancel fan-out.
+  const uncanceledOpenActivities = new Set<string>();
+  const uncanceledOpenByNode = new Map<string, Set<string>>();
 
   let lastSeq = 0;
 
@@ -395,8 +762,41 @@ export function replay(events: WorkflowEvent[]): Snapshot {
     return a;
   }
 
+  function getAttemptMap(activityId: string): Map<string, AttemptState> {
+    let map = attemptsByActivity.get(activityId);
+    if (!map) {
+      map = new Map<string, AttemptState>();
+      attemptsByActivity.set(activityId, map);
+    }
+    return map;
+  }
+
   function currentAttempt(a: ActivityState): AttemptState | undefined {
-    return a.attempts.find((at) => at.attemptId === a.currentAttemptId);
+    if (!a.currentAttemptId) return undefined;
+    return attemptsByActivity.get(a.activityId)?.get(a.currentAttemptId);
+  }
+
+  function trackUncanceledOpen(activityId: string, ownerNodeId?: string): void {
+    uncanceledOpenActivities.add(activityId);
+    if (ownerNodeId !== undefined) {
+      let set = uncanceledOpenByNode.get(ownerNodeId);
+      if (!set) {
+        set = new Set<string>();
+        uncanceledOpenByNode.set(ownerNodeId, set);
+      }
+      set.add(activityId);
+    }
+  }
+
+  function untrackUncanceledOpen(activityId: string, ownerNodeId?: string): void {
+    uncanceledOpenActivities.delete(activityId);
+    if (ownerNodeId !== undefined) {
+      const set = uncanceledOpenByNode.get(ownerNodeId);
+      if (set) {
+        set.delete(activityId);
+        if (set.size === 0) uncanceledOpenByNode.delete(ownerNodeId);
+      }
+    }
   }
 
   function getLoop(loopId: string): LoopState {
@@ -414,182 +814,401 @@ export function replay(events: WorkflowEvent[]): Snapshot {
     return loop;
   }
 
-  function getLoopIteration(loop: LoopState, iteration: number): LoopIterationState {
-    let it = loop.iterations.find((candidate) => candidate.iteration === iteration);
+  function getLoopIteration(
+    loop: LoopState,
+    iteration: number,
+    eventId: string,
+  ): LoopIterationState {
+    let iterMap = loopIterationsById.get(loop.loopId);
+    if (!iterMap) {
+      iterMap = new Map<number, LoopIterationState>();
+      loopIterationsById.set(loop.loopId, iterMap);
+    }
+    let it = iterMap.get(iteration);
     if (!it) {
+      if (iterMap.size >= maxLoopIterations) {
+        throw new Error(
+          `replay: loop '${loop.loopId}' exceeds maxLoopIterations (${maxLoopIterations}) at ${eventId}`,
+        );
+      }
       it = { iteration, status: 'running', bodyActivityIds: [] };
+      iterMap.set(iteration, it);
+      const prev =
+        loop.iterations.length > 0
+          ? loop.iterations[loop.iterations.length - 1]
+          : undefined;
       loop.iterations.push(it);
-      loop.iterations.sort((a, b) => a.iteration - b.iteration);
+      if (prev && prev.iteration > iteration) {
+        loopNeedsSort.add(loop.loopId);
+      }
     }
     return it;
   }
 
-  for (const e of events) {
-    if (e.runId !== runId) {
+  for (let i = 0; i < events.length; i += 1) {
+    const rawEvent: unknown = events[i];
+    if (!isRecord(rawEvent)) {
+      throw new Error(`replay: malformed event at index ${i}`);
+    }
+    if (typeof rawEvent.runId !== 'string' || rawEvent.runId !== runId) {
+      const idLabel =
+        typeof rawEvent.eventId === 'string' && rawEvent.eventId.length > 0
+          ? rawEvent.eventId
+          : `index ${i}`;
       throw new Error(
-        `replay: runId mismatch at ${e.eventId} — log is ${runId}, event has ${e.runId}`,
+        `replay: runId mismatch at ${idLabel} — log is ${runId}, event has ${String(rawEvent.runId)}`,
       );
     }
-    const seqMatch = e.eventId.match(/-(\d+)$/);
-    if (seqMatch) {
-      const s = parseInt(seqMatch[1], 10);
-      if (s > lastSeq) lastSeq = s;
+    const seq = parseStrictSeq(rawEvent.eventId, runId, i);
+    const eventId = rawEvent.eventId as string;
+    if (seq <= lastSeq) {
+      throw new Error(
+        `replay: non-monotonic event sequence at ${eventId} (seq=${seq}, lastSeq=${lastSeq})`,
+      );
     }
+    if (typeof rawEvent.type !== 'string' || rawEvent.type.length === 0) {
+      throw new Error(`replay: invalid event type at ${eventId}`);
+    }
+    if (!isRecord(rawEvent.payload)) {
+      throw new Error(`replay: invalid payload at ${eventId} (${rawEvent.type})`);
+    }
+
+    const e = rawEvent as unknown as WorkflowEvent;
+    const rawPayload = rawEvent.payload;
+    const isSpilled = isSpilledPayloadRef(rawPayload);
 
     switch (e.type) {
       // ─── Run lifecycle ──────────────────────────────────────────────
       case 'runCreated': {
-        const p = (e as RunCreatedEvent).payload as RunCreatedEvent['payload'];
-        if (!('ref' in p)) {
-          run.workflowId = p.workflowId;
-          run.revisionId = p.revisionId;
-          run.initiator = p.initiator;
-          run.input = p.inputRef;
-          if (p.botSnapshots) run.botSnapshots = p.botSnapshots;
+        if (i !== 0) {
+          throw new Error(
+            `replay: duplicate runCreated at ${eventId} — runCreated is only permitted at index 0`,
+          );
+        }
+        if (!isSpilled) {
+          const p = rawPayload as Record<string, unknown>;
+          run.workflowId = requireString(p.workflowId, 'runCreated.workflowId', eventId);
+          run.revisionId = requireString(p.revisionId, 'runCreated.revisionId', eventId);
+          run.initiator = requireString(p.initiator, 'runCreated.initiator', eventId);
+          run.input = cloneOutputRef(p.inputRef, 'runCreated.inputRef', eventId);
+          if (p.botSnapshots !== undefined) {
+            run.botSnapshots = cloneSafeRecord(
+              p.botSnapshots,
+              maxCloneDepth,
+              `runCreated.botSnapshots at ${eventId}`,
+            ) as RunState['botSnapshots'];
+          }
         }
         break;
       }
       case 'runStarted': {
-        run.status = 'running';
+        if (!isTerminalRunStatus(run.status)) {
+          run.status = 'running';
+        }
         break;
       }
       case 'runSucceeded': {
-        const p = (e as RunSucceededEvent).payload as RunSucceededEvent['payload'];
-        run.status = 'succeeded';
-        if (!('ref' in p)) run.output = p.outputRef;
+        const clonedOutput = !isSpilled
+          ? cloneOutputRef(rawPayload.outputRef, 'runSucceeded.outputRef', eventId)
+          : undefined;
+        if (!isTerminalRunStatus(run.status)) {
+          run.status = 'succeeded';
+          if (clonedOutput) run.output = clonedOutput;
+        }
         break;
       }
       case 'runFailed': {
-        const p = (e as RunFailedEvent).payload as RunFailedEvent['payload'];
-        run.status = 'failed';
-        if (!('ref' in p)) {
-          run.failedNodeId = p.failedNodeId;
-          run.rootCauseEventId = p.rootCauseEventId;
+        let failedNodeId: string | undefined;
+        let rootCauseEventId: string | undefined;
+        if (!isSpilled) {
+          failedNodeId = requireNonEmptyString(
+            rawPayload.failedNodeId,
+            'runFailed.failedNodeId',
+            eventId,
+          );
+          rootCauseEventId = requireNonEmptyString(
+            rawPayload.rootCauseEventId,
+            'runFailed.rootCauseEventId',
+            eventId,
+          );
+        }
+        if (!isTerminalRunStatus(run.status)) {
+          run.status = 'failed';
+          if (failedNodeId !== undefined && rootCauseEventId !== undefined) {
+            run.failedNodeId = failedNodeId;
+            run.rootCauseEventId = rootCauseEventId;
+          }
         }
         break;
       }
       case 'runCanceled': {
-        const p = (e as RunCanceledEvent).payload as RunCanceledEvent['payload'];
-        run.status = 'cancelled';
-        if (!('ref' in p)) run.cancelOriginEventId = p.cancelOriginEventId;
+        const cancelOriginEventId = !isSpilled
+          ? requireNonEmptyString(
+              rawPayload.cancelOriginEventId,
+              'runCanceled.cancelOriginEventId',
+              eventId,
+            )
+          : undefined;
+        if (!isTerminalRunStatus(run.status)) {
+          run.status = 'cancelled';
+          if (cancelOriginEventId !== undefined) {
+            run.cancelOriginEventId = cancelOriginEventId;
+          }
+        }
         break;
       }
 
       // ─── Node lifecycle ─────────────────────────────────────────────
       case 'nodeWaiting': {
-        const p = (e as NodeWaitingEvent).payload as NodeWaitingEvent['payload'];
-        if (!('ref' in p)) getNode(p.nodeId).status = 'waiting';
+        if (!isSpilled) {
+          const nodeId = requireNonEmptyString(rawPayload.nodeId, 'nodeWaiting.nodeId', eventId);
+          const n = getNode(nodeId);
+          if (!isTerminalNodeStatus(n.status)) {
+            n.status = 'waiting';
+          }
+        }
         break;
       }
       case 'nodeRetrying': {
-        const p = (e as NodeRetryingEvent).payload as NodeRetryingEvent['payload'];
-        if (!('ref' in p)) {
-          const n = getNode(p.nodeId);
-          n.status = 'retrying';
-          n.retryCount += 1;
+        if (!isSpilled) {
+          const nodeId = requireNonEmptyString(rawPayload.nodeId, 'nodeRetrying.nodeId', eventId);
+          const n = getNode(nodeId);
+          if (!isTerminalNodeStatus(n.status)) {
+            n.status = 'retrying';
+            n.retryCount += 1;
+          }
         }
         break;
       }
       case 'nodeSucceeded': {
-        const p = (e as NodeSucceededEvent).payload as NodeSucceededEvent['payload'];
-        if (!('ref' in p)) {
-          const n = getNode(p.nodeId);
-          n.status = 'succeeded';
-          n.activityId = p.lastActivityId;
+        if (!isSpilled) {
+          const nodeId = requireNonEmptyString(rawPayload.nodeId, 'nodeSucceeded.nodeId', eventId);
+          const lastActivityId = requireNonEmptyString(
+            rawPayload.lastActivityId,
+            'nodeSucceeded.lastActivityId',
+            eventId,
+          );
+          const n = getNode(nodeId);
+          if (!isTerminalNodeStatus(n.status)) {
+            n.status = 'succeeded';
+            n.activityId = lastActivityId;
+          }
         }
         break;
       }
       case 'nodeFailed': {
-        const p = (e as NodeFailedEvent).payload as NodeFailedEvent['payload'];
-        if (!('ref' in p)) {
-          const n = getNode(p.nodeId);
-          n.status = 'failed';
-          n.activityId = p.lastActivityId;
-          n.errorClass = p.errorClass;
+        if (!isSpilled) {
+          const nodeId = requireNonEmptyString(rawPayload.nodeId, 'nodeFailed.nodeId', eventId);
+          const lastActivityId = requireNonEmptyString(
+            rawPayload.lastActivityId,
+            'nodeFailed.lastActivityId',
+            eventId,
+          );
+          const errorClass = requireEnum(
+            rawPayload.errorClass,
+            ERROR_CLASSES,
+            'nodeFailed.errorClass',
+            eventId,
+          );
+          const n = getNode(nodeId);
+          if (!isTerminalNodeStatus(n.status)) {
+            n.status = 'failed';
+            n.activityId = lastActivityId;
+            n.errorClass = errorClass;
+          }
         }
         break;
       }
       case 'nodeSkipped': {
-        const p = (e as NodeSkippedEvent).payload as NodeSkippedEvent['payload'];
-        if (!('ref' in p)) {
-          const n = getNode(p.nodeId);
-          n.status = 'skipped';
-          n.conditionEventId = p.conditionEventId;
+        if (!isSpilled) {
+          const nodeId = requireNonEmptyString(rawPayload.nodeId, 'nodeSkipped.nodeId', eventId);
+          const conditionEventId = requireNonEmptyString(
+            rawPayload.conditionEventId,
+            'nodeSkipped.conditionEventId',
+            eventId,
+          );
+          const n = getNode(nodeId);
+          if (!isTerminalNodeStatus(n.status)) {
+            n.status = 'skipped';
+            n.conditionEventId = conditionEventId;
+          }
         }
         break;
       }
       case 'nodeCanceled': {
-        const p = (e as NodeCanceledEvent).payload as NodeCanceledEvent['payload'];
-        if (!('ref' in p)) {
-          const n = getNode(p.nodeId);
-          n.status = 'cancelled';
-          n.cancelOriginEventId = p.cancelOriginEventId;
+        if (!isSpilled) {
+          const nodeId = requireNonEmptyString(rawPayload.nodeId, 'nodeCanceled.nodeId', eventId);
+          const cancelOriginEventId = requireNonEmptyString(
+            rawPayload.cancelOriginEventId,
+            'nodeCanceled.cancelOriginEventId',
+            eventId,
+          );
+          const n = getNode(nodeId);
+          if (!isTerminalNodeStatus(n.status)) {
+            n.status = 'cancelled';
+            n.cancelOriginEventId = cancelOriginEventId;
+          }
         }
         break;
       }
 
       // ─── Loop lifecycle ─────────────────────────────────────────────
       case 'loopStarted': {
-        const p = (e as LoopStartedEvent).payload as LoopStartedEvent['payload'];
-        if (!('ref' in p)) {
-          const loop = getLoop(p.loopId);
-          loop.status = 'running';
-          loop.maxIterations = p.maxIterations;
+        if (!isSpilled) {
+          const loopId = requireNonEmptyString(rawPayload.loopId, 'loopStarted.loopId', eventId);
+          const maxIterations = requirePositiveSafeInt(
+            rawPayload.maxIterations,
+            'loopStarted.maxIterations',
+            eventId,
+          );
+          const loop = getLoop(loopId);
+          if (!isTerminalLoopStatus(loop.status)) {
+            loop.status = 'running';
+            loop.maxIterations = maxIterations;
+          }
         }
         break;
       }
       case 'loopIterationStarted': {
-        const p = (e as LoopIterationStartedEvent).payload as LoopIterationStartedEvent['payload'];
-        if (!('ref' in p)) {
-          const loop = getLoop(p.loopId);
-          loop.status = 'running';
-          loop.iteration = p.iteration;
-          const it = getLoopIteration(loop, p.iteration);
-          it.status = 'running';
+        if (!isSpilled) {
+          const loopId = requireNonEmptyString(
+            rawPayload.loopId,
+            'loopIterationStarted.loopId',
+            eventId,
+          );
+          const iteration = requirePositiveSafeInt(
+            rawPayload.iteration,
+            'loopIterationStarted.iteration',
+            eventId,
+          );
+          const loop = getLoop(loopId);
+          if (!isTerminalLoopStatus(loop.status)) {
+            loop.status = 'running';
+            loop.iteration = Math.max(loop.iteration, iteration);
+            const it = getLoopIteration(loop, iteration, eventId);
+            if (it.status === 'running') {
+              it.status = 'running';
+            }
+          }
         }
         break;
       }
       case 'loopIterationFinished': {
-        const p = (e as LoopIterationFinishedEvent).payload as LoopIterationFinishedEvent['payload'];
-        if (!('ref' in p)) {
-          const loop = getLoop(p.loopId);
-          loop.iteration = Math.max(loop.iteration, p.iteration);
-          const it = getLoopIteration(loop, p.iteration);
-          it.status = p.resolution;
-          it.decisionActivityId = p.decisionActivityId;
-          it.waitResolvedEventId = p.waitResolvedEventId;
-          it.decisionBy = p.by;
-          it.decisionComment = p.comment;
-          it.timedOut = p.timedOut;
+        if (!isSpilled) {
+          const loopId = requireNonEmptyString(
+            rawPayload.loopId,
+            'loopIterationFinished.loopId',
+            eventId,
+          );
+          const iteration = requirePositiveSafeInt(
+            rawPayload.iteration,
+            'loopIterationFinished.iteration',
+            eventId,
+          );
+          const resolution = requireEnum(
+            rawPayload.resolution,
+            LOOP_ITER_RESOLUTIONS,
+            'loopIterationFinished.resolution',
+            eventId,
+          );
+          const decisionActivityId = requireNonEmptyString(
+            rawPayload.decisionActivityId,
+            'loopIterationFinished.decisionActivityId',
+            eventId,
+          );
+          const waitResolvedEventId = requireNonEmptyString(
+            rawPayload.waitResolvedEventId,
+            'loopIterationFinished.waitResolvedEventId',
+            eventId,
+          );
+          const by = requireString(rawPayload.by, 'loopIterationFinished.by', eventId);
+          const comment = requireOptionalString(
+            rawPayload.comment,
+            'loopIterationFinished.comment',
+            eventId,
+          );
+          const timedOut = requireOptionalBoolean(
+            rawPayload.timedOut,
+            'loopIterationFinished.timedOut',
+            eventId,
+          );
+
+          const loop = getLoop(loopId);
+          if (!isTerminalLoopStatus(loop.status)) {
+            loop.iteration = Math.max(loop.iteration, iteration);
+            const it = getLoopIteration(loop, iteration, eventId);
+            if (it.status === 'running') {
+              it.status = resolution;
+              it.decisionActivityId = decisionActivityId;
+              it.waitResolvedEventId = waitResolvedEventId;
+              it.decisionBy = by;
+              it.decisionComment = comment;
+              it.timedOut = timedOut;
+            }
+          }
         }
         break;
       }
       case 'loopFinished': {
-        const p = (e as LoopFinishedEvent).payload as LoopFinishedEvent['payload'];
-        if (!('ref' in p)) {
-          const loop = getLoop(p.loopId);
-          loop.iteration = p.finalIteration;
-          loop.status =
-            p.resolution === 'approved'
-              ? 'succeeded'
-              : p.resolution === 'cancelled'
-                ? 'cancelled'
-                : 'failed'; // body-failed / timeout / max-iterations-exceeded
-          loop.output = p.outputRef;
-          loop.errorCode = p.errorCode;
-          loop.errorClass = p.errorClass;
-          if (p.outputRef) {
-            outputs.set(workActivityId(runId, p.loopId), p.outputRef);
-          }
-          // Close any still-running iteration so the dashboard / ops
-          // surface doesn't display the loop as "failed but iteration
-          // X is somehow still running" (codex Step 3 review Medium —
-          // /tmp/wf-loop-v02.md §10.8 design compromise resolved).
-          if (loop.status !== 'succeeded') {
-            const inflight = loop.iterations.find((it) => it.status === 'running');
-            if (inflight) {
-              inflight.status =
-                p.resolution === 'cancelled' ? 'cancelled' : 'failed';
+        if (!isSpilled) {
+          const loopId = requireNonEmptyString(rawPayload.loopId, 'loopFinished.loopId', eventId);
+          const finalIteration = requirePositiveSafeInt(
+            rawPayload.finalIteration,
+            'loopFinished.finalIteration',
+            eventId,
+          );
+          const resolution = requireEnum(
+            rawPayload.resolution,
+            LOOP_FINISH_RESOLUTIONS,
+            'loopFinished.resolution',
+            eventId,
+          );
+          const outputRef =
+            rawPayload.outputRef !== undefined
+              ? cloneOutputRef(rawPayload.outputRef, 'loopFinished.outputRef', eventId)
+              : undefined;
+          const errorCode = requireOptionalString(
+            rawPayload.errorCode,
+            'loopFinished.errorCode',
+            eventId,
+          );
+          const errorClass =
+            rawPayload.errorClass !== undefined
+              ? requireEnum(
+                  rawPayload.errorClass,
+                  ERROR_CLASSES,
+                  'loopFinished.errorClass',
+                  eventId,
+                )
+              : undefined;
+
+          const loop = getLoop(loopId);
+          if (!isTerminalLoopStatus(loop.status)) {
+            loop.iteration = finalIteration;
+            loop.status =
+              resolution === 'approved'
+                ? 'succeeded'
+                : resolution === 'cancelled'
+                  ? 'cancelled'
+                  : 'failed';
+            loop.output = outputRef;
+            loop.errorCode = errorCode;
+            loop.errorClass = errorClass;
+            if (outputRef) {
+              outputs.set(
+                workActivityId(runId, loopId),
+                cloneOutputRef(outputRef, 'loopFinished.outputRef', eventId),
+              );
+            }
+            // Close every still-running iteration when the loop finishes
+            // non-successfully so no ghost 'running' iterations linger.
+            if (loop.status !== 'succeeded') {
+              const closedStatus = resolution === 'cancelled' ? 'cancelled' : 'failed';
+              for (const it of loop.iterations) {
+                if (it.status === 'running') {
+                  it.status = closedStatus;
+                }
+              }
             }
           }
         }
@@ -598,186 +1217,379 @@ export function replay(events: WorkflowEvent[]): Snapshot {
 
       // ─── Scheduling ─────────────────────────────────────────────────
       case 'conditionEvaluated': {
-        const p = (e as ConditionEvaluatedEvent).payload as ConditionEvaluatedEvent['payload'];
-        if (!('ref' in p)) {
-          const n = getNode(p.nodeId);
-          n.conditionEventId = e.eventId;
-          // resultTrue=true: node is on its way to triggered (attemptCreated/leaseSigned will follow).
-          // resultTrue=false: nodeSkipped will follow shortly.  Either way we don't
-          // mutate node.status here — wait for the explicit follow-up event.
+        if (!isSpilled) {
+          const nodeId = requireNonEmptyString(
+            rawPayload.nodeId,
+            'conditionEvaluated.nodeId',
+            eventId,
+          );
+          const n = getNode(nodeId);
+          if (!isTerminalNodeStatus(n.status)) {
+            n.conditionEventId = eventId;
+          }
         }
         break;
       }
       case 'attemptCreated': {
-        const p = (e as AttemptCreatedEvent).payload as AttemptCreatedEvent['payload'];
-        if (!('ref' in p)) {
-          const a = getActivity(p.activityId);
-          a.attempts.push({
-            attemptId: p.attemptId,
-            attemptNumber: p.attemptNumber,
-            inputRef: p.inputRef,
+        if (!isSpilled) {
+          const nodeId = requireNonEmptyString(rawPayload.nodeId, 'attemptCreated.nodeId', eventId);
+          const activityId = requireNonEmptyString(
+            rawPayload.activityId,
+            'attemptCreated.activityId',
+            eventId,
+          );
+          const attemptId = requireNonEmptyString(
+            rawPayload.attemptId,
+            'attemptCreated.attemptId',
+            eventId,
+          );
+          const attemptNumber = requirePositiveSafeInt(
+            rawPayload.attemptNumber,
+            'attemptCreated.attemptNumber',
+            eventId,
+          );
+          const inputRef = cloneOutputRef(rawPayload.inputRef, 'attemptCreated.inputRef', eventId);
+
+          const a = getActivity(activityId);
+          const attemptMap = getAttemptMap(activityId);
+          if (attemptMap.has(attemptId)) {
+            throw new Error(
+              `replay: duplicate attemptId '${attemptId}' for activity '${activityId}' at ${eventId}`,
+            );
+          }
+          if (a.attempts.length >= maxAttemptsPerActivity) {
+            throw new Error(
+              `replay: activity '${activityId}' exceeds maxAttemptsPerActivity (${maxAttemptsPerActivity}) at ${eventId}`,
+            );
+          }
+
+          if (a.ownerNodeId !== undefined && a.ownerNodeId !== nodeId) {
+            untrackUncanceledOpen(activityId, a.ownerNodeId);
+          }
+
+          const newAttempt: AttemptState = {
+            attemptId,
+            attemptNumber,
+            inputRef,
             status: 'pending',
-          });
-          a.currentAttemptId = p.attemptId;
+          };
+          a.attempts.push(newAttempt);
+          attemptMap.set(attemptId, newAttempt);
+          a.currentAttemptId = attemptId;
           a.status = 'pending';
-          for (const loop of loops.values()) {
-            const it = loop.iterations.find((candidate) => candidate.iteration === loop.iteration);
-            if (!it) continue;
-            if (!p.activityId.includes(`::loop::${loop.loopId}.${it.iteration}::`)) continue;
-            if (!it.bodyActivityIds.includes(p.activityId)) {
-              it.bodyActivityIds.push(p.activityId);
+          a.ownerNodeId = nodeId;
+          trackUncanceledOpen(activityId, nodeId);
+
+          // Anchored loop-body attribution: `${runId}::loop::<loopId>.<iter>::...`
+          if (activityId.startsWith(loopActivityPrefix)) {
+            const rest = activityId.slice(loopActivityPrefix.length);
+            const sepIdx = rest.indexOf('::');
+            if (sepIdx > 0) {
+              const loopSegment = rest.slice(0, sepIdx);
+              const dotIdx = loopSegment.lastIndexOf('.');
+              if (dotIdx > 0) {
+                const parsedLoopId = loopSegment.slice(0, dotIdx);
+                const parsedIterStr = loopSegment.slice(dotIdx + 1);
+                if (POSITIVE_INT_RE.test(parsedIterStr)) {
+                  const parsedIter = Number(parsedIterStr);
+                  const loop = loops.get(parsedLoopId);
+                  if (
+                    loop &&
+                    !isTerminalLoopStatus(loop.status) &&
+                    loop.iteration === parsedIter
+                  ) {
+                    const it = loopIterationsById.get(parsedLoopId)?.get(parsedIter);
+                    if (it) {
+                      let seen = bodyActivitySets.get(it);
+                      if (!seen) {
+                        seen = new Set<string>();
+                        bodyActivitySets.set(it, seen);
+                      }
+                      if (!seen.has(activityId)) {
+                        seen.add(activityId);
+                        it.bodyActivityIds.push(activityId);
+                      }
+                    }
+                  }
+                }
+              }
             }
           }
-          // Codex round 4 fix: capture activity→node ownership so we can
-          // project node.status on later activity-level events.
-          a.ownerNodeId = p.nodeId;
-          // First attempt creates the "this node is now triggered" signal:
-          // before attemptCreated the node has no activity to point at.
-          // For retries (attemptNumber > 1) we DON'T overwrite — by then
-          // the node has typically already been routed through
-          // `nodeRetrying` and we should let `nodeRetrying`'s explicit
-          // event own the status.
-          const n = getNode(p.nodeId);
-          n.activityId = p.activityId;
-          if (p.attemptNumber === 1 && n.status === 'idle') {
-            n.status = 'triggered';
+
+          const n = getNode(nodeId);
+          if (!isTerminalNodeStatus(n.status)) {
+            n.activityId = activityId;
+            if (attemptNumber === 1 && n.status === 'idle') {
+              n.status = 'triggered';
+            }
           }
         }
         break;
       }
       case 'leaseSigned': {
-        const p = (e as LeaseSignedEvent).payload as LeaseSignedEvent['payload'];
-        if (!('ref' in p)) {
-          const a = getActivity(p.activityId);
-          const at = a.attempts.find((x) => x.attemptId === p.attemptId);
-          if (at) {
-            at.leaseId = p.leaseId;
-            at.timeoutMs = p.timeoutMs;
-            at.maxOutputBytes = p.maxOutputBytes;
+        if (!isSpilled) {
+          const activityId = requireNonEmptyString(
+            rawPayload.activityId,
+            'leaseSigned.activityId',
+            eventId,
+          );
+          const attemptId = requireNonEmptyString(
+            rawPayload.attemptId,
+            'leaseSigned.attemptId',
+            eventId,
+          );
+          const leaseId = requireNonEmptyString(rawPayload.leaseId, 'leaseSigned.leaseId', eventId);
+          const timeoutMs = requirePositiveSafeInt(
+            rawPayload.timeoutMs,
+            'leaseSigned.timeoutMs',
+            eventId,
+          );
+          const maxOutputBytes = requirePositiveSafeInt(
+            rawPayload.maxOutputBytes,
+            'leaseSigned.maxOutputBytes',
+            eventId,
+          );
+          const at = attemptsByActivity.get(activityId)?.get(attemptId);
+          if (at && !isTerminalAttemptStatus(at.status)) {
+            at.leaseId = leaseId;
+            at.timeoutMs = timeoutMs;
+            at.maxOutputBytes = maxOutputBytes;
           }
-          // After both attemptCreated + leaseSigned for the first attempt, node
-          // transitions idle→triggered (per state machine 4.2).  We mark the
-          // node here unambiguously: leaseSigned implies the attempt exists.
-          // Find the owning node: walk all nodes whose activityId === p.activityId
-          // — but Node knows its activityId only after nodeSucceeded/nodeFailed.
-          // For replay we don't have explicit node↔activity mapping events; the
-          // producer's intent is that conditionEvaluated{true} + leaseSigned for
-          // the FIRST attempt = node triggered.  v0 leaves this as advisory: we
-          // don't synthesize node.status from leaseSigned, only from explicit
-          // node* events.  This keeps replay deterministic given the event log.
         }
         break;
       }
       case 'backoffScheduled': {
-        const p = (e as BackoffScheduledEvent).payload as BackoffScheduledEvent['payload'];
-        if (!('ref' in p)) {
-          const n = getNode(p.nodeId);
-          n.nextAttemptAt = p.nextAttemptAt;
+        if (!isSpilled) {
+          const nodeId = requireNonEmptyString(
+            rawPayload.nodeId,
+            'backoffScheduled.nodeId',
+            eventId,
+          );
+          const nextAttemptAt = requirePositiveSafeInt(
+            rawPayload.nextAttemptAt,
+            'backoffScheduled.nextAttemptAt',
+            eventId,
+          );
+          const n = getNode(nodeId);
+          if (!isTerminalNodeStatus(n.status)) {
+            n.nextAttemptAt = nextAttemptAt;
+          }
         }
         break;
       }
       case 'backoffElapsed': {
-        const p = (e as BackoffElapsedEvent).payload as BackoffElapsedEvent['payload'];
-        if (!('ref' in p)) {
-          const n = getNode(p.nodeId);
-          n.nextAttemptAt = undefined;
+        if (!isSpilled) {
+          const nodeId = requireNonEmptyString(rawPayload.nodeId, 'backoffElapsed.nodeId', eventId);
+          const n = getNode(nodeId);
+          if (!isTerminalNodeStatus(n.status)) {
+            n.nextAttemptAt = undefined;
+          }
         }
         break;
       }
 
       // ─── Side effect ────────────────────────────────────────────────
       case 'effectAttempted': {
-        const p = (e as EffectAttemptedEvent).payload as EffectAttemptedEvent['payload'];
-        if (!('ref' in p)) {
-          const a = getActivity(p.activityId);
-          const at = a.attempts.find((x) => x.attemptId === p.attemptId);
-          if (at) {
+        if (!isSpilled) {
+          const activityId = requireNonEmptyString(
+            rawPayload.activityId,
+            'effectAttempted.activityId',
+            eventId,
+          );
+          const attemptId = requireNonEmptyString(
+            rawPayload.attemptId,
+            'effectAttempted.attemptId',
+            eventId,
+          );
+          const idempotencyKey = requireNonEmptyString(
+            rawPayload.idempotencyKey,
+            'effectAttempted.idempotencyKey',
+            eventId,
+          );
+          const inputHash = requireNonEmptyString(
+            rawPayload.inputHash,
+            'effectAttempted.inputHash',
+            eventId,
+          );
+          const idempotencyTtlMs = requirePositiveSafeInt(
+            rawPayload.idempotencyTtlMs,
+            'effectAttempted.idempotencyTtlMs',
+            eventId,
+          );
+          const provider = requireString(rawPayload.provider, 'effectAttempted.provider', eventId);
+          const attemptedAtMs = requireFiniteNumber(
+            rawEvent.timestamp,
+            'effectAttempted.timestamp',
+            eventId,
+          );
+
+          const a = activities.get(activityId);
+          const at = attemptsByActivity.get(activityId)?.get(attemptId);
+          if (a && at && at.attemptId === a.currentAttemptId && !isTerminalAttemptStatus(at.status)) {
             at.effectAttempted = {
-              idempotencyKey: p.idempotencyKey,
-              inputHash: p.inputHash,
-              idempotencyTtlMs: p.idempotencyTtlMs,
-              provider: p.provider,
-              attemptedAtEventId: e.eventId,
-              attemptedAtMs: e.timestamp,
+              idempotencyKey,
+              inputHash,
+              idempotencyTtlMs,
+              provider,
+              attemptedAtEventId: eventId,
+              attemptedAtMs,
             };
             at.status = 'effectAttempting';
             a.status = 'effectAttempting';
+            if (!attemptByIdempotencyKey.has(idempotencyKey)) {
+              attemptByIdempotencyKey.set(idempotencyKey, at);
+            }
           }
         }
         break;
       }
       case 'activitySucceeded': {
-        const p = (e as ActivitySucceededEvent).payload as ActivitySucceededEvent['payload'];
-        if (!('ref' in p)) {
-          const a = getActivity(p.activityId);
-          const at = a.attempts.find((x) => x.attemptId === p.attemptId);
-          if (at) {
+        if (!isSpilled) {
+          const activityId = requireNonEmptyString(
+            rawPayload.activityId,
+            'activitySucceeded.activityId',
+            eventId,
+          );
+          const attemptId = requireNonEmptyString(
+            rawPayload.attemptId,
+            'activitySucceeded.attemptId',
+            eventId,
+          );
+          const outputRef = cloneOutputRef(
+            rawPayload.outputRef,
+            'activitySucceeded.outputRef',
+            eventId,
+          );
+          const externalRefs =
+            rawPayload.externalRefs !== undefined
+              ? cloneSafeRecord(
+                  rawPayload.externalRefs,
+                  maxCloneDepth,
+                  `activitySucceeded.externalRefs at ${eventId}`,
+                )
+              : undefined;
+
+          const a = activities.get(activityId);
+          const at = attemptsByActivity.get(activityId)?.get(attemptId);
+          if (a && at && !isTerminalAttemptStatus(at.status)) {
             at.status = 'succeeded';
-            at.output = p.outputRef;
-            at.externalRefs = p.externalRefs;
-            a.status = 'succeeded';
-            outputs.set(p.activityId, p.outputRef);
-            waitsOpen.delete(p.activityId);
+            at.output = outputRef;
+            at.externalRefs = externalRefs;
+            if (at.attemptId === a.currentAttemptId) {
+              a.status = 'succeeded';
+              outputs.set(
+                activityId,
+                cloneOutputRef(outputRef, 'activitySucceeded.outputRef', eventId),
+              );
+              waitsOpen.delete(activityId);
+              untrackUncanceledOpen(activityId, a.ownerNodeId);
+            }
           }
         }
         break;
       }
       case 'activityFailed': {
-        const p = (e as ActivityFailedEvent).payload as ActivityFailedEvent['payload'];
-        if (!('ref' in p)) {
-          const a = getActivity(p.activityId);
-          const at = a.attempts.find((x) => x.attemptId === p.attemptId);
-          if (at) {
+        if (!isSpilled) {
+          const activityId = requireNonEmptyString(
+            rawPayload.activityId,
+            'activityFailed.activityId',
+            eventId,
+          );
+          const attemptId = requireNonEmptyString(
+            rawPayload.attemptId,
+            'activityFailed.attemptId',
+            eventId,
+          );
+          const error = cloneErrorPayload(rawPayload.error, 'activityFailed.error', eventId);
+
+          const a = activities.get(activityId);
+          const at = attemptsByActivity.get(activityId)?.get(attemptId);
+          if (a && at && !isTerminalAttemptStatus(at.status)) {
             at.status = 'failed';
-            at.error = p.error;
-            a.status = 'failed';
-            waitsOpen.delete(p.activityId);
+            at.error = error;
+            if (at.attemptId === a.currentAttemptId) {
+              a.status = 'failed';
+              waitsOpen.delete(activityId);
+              untrackUncanceledOpen(activityId, a.ownerNodeId);
+            }
           }
         }
         break;
       }
       case 'activityTimedOut': {
-        const p = (e as ActivityTimedOutEvent).payload as ActivityTimedOutEvent['payload'];
-        if (!('ref' in p)) {
-          const a = getActivity(p.activityId);
-          const at = a.attempts.find((x) => x.attemptId === p.attemptId);
-          if (at) {
+        if (!isSpilled) {
+          const activityId = requireNonEmptyString(
+            rawPayload.activityId,
+            'activityTimedOut.activityId',
+            eventId,
+          );
+          const attemptId = requireNonEmptyString(
+            rawPayload.attemptId,
+            'activityTimedOut.attemptId',
+            eventId,
+          );
+          const runningMs = requireNonNegativeSafeInt(
+            rawPayload.runningMs,
+            'activityTimedOut.runningMs',
+            eventId,
+          );
+
+          const a = activities.get(activityId);
+          const at = attemptsByActivity.get(activityId)?.get(attemptId);
+          if (a && at && !isTerminalAttemptStatus(at.status)) {
             at.status = 'timedOut';
-            at.runningMs = p.runningMs;
-            a.status = 'timedOut';
-            waitsOpen.delete(p.activityId);
+            at.runningMs = runningMs;
+            if (at.attemptId === a.currentAttemptId) {
+              a.status = 'timedOut';
+              waitsOpen.delete(activityId);
+              untrackUncanceledOpen(activityId, a.ownerNodeId);
+            }
           }
         }
         break;
       }
       case 'activityRunning': {
-        const p = (e as ActivityRunningEvent).payload as ActivityRunningEvent['payload'];
-        if (!('ref' in p)) {
-          const a = getActivity(p.activityId);
-          const at = a.attempts.find((x) => x.attemptId === p.attemptId);
-          if (at) {
+        if (!isSpilled) {
+          const activityId = requireNonEmptyString(
+            rawPayload.activityId,
+            'activityRunning.activityId',
+            eventId,
+          );
+          const attemptId = requireNonEmptyString(
+            rawPayload.attemptId,
+            'activityRunning.attemptId',
+            eventId,
+          );
+
+          const a = activities.get(activityId);
+          const at = attemptsByActivity.get(activityId)?.get(attemptId);
+          if (a && at && !isTerminalAttemptStatus(at.status)) {
             at.status = 'running';
-            a.status = 'running';
-          }
-          // Project node.status from triggered/retrying → running when
-          // the activity's worker actually starts work.  Skip if the
-          // node has already reached waiting/terminal — those are owned
-          // by explicit node-level events.
-          if (a.ownerNodeId) {
-            const n = getNode(a.ownerNodeId);
-            if (n.status === 'triggered' || n.status === 'retrying') {
-              n.status = 'running';
+            if (at.attemptId === a.currentAttemptId) {
+              a.status = 'running';
+              // Project node.status from triggered/retrying → running when
+              // the current attempt's worker actually starts work.
+              if (a.ownerNodeId) {
+                const n = getNode(a.ownerNodeId);
+                if (n.status === 'triggered' || n.status === 'retrying') {
+                  n.status = 'running';
+                }
+              }
             }
           }
         }
         break;
       }
       case 'activityWaiting': {
-        const p = (e as ActivityWaitingEvent).payload as ActivityWaitingEvent['payload'];
-        if (!('ref' in p)) {
-          const a = getActivity(p.activityId);
-          const at = currentAttempt(a);
-          if (at) {
+        if (!isSpilled) {
+          const activityId = requireNonEmptyString(
+            rawPayload.activityId,
+            'activityWaiting.activityId',
+            eventId,
+          );
+          const a = activities.get(activityId);
+          const at = a ? currentAttempt(a) : undefined;
+          if (a && at && !isTerminalAttemptStatus(at.status)) {
             at.status = 'waiting';
             a.status = 'waiting';
           }
@@ -785,15 +1597,33 @@ export function replay(events: WorkflowEvent[]): Snapshot {
         break;
       }
       case 'activityCanceled': {
-        const p = (e as ActivityCanceledEvent).payload as ActivityCanceledEvent['payload'];
-        if (!('ref' in p)) {
-          const a = getActivity(p.activityId);
-          const at = a.attempts.find((x) => x.attemptId === p.attemptId);
-          if (at) {
+        if (!isSpilled) {
+          const activityId = requireNonEmptyString(
+            rawPayload.activityId,
+            'activityCanceled.activityId',
+            eventId,
+          );
+          const attemptId = requireNonEmptyString(
+            rawPayload.attemptId,
+            'activityCanceled.attemptId',
+            eventId,
+          );
+          const cancelOriginEventId = requireNonEmptyString(
+            rawPayload.cancelOriginEventId,
+            'activityCanceled.cancelOriginEventId',
+            eventId,
+          );
+
+          const a = activities.get(activityId);
+          const at = attemptsByActivity.get(activityId)?.get(attemptId);
+          if (a && at && !isTerminalAttemptStatus(at.status)) {
             at.status = 'cancelled';
-            at.cancelOriginEventId = p.cancelOriginEventId;
-            a.status = 'cancelled';
-            waitsOpen.delete(p.activityId);
+            at.cancelOriginEventId = cancelOriginEventId;
+            if (at.attemptId === a.currentAttemptId) {
+              a.status = 'cancelled';
+              waitsOpen.delete(activityId);
+              untrackUncanceledOpen(activityId, a.ownerNodeId);
+            }
           }
         }
         break;
@@ -801,55 +1631,132 @@ export function replay(events: WorkflowEvent[]): Snapshot {
 
       // ─── Wait ───────────────────────────────────────────────────────
       case 'waitCreated': {
-        const p = (e as WaitCreatedEvent).payload as WaitCreatedEvent['payload'];
-        if (!('ref' in p)) {
-          waitsOpen.add(p.activityId);
-          const act = getActivity(p.activityId);
-          const at = currentAttempt(act);
-          if (at) {
-            at.wait = {
-              waitKind: p.waitKind,
-              deadlineAt: p.deadlineAt,
-              prompt: p.prompt,
-              promptRef: p.promptRef,
-              promptPreview: p.promptPreview,
-              onTimeout: p.onTimeout,
-            };
+        if (!isSpilled) {
+          const activityId = requireNonEmptyString(
+            rawPayload.activityId,
+            'waitCreated.activityId',
+            eventId,
+          );
+          const waitKind = requireEnum(
+            rawPayload.waitKind,
+            WAIT_KINDS,
+            'waitCreated.waitKind',
+            eventId,
+          );
+          const deadlineAt = requireOptionalFiniteNumber(
+            rawPayload.deadlineAt,
+            'waitCreated.deadlineAt',
+            eventId,
+          );
+          const prompt = requireOptionalString(rawPayload.prompt, 'waitCreated.prompt', eventId);
+          const promptRef =
+            rawPayload.promptRef !== undefined
+              ? cloneOutputRef(rawPayload.promptRef, 'waitCreated.promptRef', eventId)
+              : undefined;
+          const promptPreview = requireOptionalString(
+            rawPayload.promptPreview,
+            'waitCreated.promptPreview',
+            eventId,
+          );
+          const onTimeout =
+            rawPayload.onTimeout !== undefined
+              ? requireEnum(
+                  rawPayload.onTimeout,
+                  WAIT_ON_TIMEOUT,
+                  'waitCreated.onTimeout',
+                  eventId,
+                )
+              : undefined;
+
+          const act = activities.get(activityId);
+          const at = act ? currentAttempt(act) : undefined;
+          if (!at || !isTerminalAttemptStatus(at.status)) {
+            if (!at?.wait?.resolution) {
+              waitsOpen.add(activityId);
+            }
+            if (at && !at.wait) {
+              at.wait = {
+                waitKind,
+                deadlineAt,
+                prompt,
+                promptRef,
+                promptPreview,
+                onTimeout,
+              };
+            }
           }
         }
         break;
       }
       case 'waitResolved': {
-        const p = (e as WaitResolvedEvent).payload as WaitResolvedEvent['payload'];
-        if (!('ref' in p)) {
-          waitsOpen.delete(p.activityId);
-          const act = getActivity(p.activityId);
-          const at = currentAttempt(act);
-          if (at && at.wait) {
-            at.wait.resolution = {
-              kind: 'resolved',
-              resolution: p.resolution,
-              by: p.by,
-              comment: p.comment,
-              eventId: e.eventId,
-            };
+        if (!isSpilled) {
+          const activityId = requireNonEmptyString(
+            rawPayload.activityId,
+            'waitResolved.activityId',
+            eventId,
+          );
+          const resolution = requireEnum(
+            rawPayload.resolution,
+            WAIT_RESOLUTIONS,
+            'waitResolved.resolution',
+            eventId,
+          );
+          const by = requireString(rawPayload.by, 'waitResolved.by', eventId);
+          const comment = requireOptionalString(
+            rawPayload.comment,
+            'waitResolved.comment',
+            eventId,
+          );
+
+          const act = activities.get(activityId);
+          const at = act ? currentAttempt(act) : undefined;
+          if (!at || !isTerminalAttemptStatus(at.status)) {
+            waitsOpen.delete(activityId);
+            // First resolution wins.
+            if (at && at.wait && !at.wait.resolution) {
+              at.wait.resolution = {
+                kind: 'resolved',
+                resolution,
+                by,
+                comment,
+                eventId,
+              };
+            }
           }
         }
         break;
       }
       case 'waitDeadlineExceeded': {
-        const p = (e as WaitDeadlineExceededEvent).payload as WaitDeadlineExceededEvent['payload'];
-        if (!('ref' in p)) {
-          waitsOpen.delete(p.activityId);
-          const act = getActivity(p.activityId);
-          const at = currentAttempt(act);
-          if (at && at.wait) {
-            at.wait.resolution = {
-              kind: 'deadlineExceeded',
-              deadlineAt: p.deadlineAt,
-              exceededAtMs: p.exceededAtMs,
-              eventId: e.eventId,
-            };
+        if (!isSpilled) {
+          const activityId = requireNonEmptyString(
+            rawPayload.activityId,
+            'waitDeadlineExceeded.activityId',
+            eventId,
+          );
+          const deadlineAt = requireFiniteNumber(
+            rawPayload.deadlineAt,
+            'waitDeadlineExceeded.deadlineAt',
+            eventId,
+          );
+          const exceededAtMs = requireFiniteNumber(
+            rawPayload.exceededAtMs,
+            'waitDeadlineExceeded.exceededAtMs',
+            eventId,
+          );
+
+          const act = activities.get(activityId);
+          const at = act ? currentAttempt(act) : undefined;
+          if (!at || !isTerminalAttemptStatus(at.status)) {
+            waitsOpen.delete(activityId);
+            // First resolution wins.
+            if (at && at.wait && !at.wait.resolution) {
+              at.wait.resolution = {
+                kind: 'deadlineExceeded',
+                deadlineAt,
+                exceededAtMs,
+                eventId,
+              };
+            }
           }
         }
         break;
@@ -857,85 +1764,95 @@ export function replay(events: WorkflowEvent[]): Snapshot {
 
       // ─── Control ────────────────────────────────────────────────────
       case 'cancelRequested': {
-        // Step 9 + Step 10: project the request onto the targeted
-        // entity.  Spec §2.5 cancel chain expects scheduler to "broadcast
-        // to all non-terminal nodes, send cancel to each running activity"
-        // — replay treats this as a deterministic semantic projection
-        // (no need to materialize per-activity events): a node-level
-        // cancel marks every in-flight activity linked to that node;
-        // a run-level cancel marks every in-flight activity.
-        //
-        // Activities created AFTER the cancelRequested are intentionally
-        // NOT auto-marked here — the scheduler should refuse to spawn
-        // new attempts under a cancelled run/node.  If it does anyway,
-        // those activities go through the regular WorkerCrashed/reconcile
-        // recovery paths.
-        const p = (e as CancelRequestedEvent).payload as CancelRequestedEvent['payload'];
-        if (!('ref' in p)) {
+        if (!isSpilled) {
+          if (!isRecord(rawPayload.target)) {
+            throw new Error(`replay: invalid cancelRequested.target at ${eventId}`);
+          }
+          const by = requireString(rawPayload.by, 'cancelRequested.by', eventId);
+          const reason = requireString(rawPayload.reason, 'cancelRequested.reason', eventId);
+          const target = rawPayload.target;
+
           const markActivity = (act: ActivityState) => {
             const at = currentAttempt(act);
             if (!at) return;
-            const isTerminal =
-              at.status === 'succeeded' ||
-              at.status === 'failed' ||
-              at.status === 'timedOut' ||
-              at.status === 'cancelled';
-            if (isTerminal) return; // cancel doesn't override terminals
-            // First cancel wins — later overlapping cancels don't rewrite
-            // the cancelOriginEventId so the audit chain stays pointing
-            // at the originating event.
+            if (isTerminalAttemptStatus(at.status)) return;
             if (at.cancelRequest) return;
             at.cancelRequest = {
-              cancelOriginEventId: e.eventId,
-              requestedBy: p.by,
-              reason: p.reason,
+              cancelOriginEventId: eventId,
+              requestedBy: by,
+              reason,
               delivered: false,
             };
+            untrackUncanceledOpen(act.activityId, act.ownerNodeId);
           };
-          switch (p.target.kind) {
+
+          switch (target.kind) {
             case 'activity': {
-              markActivity(getActivity(p.target.activityId));
+              const targetActivityId = requireNonEmptyString(
+                target.activityId,
+                'cancelRequested.target.activityId',
+                eventId,
+              );
+              const act = activities.get(targetActivityId);
+              if (act) markActivity(act);
               break;
             }
             case 'node': {
-              const nodeId = p.target.nodeId;
-              // Record node intent (first cancel wins) regardless of
-              // whether any activities are currently mapped to the node
-              // — the intent stands even if fan-out finds nothing yet.
+              const nodeId = requireNonEmptyString(
+                target.nodeId,
+                'cancelRequested.target.nodeId',
+                eventId,
+              );
               if (!nodeCancelIntents.has(nodeId)) {
                 nodeCancelIntents.set(nodeId, {
-                  cancelOriginEventId: e.eventId,
-                  requestedBy: p.by,
-                  reason: p.reason,
+                  cancelOriginEventId: eventId,
+                  requestedBy: by,
+                  reason,
                 });
               }
-              for (const act of activities.values()) {
-                if (act.ownerNodeId === nodeId) markActivity(act);
+              const openForNode = uncanceledOpenByNode.get(nodeId);
+              if (openForNode) {
+                for (const aid of [...openForNode]) {
+                  const act = activities.get(aid);
+                  if (act) markActivity(act);
+                }
               }
               break;
             }
             case 'run': {
-              // Record run intent (first cancel wins).
+              requireNonEmptyString(target.runId, 'cancelRequested.target.runId', eventId);
               if (!runCancelIntent) {
                 runCancelIntent = {
-                  cancelOriginEventId: e.eventId,
-                  requestedBy: p.by,
-                  reason: p.reason,
+                  cancelOriginEventId: eventId,
+                  requestedBy: by,
+                  reason,
                 };
               }
-              for (const act of activities.values()) markActivity(act);
+              for (const aid of [...uncanceledOpenActivities]) {
+                const act = activities.get(aid);
+                if (act) markActivity(act);
+              }
               break;
+            }
+            default: {
+              throw new Error(
+                `replay: invalid cancelRequested.target.kind '${String(target.kind)}' at ${eventId}`,
+              );
             }
           }
         }
         break;
       }
       case 'cancelDelivered': {
-        const p = (e as CancelDeliveredEvent).payload as CancelDeliveredEvent['payload'];
-        if (!('ref' in p)) {
-          const act = getActivity(p.activityId);
-          const at = currentAttempt(act);
-          if (at?.cancelRequest) {
+        if (!isSpilled) {
+          const activityId = requireNonEmptyString(
+            rawPayload.activityId,
+            'cancelDelivered.activityId',
+            eventId,
+          );
+          const act = activities.get(activityId);
+          const at = act ? currentAttempt(act) : undefined;
+          if (at?.cancelRequest && !isTerminalAttemptStatus(at.status)) {
             at.cancelRequest.delivered = true;
           }
         }
@@ -945,54 +1862,81 @@ export function replay(events: WorkflowEvent[]): Snapshot {
       // ─── System / Recovery ──────────────────────────────────────────
       case 'workerLost':
       case 'resumeStarted': {
-        // No state projection: these are audit-only.
-        //   - `workerLost` (Step 10) is informational — the runtime emits
-        //     it when a worker disappears with in-flight activityIds, and
-        //     the lost activities surface through the normal dangling
-        //     paths (no terminals, so they show up in danglingActivities
-        //     and feed reconcile / WorkerCrashed recovery).  Replay
-        //     doesn't need to mutate state to make that work.
-        //   - `resumeStarted` (Step 7) is written BY resume itself as the
-        //     first event of a recovery cycle; downstream consumers may
-        //     read it for audit/forensics, but replay just preserves it
-        //     in the event order.
         void (e as WorkerLostEvent | ResumeStartedEvent);
         break;
       }
       case 'reconcileResult': {
-        // Project the latest reconcileResult onto the matching attempt
-        // (by idempotencyKey).  Resume uses this to recover from a
-        // crash that landed between reconcileResult and the terminal
-        // event — without this projection the next resume would re-run
-        // the decision tree and risk a different (possibly wrong)
-        // outcome (codex Step 7 round 1 finding 1).
-        const p = (e as ReconcileResultEvent).payload as ReconcileResultEvent['payload'];
-        if (!('ref' in p)) {
-          // Linear scan: workflows have small attempt counts, no need
-          // to index by idempotencyKey.
-          for (const act of activities.values()) {
-            const at = act.attempts.find(
-              (x) => x.effectAttempted?.idempotencyKey === p.idempotencyKey,
-            );
-            if (at) {
-              at.latestReconcileResult = {
-                decision: p.decision,
-                capability: p.capability,
-                evidence: p.evidence,
-                eventId: e.eventId,
-              };
-              break;
+        if (!isSpilled) {
+          const activityId = requireNonEmptyString(
+            rawPayload.activityId,
+            'reconcileResult.activityId',
+            eventId,
+          );
+          const idempotencyKey = requireNonEmptyString(
+            rawPayload.idempotencyKey,
+            'reconcileResult.idempotencyKey',
+            eventId,
+          );
+          const decision = requireEnum(
+            rawPayload.decision,
+            RECONCILE_DECISIONS,
+            'reconcileResult.decision',
+            eventId,
+          );
+          const capability = requireEnum(
+            rawPayload.capability,
+            RECONCILE_CAPABILITIES,
+            'reconcileResult.capability',
+            eventId,
+          );
+          const evidence = cloneSafeRecord(
+            rawPayload.evidence,
+            maxCloneDepth,
+            `reconcileResult.evidence at ${eventId}`,
+          );
+
+          const at = attemptByIdempotencyKey.get(idempotencyKey);
+          if (at) {
+            const ownedAttempt = attemptsByActivity.get(activityId)?.get(at.attemptId);
+            if (ownedAttempt !== at) {
+              throw new Error(
+                `replay: reconcileResult activityId '${activityId}' does not own attempt '${at.attemptId}' at ${eventId}`,
+              );
             }
+          }
+          // `replayed` means the journal already contains the terminal event;
+          // it is metadata about that terminal, not a state transition.
+          if (
+            at &&
+            (!isTerminalAttemptStatus(at.status) || decision === 'replayed')
+          ) {
+            at.latestReconcileResult = {
+              decision,
+              capability,
+              evidence,
+              eventId,
+            };
           }
         }
         break;
       }
 
       default: {
-        // Exhaustiveness — every event type above must have a case.
         const _exhaustive: never = e;
         void _exhaustive;
+        throw new Error(
+          `replay: unknown event type '${String((rawEvent as { type?: unknown }).type)}' at ${eventId}`,
+        );
       }
+    }
+
+    lastSeq = seq;
+  }
+
+  for (const loopId of loopNeedsSort) {
+    const loop = loops.get(loopId);
+    if (loop) {
+      loop.iterations.sort((a, b) => a.iteration - b.iteration);
     }
   }
 
@@ -1004,25 +1948,16 @@ export function replay(events: WorkflowEvent[]): Snapshot {
   for (const a of activities.values()) {
     const latest = a.attempts.length > 0 ? a.attempts[a.attempts.length - 1] : undefined;
     if (!latest) continue;
-    const isTerminal =
-      latest.status === 'succeeded' ||
-      latest.status === 'failed' ||
-      latest.status === 'timedOut' ||
-      latest.status === 'cancelled';
-    if (!isTerminal) {
+    if (!isTerminalAttemptStatus(latest.status)) {
       danglingActivities.push(a.activityId);
       if (latest.effectAttempted) {
         danglingEffectAttempted.push(a.activityId);
       }
-      // A wait that has a recorded resolution (resolved or
-      // deadlineExceeded) but no terminal event is recoverable: write
-      // the matching activity-terminal during resume.
-      if (latest.wait?.resolution) {
+      // Cancel takes precedence over wait resolution recovery — keep the
+      // two queues strictly disjoint as documented on Snapshot.
+      if (latest.wait?.resolution && !latest.cancelRequest) {
         danglingWaitResolutions.push(a.activityId);
       }
-      // Cancel requested but no terminal yet — resume completes by
-      // writing activityCanceled.  Cancel takes precedence over other
-      // recovery paths (see resume routing).
       if (latest.cancelRequest) {
         danglingCancels.push(a.activityId);
       }
@@ -1031,18 +1966,17 @@ export function replay(events: WorkflowEvent[]): Snapshot {
 
   const danglingWaits = Array.from(waitsOpen);
 
-  // Drop intents that already reached their terminal.  Spec §2.5:
-  // run/nodeCanceled writes the cancel terminal; once present the intent
-  // is no longer in-flight.  The intent stays set when the terminal
-  // hasn't been written (caller / scheduler still needs to complete it).
-  const cancelledRunIntent = run.status === 'cancelled' ? undefined : runCancelIntent;
+  // Drop intents once the entity reaches any terminal state.
+  const cancelledRunIntent = isTerminalRunStatus(run.status)
+    ? undefined
+    : runCancelIntent;
   const cancelledNodeIntents = new Map<
     string,
     { cancelOriginEventId: string; requestedBy: string; reason: string }
   >();
   for (const [nodeId, intent] of nodeCancelIntents) {
     const node = nodes.get(nodeId);
-    if (node?.status === 'cancelled') continue;
+    if (node && isTerminalNodeStatus(node.status)) continue;
     cancelledNodeIntents.set(nodeId, intent);
   }
 

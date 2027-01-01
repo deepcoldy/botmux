@@ -4,9 +4,13 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { resolveCommand } from './registry.js';
+import { isExecutablePathReference, resolveCommand } from './registry.js';
+import {
+  resolveExecutableForInspection,
+  type ExecutableInspectionOptions,
+} from './executable-inspection.js';
 import { buildBotmuxSystemPromptText } from './shared-hints.js';
-import { wrapBracketedPaste } from './tui-input.js';
+import { pasteThenEnter } from './tui-input.js';
 import { PI_INITIAL_PROMPT_EXTENSION_BASENAME, preparePiInitialPromptArg } from './pi-initial-prompt.js';
 import { PI_TURN_BOUNDARY_EXTENSION_SOURCE } from './pi-turn-boundary-extension-data.js';
 import { resolvePiModel } from './pi-model.js';
@@ -16,7 +20,6 @@ import type { CliAdapter, PtyHandle, StructuredBridgeSpec } from './types.js';
 import { GOAL_ENV } from '../../workflows/v3/contract.js';
 import { clearBotmuxPromptEnv } from '../../skills/zero-injection.js';
 
-import { delay } from '../../utils/timing.js';
 import { logger } from '../../utils/logger.js';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { isStandaloneBinary } from '../../core/self-spawn.js';
@@ -987,16 +990,34 @@ export function parsePiInstallUpdatedNotice(text: string): { installedVersion: s
   return match ? { installedVersion: match[1]!, runningVersion: match[2]! } : undefined;
 }
 
+/** Decide whether a Pi upgrade notice can be proven to belong to another process.
+ * A stable explicit path plus an unchanged installed version provides that proof.
+ * A bare PATH name does not: its first entry may disappear during an upgrade and
+ * inspection can fall through to a different install still at the running version. */
+export function classifyPiInstallUpdatedNotice(
+  bin: string,
+  installedVersion: string | undefined,
+  notice: { installedVersion: string; runningVersion: string },
+): { action: 'ignore' } | { action: 'report'; installedVersion: string } {
+  if (installedVersion === notice.runningVersion && isExecutablePathReference(bin)) return { action: 'ignore' };
+  return {
+    action: 'report',
+    installedVersion: installedVersion === notice.runningVersion
+      ? notice.installedVersion
+      : installedVersion ?? notice.installedVersion,
+  };
+}
+
 /** Version of the Pi install `bin` runs from, read from that package's
  *  package.json — the file Pi itself re-reads for the warning above. Undefined
  *  when `bin` does not lead into a Pi package (a wrapper script, say). */
-export function readPiInstallVersion(bin: string): string | undefined {
-  let dir: string;
-  try {
-    dir = dirname(realpathSync(bin));
-  } catch {
-    return undefined;
-  }
+export function readPiInstallVersion(
+  bin: string,
+  options: ExecutableInspectionOptions = {},
+): string | undefined {
+  const real = resolveExecutableForInspection(bin, options);
+  if (!real) return undefined;
+  let dir = dirname(real);
   for (let depth = 0; depth < 6; depth++) {
     try {
       const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
@@ -1118,6 +1139,7 @@ export function createPiAdapter(
       initialPrompt,
       nativeSessionTitle,
       model,
+      piLauncher,
       reasoningEffort,
       botName,
       botOpenId,
@@ -1189,9 +1211,12 @@ export function createPiAdapter(
         env.BOTMUX_APPEND_SYSTEM_PROMPT = botmuxAppendPrompt;
       }
 
-      // Resolve against the child env (per-bot env wins over daemon env), the
-      // same env pi sees, so an agent-dir overlay / HOME redirect is honored.
-      const resolvedModel = resolvePiModelForSpawn(model, { ...process.env, ...env });
+      // CJADK selects the model before starting Pi. Adding native Pi's
+      // defaultProvider here can turn a valid launcher id into an unknown one.
+      // Keep explicitly qualified ids intact on both paths.
+      const resolvedModel = piLauncher === 'cjadk'
+        ? model?.trim()
+        : resolvePiModelForSpawn(model, { ...process.env, ...env });
 
       // Same defense as the claude adapter's `--effort` filter: the saved
       // config only ever carries a level the service layer vouched for, but a
@@ -1266,15 +1291,7 @@ export function createPiAdapter(
       // line instead so the single Enter submits; Pi trims trailing whitespace
       // in submitValue(), preserving the original trailing backslash.
       const pastedContent = content.endsWith('\\') ? `${content}\n` : content;
-      if (pty.pasteText && pty.sendSpecialKeys) {
-        pty.pasteText(pastedContent);
-        await delay(200);
-        pty.sendSpecialKeys('Enter');
-      } else {
-        pty.write(wrapBracketedPaste(pastedContent));
-        await delay(1000);
-        pty.write('\r');
-      }
+      return pasteThenEnter(pty, pastedContent);
     },
 
     completionPattern: undefined,

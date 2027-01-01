@@ -112,8 +112,8 @@ describe('spec.drain threads driver state', () => {
     expect(result.state).toBeDefined();
   });
 
-  it('stateless drivers (traex / pi / grok / coco) return no state to commit', () => {
-    for (const id of ['traex', 'pi', 'grok', 'coco'] as const) {
+  it('stateless drivers (traex / pi / coco) return no state to commit', () => {
+    for (const id of ['traex', 'pi', 'coco'] as const) {
       const spec = bridgeSpecFor(id)!;
       expect(spec.stateCommit, id).toBeUndefined();
       expect(spec.drain(join(dir, 'nope.jsonl'), 0, { adoptMode: false, state: undefined }).state, id).toBeUndefined();

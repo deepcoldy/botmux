@@ -19,16 +19,21 @@ vi.mock('../src/dashboard/web/confirm-modal.js', () => ({
 }));
 
 import {
+  BotOverviewPanel,
   CardBehaviorSection,
   CodexIsolatedConfigInfo,
   PromptInjectionSection,
   SandboxSection,
   sandboxSelectionOverride,
 } from '../src/dashboard/web/bot-defaults-page.js';
+import { GuestToolPolicySection } from '../src/dashboard/web/guest-tool-policy-section.js';
 import type { BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
 import { SandboxDriftChip } from '../src/dashboard/web/session-sandbox-drift-chip.js';
 import { runSkillUpdate } from '../src/dashboard/web/skills-page.js';
 import { t } from '../src/dashboard/web/ui.js';
+import { GUEST_TOOL_POLICIES } from '../src/core/guest-tool-policy.js';
+import { DEFAULT_READ_ONLY_TOOLS, READ_ONLY_TOOL_KEYS } from '../src/core/read-only-tool-options.js';
+import { botDefaultsPayload, sparseOverridesFromRawBotConfig } from '../src/dashboard/bot-payload.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -61,6 +66,7 @@ function mount(element: React.ReactElement): TestRenderer.ReactTestRenderer {
 }
 const bot = (over: Partial<BotDefaultsRow>): BotDefaultsRow => ({ larkAppId: 'app_a', ...over } as BotDefaultsRow);
 const sandboxPuts = () => calls.filter(c => c.method === 'PUT' && c.url === '/api/bots/app_a/sandbox');
+const guestPolicyPuts = () => calls.filter(c => c.method === 'PUT' && c.url === '/api/bots/app_a/guest-tool-policy');
 
 describe('SandboxSection — says when the selection is not what new sessions run', () => {
   const overrideNote = (view: TestRenderer.ReactTestRenderer) =>
@@ -223,6 +229,42 @@ describe('SandboxSection — confirm before switching the sandbox on', () => {
     expect(JSON.parse(sandboxPuts()[0]!.body!)).toEqual({ mode: 'off' });
   });
 
+  it.each(['legacy-sandbox', 'legacy-substitute'] as const)('confirms when readonly sandbox is removed through file-sandbox entry (%s)', async source => {
+    const legacy = bot({
+      sandboxMode: 'readonly',
+      guestToolPolicy: { mode: 'readonly', source },
+    });
+    confirmMock.mockResolvedValue(false);
+    const cancelled = mount(React.createElement(SandboxSection, { bot: legacy, patchBot: vi.fn() }));
+    await click(cancelled, 'sandbox-mode-off');
+    expect(confirmMock).toHaveBeenCalledOnce();
+    expect(confirmMock.mock.calls[0]![0].message).toContain('只读');
+    expect(sandboxPuts()).toEqual([]);
+
+    confirmMock.mockResolvedValue(true);
+    responder = () => ({ body: {
+      ok: true, sandbox: false, mode: 'off',
+      guestToolPolicy: { mode: 'off', source: 'default' },
+    } });
+    const confirmed = mount(React.createElement(SandboxSection, { bot: legacy, patchBot: vi.fn() }));
+    await click(confirmed, 'sandbox-mode-off');
+    expect(JSON.parse(sandboxPuts()[0]!.body!)).toEqual({ mode: 'off', confirmAccessExpansion: true });
+  });
+
+  it('overview sandbox switch opens the guest policy editor for legacy readonly', async () => {
+    const onLocate = vi.fn();
+    const view = mount(React.createElement(BotOverviewPanel, {
+      bot: bot({ sandboxMode: 'readonly', guestToolPolicy: { mode: 'readonly', source: 'legacy-sandbox' } }),
+      cliLabel: 'Claude Code', active: true, supportsOncall: true, patchBot: vi.fn(),
+      putCardPref: vi.fn(async () => ({ ok: true })), onTabChange: vi.fn(), onLocate,
+    }));
+    const cell = view.root.findByProps({ 'data-bd-cap': 'sandbox' });
+    const toggle = cell.findAllByType('button').find(node => node.props.role === 'switch')!;
+    await act(async () => { await toggle.props.onClick(); });
+    expect(onLocate).toHaveBeenCalledWith('guest-tool-policy');
+    expect(sandboxPuts()).toHaveLength(0);
+  });
+
   it('a zero-injection rejection of scratch shows the existing scratch zero-injection note', async () => {
     confirmMock.mockResolvedValue(true);
     responder = () => ({ status: 400, body: { ok: false, error: 'zero_prompt_unsupported' } });
@@ -241,6 +283,204 @@ describe('SandboxSection — confirm before switching the sandbox on', () => {
     await click(view, 'scratch-storage-disk');
     expect(confirmMock).not.toHaveBeenCalled();
     expect(sandboxPuts()).toHaveLength(2);
+  });
+});
+
+describe('GuestToolPolicySection — unified visitor tool permissions', () => {
+  async function click(view: TestRenderer.ReactTestRenderer, action: string): Promise<void> {
+    await act(async () => { await view.root.findByProps({ 'data-action': action }).props.onClick(); });
+  }
+  async function setTool(view: TestRenderer.ReactTestRenderer, key: string, checked: boolean): Promise<void> {
+    await act(async () => {
+      await view.root.findByProps({ 'data-readonly-tool': key }).props.onChange({ currentTarget: { checked } });
+    });
+  }
+  const options = (view: TestRenderer.ReactTestRenderer) => Object.fromEntries(
+    READ_ONLY_TOOL_KEYS.map(key => [key, view.root.findByProps({ 'data-readonly-tool': key }).props.checked]),
+  );
+  const policy = (mode: 'off' | 'guarded' | 'readonly', source: 'configured' | 'legacy-sandbox' = 'configured') => ({ mode, source });
+
+  it('offers every policy and keeps readonly out of the file sandbox', async () => {
+    const sandbox = mount(React.createElement(SandboxSection, { bot: bot({ sandboxMode: 'off' }), patchBot: vi.fn() }));
+    expect(sandbox.root.findAllByProps({ 'data-action': 'sandbox-mode-readonly' })).toHaveLength(0);
+    expect(sandbox.root.findAll(node => String(node.props['data-action']).startsWith('sandbox-mode-'))).toHaveLength(3);
+
+    responder = call => {
+      const body = JSON.parse(call.body!);
+      return { body: { ok: true, sandbox: true, sandboxMode: 'readonly', guestToolPolicy: policy('readonly'), readOnlyTools: body.readOnlyTools } };
+    };
+    const patchBot = vi.fn();
+    const view = mount(React.createElement(GuestToolPolicySection, {
+      bot: bot({ cliId: 'claude-code', sandboxMode: 'off', guestToolPolicy: policy('off') }), patchBot,
+    }));
+    expect(view.root.findAll(node => String(node.props['data-action']).startsWith('guest-tool-policy-')).map(node => node.props['data-action']))
+      .toEqual(GUEST_TOOL_POLICIES.map(mode => `guest-tool-policy-${mode}`));
+    await click(view, 'guest-tool-policy-readonly');
+    expect(JSON.parse(guestPolicyPuts()[0]!.body!)).toEqual({ mode: 'readonly', readOnlyTools: DEFAULT_READ_ONLY_TOOLS });
+    expect(options(view)).toEqual(DEFAULT_READ_ONLY_TOOLS);
+    expect(view.root.findAllByProps({ 'data-readonly-support': 'full' })).toHaveLength(1);
+    expect(confirmMock).not.toHaveBeenCalled();
+    expect(patchBot).toHaveBeenCalledWith('app_a', expect.objectContaining({
+      sandboxMode: 'readonly', guestToolPolicy: policy('readonly'), readOnlyTools: DEFAULT_READ_ONLY_TOOLS,
+    }));
+  });
+
+  it('offers approvals for any local CLI and says how they are enforced', async () => {
+    const disabled = (view: TestRenderer.ReactTestRenderer) => GUEST_TOOL_POLICIES
+      .filter(mode => view.root.findByProps({ 'data-action': `guest-tool-policy-${mode}` }).props.disabled);
+    const show = (row: Partial<BotDefaultsRow>) => mount(React.createElement(GuestToolPolicySection, {
+      bot: bot({ sandboxMode: 'off', guestToolPolicy: policy('guarded'), ...row }), patchBot: vi.fn(),
+    }));
+    const support = (view: TestRenderer.ReactTestRenderer) =>
+      view.root.findAll(node => typeof node.type === 'string' && node.props['data-guest-guard-support'] !== undefined)
+        .map(node => node.props['data-guest-guard-support']);
+    expect(support(show({ cliId: 'claude-code' }))).toEqual(['hook']);
+    expect(disabled(show({ cliId: 'claude-code' }))).toEqual([]);
+    expect(support(show({ cliId: 'claude-code', wrapperCli: 'wrap claude' }))).toEqual(['sandbox']);
+    expect(support(show({ cliId: 'kimi' }))).toEqual(['sandbox']);
+    // Only what cannot work at all is out of reach, and the page says why.
+    const remote = show({ cliId: 'claude-code', backendType: 'remote-runner', guestToolPolicy: policy('off') });
+    expect(disabled(remote)).toEqual(['guarded']);
+    expect(support(remote)).toEqual(['remote_backend']);
+    await click(remote, 'guest-tool-policy-guarded');
+    expect(guestPolicyPuts()).toHaveLength(0);
+    // The daemon knows more about the launch than the row does.
+    expect(support(show({ cliId: 'codex', guestGuard: { ok: false, reason: 'shared_server' } }))).toEqual(['shared_server']);
+  });
+
+  it('asks for consent only when a switch gives visitors more', async () => {
+    responder = call => ({ body: { ok: true, sandbox: false, sandboxMode: 'off', guestToolPolicy: policy(JSON.parse(call.body!).mode) } });
+    const from = (mode: 'off' | 'guarded' | 'readonly') => mount(React.createElement(GuestToolPolicySection, {
+      bot: bot({ cliId: 'claude-code', sandboxMode: 'oncall', guestToolPolicy: policy(mode) }), patchBot: vi.fn(),
+    }));
+    await click(from('off'), 'guest-tool-policy-guarded');
+    expect(confirmMock).not.toHaveBeenCalled();
+    expect(JSON.parse(guestPolicyPuts()[0]!.body!)).toEqual({ mode: 'guarded' });
+    confirmMock.mockResolvedValue(true);
+    await click(from('readonly'), 'guest-tool-policy-guarded');
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(guestPolicyPuts()[1]!.body!)).toEqual({ mode: 'guarded', confirmAccessExpansion: true });
+  });
+
+  it('sends an explicit all-off preset without reviving defaults or asking for mode consent', async () => {
+    responder = call => {
+      const body = JSON.parse(call.body!);
+      return { body: { ok: true, sandbox: true, sandboxMode: 'readonly', guestToolPolicy: policy('readonly'), readOnlyTools: body.readOnlyTools } };
+    };
+    const view = mount(React.createElement(GuestToolPolicySection, {
+      bot: bot({ cliId: 'claude-code', sandboxMode: 'readonly', guestToolPolicy: policy('readonly') }), patchBot: vi.fn(),
+    }));
+    for (const key of READ_ONLY_TOOL_KEYS) await setTool(view, key, false);
+    const allOff = Object.fromEntries(READ_ONLY_TOOL_KEYS.map(key => [key, false]));
+    expect(JSON.parse(guestPolicyPuts().at(-1)!.body!)).toEqual({ mode: 'readonly', readOnlyTools: allOff });
+    expect(options(view)).toEqual(allOff);
+    expect(confirmMock).not.toHaveBeenCalled();
+  });
+
+  it('rolls back both a failed mode selection and a failed checkbox mutation', async () => {
+    responder = () => ({ status: 400, body: { ok: false, error: 'readonly_failed' } });
+    const patchBot = vi.fn();
+    const off = mount(React.createElement(GuestToolPolicySection, {
+      bot: bot({ cliId: 'claude-code', sandboxMode: 'off', guestToolPolicy: policy('off') }), patchBot,
+    }));
+    await click(off, 'guest-tool-policy-readonly');
+    expect(off.root.findByProps({ 'data-action': 'guest-tool-policy-off' }).props['aria-pressed']).toBe(true);
+    expect(off.root.findAllByProps({ 'data-readonly-tools': true })).toHaveLength(0);
+
+    const selected = mount(React.createElement(GuestToolPolicySection, {
+      bot: bot({ cliId: 'claude-code', sandboxMode: 'readonly', guestToolPolicy: policy('readonly') }), patchBot,
+    }));
+    await setTool(selected, 'webRead', false);
+    expect(options(selected)).toEqual(DEFAULT_READ_ONLY_TOOLS);
+    expect(patchBot).not.toHaveBeenCalled();
+  });
+
+  it('requires confirmation before turning a legacy readonly restriction off', async () => {
+    confirmMock.mockResolvedValue(false);
+    const view = mount(React.createElement(GuestToolPolicySection, {
+      bot: bot({ cliId: 'claude-code', sandboxMode: 'readonly', guestToolPolicy: policy('readonly', 'legacy-sandbox') }), patchBot: vi.fn(),
+    }));
+    expect(view.root.findAllByProps({ 'data-guest-policy-legacy': '' })).toHaveLength(1);
+    await click(view, 'guest-tool-policy-off');
+    expect(guestPolicyPuts()).toHaveLength(0);
+    confirmMock.mockResolvedValue(true);
+    responder = () => ({ body: { ok: true, sandbox: false, sandboxMode: 'off', guestToolPolicy: policy('off'), readOnlyTools: DEFAULT_READ_ONLY_TOOLS } });
+    await click(view, 'guest-tool-policy-off');
+    expect(JSON.parse(guestPolicyPuts()[0]!.body!)).toEqual({ mode: 'off', confirmAccessExpansion: true });
+  });
+
+  it('disables unsupported read-only without issuing a write', async () => {
+    const off = mount(React.createElement(GuestToolPolicySection, {
+      bot: bot({ cliId: 'opencode', sandboxMode: 'off', guestToolPolicy: policy('off') }), patchBot: vi.fn(),
+    }));
+    expect(off.root.findByProps({ 'data-action': 'guest-tool-policy-readonly' }).props.disabled).toBe(true);
+    await click(off, 'guest-tool-policy-readonly');
+    expect(guestPolicyPuts()).toHaveLength(0);
+
+    const selected = mount(React.createElement(GuestToolPolicySection, {
+      bot: bot({ cliId: 'opencode', sandboxMode: 'readonly', guestToolPolicy: policy('readonly') }), patchBot: vi.fn(),
+    }));
+    for (const key of READ_ONLY_TOOL_KEYS) expect(selected.root.findByProps({ 'data-readonly-tool': key }).props.disabled).toBe(true);
+  });
+
+  it('requires risk consent before replacing a file sandbox with readonly', async () => {
+    confirmMock.mockResolvedValue(true);
+    responder = () => ({ body: { ok: true, sandbox: true, sandboxMode: 'readonly', guestToolPolicy: policy('readonly'), readOnlyTools: DEFAULT_READ_ONLY_TOOLS } });
+    const fileSandbox = mount(React.createElement(GuestToolPolicySection, {
+      bot: bot({ cliId: 'claude-code', sandboxMode: 'oncall', sandbox: true, guestToolPolicy: policy('off') }), patchBot: vi.fn(),
+    }));
+    await click(fileSandbox, 'guest-tool-policy-readonly');
+    expect(confirmMock).toHaveBeenCalledOnce();
+    expect(confirmMock.mock.calls[0]![0].message).toContain('文件沙盒');
+    expect(confirmMock.mock.calls[0]![0].message).not.toContain('关闭限制');
+    expect(JSON.parse(guestPolicyPuts().at(-1)!.body!)).toMatchObject({ mode: 'readonly', confirmAccessExpansion: true });
+  });
+
+  it('requires confirmation when readIsolation makes the file sandbox effectively oncall', async () => {
+    confirmMock.mockResolvedValue(true);
+    responder = () => ({ body: { ok: true, sandbox: true, sandboxMode: 'oncall', guestToolPolicy: policy('readonly'), readOnlyTools: DEFAULT_READ_ONLY_TOOLS } });
+    const view = mount(React.createElement(GuestToolPolicySection, {
+      bot: bot({ cliId: 'claude-code', sandboxMode: 'off', readIsolation: true, guestToolPolicy: policy('off') }),
+      patchBot: vi.fn(),
+    }));
+    await click(view, 'guest-tool-policy-readonly');
+    expect(confirmMock).toHaveBeenCalledOnce();
+    expect(JSON.parse(guestPolicyPuts()[0]!.body!)).toMatchObject({ mode: 'readonly', confirmAccessExpansion: true });
+  });
+
+});
+
+describe('readonly tools Dashboard payload', () => {
+  it('projects partial options as an effective six-key object without reviving explicit false', () => {
+    const payload = botDefaultsPayload({ larkAppId: 'app_a' }, {
+      sandbox: 'readonly', readOnlyTools: { webRead: false },
+    });
+    expect(payload).toMatchObject({
+      sandbox: true, sandboxMode: 'readonly',
+      readOnlyTools: { ...DEFAULT_READ_ONLY_TOOLS, webRead: false },
+    });
+  });
+
+  it('projects the explicit policy on online and offline Bot rows and drops malformed values', () => {
+    expect(botDefaultsPayload({ larkAppId: 'app_a' }, {
+      guestToolPolicy: { mode: 'readonly', source: 'configured' },
+    }).guestToolPolicy).toEqual({ mode: 'readonly', source: 'configured' });
+    expect(botDefaultsPayload({ larkAppId: 'app_a' }, sparseOverridesFromRawBotConfig({
+      guestToolPolicy: 'off',
+    })).guestToolPolicy).toEqual({ mode: 'off', source: 'configured' });
+    expect(botDefaultsPayload({ larkAppId: 'app_a' }, {
+      guestToolPolicy: { mode: 'everything', source: 'configured' },
+    }).guestToolPolicy).toBeNull();
+  });
+
+  it('keeps readonly and all-off options on offline recovery rows, but fails soft on malformed aggregation input', () => {
+    const allOff = Object.fromEntries(READ_ONLY_TOOL_KEYS.map(key => [key, false]));
+    const offline = botDefaultsPayload({ larkAppId: 'app_a' }, sparseOverridesFromRawBotConfig({
+      sandbox: 'readonly', readOnlyTools: allOff,
+    }));
+    expect(offline).toMatchObject({ sandboxMode: 'readonly', readOnlyTools: allOff });
+    expect(botDefaultsPayload({ larkAppId: 'app_a' }, { readOnlyTools: { bash: true } }).readOnlyTools)
+      .toEqual(DEFAULT_READ_ONLY_TOOLS);
   });
 });
 
@@ -280,7 +520,24 @@ describe('CardBehaviorSection — dynamic single card under a sandbox', () => {
   const blocked = (view: TestRenderer.ReactTestRenderer) =>
     view.root.findAll(node => typeof node.type === 'string' && node.props['data-reply-card-sandbox-blocked'] !== undefined);
 
+  it('shows the forced fallback for the current config without changing the unified example', () => {
+    const view = render({ cliId: 'codex', sandboxMode: 'off', sandboxEnvForce: 'oncall', replyCardMode: 'unified' });
+    expect(blocked(view)).toHaveLength(1);
+    expect(view.root.findAllByProps({ children: t('botDefaults.replyCardUnifiedDescription') })).toHaveLength(0);
+    const example = view.root.findByProps({ 'data-card-example': '' });
+    expect(example.findByProps({ 'data-example-reply': 'new' })).toBeDefined();
+    act(() => example.findByType('select').props.onChange({ currentTarget: { value: 'unified' } }));
+    expect(example.findByProps({ 'data-example-reply': 'updated' })).toBeDefined();
+  });
+
+  it('still describes unified replies without a sandbox', () => {
+    const view = render({ cliId: 'codex', sandboxMode: 'off', replyCardMode: 'unified' });
+    expect(view.root.findAllByProps({ children: t('botDefaults.replyCardUnifiedDescription') })).toHaveLength(1);
+  });
+
   it.each([
+    [{ sandboxMode: 'off' as const, effectiveSandboxMode: 'scratch' as const }],
+    [{ sandboxMode: 'off' as const, sandboxEnvForce: 'oncall' as const, localSandboxApplies: false, effectiveSandboxMode: 'off' as const }],
     [{ sandboxMode: 'oncall' as const }],
     [{ sandboxMode: 'scratch' as const }],
     [{ sandbox: true }],
@@ -291,6 +548,7 @@ describe('CardBehaviorSection — dynamic single card under a sandbox', () => {
 
   it.each([
     [{ sandboxMode: 'off' as const }],
+    [{ sandboxMode: 'readonly' as const, effectiveSandboxMode: 'readonly' as const }],
     [{}],
   ])('%j shows nothing extra', (over) => {
     expect(blocked(render(over))).toHaveLength(0);
@@ -398,6 +656,14 @@ describe('SandboxDriftChip', () => {
     const chip = view.root.findByProps({ 'data-sandbox-drift': '' });
     const swapped = mount(React.createElement(SandboxDriftChip, { row: { sandboxDrift: { session: 'off', current: 'scratch' } } }));
     expect(chip.props.title).not.toBe(swapped.root.findByProps({ 'data-sandbox-drift': '' }).props.title);
+    for (const drift of [{ session: 'readonly', current: 'off' }, { session: 'off', current: 'readonly' }]) {
+      const readonlyChip = mount(React.createElement(SandboxDriftChip, { row: { sandboxDrift: drift } }));
+      const title = readonlyChip.root.findByProps({ 'data-sandbox-drift': '' }).props.title;
+      expect(title).toContain(t('botDefaults.sandboxModeReadonly'));
+      expect(title).not.toBe(t('sessions.sandboxDrift', {
+        session: t('botDefaults.sandboxModeOff'), current: t('botDefaults.sandboxModeOff'),
+      }));
+    }
   });
 });
 

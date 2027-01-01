@@ -58,6 +58,7 @@ The table lists the built-in adapters. "Default command" is the executable botmu
 | `atomcode` | AtomCode (via long-lived `atomcode acp` runner) | `atomcode` | local process | ✅ |
 | `codebuddy` | CodeBuddy Code (npm `@tencent-ai/codebuddy-code`) | `codebuddy` | local process | ✅ |
 | `onlyloops` | [OnlyLoops](https://github.com/onlyloops/onlyloops) | `onlyloops` | local process (ACP v1) | ✅ |
+| `arkloop` | ArkLoop CLI (`@byted/arkloop`, via persistent `arkloop acp` runner) | `arkloop` | local process (ACP v1) | ✅ |
 | `pi` | Pi | `pi` | local process | ✅ |
 | `oh-my-pi` | Oh My Pi (Pi fork) | `omp` | local process | ✅ |
 | `aiden` | Aiden (native agent) | `aiden` | local process | |
@@ -158,6 +159,7 @@ Notes:
 
 - The first word is looked up on PATH and replaces the CLI's default command; with `wrapperCli` set, `cliPathOverride` no longer applies.
 - `aiden x claude` rejects the `--settings` botmux injects, so botmux strips it automatically; other launchers get the args unchanged.
+- With a custom `cjadk pi` launcher, set `model` to the ID CJADK accepts. Botmux forwards short names and explicit `provider/id` values unchanged. Direct Pi launches still qualify short names using Pi's `defaultProvider` when available.
 - For TTADK combinations, the bot's `model` field is passed as `ttadk -m <model>` (defaults to `glm-5.1` when empty; TTADK × CoCo takes no model).
 - Any other launcher such as `ccr` works too.
 - `wrapperCli` cannot be combined with `cliRuntime`.

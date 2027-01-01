@@ -25,6 +25,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import {
   getBot,
   getLoadedConfigPath,
+  getStrictOwnerOpenId,
   loadBotConfigs,
   type BotConfig,
   type BotDefaultOncall,
@@ -69,6 +70,29 @@ import {
   WIKI_PAGE_TYPES,
 } from '../core/wiki/types.js';
 import { normalizeBrand } from '../im/lark/lark-hosts.js';
+import { BOT_MEMORY_DEFAULT_EXTRACTION_RULES, BOT_MEMORY_MAX_EXTRACTION_RULE_BYTES,
+  readMemoryExtractionRules, writeMemoryExtractionRules } from './bot-memory-rules.js';
+import { addedMemoryLines, readMemoryRejections, writeMemoryRejections, type MemoryRejection, type MemorySuppression } from './bot-memory-rejections.js';
+import { readOwnerNoteRecords, writeOwnerNoteRecords } from './bot-memory-owner-notes.js';
+import {
+  applyMemoryProgressUpdates,
+  excludeIgnoredMemoryTurns,
+  finalizeMemoryProgress,
+  hasNewMemoryTurn,
+  migrateLegacyMemoryBoundary,
+  migrateLegacyMemoryHistory,
+  memoryProgressHasPending,
+  parseMemoryProgressUpdates,
+  parseMemoryTraceTurns,
+  readMemoryProgress,
+  selectMemoryTraceBatch,
+  splitMemoryTraceTurns,
+  writeMemoryProgress,
+  type MemoryProgressEntry,
+  type MemoryProgressUpdate,
+  type MemoryTurnCursor,
+  type MemoryTraceTurns,
+} from './bot-memory-progress.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { readBoundedFileSync } from '../utils/bounded-file.js';
 import { FileLockTimeoutError, withFileLock } from '../utils/file-lock.js';
@@ -108,9 +132,9 @@ import {
   abortBotMemoryCompile,
   getActiveBotMemoryCompileStateDir,
   getBotMemoryCompileJobState,
+  getMemoryFixedRules,
   getBotMemoryPersistFailure,
   inspectBotMemoryCompilerAvailability,
-  readFullTraceSessionTextWithFingerprint,
   resolveBotMemoryAnalyzer,
   triggerBotMemoryCompile,
   waitForBotMemoryAbortOrCommitSettlement,
@@ -171,6 +195,8 @@ export interface BotMemoryAutoCompileConfig {
 }
 
 export type BotMemoryProposalStatus = 'pending' | 'applied' | 'rejected' | 'conflict';
+// `skip` is retained only for previously sent cards and saved choices.
+export type BotMemoryProposalChoice = 'write' | 'skip' | 'never';
 
 export interface BotMemoryProposalChange {
   action: 'create' | 'update';
@@ -178,7 +204,10 @@ export interface BotMemoryProposalChange {
   category: BotMemoryCategory;
   title: string;
   summary: string;
+  beforeSummary?: string;
   sources: string[];
+  sourceTraceSessionIds?: string[];
+  sourceInboxPaths?: string[];
   /** create 时为 '' */
   beforeBody: string;
   afterBody: string;
@@ -212,9 +241,17 @@ export interface BotMemoryProposal {
   skippedTraceSessionIds: string[];
   /** 内部精确去重键（兼容 open 会话的 @tN 键，避免重复触发） */
   processedInboxKeys?: string[];
+  skippedInboxKeys?: string[];
   processedTraceKeys?: string[];
   skippedTraceKeys?: string[];
+  memoryProgress?: MemoryProgressUpdate[];
   changes: BotMemoryProposalChange[];
+  suppressed?: MemorySuppression[];
+  submittedChoices?: BotMemoryProposalChoice[];
+  submittedAt?: string;
+  submittedBy?: string;
+  rejectionsRecorded?: boolean;
+  retryResetPending?: boolean;
 }
 
 export interface BotMemoryProposalCardRef {
@@ -262,6 +299,11 @@ export interface BotMemoryOverview {
   traceIncludePrivate: boolean;
   traceDir: string | null;
   autoCompile: BotMemoryAutoCompileConfig;
+  extractionRules: string;
+  extractionRulesCustomized: boolean;
+  fixedExtractionRules: string;
+  rejections: MemoryRejection[];
+  lastSuppressed: MemorySuppression[];
   stats: {
     pageCount: number;
     inboxCount: number;
@@ -336,6 +378,8 @@ export interface AddBotMemoryNoteResult {
 }
 
 export interface UpdateBotMemorySettingsRequest {
+  extractionRules?: string | null;
+  removeRejectionId?: string;
   autoCompile?: {
     enabled: boolean;
     scheduleMode?: BotMemoryScheduleMode;
@@ -409,9 +453,12 @@ export interface BotMemoryOptions {
   maxTraceScanTimeMs?: number;
   /** Optional per-call callback invoked after a manual-mode pending proposal is persisted. */
   onProposalCreated?: BotMemoryProposalHooks['onCreated'];
+  /** Set only by the authenticated notes endpoint after verifying the bot owner. */
+  ownerNoteVerified?: boolean;
 }
 
 export const BOT_MEMORY_APP_HEADER = 'x-botmux-memory-app';
+export const BOT_MEMORY_ACTOR_HEADER = 'x-botmux-memory-actor';
 export const BOT_MEMORY_MAX_FILE_BYTES = 256 * 1024;
 export const BOT_MEMORY_MIN_INTERVAL_MINUTES = 15;
 export const BOT_MEMORY_MAX_INTERVAL_MINUTES = 1440;
@@ -681,8 +728,12 @@ export interface PendingCompileSettlement {
   hasGitRepo: boolean;
   compiledAt: string;
   newlyProcessedInbox: string[];
+  blockedInboxKeys?: string[];
+  proposalResolution?: { proposalId: string; resolvedAt: string; resolvedBy: string };
+  suppressed?: MemorySuppression[];
   consumedTraceKeys: string[];
   skippedTraceKeys: string[];
+  memoryProgress?: MemoryProgressUpdate[];
   touchedPages: string[];
   expectedFiles: PendingSettlementFileExpectation[];
   stagedPaths: string[];
@@ -719,6 +770,7 @@ interface PersistedBotMemoryState {
    *  when explicitly armed by `enableBotMemory` or `updateBotMemorySettings`. */
   autoCompileArmed: boolean;
   autoCompileUserDisabled: boolean;
+  lastSuppressed: MemorySuppression[];
   processedInbox: string[];
   skippedInbox: string[];
   processedTraces: string[];
@@ -735,6 +787,7 @@ interface PersistedBotMemoryState {
   activeRunId: string | null;
   lastRunId: string | null;
   lastSettledProposalId: string | null;
+  lastProgressTransactionId: string | null;
   pendingSettlement: StoredPendingSettlement | null;
   lastLint: {
     status: 'unknown' | 'pass' | 'fail';
@@ -750,6 +803,7 @@ interface BotMemoryProposalPendingSettlement {
   skippedInbox: string[];
   processedTraces: string[];
   skippedTraces: string[];
+  memoryProgress?: MemoryProgressUpdate[];
   compiledAt?: string;
   summary?: BotMemoryCompileSummary;
   lintWarnings?: number;
@@ -1055,6 +1109,7 @@ function defaultState(): PersistedBotMemoryState {
     },
     autoCompileArmed: false,
     autoCompileUserDisabled: false,
+    lastSuppressed: [],
     processedInbox: [],
     skippedInbox: [],
     processedTraces: [],
@@ -1071,6 +1126,7 @@ function defaultState(): PersistedBotMemoryState {
     activeRunId: null,
     lastRunId: null,
     lastSettledProposalId: null,
+    lastProgressTransactionId: null,
     pendingSettlement: null,
     lastLint: { status: 'unknown', warnings: 0, errors: 0 },
   };
@@ -1117,6 +1173,11 @@ function parsePendingSettlement(raw: unknown): StoredPendingSettlement | null {
     || typeof rawSummary.processedTraces !== 'number'
     || typeof rawSummary.skippedTraces !== 'number'
     || !Array.isArray(rawSummary.touchedPages)
+    || (raw.proposalResolution !== undefined && (!isPlainObject(raw.proposalResolution)
+      || typeof raw.proposalResolution.proposalId !== 'string'
+      || typeof raw.proposalResolution.resolvedAt !== 'string'
+      || typeof raw.proposalResolution.resolvedBy !== 'string'))
+    || (raw.suppressed !== undefined && !parseMemorySuppressions(raw.suppressed))
   ) {
     // R4-P1-12: Preserve legacy (e.g. missing `batchId`) or malformed non-null pendingSettlement
     // records instead of coercing to null so upgrades NEVER silently drop unresolved settlements.
@@ -1231,8 +1292,16 @@ function parsePendingSettlement(raw: unknown): StoredPendingSettlement | null {
     hasGitRepo: raw.hasGitRepo,
     compiledAt: raw.compiledAt,
     newlyProcessedInbox: raw.newlyProcessedInbox.filter((v): v is string => typeof v === 'string'),
+    ...(Array.isArray(raw.blockedInboxKeys) ? { blockedInboxKeys: raw.blockedInboxKeys.filter((v): v is string => typeof v === 'string') } : {}),
+    ...(isPlainObject(raw.proposalResolution) ? { proposalResolution: {
+      proposalId: raw.proposalResolution.proposalId as string,
+      resolvedAt: raw.proposalResolution.resolvedAt as string,
+      resolvedBy: raw.proposalResolution.resolvedBy as string,
+    } } : {}),
+    ...(raw.suppressed !== undefined ? { suppressed: parseMemorySuppressions(raw.suppressed)! } : {}),
     consumedTraceKeys: raw.consumedTraceKeys.filter((v): v is string => typeof v === 'string'),
     skippedTraceKeys: raw.skippedTraceKeys.filter((v): v is string => typeof v === 'string'),
+    ...(raw.memoryProgress !== undefined ? { memoryProgress: parseMemoryProgressUpdates(raw.memoryProgress) } : {}),
     touchedPages: raw.touchedPages.filter((v): v is string => typeof v === 'string'),
     expectedFiles,
     stagedPaths,
@@ -1450,6 +1519,7 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
     autoCompile: normalizedAutoCompile,
     autoCompileArmed,
     autoCompileUserDisabled: parsed.autoCompileUserDisabled === true,
+    lastSuppressed: parseMemorySuppressions(parsed.lastSuppressed) ?? [],
     processedInbox,
     skippedInbox,
     processedTraces,
@@ -1466,6 +1536,7 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
     activeRunId,
     lastRunId,
     lastSettledProposalId,
+    lastProgressTransactionId: typeof parsed.lastProgressTransactionId === 'string' ? parsed.lastProgressTransactionId : null,
     pendingSettlement,
     lastLint: {
       status: lintStatus,
@@ -1499,6 +1570,7 @@ function writeBotMemoryState(stateDir: string, appId: string, state: PersistedBo
     autoCompile: normalizeAutoCompileConfig(state.autoCompile as unknown as Record<string, unknown>),
     autoCompileArmed: state.autoCompileArmed === true,
     autoCompileUserDisabled: state.autoCompileUserDisabled === true,
+    lastSuppressed: state.lastSuppressed,
     processedInbox: [...new Set(state.processedInbox)].slice(-MAX_STATE_HISTORY),
     skippedInbox: [...new Set(state.skippedInbox)].slice(-MAX_STATE_HISTORY),
     processedTraces: [...new Set(state.processedTraces)].slice(-MAX_STATE_HISTORY),
@@ -1518,6 +1590,7 @@ function writeBotMemoryState(stateDir: string, appId: string, state: PersistedBo
     activeRunId: state.activeRunId ?? null,
     lastRunId: state.lastRunId ?? null,
     lastSettledProposalId: state.lastSettledProposalId ?? null,
+    lastProgressTransactionId: state.lastProgressTransactionId ?? null,
     pendingSettlement: state.pendingSettlement ?? null,
     lastLint: state.lastLint,
   };
@@ -1600,6 +1673,17 @@ function inboxItemKey(relPath: string, raw: string): string {
   return `${relPath}@${sha256Hex(raw).slice(0, 16)}`;
 }
 
+function readPersistedSettledProposalId(stateDir: string, appId: string): string | null {
+  try {
+    const raw: unknown = JSON.parse(readBoundedRegularFile(stateFilePath(stateDir, appId), MAX_STATE_BYTES).buf.toString('utf8'));
+    return isPlainObject(raw) && typeof raw.lastSettledProposalId === 'string' ? raw.lastSettledProposalId : null;
+  } catch (error) {
+    if (error instanceof BotMemoryError && error.code === 'page_not_found') return null;
+    if (error instanceof BotMemoryError) throw error;
+    throw new BotMemoryError(500, 'state_file_unreadable');
+  }
+}
+
 async function updateBotMemoryStateLocked(
   stateDir: string,
   appId: string,
@@ -1607,9 +1691,37 @@ async function updateBotMemoryStateLocked(
   mutator: (state: PersistedBotMemoryState) => PersistedBotMemoryState | void,
 ): Promise<PersistedBotMemoryState> {
   return withQueuedLock(stateDir, stateLockStem(appId), lockWaitMs, async () => {
+    const persistedSettlement = readPersistedSettledProposalId(stateDir, appId);
     const current = readBotMemoryState(stateDir, appId);
+    let proposalStoreReadable = true;
+    let pendingProposalSettlement: BotMemoryProposalPendingSettlement | null | undefined;
+    let store: PersistedBotMemoryProposalStore | undefined;
+    try { store = readBotMemoryProposalStore(stateDir, appId); }
+    catch { proposalStoreReadable = false; }
+    if (store) {
+      if (store.pending?.retryResetPending) {
+        finishProposalRetryReset(stateDir, appId, store);
+      } else if (store.pending?.submittedChoices && !store.pending.rejectionsRecorded) {
+        persistProposalRejections(stateDir, appId, store.pending);
+        store.pending.rejectionsRecorded = true;
+        writeBotMemoryProposalStore(stateDir, appId, store);
+      }
+      pendingProposalSettlement = store.pendingSettlement;
+    }
+    if (pendingProposalSettlement?.memoryProgress && persistedSettlement !== pendingProposalSettlement.proposalId) {
+      applyMemoryProgressUpdates(stateDir, appId, pendingProposalSettlement.proposalId, pendingProposalSettlement.memoryProgress);
+      current.lastProgressTransactionId = pendingProposalSettlement.proposalId;
+      writeBotMemoryState(stateDir, appId, current);
+    }
+    if (proposalStoreReadable && current.lastProgressTransactionId) {
+      finalizeMemoryProgress(stateDir, appId, current.lastProgressTransactionId);
+    }
     const next = mutator(current) ?? current;
     writeBotMemoryState(stateDir, appId, next);
+    if (proposalStoreReadable && next.lastProgressTransactionId) {
+      try { finalizeMemoryProgress(stateDir, appId, next.lastProgressTransactionId); }
+      catch (error) { logger.warn(`[bot-memory] failed to finalize progress transaction: ${String(error)}`); }
+    }
     if (next.lastSettledProposalId) {
       clearReconciledProposalSettlementBestEffort(stateDir, appId, next.lastSettledProposalId);
     }
@@ -1619,6 +1731,21 @@ async function updateBotMemoryStateLocked(
 
 function defaultProposalStore(): PersistedBotMemoryProposalStore {
   return { version: 1, pending: null, lastResolved: null, pendingSettlement: null };
+}
+
+function parseMemorySuppressions(value: unknown): MemorySuppression[] | null {
+  if (!Array.isArray(value)) return null;
+  const result: MemorySuppression[] = [];
+  for (const item of value) {
+    if (!isPlainObject(item) || typeof item.title !== 'string' || !Array.isArray(item.matches)) return null;
+    const matches: MemorySuppression['matches'] = [];
+    for (const match of item.matches) {
+      if (!isPlainObject(match) || typeof match.rejectionId !== 'string' || typeof match.rejectionTitle !== 'string') return null;
+      matches.push({ rejectionId: match.rejectionId, rejectionTitle: match.rejectionTitle });
+    }
+    result.push({ title: item.title, matches });
+  }
+  return result;
 }
 
 function parseProposalPendingSettlement(raw: unknown): BotMemoryProposalPendingSettlement | null {
@@ -1659,6 +1786,7 @@ function parseProposalPendingSettlement(raw: unknown): BotMemoryProposalPendingS
     skippedInbox: raw.skippedInbox.filter((v): v is string => typeof v === 'string'),
     processedTraces: raw.processedTraces.filter((v): v is string => typeof v === 'string'),
     skippedTraces: raw.skippedTraces.filter((v): v is string => typeof v === 'string'),
+    ...(raw.memoryProgress !== undefined ? { memoryProgress: parseMemoryProgressUpdates(raw.memoryProgress) } : {}),
     ...(typeof raw.compiledAt === 'string' ? { compiledAt: raw.compiledAt } : {}),
     ...(summary ? { summary } : {}),
     ...(typeof raw.lintWarnings === 'number' && Number.isFinite(raw.lintWarnings) && raw.lintWarnings >= 0
@@ -1744,7 +1872,8 @@ async function reconcilePendingProposalSettlementIfNeeded(
   } catch {
     return;
   }
-  if (!store.pendingSettlement) return;
+  if (!store.pendingSettlement && !store.pending?.retryResetPending
+    && !(store.pending?.submittedChoices && !store.pending.rejectionsRecorded)) return;
   try {
     await updateBotMemoryStateLocked(stateDir, appId, lockWaitMs, () => undefined);
   } catch {
@@ -1793,7 +1922,10 @@ function parseProposalRecord(raw: unknown): BotMemoryProposal | null {
       category: rawChange.category,
       title: rawChange.title,
       summary: rawChange.summary,
+      ...(typeof rawChange.beforeSummary === 'string' ? { beforeSummary: rawChange.beforeSummary } : {}),
       sources: rawChange.sources.filter((s): s is string => typeof s === 'string'),
+      ...(Array.isArray(rawChange.sourceTraceSessionIds) ? { sourceTraceSessionIds: rawChange.sourceTraceSessionIds.filter((s): s is string => typeof s === 'string') } : {}),
+      ...(Array.isArray(rawChange.sourceInboxPaths) ? { sourceInboxPaths: rawChange.sourceInboxPaths.filter((s): s is string => typeof s === 'string') } : {}),
       beforeBody: rawChange.beforeBody,
       afterBody: rawChange.afterBody,
       beforeEtag: rawChange.beforeEtag,
@@ -1802,6 +1934,9 @@ function parseProposalRecord(raw: unknown): BotMemoryProposal | null {
       removedLines: Math.max(0, Math.floor(rawChange.removedLines)),
     });
   }
+  if (raw.submittedChoices !== undefined && (!Array.isArray(raw.submittedChoices)
+    || raw.submittedChoices.length !== changes.length
+    || !raw.submittedChoices.every((choice) => choice === 'write' || choice === 'skip' || choice === 'never'))) return null;
   return {
     id: raw.id,
     nonce: raw.nonce,
@@ -1824,14 +1959,93 @@ function parseProposalRecord(raw: unknown): BotMemoryProposal | null {
     ...(Array.isArray(raw.processedInboxKeys)
       ? { processedInboxKeys: raw.processedInboxKeys.filter((v): v is string => typeof v === 'string') }
       : {}),
+    ...(Array.isArray(raw.skippedInboxKeys)
+      ? { skippedInboxKeys: raw.skippedInboxKeys.filter((v): v is string => typeof v === 'string') }
+      : {}),
     ...(Array.isArray(raw.processedTraceKeys)
       ? { processedTraceKeys: raw.processedTraceKeys.filter((v): v is string => typeof v === 'string') }
       : {}),
     ...(Array.isArray(raw.skippedTraceKeys)
       ? { skippedTraceKeys: raw.skippedTraceKeys.filter((v): v is string => typeof v === 'string') }
       : {}),
+    ...(raw.memoryProgress !== undefined ? { memoryProgress: parseMemoryProgressUpdates(raw.memoryProgress) } : {}),
     changes,
+    ...(raw.suppressed !== undefined ? { suppressed: parseMemorySuppressions(raw.suppressed) ?? [] } : {}),
+    ...(Array.isArray(raw.submittedChoices) && raw.submittedChoices.length === changes.length
+      && raw.submittedChoices.every((choice) => choice === 'write' || choice === 'skip' || choice === 'never')
+      ? { submittedChoices: raw.submittedChoices as BotMemoryProposalChoice[] } : {}),
+    ...(typeof raw.submittedAt === 'string' ? { submittedAt: raw.submittedAt } : {}),
+    ...(typeof raw.submittedBy === 'string' ? { submittedBy: raw.submittedBy } : {}),
+    ...(raw.rejectionsRecorded === true ? { rejectionsRecorded: true } : {}),
+    ...(raw.retryResetPending === true ? { retryResetPending: true } : {}),
   };
+}
+
+/** Complete an interrupted retry reset under the state lock. */
+function finishProposalRetryReset(stateDir: string, appId: string, store: PersistedBotMemoryProposalStore): void {
+  const pending = store.pending;
+  if (!pending?.retryResetPending) return;
+  const ownIds = new Set(pending.changes.map((_change, index) => `${pending.id}:${index}`));
+  const entries = readMemoryRejections(stateDir, appId);
+  const kept = entries.filter((entry) => !ownIds.has(entry.id));
+  if (kept.length !== entries.length) writeMemoryRejections(stateDir, appId, kept);
+  delete pending.submittedChoices;
+  delete pending.submittedAt;
+  delete pending.submittedBy;
+  delete pending.rejectionsRecorded;
+  delete pending.retryResetPending;
+  writeBotMemoryProposalStore(stateDir, appId, store);
+}
+
+function persistProposalRejections(stateDir: string, appId: string, proposal: BotMemoryProposal): void {
+  if (!proposal.submittedChoices?.includes('never')) return;
+  const entries = readMemoryRejections(stateDir, appId);
+  const ids = new Set(entries.map((entry) => entry.id));
+  for (let index = 0; index < proposal.changes.length; index += 1) {
+    if (proposal.submittedChoices[index] !== 'never') continue;
+    const change = proposal.changes[index]!;
+    const id = `${proposal.id}:${index}`;
+    if (ids.has(id)) continue;
+    entries.push({ id, category: change.category, title: change.title,
+      scope: change.action,
+      summary: change.action === 'update' ? (change.beforeSummary === undefined ? '' : addedMemoryLines(change.beforeSummary, change.summary)) : change.summary,
+      body: change.action === 'update' ? addedMemoryLines(change.beforeBody, change.afterBody) : change.afterBody,
+      createdAt: proposal.submittedAt ?? proposal.createdAt,
+      sourceSessions: proposal.processedTraceSessionIds.filter((sessionId) => proposalChangeReferencesTrace(proposal, change, sessionId)) });
+  }
+  writeMemoryRejections(stateDir, appId, entries);
+}
+
+function proposalChangeReferencesTrace(proposal: BotMemoryProposal, change: BotMemoryProposalChange, sessionId: string): boolean {
+  if (change.sourceTraceSessionIds) return change.sourceTraceSessionIds.includes(sessionId);
+  const index = proposal.processedTraceSessionIds.indexOf(sessionId);
+  const key = index >= 0 ? proposal.processedTraceKeys?.[index] ?? sessionId : sessionId;
+  return change.sources.includes(`trace:${sanitizeSourceRef(key)}`) || change.sources.includes(`trace:${sanitizeSourceRef(sessionId)}`);
+}
+
+function removeUnwrittenProposalLinks(root: string, pagePath: string, body: string, unwritten: ReadonlySet<string>): string {
+  if (!unwritten.size) return body;
+  let fence: string | null = null;
+  return body.split('\n').map((line) => {
+    const marker = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+    if (marker) {
+      if (!fence) fence = marker[0]!;
+      else if (marker[0] === fence) fence = null;
+      return line;
+    }
+    if (fence) return line;
+    return line.split(/(`+[^`]*`+)/g).map((segment, index) => {
+      if (index % 2) return segment;
+      return segment.replace(INLINE_MD_LINK_RE, (full, _bang: string, label: string, target: string) => {
+        let bare = target.trim().replace(/^<|>$/g, '').split(/[?#]/)[0] ?? '';
+        try { bare = decodeURIComponent(bare); } catch { return full; }
+        if (!bare || isAbsolute(bare) || /^[a-z]+:/i.test(bare)) return full;
+        const targetAbs = resolve(root, dirname(pagePath), bare);
+        const targetRel = relative(root, targetAbs).split(sep).join('/');
+        return unwritten.has(targetRel) ? label : full;
+      });
+    }).join('');
+  }).join('\n');
 }
 
 function readBotMemoryProposalStore(stateDir: string, appId: string): PersistedBotMemoryProposalStore {
@@ -2000,12 +2214,18 @@ export type ResolveBotMemoryProposalOptions = BotMemoryOptions & {
   resolvedBy?: string;
   cardNonce?: string;
   cardMessageId?: string;
+  choices?: BotMemoryProposalChoice[];
 };
 
 export interface ResolveBotMemoryProposalResult {
   ok: true;
   proposal: BotMemoryProposal;
   overview: BotMemoryOverview;
+}
+
+let proposalAfterCommitHook: (() => void) | undefined;
+export function __testOnly_setProposalAfterCommitHook(hook?: () => void): void {
+  proposalAfterCommitHook = hook;
 }
 
 export async function approveBotMemoryProposal(
@@ -2036,6 +2256,7 @@ export async function approveBotMemoryProposal(
     let updated = false;
     let latestStatus: BotMemoryProposalStatus | undefined;
     await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, () => {
+      if (resolved.current && !resolved.current()) throw new BotMemoryError(409, 'configuration_changed');
       const store = readBotMemoryProposalStore(resolved.stateDir, appId);
       if (store.pending?.id === proposal.id) {
         persistedConflict = {
@@ -2059,325 +2280,494 @@ export async function approveBotMemoryProposal(
   };
 
   try {
-    await withPinnedWikiLock(appId, opts, async ({ inspected }) => {
-      const store = readBotMemoryProposalStore(resolved.stateDir, appId);
-      const proposal = store.pending?.id === proposalId
-        ? store.pending
-        : (store.lastResolved?.id === proposalId ? store.lastResolved : null);
-      if (!proposal) {
-        throw new BotMemoryError(404, 'proposal_not_found');
-      }
-      if (proposal.status !== 'pending') {
-        throw new BotMemoryError(409, 'proposal_not_pending', { status: proposal.status });
-      }
-      verifyProposalCallbackRef(proposal, opts);
-
-      const now = resolved.now();
-      const resolvedAt = now.toISOString();
-      const dateStr = formatUtcDate(now);
-      const canonicalRoot = inspected.canonicalRoot;
-
-      if (!sameCanonicalWikiPath(proposal.wikiRoot, canonicalRoot)) {
-        const res = await markConflictLocked(proposal, [proposal.wikiRoot], resolvedAt);
-        if (!res.updated) {
-          throw new BotMemoryError(409, 'proposal_not_pending', { status: res.latestStatus ?? 'resolved' });
+    await withPinnedWikiLock(appId, opts, async ({ bot, inspected }) => {
+      let choicesPersisted = false;
+      let passedCommit = false;
+      try {
+        const recoveredState = await reconcilePendingSettlement(appId, inspected.canonicalRoot, resolved);
+        if (recoveredState.pendingSettlement) throw new BotMemoryError(409, 'pending_settlement_unresolved');
+        const store = readBotMemoryProposalStore(resolved.stateDir, appId);
+        const proposal = store.pending?.id === proposalId
+          ? store.pending
+          : (store.lastResolved?.id === proposalId ? store.lastResolved : null);
+        if (!proposal) {
+          throw new BotMemoryError(404, 'proposal_not_found');
         }
-        resolvedProposal = res.proposal;
-        conflictErr = new BotMemoryError(409, 'proposal_conflict', {
-          conflictPaths: [proposal.wikiRoot],
-          proposal: res.proposal,
+        if (proposal.status !== 'pending') {
+          throw new BotMemoryError(409, 'proposal_not_pending', { status: proposal.status });
+        }
+        verifyProposalCallbackRef(proposal, opts);
+
+        const choices = opts?.choices ?? proposal.changes.map(() => 'write' as const);
+        if ((opts?.choices?.length === 0 && !proposal.submittedChoices) || !Array.isArray(choices) || choices.length !== proposal.changes.length
+          || !choices.every((choice) => choice === 'write' || choice === 'skip' || choice === 'never')) {
+          throw new BotMemoryError(400, 'invalid_proposal_choices');
+        }
+        if (proposal.submittedChoices && JSON.stringify(proposal.submittedChoices) !== JSON.stringify(choices)) {
+          throw new BotMemoryError(409, 'proposal_choices_conflict');
+        }
+        await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, () => {
+          assertBotCurrent(appId, bot, resolved);
+          const freshStore = readBotMemoryProposalStore(resolved.stateDir, appId);
+          const pending = freshStore.pending;
+          if (!pending || pending.id !== proposal.id) throw new BotMemoryError(409, 'proposal_not_pending');
+          if (pending.submittedChoices && JSON.stringify(pending.submittedChoices) !== JSON.stringify(choices)) {
+            throw new BotMemoryError(409, 'proposal_choices_conflict');
+          }
+          pending.submittedChoices = [...choices];
+          pending.submittedAt ??= resolved.now().toISOString();
+          pending.submittedBy ??= resolvedBy;
+          writeBotMemoryProposalStore(resolved.stateDir, appId, freshStore);
+          choicesPersisted = true;
+          if (!pending.rejectionsRecorded) {
+            persistProposalRejections(resolved.stateDir, appId, pending);
+            pending.rejectionsRecorded = true;
+            writeBotMemoryProposalStore(resolved.stateDir, appId, freshStore);
+          }
+          proposal.submittedChoices = pending.submittedChoices;
+          proposal.submittedAt = pending.submittedAt;
+          proposal.submittedBy = pending.submittedBy;
+          proposal.rejectionsRecorded = pending.rejectionsRecorded;
         });
-        return;
-      }
+        const selectedChanges = proposal.changes.filter((_change, index) => choices[index] === 'write');
 
-      // Re-verify every target path before touching disk.
-      const conflictPaths: string[] = [];
-      for (const change of proposal.changes) {
-        try {
-          if (change.action === 'create') {
-            const verified = resolveAndVerifyRelativePath(canonicalRoot, change.path, { mustExist: false });
-            if (verified.stat) {
-              conflictPaths.push(change.path);
-            }
-          } else {
-            const verified = resolveAndVerifyRelativePath(canonicalRoot, change.path, { mustExist: true });
-            const raw = readBoundedRegularFile(verified.absPath, BOT_MEMORY_MAX_FILE_BYTES).buf.toString('utf8');
-            if (!change.beforeEtag || sha256Hex(raw) !== change.beforeEtag) {
-              conflictPaths.push(change.path);
-            }
-          }
-        } catch {
-          conflictPaths.push(change.path);
-        }
-      }
+        const now = resolved.now();
+        const resolvedAt = now.toISOString();
+        const dateStr = formatUtcDate(now);
+        const canonicalRoot = inspected.canonicalRoot;
 
-      if (conflictPaths.length > 0) {
-        const res = await markConflictLocked(proposal, conflictPaths, resolvedAt);
-        if (!res.updated) {
-          throw new BotMemoryError(409, 'proposal_not_pending', { status: res.latestStatus ?? 'resolved' });
-        }
-        resolvedProposal = res.proposal;
-        conflictErr = new BotMemoryError(409, 'proposal_conflict', {
-          conflictPaths,
-          proposal: res.proposal,
-        });
-        return;
-      }
-
-      const preState = readBotMemoryState(resolved.stateDir, appId);
-      if (preState.pendingSettlement) {
-        throw new BotMemoryError(409, 'pending_settlement_unresolved');
-      }
-
-      // Render pages and prepare inbox archives before disk mutations.
-      const plannedDirs = new Set<string>();
-      const plannedPageWrites: Array<{ relPath: string; rendered: string }> = [];
-      const touchedPageSet = new Set<string>();
-      const touchedGitSet = new Set<string>();
-
-      for (const change of proposal.changes) {
-        const dir = dirname(change.path);
-        if (dir && dir !== '.') plannedDirs.add(dir);
-        let existingV2: WikiFrontmatterV2Fields | undefined;
-        if (change.action === 'update') {
-          try {
-            const existingRaw = readBoundedRegularFile(
-              join(canonicalRoot, ...change.path.split('/')),
-              BOT_MEMORY_MAX_FILE_BYTES,
-            ).buf.toString('utf8');
-            const parsedExisting = parseWikiFrontmatter(existingRaw);
-            existingV2 = extractWikiFrontmatterV2Fields(parsedExisting.ok ? parsedExisting.data : undefined);
-          } catch {
-            // If unreadable, proceed with v1 fields only.
-          }
-        }
-        const rendered = renderFormalPageMarkdown({
-          title: change.title,
-          type: change.category,
-          updated: dateStr,
-          summary: change.summary,
-          sources: change.sources,
-          v2: existingV2,
-          body: change.afterBody,
-        });
-        if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {
-          throw new BotMemoryError(413, 'file_too_large');
-        }
-        plannedPageWrites.push({ relPath: change.path, rendered });
-        touchedPageSet.add(change.path);
-        touchedGitSet.add(change.path);
-      }
-
-      const plannedArchives: Array<{
-        relPath: string;
-        absPath: string;
-        raw: string;
-        archiveRel: string;
-        archivedRaw: string;
-        key: string;
-      }> = [];
-      const allocatedArchivePaths = new Set<string>();
-      const expectedInboxKeys = proposal.processedInboxKeys !== undefined
-        ? new Set(proposal.processedInboxKeys)
-        : null;
-      for (const relPath of proposal.processedInboxPaths) {
-        try {
-          const verified = resolveAndVerifyRelativePath(canonicalRoot, relPath, { mustExist: true });
-          const st = tryLstat(verified.absPath);
-          if (!st || st.isSymbolicLink() || !st.isFile()) continue;
-          const raw = readBoundedRegularFile(verified.absPath, BOT_MEMORY_MAX_FILE_BYTES).buf.toString('utf8');
-          const key = inboxItemKey(relPath, raw);
-          // Skip archiving if the user edited this inbox note after proposal creation so new edits are never lost.
-          if (expectedInboxKeys && !expectedInboxKeys.has(key)) {
-            continue;
-          }
-          plannedDirs.add('inbox/archive');
-          let archiveRel = allocateArchivePath(canonicalRoot, basename(relPath));
-          let suffixIdx = 2;
-          while (allocatedArchivePaths.has(archiveRel)) {
-            const stem = basename(relPath).replace(/\.md$/, '');
-            archiveRel = `inbox/archive/${stem}-${suffixIdx}.md`;
-            suffixIdx += 1;
-          }
-          allocatedArchivePaths.add(archiveRel);
-          const archivedRaw = sanitizeCompiledText(
-            rewriteArchivedInboxRelativeLinks(canonicalRoot, relPath, raw),
-          );
-          plannedArchives.push({
-            relPath,
-            absPath: verified.absPath,
-            raw,
-            archiveRel,
-            archivedRaw,
-            key,
+        if (proposal.changes.length > 0 && selectedChanges.length === 0) {
+          const settlement: BotMemoryProposalPendingSettlement = {
+            proposalId: proposal.id, kind: 'rejected', processedInbox: [],
+            skippedInbox: [...(proposal.processedInboxKeys ?? []), ...(proposal.skippedInboxKeys ?? [])],
+            processedTraces: [],
+            skippedTraces: [...(proposal.processedTraceKeys ?? proposal.processedTraceSessionIds),
+              ...(proposal.skippedTraceKeys ?? proposal.skippedTraceSessionIds)],
+            memoryProgress: proposal.memoryProgress?.map((update) => ({ ...update, kind: 'ignored' as const })),
+          };
+          const rejected: BotMemoryProposal = { ...proposal, status: 'rejected', resolvedAt,
+            resolvedBy: proposal.submittedBy ?? resolvedBy };
+          await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+            const freshStore = readBotMemoryProposalStore(resolved.stateDir, appId);
+            if (freshStore.pending?.id !== proposal.id) throw new BotMemoryError(409, 'proposal_not_pending');
+            freshStore.pending = null;
+            freshStore.lastResolved = rejected;
+            freshStore.pendingSettlement = settlement;
+            writeBotMemoryProposalStore(resolved.stateDir, appId, freshStore);
+            applyMemoryProgressUpdates(resolved.stateDir, appId, proposal.id, settlement.memoryProgress ?? []);
+            if (settlement.memoryProgress?.length) fresh.lastProgressTransactionId = proposal.id;
+            applyProposalSettlementToState(fresh, settlement);
           });
-          touchedGitSet.add(relPath);
-          touchedGitSet.add(archiveRel);
-        } catch (err) {
-          if (err instanceof BotMemoryError && err.code === 'page_not_found') continue;
-          throw err;
+          resolvedProposal = rejected;
+          return;
         }
-      }
 
-      const touchedPages = [...touchedPageSet].sort(compareAscii);
-      const consumedTraceKeys = proposal.processedTraceKeys ?? proposal.processedTraceSessionIds;
-      const skippedTraceKeys = proposal.skippedTraceKeys ?? proposal.skippedTraceSessionIds;
-      const newlyProcessedInbox = plannedArchives.map((a) => a.key);
-      const pageRefs = touchedPages.map((p) => `\`${p}\``).join(', ');
-      const logSummary = [
-        `Approved proposal ${proposal.id}: ${newlyProcessedInbox.length} inbox note(s) and ${consumedTraceKeys.length} trace(s)`,
-        skippedTraceKeys.length > 0 ? `(skipped ${skippedTraceKeys.length})` : '',
-        touchedPages.length > 0 ? `into ${pageRefs}` : '(no page updates)',
-      ].filter(Boolean).join(' ') + '.';
-      const nextLogContent = appendLogEntry(canonicalRoot, dateStr, logSummary);
-      touchedGitSet.add('index.md');
-      touchedGitSet.add('log.md');
-      const touchedGitPaths = [...touchedGitSet].sort(compareAscii);
+        if (!sameCanonicalWikiPath(proposal.wikiRoot, canonicalRoot)) {
+          const res = await markConflictLocked(proposal, [proposal.wikiRoot], resolvedAt);
+          if (!res.updated) {
+            throw new BotMemoryError(409, 'proposal_not_pending', { status: res.latestStatus ?? 'resolved' });
+          }
+          resolvedProposal = res.proposal;
+          conflictErr = new BotMemoryError(409, 'proposal_conflict', {
+            conflictPaths: [proposal.wikiRoot],
+            proposal: res.proposal,
+          });
+          return;
+        }
 
-      const repoState = await inspectGitRepoState(canonicalRoot, resolved.homeDir);
-      if (repoState === 'git_error') {
-        throw new BotMemoryError(500, 'git_commit_failed');
-      }
-      const hasGitRepo = repoState === 'git_repo';
-      if (hasGitRepo) {
-        const headProbe = await probeGitHead(canonicalRoot, resolved.homeDir);
-        if (headProbe.status === 'error') {
+        // Re-verify every target path before touching disk.
+        const conflictPaths: string[] = [];
+        for (const change of selectedChanges) {
+          try {
+            if (change.action === 'create') {
+              const verified = resolveAndVerifyRelativePath(canonicalRoot, change.path, { mustExist: false });
+              if (verified.stat) {
+                conflictPaths.push(change.path);
+              }
+            } else {
+              const verified = resolveAndVerifyRelativePath(canonicalRoot, change.path, { mustExist: true });
+              const raw = readBoundedRegularFile(verified.absPath, BOT_MEMORY_MAX_FILE_BYTES).buf.toString('utf8');
+              if (!change.beforeEtag || sha256Hex(raw) !== change.beforeEtag) {
+                conflictPaths.push(change.path);
+              }
+            }
+          } catch {
+            conflictPaths.push(change.path);
+          }
+        }
+
+        if (conflictPaths.length > 0) {
+          const res = await markConflictLocked(proposal, conflictPaths, resolvedAt);
+          if (!res.updated) {
+            throw new BotMemoryError(409, 'proposal_not_pending', { status: res.latestStatus ?? 'resolved' });
+          }
+          resolvedProposal = res.proposal;
+          conflictErr = new BotMemoryError(409, 'proposal_conflict', {
+            conflictPaths,
+            proposal: res.proposal,
+          });
+          return;
+        }
+
+        const preState = readBotMemoryState(resolved.stateDir, appId);
+        if (preState.pendingSettlement) {
+          throw new BotMemoryError(409, 'pending_settlement_unresolved');
+        }
+
+        // Render pages and prepare inbox archives before disk mutations.
+        const plannedDirs = new Set<string>();
+        const plannedPageWrites: Array<{ relPath: string; rendered: string }> = [];
+        const touchedPageSet = new Set<string>();
+        const touchedGitSet = new Set<string>();
+        const unwrittenPaths = new Set(proposal.changes.filter((change, index) =>
+          change.action === 'create' && choices[index] !== 'write').map((change) => change.path));
+
+        for (const change of selectedChanges) {
+          const dir = dirname(change.path);
+          if (dir && dir !== '.') plannedDirs.add(dir);
+          let existingV2: WikiFrontmatterV2Fields | undefined;
+          if (change.action === 'update') {
+            try {
+              const existingRaw = readBoundedRegularFile(
+                join(canonicalRoot, ...change.path.split('/')),
+                BOT_MEMORY_MAX_FILE_BYTES,
+              ).buf.toString('utf8');
+              const parsedExisting = parseWikiFrontmatter(existingRaw);
+              existingV2 = extractWikiFrontmatterV2Fields(parsedExisting.ok ? parsedExisting.data : undefined);
+            } catch {
+              // If unreadable, proceed with v1 fields only.
+            }
+          }
+          const rendered = renderFormalPageMarkdown({
+            title: change.title,
+            type: change.category,
+            updated: dateStr,
+            summary: removeUnwrittenProposalLinks(canonicalRoot, change.path, change.summary, unwrittenPaths),
+            sources: change.sources,
+            v2: existingV2,
+            body: removeUnwrittenProposalLinks(canonicalRoot, change.path, change.afterBody, unwrittenPaths),
+          });
+          if (Buffer.byteLength(rendered, 'utf8') > BOT_MEMORY_MAX_FILE_BYTES) {
+            throw new BotMemoryError(413, 'file_too_large');
+          }
+          plannedPageWrites.push({ relPath: change.path, rendered });
+          touchedPageSet.add(change.path);
+          touchedGitSet.add(change.path);
+        }
+
+        const plannedArchives: Array<{
+          relPath: string;
+          absPath: string;
+          raw: string;
+          archiveRel: string;
+          archivedRaw: string;
+          key: string;
+        }> = [];
+        const allocatedArchivePaths = new Set<string>();
+        const selectedInboxPaths = proposal.changes.length === 0 ? new Set(proposal.processedInboxPaths)
+          : new Set(proposal.processedInboxPaths.filter((path) => {
+            const stem = basename(path, '.md');
+            return selectedChanges.some((change) => change.sourceInboxPaths
+              ? change.sourceInboxPaths.includes(path) : change.sources.includes(`inbox:${sanitizeSourceRef(stem)}`));
+          }));
+        const expectedInboxKeys = proposal.processedInboxKeys !== undefined
+          ? new Set(proposal.processedInboxKeys)
+          : null;
+        for (const relPath of proposal.processedInboxPaths) {
+          if (!selectedInboxPaths.has(relPath)) continue;
+          try {
+            const verified = resolveAndVerifyRelativePath(canonicalRoot, relPath, { mustExist: true });
+            const st = tryLstat(verified.absPath);
+            if (!st || st.isSymbolicLink() || !st.isFile()) continue;
+            const raw = readBoundedRegularFile(verified.absPath, BOT_MEMORY_MAX_FILE_BYTES).buf.toString('utf8');
+            const key = inboxItemKey(relPath, raw);
+            // Skip archiving if the user edited this inbox note after proposal creation so new edits are never lost.
+            if (expectedInboxKeys && !expectedInboxKeys.has(key)) {
+              continue;
+            }
+            plannedDirs.add('inbox/archive');
+            let archiveRel = allocateArchivePath(canonicalRoot, basename(relPath));
+            let suffixIdx = 2;
+            while (allocatedArchivePaths.has(archiveRel)) {
+              const stem = basename(relPath).replace(/\.md$/, '');
+              archiveRel = `inbox/archive/${stem}-${suffixIdx}.md`;
+              suffixIdx += 1;
+            }
+            allocatedArchivePaths.add(archiveRel);
+            const archivedRaw = sanitizeCompiledText(
+              rewriteArchivedInboxRelativeLinks(canonicalRoot, relPath, raw),
+            );
+            plannedArchives.push({
+              relPath,
+              absPath: verified.absPath,
+              raw,
+              archiveRel,
+              archivedRaw,
+              key,
+            });
+            touchedGitSet.add(relPath);
+            touchedGitSet.add(archiveRel);
+          } catch (err) {
+            if (err instanceof BotMemoryError && err.code === 'page_not_found') continue;
+            throw err;
+          }
+        }
+
+        const touchedPages = [...touchedPageSet].sort(compareAscii);
+        const writtenSessionIds = new Set(proposal.processedTraceSessionIds.filter((id) =>
+          proposal.changes.length === 0 || selectedChanges.some((change) => proposalChangeReferencesTrace(proposal, change, id))));
+        const consumedTraceKeys = proposal.processedTraceSessionIds.flatMap((id, index) => writtenSessionIds.has(id)
+          ? [proposal.processedTraceKeys?.[index] ?? id] : []);
+        const skippedTraceKeys = [
+          ...(proposal.skippedTraceKeys ?? proposal.skippedTraceSessionIds),
+          ...proposal.processedTraceSessionIds.flatMap((id, index) => !writtenSessionIds.has(id)
+            ? [proposal.processedTraceKeys?.[index] ?? id] : []),
+        ];
+        const skippedInboxKeys = [...(proposal.skippedInboxKeys ?? []), ...(proposal.processedInboxKeys ?? [])
+          .filter((key) => ![...selectedInboxPaths].some((path) => key.startsWith(`${path}@`)))];
+        const selectedProgress = proposal.memoryProgress?.map((update) => ({ ...update,
+          kind: writtenSessionIds.has(update.sessionId) ? 'written' as const : 'ignored' as const }));
+        const newlyProcessedInbox = plannedArchives.map((a) => a.key);
+        const pageRefs = touchedPages.map((p) => `\`${p}\``).join(', ');
+        const logSummary = [
+          `Approved proposal ${proposal.id}: ${newlyProcessedInbox.length} inbox note(s) and ${consumedTraceKeys.length} trace(s)`,
+          skippedTraceKeys.length > 0 ? `(skipped ${skippedTraceKeys.length})` : '',
+          touchedPages.length > 0 ? `into ${pageRefs}` : '(no page updates)',
+        ].filter(Boolean).join(' ') + '.';
+        const nextLogContent = appendLogEntry(canonicalRoot, dateStr, logSummary);
+        touchedGitSet.add('index.md');
+        touchedGitSet.add('log.md');
+        const touchedGitPaths = [...touchedGitSet].sort(compareAscii);
+
+        const repoState = await inspectGitRepoState(canonicalRoot, resolved.homeDir);
+        if (repoState === 'git_error') {
           throw new BotMemoryError(500, 'git_commit_failed');
         }
-        const conflictCheck = await checkGitStagedConflicts(
-          canonicalRoot,
-          resolved.homeDir,
-          touchedGitPaths,
-          headProbe.status,
-        );
-        if (!conflictCheck.ok) {
-          throw new BotMemoryError(conflictCheck.status, conflictCheck.error);
-        }
-      }
-
-      const backup = new WikiBackupTracker(canonicalRoot);
-      for (const w of plannedPageWrites) {
-        backup.snapshot(w.relPath);
-        backup.recordWritten(w.relPath, w.rendered);
-      }
-      for (const arch of plannedArchives) {
-        backup.snapshot(arch.relPath);
-        backup.snapshot(arch.archiveRel);
-        backup.recordDeleted(arch.relPath);
-        backup.recordWritten(arch.archiveRel, arch.archivedRaw);
-      }
-      backup.snapshot('index.md');
-      backup.snapshot('log.md');
-      backup.recordWritten('log.md', nextLogContent);
-
-      let lintWarnings = 0;
-      let commitSha: string | null = null;
-      try {
-        for (const dir of [...plannedDirs].sort(compareAscii)) {
-          backup.ensureDir(dir);
-        }
-        for (const w of plannedPageWrites) {
-          writeWikiFileSafe(canonicalRoot, w.relPath, w.rendered);
-        }
-        for (const arch of plannedArchives) {
-          const archiveAbs = join(canonicalRoot, ...arch.archiveRel.split('/'));
-          if (arch.archivedRaw === arch.raw) {
-            renameSync(arch.absPath, archiveAbs);
-          } else {
-            writeWikiFileSafe(canonicalRoot, arch.archiveRel, arch.archivedRaw);
-            unlinkSync(arch.absPath);
-          }
-        }
-        writeWikiFileSafe(canonicalRoot, 'log.md', nextLogContent);
-        const rebuilt = rebuildIndexMarkdown(canonicalRoot);
-        backup.recordWritten('index.md', rebuilt.content);
-        writeWikiFileSafe(canonicalRoot, 'index.md', rebuilt.content);
-
-        const lint = lintCompiledWiki(canonicalRoot, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES });
-        const lintIssues = lintReportIssues(lint);
-        if (lintIssues.length > 0) {
-          throw new BotMemoryError(409, 'lint_failed', { errors: lintIssues });
-        }
-        lintWarnings = lint.warnings.length;
-
+        const hasGitRepo = repoState === 'git_repo';
+        let preCommitHead: string | null = null;
+        let preCommitHeadStatus: 'present' | 'unborn' | undefined;
+        let preIndexEntries: Record<string, PendingSettlementPreIndexEntry | null> | undefined;
         if (hasGitRepo) {
-          const commitRes = await gitCommitExactPaths(
+          const headProbe = await probeGitHead(canonicalRoot, resolved.homeDir);
+          if (headProbe.status === 'error') {
+            throw new BotMemoryError(500, 'git_commit_failed');
+          }
+          const conflictCheck = await checkGitStagedConflicts(
             canonicalRoot,
             resolved.homeDir,
             touchedGitPaths,
-            `memory proposal ${proposal.id}: ${touchedPages.length} page(s)`,
-            { trailer: `Botmux-Memory-Proposal: ${proposal.id}`, requireGitRepo: true },
+            headProbe.status,
           );
-          if (!commitRes.ok) {
-            if (commitRes.error === 'git_reset_failed') {
-              throw new BotMemoryError(commitRes.status, 'git_reset_failed', {
-                paths: commitRes.failedPaths,
-                indexDirty: true,
+          if (!conflictCheck.ok) {
+            throw new BotMemoryError(conflictCheck.status, conflictCheck.error);
+          }
+          preCommitHeadStatus = headProbe.status;
+          preCommitHead = headProbe.status === 'present' ? headProbe.sha : null;
+          const preIndex = await readGitIndexEntries(canonicalRoot, resolved.homeDir, touchedGitPaths);
+          if (!preIndex.ok) throw new BotMemoryError(500, 'git_commit_failed');
+          preIndexEntries = preIndex.entries;
+        }
+
+        const backup = new WikiBackupTracker(canonicalRoot);
+        for (const w of plannedPageWrites) {
+          backup.snapshot(w.relPath);
+          backup.recordWritten(w.relPath, w.rendered);
+        }
+        for (const arch of plannedArchives) {
+          backup.snapshot(arch.relPath);
+          backup.snapshot(arch.archiveRel);
+          backup.recordDeleted(arch.relPath);
+          backup.recordWritten(arch.archiveRel, arch.archivedRaw);
+        }
+        backup.snapshot('index.md');
+        backup.snapshot('log.md');
+        backup.recordWritten('log.md', nextLogContent);
+
+        const summary: BotMemoryCompileSummary = {
+          compiledAt: resolvedAt,
+          changed: touchedPages.length > 0 || newlyProcessedInbox.length > 0,
+          processedInbox: newlyProcessedInbox.length,
+          processedTraces: consumedTraceKeys.length,
+          skippedTraces: skippedTraceKeys.length,
+          touchedPages,
+        };
+        const journal = backup.writeRecoveryJournal(resolved.stateDir, proposal.id, { includeUnwrittenSnapshots: true });
+        let journalEntries = journal.entries;
+        const pending: PendingCompileSettlement = {
+          batchId: proposal.id, stage: 'applying', repoMode: hasGitRepo ? 'git' : 'plain',
+          runId: `proposal-${proposal.id}`, wikiRoot: canonicalRoot, preCommitHead,
+          ...(preCommitHeadStatus ? { preCommitHeadStatus } : {}), hasGitRepo, compiledAt: resolvedAt,
+          newlyProcessedInbox, blockedInboxKeys: skippedInboxKeys,
+          proposalResolution: { proposalId: proposal.id, resolvedAt, resolvedBy: proposal.submittedBy ?? resolvedBy },
+          consumedTraceKeys, skippedTraceKeys, memoryProgress: selectedProgress, touchedPages,
+          expectedFiles: journal.expectedFiles, stagedPaths: [], ...(preIndexEntries ? { preIndexEntries } : {}),
+          archivedInboxPaths: plannedArchives.map((arch) => ({ from: arch.relPath, to: arch.archiveRel, postSha256: sha256Hex(arch.archivedRaw) })),
+          journalDirIdentity: journal.journalDirIdentity, journalEntries: journal.entries,
+          createdDirs: [], rootIdentity: journal.rootIdentity, lintWarnings: 0, hasWikiMutations: true,
+          summary, isFinalBatch: false,
+        };
+        try {
+          await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+            if (fresh.pendingSettlement) throw new BotMemoryError(409, 'pending_settlement_unresolved');
+            fresh.pendingSettlement = pending;
+          });
+        } catch (error) {
+          cleanupTrustedJournalDir(resolved.stateDir, proposal.id, journal.entries, journal.journalDirIdentity);
+          backup.dispose();
+          throw error;
+        }
+
+        let lintWarnings = 0;
+        let commitSha: string | null = null;
+        try {
+          assertBotCurrent(appId, bot, resolved);
+          for (const dir of [...plannedDirs].sort(compareAscii)) {
+            backup.ensureDir(dir);
+          }
+          for (const w of plannedPageWrites) {
+            writeWikiFileSafe(canonicalRoot, w.relPath, w.rendered);
+          }
+          for (const arch of plannedArchives) {
+            const archiveAbs = join(canonicalRoot, ...arch.archiveRel.split('/'));
+            if (arch.archivedRaw === arch.raw) {
+              renameSync(arch.absPath, archiveAbs);
+            } else {
+              writeWikiFileSafe(canonicalRoot, arch.archiveRel, arch.archivedRaw);
+              unlinkSync(arch.absPath);
+            }
+          }
+          writeWikiFileSafe(canonicalRoot, 'log.md', nextLogContent);
+          const rebuilt = rebuildIndexMarkdown(canonicalRoot);
+          backup.recordWritten('index.md', rebuilt.content);
+          const beforeIndex = backup.buildUpdatedJournalExpectations(journalEntries);
+          journalEntries = beforeIndex.entries;
+          await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+            if (!fresh.pendingSettlement || isUnverifiablePendingSettlement(fresh.pendingSettlement)
+              || fresh.pendingSettlement.batchId !== proposal.id) throw new BotMemoryError(409, 'pending_settlement_unresolved');
+            fresh.pendingSettlement = { ...fresh.pendingSettlement, expectedFiles: beforeIndex.expectedFiles,
+              journalEntries: beforeIndex.entries, createdDirs: beforeIndex.createdDirs };
+          });
+          writeWikiFileSafe(canonicalRoot, 'index.md', rebuilt.content);
+
+          const lint = lintCompiledWiki(canonicalRoot, { maxFileBytes: BOT_MEMORY_MAX_FILE_BYTES });
+          const lintIssues = lintReportIssues(lint);
+          if (lintIssues.length > 0) {
+            throw new BotMemoryError(409, 'lint_failed', { errors: lintIssues });
+          }
+          lintWarnings = lint.warnings.length;
+          assertBotCurrent(appId, bot, resolved);
+
+          const committing = backup.buildUpdatedJournalExpectations(journalEntries);
+          journalEntries = committing.entries;
+          await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+            if (!fresh.pendingSettlement || isUnverifiablePendingSettlement(fresh.pendingSettlement)
+              || fresh.pendingSettlement.batchId !== proposal.id) throw new BotMemoryError(409, 'pending_settlement_unresolved');
+            fresh.pendingSettlement = { ...fresh.pendingSettlement, stage: 'committing',
+              expectedFiles: committing.expectedFiles, stagedPaths: hasGitRepo ? touchedGitPaths : [],
+              journalEntries: committing.entries, createdDirs: committing.createdDirs, lintWarnings };
+          });
+
+          if (hasGitRepo) {
+            const commitRes = await gitCommitExactPaths(
+              canonicalRoot,
+              resolved.homeDir,
+              touchedGitPaths,
+              `memory proposal ${proposal.id}: ${touchedPages.length} page(s)`,
+              { trailer: `Botmux-Memory-Batch: ${proposal.id}`, requireGitRepo: true },
+            );
+            if (!commitRes.ok) {
+              if (commitRes.error === 'git_reset_failed') {
+                throw new BotMemoryError(commitRes.status, 'git_reset_failed', {
+                  paths: commitRes.failedPaths,
+                  indexDirty: true,
+                });
+              }
+              throw new BotMemoryError(commitRes.status, commitRes.error);
+            }
+            if (!commitRes.committed) {
+              throw new BotMemoryError(500, 'git_commit_failed');
+            }
+            commitSha = commitRes.sha;
+          }
+          backup.dispose();
+        } catch (err) {
+          if (!(err instanceof BotMemoryError && err.code === 'git_reset_failed')) {
+            backup.restore();
+            try { await reconcilePendingSettlement(appId, canonicalRoot, resolved); } catch { /* preserve journal for retry */ }
+          }
+          throw err;
+        }
+
+        passedCommit = true;
+        proposalAfterCommitHook?.();
+
+        const settlement: BotMemoryProposalPendingSettlement = {
+          proposalId: proposal.id,
+          kind: 'applied',
+          processedInbox: newlyProcessedInbox,
+          skippedInbox: skippedInboxKeys,
+          processedTraces: consumedTraceKeys,
+          skippedTraces: skippedTraceKeys,
+          memoryProgress: selectedProgress,
+          compiledAt: resolvedAt,
+          summary,
+          lintWarnings,
+        };
+        let persistedApplied: BotMemoryProposal = {
+          ...proposal,
+          status: 'applied',
+          resolvedAt,
+          resolvedBy: proposal.submittedBy ?? resolvedBy,
+          commitSha,
+        };
+
+        await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+          const freshStore = readBotMemoryProposalStore(resolved.stateDir, appId);
+          if (freshStore.pending?.id === proposal.id) {
+            persistedApplied = {
+              ...proposal,
+              ...(freshStore.pending.cardMessageId ? { cardMessageId: freshStore.pending.cardMessageId } : {}),
+              ...(freshStore.pending.ownerOpenId ? { ownerOpenId: freshStore.pending.ownerOpenId } : {}),
+              status: 'applied',
+              resolvedAt,
+              resolvedBy: freshStore.pending.submittedBy ?? proposal.submittedBy ?? resolvedBy,
+              commitSha,
+            };
+            freshStore.pending = null;
+            freshStore.lastResolved = persistedApplied;
+            freshStore.pendingSettlement = settlement;
+            writeBotMemoryProposalStore(resolved.stateDir, appId, freshStore);
+          }
+          applyMemoryProgressUpdates(resolved.stateDir, appId, proposal.id, settlement.memoryProgress ?? []);
+          if (settlement.memoryProgress?.length) fresh.lastProgressTransactionId = proposal.id;
+          applyProposalSettlementToState(fresh, settlement);
+          if (fresh.pendingSettlement && !isUnverifiablePendingSettlement(fresh.pendingSettlement)
+            && fresh.pendingSettlement.batchId === proposal.id) fresh.pendingSettlement = null;
+        });
+
+        cleanupTrustedJournalDir(resolved.stateDir, proposal.id, journalEntries, journal.journalDirIdentity);
+        activeOwnerNoteKeys(canonicalRoot, resolved.stateDir, appId);
+
+        resolvedProposal = persistedApplied;
+      } catch (error) {
+        // Only release choices after rollback is verifiably complete. A persisted
+        // reset marker makes removal of this proposal's rejections restartable.
+        if (choicesPersisted && !passedCommit && !(error instanceof BotMemoryError && error.code === 'git_reset_failed')) {
+          try {
+            const state = await reconcilePendingSettlement(appId, inspected.canonicalRoot, resolved);
+            if (!state.pendingSettlement) {
+              await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, () => {
+                const freshStore = readBotMemoryProposalStore(resolved.stateDir, appId);
+                if (freshStore.pending?.id !== proposalId || freshStore.pending.status !== 'pending') return;
+                freshStore.pending.retryResetPending = true;
+                writeBotMemoryProposalStore(resolved.stateDir, appId, freshStore);
+                finishProposalRetryReset(resolved.stateDir, appId, freshStore);
               });
             }
-            throw new BotMemoryError(commitRes.status, commitRes.error);
-          }
-          if (!commitRes.committed) {
-            throw new BotMemoryError(500, 'git_commit_failed');
-          }
-          commitSha = commitRes.sha;
+          } catch { /* Keep the journal or reset marker for recovery. */ }
         }
-        backup.dispose();
-      } catch (err) {
-        if (!(err instanceof BotMemoryError && err.code === 'git_reset_failed')) {
-          backup.restore();
-        }
-        throw err;
+        throw error;
       }
-
-      const summary: BotMemoryCompileSummary = {
-        compiledAt: resolvedAt,
-        changed: touchedPages.length > 0 || newlyProcessedInbox.length > 0,
-        processedInbox: newlyProcessedInbox.length,
-        processedTraces: consumedTraceKeys.length,
-        skippedTraces: skippedTraceKeys.length,
-        touchedPages,
-      };
-      const settlement: BotMemoryProposalPendingSettlement = {
-        proposalId: proposal.id,
-        kind: 'applied',
-        processedInbox: newlyProcessedInbox,
-        skippedInbox: [],
-        processedTraces: consumedTraceKeys,
-        skippedTraces: skippedTraceKeys,
-        compiledAt: resolvedAt,
-        summary,
-        lintWarnings,
-      };
-      let persistedApplied: BotMemoryProposal = {
-        ...proposal,
-        status: 'applied',
-        resolvedAt,
-        resolvedBy,
-        commitSha,
-      };
-
-      await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
-        const freshStore = readBotMemoryProposalStore(resolved.stateDir, appId);
-        if (freshStore.pending?.id === proposal.id) {
-          persistedApplied = {
-            ...proposal,
-            ...(freshStore.pending.cardMessageId ? { cardMessageId: freshStore.pending.cardMessageId } : {}),
-            ...(freshStore.pending.ownerOpenId ? { ownerOpenId: freshStore.pending.ownerOpenId } : {}),
-            status: 'applied',
-            resolvedAt,
-            resolvedBy,
-            commitSha,
-          };
-          freshStore.pending = null;
-          freshStore.lastResolved = persistedApplied;
-          freshStore.pendingSettlement = settlement;
-          writeBotMemoryProposalStore(resolved.stateDir, appId, freshStore);
-        }
-        applyProposalSettlementToState(fresh, settlement);
-      });
-
-      resolvedProposal = persistedApplied;
     });
   } catch (err) {
     // If wiki became disabled/invalid after proposal creation, mark pending proposal as conflict.
@@ -2388,9 +2778,33 @@ export async function approveBotMemoryProposal(
       const store = readBotMemoryProposalStore(resolved.stateDir, appId);
       if (store.pending?.id === proposalId) {
         verifyProposalCallbackRef(store.pending, opts);
+        const choices = opts?.choices ?? store.pending.changes.map(() => 'write' as const);
+        if ((opts?.choices?.length === 0 && !store.pending.submittedChoices) || !Array.isArray(choices) || choices.length !== store.pending.changes.length
+          || !choices.every((choice) => choice === 'write' || choice === 'skip' || choice === 'never')) {
+          throw new BotMemoryError(400, 'invalid_proposal_choices');
+        }
+        await withQueuedLock(resolved.stateDir, wikiLockStem(store.pending.wikiRoot), resolved.lockWaitMs, async () => {
+          await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, () => {
+            if (resolved.current && !resolved.current()) throw new BotMemoryError(409, 'configuration_changed');
+            const latest = readBotMemoryProposalStore(resolved.stateDir, appId);
+            if (latest.pending?.id !== proposalId) throw new BotMemoryError(409, 'proposal_not_pending');
+            if (latest.pending.submittedChoices && JSON.stringify(latest.pending.submittedChoices) !== JSON.stringify(choices)) {
+              throw new BotMemoryError(409, 'proposal_choices_conflict');
+            }
+            latest.pending.submittedChoices = [...choices];
+            latest.pending.submittedAt ??= resolved.now().toISOString();
+            latest.pending.submittedBy ??= resolvedBy;
+            writeBotMemoryProposalStore(resolved.stateDir, appId, latest);
+            persistProposalRejections(resolved.stateDir, appId, latest.pending);
+            latest.pending.rejectionsRecorded = true;
+            writeBotMemoryProposalStore(resolved.stateDir, appId, latest);
+          });
+        });
+        const latest = readBotMemoryProposalStore(resolved.stateDir, appId).pending;
+        if (!latest || latest.id !== proposalId) throw new BotMemoryError(409, 'proposal_not_pending');
         const res = await markConflictLocked(
-          store.pending,
-          [store.pending.wikiRoot],
+          latest,
+          [latest.wikiRoot],
           resolved.now().toISOString(),
         );
         if (!res.updated) {
@@ -2430,9 +2844,11 @@ export async function rejectBotMemoryProposal(
   }
   const resolved = resolveOptions(opts);
   const resolvedBy = opts?.resolvedBy ?? 'dashboard';
+  const initialBot = getRegisteredBotOrThrow(appId);
   let rejectedProposal!: BotMemoryProposal;
 
   const rejectUnderStateLock = () => updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+    assertBotCurrent(appId, initialBot, resolved);
     const store = readBotMemoryProposalStore(resolved.stateDir, appId);
     const proposal = store.pending?.id === proposalId
       ? store.pending
@@ -2444,12 +2860,13 @@ export async function rejectBotMemoryProposal(
       throw new BotMemoryError(409, 'proposal_not_pending', { status: proposal.status });
     }
     verifyProposalCallbackRef(proposal, opts);
+    if (proposal.submittedChoices) throw new BotMemoryError(409, 'proposal_choices_conflict');
 
     const traceKeysToSkip = [
       ...(proposal.processedTraceKeys ?? proposal.processedTraceSessionIds),
       ...(proposal.skippedTraceKeys ?? proposal.skippedTraceSessionIds),
     ];
-    const inboxKeysToSkip = proposal.processedInboxKeys ? [...proposal.processedInboxKeys] : [];
+    const inboxKeysToSkip = [...(proposal.processedInboxKeys ?? []), ...(proposal.skippedInboxKeys ?? [])];
     const settlement: BotMemoryProposalPendingSettlement = {
       proposalId: proposal.id,
       kind: 'rejected',
@@ -2457,6 +2874,7 @@ export async function rejectBotMemoryProposal(
       skippedInbox: inboxKeysToSkip,
       processedTraces: [],
       skippedTraces: traceKeysToSkip,
+      memoryProgress: proposal.memoryProgress?.map((update) => ({ ...update, kind: 'ignored' as const })),
     };
 
     rejectedProposal = {
@@ -2469,6 +2887,8 @@ export async function rejectBotMemoryProposal(
     store.lastResolved = rejectedProposal;
     store.pendingSettlement = settlement;
     writeBotMemoryProposalStore(resolved.stateDir, appId, store);
+    applyMemoryProgressUpdates(resolved.stateDir, appId, proposal.id, settlement.memoryProgress ?? []);
+    if (settlement.memoryProgress?.length) fresh.lastProgressTransactionId = proposal.id;
     applyProposalSettlementToState(fresh, settlement);
   });
 
@@ -4841,33 +5261,37 @@ function fingerprintRegularFileOptional(absPath: string, maxBytes: number): Trac
   }
 }
 
-function hasLoadableTraceContent(
-  sessionDir: string,
-  meta: Pick<OncallTraceMeta, 'sessionId' | 'chatId' | 'larkAppId'>,
-): boolean {
-  // R4-P1-11: Unify discovery & loading predicates! If summary.json is oversized (> 512 KiB)
-  // or a symlink/non-regular file, `loadPendingTraceMaterial()` rejects it — so discovery MUST
-  // also reject it to prevent wrap-around starvation on 200 unloadable prefix directories.
-  const summaryFp = fingerprintRegularFileOptional(join(sessionDir, 'summary.json'), MAX_TRACE_META_BYTES);
-  if (!summaryFp) return false;
+let memoryTraceFullReadObserver: ((path: string) => void) | undefined;
+export function __testOnly_setMemoryTraceFullReadObserver(observer?: (path: string) => void): void {
+  memoryTraceFullReadObserver = observer;
+}
 
-  let hasAnyFile = false;
-  for (const name of ['summary.json', 'events.jsonl']) {
-    const st = tryLstat(join(sessionDir, name));
-    if (st && !st.isSymbolicLink() && st.isFile() && st.size > 0) {
-      hasAnyFile = true;
-      break;
+function readMemoryTraceEvents(sessionDir: string): { trace: MemoryTraceTurns; fingerprint: TraceFileFingerprint } | undefined {
+  try {
+    memoryTraceFullReadObserver?.(sessionDir);
+    const { buf, stat } = readBoundedRegularFile(join(sessionDir, 'events.jsonl'), Number.MAX_SAFE_INTEGER);
+    return {
+      trace: parseMemoryTraceTurns(buf.toString('utf8')),
+      fingerprint: { exists: true, dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, sha256: sha256Hex(buf) },
+    };
+  } catch (error) {
+    if (error instanceof BotMemoryError && error.code === 'page_not_found') {
+      return { trace: { turns: [], complete: true }, fingerprint: { exists: false } };
     }
+    return undefined;
   }
-  if (!hasAnyFile) return false;
-  // R3-P1-08: Exclude directories that only contain `session_closed` or empty/unusable
-  // metadata so unloadable prefixes cannot fill the 200-candidate cap and starve later traces.
-  const { fullText, eventsFingerprint } = readFullTraceSessionTextWithFingerprint(
-    sessionDir,
-    meta,
-    sanitizeCompiledText,
-  );
-  return Boolean(eventsFingerprint) && fullText.trim().length > 0;
+}
+
+function indexLegacyTraceCounts(keys: ReadonlySet<string>): Map<string, number[]> {
+  const counts = new Map<string, number[]>();
+  for (const key of keys) {
+    const match = /^(.*)(?:@t|-t)(\d+)$/.exec(key);
+    if (!match || !match[1] || !Number.isSafeInteger(Number(match[2]))) continue;
+    const values = counts.get(match[1]) ?? [];
+    values.push(Number(match[2]));
+    counts.set(match[1], values);
+  }
+  return counts;
 }
 
 interface ReadableInboxFile {
@@ -5167,26 +5591,6 @@ function recoverTrustedSessionForTrace(
   return { status: 'matched', session: s };
 }
 
-function isTraceKeyAlreadyConsumed(
-  sessionId: string,
-  traceKey: string,
-  processedTraces: ReadonlySet<string>,
-  skippedTraces: ReadonlySet<string>,
-): boolean {
-  const sanitizedKey = sanitizeSourceRef(traceKey);
-  const sanitizedSessionId = sanitizeSourceRef(sessionId);
-  return (
-    processedTraces.has(sessionId)
-    || processedTraces.has(traceKey)
-    || processedTraces.has(sanitizedKey)
-    || processedTraces.has(sanitizedSessionId)
-    || skippedTraces.has(sessionId)
-    || skippedTraces.has(traceKey)
-    || skippedTraces.has(sanitizedKey)
-    || skippedTraces.has(sanitizedSessionId)
-  );
-}
-
 interface TraceDiscoveryResult {
   candidates: PendingTraceCandidate[];
   nextCursor: TraceScanCursor | null;
@@ -5197,6 +5601,10 @@ interface TraceDiscoveryResult {
   coveredSkippedKeys: Set<string>;
   restrictedSessions: Set<string>;
   trustedIndex: TrustedSessionIndex;
+  migrations: Map<string, MemoryProgressEntry>;
+  expiredProgress: Map<string, string>;
+  emptyProgress: Map<string, { sessionDir: string; dirDev: number; dirIno: number;
+    from: MemoryTurnCursor | null; to: MemoryTurnCursor; meta: TraceFileFingerprint; events: TraceFileFingerprint }>;
 }
 
 /**
@@ -5236,6 +5644,9 @@ async function discoverPendingTraceCandidates(
     coveredSkippedKeys: new Set(),
     restrictedSessions: new Set(),
     trustedIndex: emptyTrustedIndex,
+    migrations: new Map(),
+    expiredProgress: new Map(),
+    emptyProgress: new Map(),
   };
   if (!traceState.traceSupported || !traceState.traceEnabled || !traceState.resolvedTraceDir) {
     return empty;
@@ -5302,6 +5713,15 @@ async function discoverPendingTraceCandidates(
   }
 
   const candidatesBySession = new Map<string, PendingTraceCandidate>();
+  const progress = readMemoryProgress(resolved.stateDir, appId);
+  const processedCounts = indexLegacyTraceCounts(processedTraces);
+  const skippedCounts = indexLegacyTraceCounts(skippedTraces);
+  const migrations = new Map<string, MemoryProgressEntry>();
+  const expiredProgress = new Map<string, string>();
+  const emptyProgress: TraceDiscoveryResult['emptyProgress'] = new Map();
+  const seenSessionDirs = new Map<string, string>();
+  const ambiguousSessionIds = new Set<string>();
+  let incompleteSessionIdentityScan = false;
   const existingSkippedKeysOnDisk = new Set<string>();
   const activeWatermark =
     skippedWatermark && sameCanonicalWikiPath(skippedWatermark.traceDir, rootAbs)
@@ -5341,18 +5761,28 @@ async function discoverPendingTraceCandidates(
       realSessionDir = canonicalWikiRealpath(sessionAbs);
       if (!isPathInsideRoot(realSessionDir, rootAbs)) return;
     } catch {
+      incompleteSessionIdentityScan = true;
       markEarliestUnresolved(day, folder, fromOrderedScan);
       return;
     }
     const metaRead = safeReadTraceMetaWithFingerprint(realSessionDir);
     if (!metaRead) {
+      incompleteSessionIdentityScan = true;
       // Unreadable / temporarily corrupt meta.json could recover later; watermark must not cross it.
       markEarliestUnresolved(day, folder, fromOrderedScan);
       return;
     }
     const { meta } = metaRead;
     if (meta.larkAppId !== appId) return;
-    if (meta.expired === true) return;
+    const previouslySeen = seenSessionDirs.get(meta.sessionId);
+    if (previouslySeen && previouslySeen !== realSessionDir) ambiguousSessionIds.add(meta.sessionId);
+    else seenSessionDirs.set(meta.sessionId, realSessionDir);
+    if (meta.expired === true) {
+      if (progress.sessions[meta.sessionId] && !expiredProgress.has(meta.sessionId)) {
+        expiredProgress.set(meta.sessionId, realSessionDir);
+      }
+      return;
+    }
     if (
       (meta as { protectedGap?: boolean }).protectedGap === true
       || (meta as { pendingAppend?: unknown }).pendingAppend !== undefined
@@ -5408,9 +5838,6 @@ async function discoverPendingTraceCandidates(
       }
     }
 
-    if (isTraceKeyAlreadyConsumed(meta.sessionId, traceKey, processedTraces, skippedTraces) || coveredByWatermark) {
-      return;
-    }
     if (restrictedSessions.has(meta.sessionId) || isProtectedSession(meta.sessionId)) {
       markEarliestUnresolved(day, folder, fromOrderedScan);
       return;
@@ -5441,13 +5868,62 @@ async function discoverPendingTraceCandidates(
       markEarliestUnresolved(day, folder, fromOrderedScan);
       return;
     }
-    if (!hasLoadableTraceContent(realSessionDir, meta)) {
+    const existingProgress = progress.sessions[meta.sessionId];
+    if (existingProgress?.cursor && hasNewMemoryTurn(join(realSessionDir, 'events.jsonl'), existingProgress.cursor) === false) {
+      return;
+    }
+    const eventRead = readMemoryTraceEvents(realSessionDir);
+    if (!eventRead) {
+      markEarliestUnresolved(day, folder, fromOrderedScan);
+      return;
+    }
+    const { trace } = eventRead;
+    let entry = progress.sessions[meta.sessionId];
+    if (!entry) {
+      const safeId = sanitizeSourceRef(meta.sessionId);
+      const snapshotOnly = coveredByWatermark || processedTraces.has(meta.sessionId) || processedTraces.has(safeId)
+        || skippedTraces.has(meta.sessionId) || skippedTraces.has(safeId);
+      const legacyProcessed = [...(processedCounts.get(meta.sessionId) ?? []),
+        ...(safeId === meta.sessionId ? [] : processedCounts.get(safeId) ?? [])];
+      const legacySkipped = [...(skippedCounts.get(meta.sessionId) ?? []),
+        ...(safeId === meta.sessionId ? [] : skippedCounts.get(safeId) ?? [])];
+      const counts = [...legacyProcessed, ...legacySkipped];
+      if (snapshotOnly || counts.length) {
+        const migration = migrateLegacyMemoryBoundary({
+          trace, turnCount: meta.turnCount, retentionBoundary: meta.retentionBoundary,
+          legacyCounts: counts, snapshotOnly, now: resolved.now().toISOString(),
+        });
+        const isIgnored = coveredByWatermark || skippedTraces.has(meta.sessionId) || skippedTraces.has(safeId)
+          || skippedCounts.has(meta.sessionId) || skippedCounts.has(safeId);
+        const history = migrateLegacyMemoryHistory({ trace, boundary: migration, processedCounts: legacyProcessed,
+          skippedCounts: legacySkipped, snapshotOnly, fallbackIgnored: isIgnored });
+        entry = { cursor: migration.cursor, ...(history.length ? { history } : {}) };
+        progress.sessions[meta.sessionId] = entry;
+        migrations.set(meta.sessionId, entry);
+        if (migration.reason) logger.warn(`[bot-memory] legacy trace migration: session=${safeId} reason=${migration.reason} skippedTurns=${migration.skippedTurns}`);
+      }
+    }
+    const split = splitMemoryTraceTurns(trace.turns, entry?.cursor ?? null);
+    const eligible = excludeIgnoredMemoryTurns(trace.turns, entry?.history ?? []);
+    const allowed = new Set(eligible.flatMap((turn) => turn.records.map((record) => record.cursor.recordHash + ':' + record.cursor.endOffset)));
+    if (!split.added.some((turn) => turn.records.some((record) =>
+      record.messages.length > 0 && allowed.has(record.cursor.recordHash + ':' + record.cursor.endOffset)))) {
+      if ((existingProgress || !entry) && trace.complete && split.added.length > 0
+        && split.added.every((turn) => turn.records.every((record) => record.messages.length === 0))) {
+        emptyProgress.set(meta.sessionId, { sessionDir: realSessionDir, dirDev: dirSt.dev, dirIno: dirSt.ino,
+          from: existingProgress?.cursor ?? null, to: split.added.at(-1)!.cursor, meta: metaRead.fingerprint, events: eventRead.fingerprint });
+      }
+      return;
+    }
+    if (!fingerprintRegularFileOptional(join(realSessionDir, 'summary.json'), MAX_TRACE_META_BYTES)) {
       markEarliestUnresolved(day, folder, fromOrderedScan);
       return;
     }
 
     markEarliestUnresolved(day, folder, fromOrderedScan);
     candidatesBySession.set(meta.sessionId, {
+      memoryCursor: entry?.cursor ?? null,
+      memoryHistory: entry?.history,
       traceKey,
       sessionId: meta.sessionId,
       sessionDir: realSessionDir,
@@ -5476,6 +5952,9 @@ async function discoverPendingTraceCandidates(
       coveredSkippedKeys: new Set(),
       restrictedSessions,
       trustedIndex,
+      migrations,
+      expiredProgress,
+      emptyProgress: new Map(),
     };
   }
 
@@ -5511,12 +5990,14 @@ async function discoverPendingTraceCandidates(
       try {
         if (!isPathInsideRoot(canonicalWikiRealpath(dayAbs), rootAbs)) continue;
       } catch {
+        incompleteSessionIdentityScan = true;
         continue;
       }
       let sessionEntries;
       try {
         sessionEntries = readdirSync(dayAbs, { withFileTypes: true }).sort((a, b) => compareAscii(a.name, b.name));
       } catch {
+        incompleteSessionIdentityScan = true;
         continue;
       }
       for (const sessionEntry of sessionEntries) {
@@ -5591,6 +6072,8 @@ async function discoverPendingTraceCandidates(
   }
 
   const completedFullPass = !scanBudgetExhausted && candidates.length < MAX_PENDING_TRACE_CANDIDATES;
+  if (!completedFullPass || incompleteSessionIdentityScan) emptyProgress.clear();
+  for (const sessionId of ambiguousSessionIds) emptyProgress.delete(sessionId);
   const lastVisitedCursor: TraceScanCursor | null = scanProgress.lastVisited
     ? { traceDir: rootAbs, day: scanProgress.lastVisited.day, folder: scanProgress.lastVisited.folder }
     : null;
@@ -5613,6 +6096,9 @@ async function discoverPendingTraceCandidates(
     coveredSkippedKeys,
     restrictedSessions,
     trustedIndex,
+    migrations,
+    expiredProgress,
+    emptyProgress,
   };
 }
 
@@ -5677,12 +6163,19 @@ function loadPendingTraceMaterial(
   const summaryFp = fingerprintRegularFileOptional(join(realSessionDir, 'summary.json'), MAX_TRACE_META_BYTES);
   if (!summaryFp) return undefined;
 
-  const { fullText, titleHint, eventsFingerprint } = readFullTraceSessionTextWithFingerprint(
-    realSessionDir,
-    meta,
-    sanitizeCompiledText,
-  );
-  if (!eventsFingerprint || !fullText.trim()) return undefined;
+  const eventRead = readMemoryTraceEvents(realSessionDir);
+  if (!eventRead) return undefined;
+  const memoryOwnerOpenId = getStrictOwnerOpenId(appId) ?? null;
+  const selected = selectMemoryTraceBatch({
+    turns: eventRead.trace.turns,
+    cursor: candidate.memoryCursor ?? null,
+    ownerOpenId: memoryOwnerOpenId ?? undefined,
+    sanitize: sanitizeCompiledText,
+    maxChars: 12_000,
+    history: candidate.memoryHistory,
+  });
+  if (!selected.cursor) return undefined;
+  const eventsFingerprint = eventRead.fingerprint;
 
   const traceKey = meta.status === 'closed'
     ? meta.sessionId
@@ -5690,7 +6183,7 @@ function loadPendingTraceMaterial(
   const chatLabel = chatName && chatName !== chatId
     ? sanitizeCompiledText(sanitizeWikiSingleLine(chatName))
     : '';
-  const rawTitle = candidate.topicHint || titleHint || chatLabel || '对话整理';
+  const rawTitle = candidate.topicHint || chatLabel || '对话整理';
   const title = truncateChars(sanitizeCompiledText(sanitizeWikiSingleLine(rawTitle)) || '对话整理', 60);
 
   const snapshot: TraceSessionSnapshot = {
@@ -5713,7 +6206,11 @@ function loadPendingTraceMaterial(
     chatName,
     dayDir: candidate.dayDir,
     folderName: candidate.folderName,
-    promptText: fullText,
+    promptText: selected.text,
+    memoryCursor: selected.cursor,
+    memoryFromCursor: candidate.memoryCursor ?? null,
+    memoryOwnerOpenId,
+    memoryHasMore: selected.hasMore,
     snapshot,
   };
 }
@@ -5743,6 +6240,9 @@ function verifyTraceSessionSnapshot(
   liveProtection: ProtectedResultStore,
 ): void {
   if (!livePolicy.traceDir) {
+    throw new BotMemoryError(409, 'configuration_changed');
+  }
+  if (trace.memoryOwnerOpenId !== undefined && (getStrictOwnerOpenId(appId) ?? null) !== trace.memoryOwnerOpenId) {
     throw new BotMemoryError(409, 'configuration_changed');
   }
   if (!isTraceEligibleUnderPolicy(liveBot, livePolicy, trace)) {
@@ -5836,11 +6336,7 @@ function verifyTraceSessionSnapshot(
     throw new BotMemoryError(409, 'conflict');
   }
 
-  const { eventsFingerprint: liveEventsFp } = readFullTraceSessionTextWithFingerprint(
-    realSessionDir,
-    meta,
-    sanitizeCompiledText,
-  );
+  const liveEventsFp = readMemoryTraceEvents(realSessionDir)?.fingerprint;
   if (!liveEventsFp || !sameFileFingerprint(snap.events, liveEventsFp)) {
     throw new BotMemoryError(409, 'conflict');
   }
@@ -5855,14 +6351,16 @@ async function persistTraceScanStateIfChanged(
 ): Promise<PersistedBotMemoryState> {
   const cursorChanged = !sameTraceScanCursor(prevState.traceScanCursor, discovery.nextCursor);
   const shouldAdvanceSkippedWatermark =
-    discovery.safeSkippedWatermark !== null
+    discovery.migrations.size === 0
+    && discovery.safeSkippedWatermark !== null
     && resolvedTraceDir !== null
     && (
       prevState.skippedTraces.length >= MAX_STATE_HISTORY
       || discovery.coveredSkippedKeys.size >= MAX_STATE_HISTORY
     );
   const needsSkippedCompaction =
-    discovery.completedFullPass
+    discovery.migrations.size === 0
+    && discovery.completedFullPass
     && resolvedTraceDir !== null
     && prevState.skippedTraces.length > MAX_STATE_HISTORY;
   if (!cursorChanged && !shouldAdvanceSkippedWatermark && !needsSkippedCompaction) {
@@ -5887,7 +6385,7 @@ async function persistTraceScanStateIfChanged(
           }
         }
       }
-      if (discovery.completedFullPass && resolvedTraceDir && fresh.skippedTraces.length > MAX_STATE_HISTORY) {
+      if (needsSkippedCompaction && resolvedTraceDir && fresh.skippedTraces.length > MAX_STATE_HISTORY) {
         // R2-P1-08: Prune skipped keys that no longer exist on disk first so active skipped traces never roll off.
         const stillOnDisk = fresh.skippedTraces.filter((k) => discovery.existingSkippedKeysOnDisk.has(k));
         fresh.skippedTraces = stillOnDisk;
@@ -5896,6 +6394,147 @@ async function persistTraceScanStateIfChanged(
   } catch (err) {
     logger.warn(`[bot-memory] failed to persist trace scan cursor: ${String(err)}`);
     return prevState;
+  }
+}
+
+async function persistMemoryTraceMigrations(
+  resolved: ResolvedOptions, appId: string, migrations: Map<string, MemoryProgressEntry>,
+): Promise<void> {
+  if (!migrations.size) return;
+  await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, () => {
+    const progress = readMemoryProgress(resolved.stateDir, appId);
+    let changed = false;
+    for (const [sessionId, entry] of migrations) {
+      const existing = progress.sessions[sessionId];
+      if (existing && JSON.stringify(existing) !== JSON.stringify(entry)) {
+        throw new BotMemoryError(409, 'conflict');
+      }
+      if (!existing) { progress.sessions[sessionId] = entry; changed = true; }
+    }
+    if (changed) writeMemoryProgress(resolved.stateDir, appId, progress);
+  });
+}
+
+/** Advance only content-free records, after revalidating the exact trace under its writer lock. */
+async function persistEmptyTraceProgress(
+  resolved: ResolvedOptions, appId: string, bot: BotConfig, traceDir: string | null,
+  candidates: TraceDiscoveryResult['emptyProgress'],
+): Promise<void> {
+  if (!traceDir || !candidates.size) return;
+  const items = [...candidates];
+  const rotation = persistEmptyTraceProgress as typeof persistEmptyTraceProgress & { offsets?: Map<string, number> };
+  const offsets = rotation.offsets ??= new Map();
+  const rotationKey = JSON.stringify([appId, resolved.dataDir]);
+  const start = (offsets.get(rotationKey) ?? 0) % items.length;
+  const selected = Array.from({ length: Math.min(items.length, 32) }, (_, i) => items[(start + i) % items.length]!);
+  offsets.set(rotationKey, (start + selected.length) % items.length);
+  for (const [sessionId, candidate] of selected) {
+    const targets = [resolveOncallTraceLockTarget(appId, sessionId, resolved.dataDir)];
+    if (existsSync(config.session.dataDir) && resolve(config.session.dataDir) !== resolve(resolved.dataDir)) {
+      targets.push(resolveOncallTraceLockTarget(appId, sessionId, config.session.dataDir));
+    }
+    try {
+      await withOncallTraceLocks(targets, async () => {
+        assertBotCurrent(appId, bot, resolved);
+        if (resolveTraceState(bot, resolved.homeDir).resolvedTraceDir !== traceDir) return;
+        const dir = tryLstat(candidate.sessionDir);
+        if (!dir || dir.isSymbolicLink() || !dir.isDirectory() || dir.dev !== candidate.dirDev || dir.ino !== candidate.dirIno) return;
+        const meta = safeReadTraceMetaWithFingerprint(candidate.sessionDir);
+        const events = fingerprintRegularFileOptional(join(candidate.sessionDir, 'events.jsonl'), Number.MAX_SAFE_INTEGER);
+        if (!meta || !events || !sameFileFingerprint(candidate.meta, meta.fingerprint)
+          || !sameFileFingerprint(candidate.events, events)) return;
+        if (new ProtectedResultStore(resolved.dataDir).sessionHasProtection(appId, sessionId)) return;
+        await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, (fresh) => {
+          assertBotCurrent(appId, bot, resolved);
+          if (fresh.pendingSettlement || readBotMemoryProposalStore(resolved.stateDir, appId).pending
+            || memoryProgressHasPending(resolved.stateDir, appId)) return;
+          const progress = readMemoryProgress(resolved.stateDir, appId);
+          const entry = progress.sessions[sessionId];
+          if (JSON.stringify(entry?.cursor ?? null) !== JSON.stringify(candidate.from)) return;
+          progress.sessions[sessionId] = { ...entry, cursor: candidate.to,
+            history: [...(entry?.history ?? []), { from: candidate.from, to: candidate.to, kind: 'ignored' }] };
+          writeMemoryProgress(resolved.stateDir, appId, progress);
+        });
+      }, { maxWaitMs: Math.min(resolved.lockWaitMs ?? 1000, 1000) });
+    } catch (error) {
+      logger.warn(`[bot-memory] could not advance empty trace progress: ${String(error)}`);
+    }
+  }
+}
+
+let expiredProgressPruneOffset = 0;
+
+/** Prune only while the trace writer locks prove the expired archive cannot
+ * contain or race with a resumable copy of the same session. Any incomplete
+ * directory scan, duplicate identity, or retained events leaves progress intact. */
+async function pruneExpiredMemoryProgress(
+  resolved: ResolvedOptions, appId: string, bot: BotConfig, traceDir: string | null,
+  expired: ReadonlyMap<string, string>,
+): Promise<void> {
+  if (!traceDir || !expired.size) return;
+  const candidates = [...expired];
+  const start = expiredProgressPruneOffset % candidates.length;
+  const selected = new Map(Array.from({ length: Math.min(candidates.length, 32) }, (_, i) => candidates[(start + i) % candidates.length]!));
+  // An unprovable entry must not indefinitely prevent later entries from being checked.
+  expiredProgressPruneOffset = (start + selected.size) % candidates.length;
+  const targets = [...selected.keys()].map(sessionId => resolveOncallTraceLockTarget(appId, sessionId, resolved.dataDir));
+  try {
+    await withOncallTraceLocks(targets, async () => {
+      assertBotCurrent(appId, bot, resolved);
+      if (resolveTraceState(bot, resolved.homeDir).resolvedTraceDir !== traceDir) return;
+      const root = canonicalWikiRealpath(traceDir);
+      if (!sameCanonicalWikiPath(root, traceDir)) return;
+      const seen = new Set<string>();
+      const unsafe = new Set<string>();
+      const started = Date.now();
+      let visits = 0;
+      for (const day of readdirSync(root, { withFileTypes: true })) {
+        if (!DAY_DIR_RE.test(day.name) || day.isSymbolicLink() || !day.isDirectory()) continue;
+        const dayPath = join(root, day.name);
+        const dayStat = lstatSync(dayPath);
+        if (dayStat.isSymbolicLink() || !dayStat.isDirectory()
+          || !isPathInsideRoot(canonicalWikiRealpath(dayPath), root)) return;
+        for (const child of readdirSync(dayPath, { withFileTypes: true })) {
+          if (child.isSymbolicLink() || !child.isDirectory()) continue;
+          visits += 1;
+          if (visits > MAX_TRACE_DIR_VISITS || Date.now() - started > MAX_TRACE_SCAN_TIME_MS) return;
+          const dir = join(dayPath, child.name);
+          const stat = lstatSync(dir);
+          if (stat.isSymbolicLink() || !stat.isDirectory()) return;
+          const canonical = canonicalWikiRealpath(dir);
+          if (!isPathInsideRoot(canonical, root)) return;
+          const read = safeReadTraceMetaWithFingerprint(canonical);
+          // An unreadable directory could later reveal another copy of a target session.
+          if (!read) return;
+          const { meta } = read;
+          if (meta.larkAppId !== appId || !selected.has(meta.sessionId)) continue;
+          if (seen.has(meta.sessionId) || !sameCanonicalWikiPath(canonical, selected.get(meta.sessionId)!)) {
+            unsafe.add(meta.sessionId); continue;
+          }
+          seen.add(meta.sessionId);
+          if (meta.expired !== true || meta.retentionBoundary !== true || meta.status !== 'closed'
+            || meta.turnCount !== 0 || (meta as { pendingAppend?: unknown }).pendingAppend !== undefined) {
+            unsafe.add(meta.sessionId); continue;
+          }
+          try { lstatSync(join(canonical, 'events.jsonl')); unsafe.add(meta.sessionId); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') unsafe.add(meta.sessionId); }
+        }
+      }
+      const safe = [...selected.keys()].filter(sessionId => seen.has(sessionId) && !unsafe.has(sessionId));
+      if (!safe.length) return;
+      await updateBotMemoryStateLocked(resolved.stateDir, appId, resolved.lockWaitMs, () => {
+        assertBotCurrent(appId, bot, resolved);
+        if (resolveTraceState(bot, resolved.homeDir).resolvedTraceDir !== traceDir) return;
+        const progress = readMemoryProgress(resolved.stateDir, appId);
+        let changed = false;
+        for (const sessionId of safe) {
+          if (progress.sessions[sessionId]) { delete progress.sessions[sessionId]; changed = true; }
+        }
+        if (changed) writeMemoryProgress(resolved.stateDir, appId, progress);
+      });
+    }, { maxWaitMs: Math.min(resolved.lockWaitMs ?? 1000, 1000) });
+  } catch {
+    // Cleanup is best-effort; an uncertain trace identity or busy lock must never remove progress.
   }
 }
 
@@ -6592,11 +7231,33 @@ async function reconcilePendingSettlement(
       return;
     }
     if (committed) {
+      if (pending.proposalResolution) {
+        const resolution = pending.proposalResolution;
+        const store = readBotMemoryProposalStore(resolved.stateDir, appId);
+        if (store.pending?.id === resolution.proposalId) {
+          store.lastResolved = { ...store.pending, status: 'applied', resolvedAt: resolution.resolvedAt,
+            resolvedBy: resolution.resolvedBy };
+          store.pending = null;
+          store.pendingSettlement = { proposalId: resolution.proposalId, kind: 'applied',
+            processedInbox: pending.newlyProcessedInbox, skippedInbox: pending.blockedInboxKeys ?? [],
+            processedTraces: pending.consumedTraceKeys, skippedTraces: pending.skippedTraceKeys,
+            memoryProgress: pending.memoryProgress, compiledAt: pending.compiledAt,
+            summary: pending.summary, lintWarnings: pending.lintWarnings };
+          writeBotMemoryProposalStore(resolved.stateDir, appId, store);
+        } else if (store.lastResolved?.id !== resolution.proposalId || store.lastResolved.status !== 'applied') {
+          throw new BotMemoryError(409, 'pending_settlement_unresolved');
+        }
+        fresh.lastSettledProposalId = resolution.proposalId;
+      }
+      applyMemoryProgressUpdates(resolved.stateDir, appId, pending.batchId, pending.memoryProgress ?? []);
+      if (pending.memoryProgress?.length) fresh.lastProgressTransactionId = pending.batchId;
       fresh.processedInbox.push(...pending.newlyProcessedInbox);
+      fresh.skippedInbox.push(...(pending.blockedInboxKeys ?? []));
       fresh.processedTraces.push(...pending.consumedTraceKeys);
       fresh.skippedTraces.push(...pending.skippedTraceKeys);
       fresh.lastCompiledAt = pending.compiledAt;
       fresh.lastResult = pending.summary;
+      if (pending.suppressed?.length) fresh.lastSuppressed = pending.suppressed;
       fresh.lastError = null;
       fresh.lastErrorAt = null;
       if (pending.hasWikiMutations) {
@@ -6665,14 +7326,11 @@ async function buildOverview(
   resolved: ResolvedOptions,
   globalStatus: GlobalCompiledWikiStatus,
   state?: PersistedBotMemoryState,
+  persistMigrations = false,
 ): Promise<BotMemoryOverview> {
   const inspected = inspectEffectiveWiki(bot, resolved, globalStatus);
   const traceState = resolveTraceState(bot, resolved.homeDir);
   let currentState = state ?? readBotMemoryState(resolved.stateDir, appId);
-  if (inspected.valid && !state) {
-    currentState = await reconcilePendingSettlement(appId, inspected.canonicalRoot, resolved);
-  }
-  const compiler = buildCompilerStatus(appId, bot, resolved, currentState);
   let pendingProposal: BotMemoryProposal | null = null;
   let proposalStoreCorrupted = false;
   try {
@@ -6681,6 +7339,14 @@ async function buildOverview(
     pendingProposal = null;
     proposalStoreCorrupted = true;
   }
+  // A damaged proposal store cannot safely participate in recovery. Keep its
+  // journal intact while still allowing the user to inspect and change settings.
+  if (inspected.valid && !state && !proposalStoreCorrupted) {
+    currentState = await reconcilePendingSettlement(appId, inspected.canonicalRoot, resolved);
+    try { pendingProposal = readBotMemoryProposalStore(resolved.stateDir, appId).pending; }
+    catch { pendingProposal = null; proposalStoreCorrupted = true; }
+  }
+  const compiler = buildCompilerStatus(appId, bot, resolved, currentState);
   const effectiveIssueCode = proposalStoreCorrupted
     ? 'proposal_store_corrupted'
     : (inspected.valid ? undefined : inspected.issueCode);
@@ -6689,6 +7355,7 @@ async function buildOverview(
   const skippedTraceSet = new Set(currentState.skippedTraces);
   const inheritedGlobalRoot = globalStatus.status === 'ok' ? (globalStatus.compiledWiki?.root ?? null) : null;
   const globalConfigUnreadable = globalStatus.status === 'unreadable';
+  const customExtractionRules = readMemoryExtractionRules(resolved.stateDir, appId);
 
   const effectiveCfg = inspected.config;
   const indexMaxLines = effectiveCfg?.maxIndexLines ?? WIKI_L1_DEFAULT_MAX_LINES;
@@ -6710,6 +7377,11 @@ async function buildOverview(
       traceIncludePrivate: traceState.traceIncludePrivate,
       traceDir: traceState.traceDir,
       autoCompile: { ...currentState.autoCompile },
+      extractionRules: customExtractionRules ?? BOT_MEMORY_DEFAULT_EXTRACTION_RULES,
+      extractionRulesCustomized: customExtractionRules !== null,
+      fixedExtractionRules: getMemoryFixedRules(),
+      rejections: readMemoryRejections(resolved.stateDir, appId),
+      lastSuppressed: currentState.lastSuppressed,
       stats: {
         pageCount: 0,
         inboxCount: 0,
@@ -6790,6 +7462,13 @@ async function buildOverview(
     currentState.skippedTraceWatermark,
     currentState.traceScanCursor,
   );
+  if (!state && !proposalStoreCorrupted && !currentState.pendingSettlement) {
+    await pruneExpiredMemoryProgress(resolved, appId, bot, traceState.resolvedTraceDir, discovery.expiredProgress);
+    await persistEmptyTraceProgress(resolved, appId, bot, traceState.resolvedTraceDir, discovery.emptyProgress);
+  }
+  if (persistMigrations) {
+    await persistMemoryTraceMigrations(resolved, appId, discovery.migrations);
+  }
   if (!state) {
     currentState = await persistTraceScanStateIfChanged(
       resolved,
@@ -6816,6 +7495,11 @@ async function buildOverview(
     traceIncludePrivate: traceState.traceIncludePrivate,
     traceDir: traceState.traceDir,
     autoCompile: { ...currentState.autoCompile },
+    extractionRules: customExtractionRules ?? BOT_MEMORY_DEFAULT_EXTRACTION_RULES,
+    extractionRulesCustomized: customExtractionRules !== null,
+    fixedExtractionRules: getMemoryFixedRules(),
+    rejections: readMemoryRejections(resolved.stateDir, appId),
+    lastSuppressed: currentState.lastSuppressed,
     stats: {
       pageCount,
       inboxCount,
@@ -7367,6 +8051,7 @@ function buildNextDefaultOncallForRmw(
 export async function getBotMemoryOverview(
   appId: string,
   opts?: BotMemoryOptions,
+  persistMigrations = false,
 ): Promise<BotMemoryOverview> {
   const resolved = resolveOptions(opts);
   const bot = getRegisteredBotOrThrow(appId);
@@ -7385,7 +8070,7 @@ export async function getBotMemoryOverview(
       if (freshInspected.valid && !sameCanonicalWikiPath(freshInspected.canonicalRoot, inspected.canonicalRoot)) {
         return null;
       }
-      return buildOverview(appId, bot, resolved, freshGlobal);
+      return buildOverview(appId, bot, resolved, freshGlobal, undefined, persistMigrations);
     });
     if (locked !== null) return locked;
   }
@@ -8115,8 +8800,28 @@ export async function deleteBotMemoryPage(
       );
     }
     backup.dispose();
+    activeOwnerNoteKeys(canonicalRoot, resolved.stateDir, appId);
     return { ok: true, deleted: relPath };
   });
+}
+
+/** Call while holding the wiki lock. Corrupt records never grant an exemption. */
+function activeOwnerNoteKeys(canonicalRoot: string, stateDir: string, appId: string): Set<string> {
+  try {
+    const records = readOwnerNoteRecords(stateDir, appId);
+    const retained = records.filter((item) => {
+      if (item.root !== canonicalRoot) return true;
+      try {
+        const file = resolveAndVerifyRelativePath(canonicalRoot, item.path, { mustExist: true });
+        return sha256Hex(readBoundedRegularFile(file.absPath, BOT_MEMORY_MAX_FILE_BYTES).buf) === item.hash;
+      } catch { return false; }
+    });
+    if (retained.length !== records.length) writeOwnerNoteRecords(stateDir, appId, retained);
+    return new Set(retained.filter((item) => item.root === canonicalRoot).map((item) => `${item.path}\0${item.hash}`));
+  } catch (error) {
+    logger.warn(`[bot-memory] owner note records unavailable; exemption disabled: ${String(error)}`);
+    return new Set();
+  }
 }
 
 export async function addBotMemoryNote(
@@ -8299,6 +9004,19 @@ export async function addBotMemoryNote(
     if (!entry) {
       throw new BotMemoryError(500, 'file_unreadable');
     }
+    if (opts?.ownerNoteVerified) {
+      try {
+        assertBotCurrent(appId, bot, resolved);
+        activeOwnerNoteKeys(canonicalRoot, resolved.stateDir, appId);
+        const records = readOwnerNoteRecords(resolved.stateDir, appId);
+        writeOwnerNoteRecords(resolved.stateDir, appId, [
+          ...records.filter((item) => item.root !== canonicalRoot || item.path !== relPath),
+          { root: canonicalRoot, path: relPath, hash: writtenSha256 },
+        ]);
+      } catch (error) {
+        logger.warn(`[bot-memory] could not record owner note; exemption disabled: ${String(error)}`);
+      }
+    }
     return { ok: true, path: relPath, entry };
   });
 }
@@ -8336,8 +9054,22 @@ export async function updateBotMemorySettings(
   }
   const req = rawBody as UpdateBotMemorySettingsRequest;
   const hasAutoCompile = Object.prototype.hasOwnProperty.call(req, 'autoCompile') && req.autoCompile !== undefined;
+  const hasExtractionRules = Object.prototype.hasOwnProperty.call(req, 'extractionRules') && req.extractionRules !== undefined;
+  const hasRemoveRejection = Object.prototype.hasOwnProperty.call(req, 'removeRejectionId') && req.removeRejectionId !== undefined;
   const hasTraceIncludePrivate = Object.prototype.hasOwnProperty.call(req, 'traceIncludePrivate') && req.traceIncludePrivate !== undefined;
   const hasCompiledWiki = Object.prototype.hasOwnProperty.call(req, 'compiledWiki') && req.compiledWiki !== undefined;
+
+  if (hasExtractionRules && req.extractionRules !== null) {
+    if (typeof req.extractionRules !== 'string' || !req.extractionRules.trim()) {
+      throw new BotMemoryError(400, 'empty_extraction_rules');
+    }
+    if (Buffer.byteLength(req.extractionRules, 'utf8') > BOT_MEMORY_MAX_EXTRACTION_RULE_BYTES) {
+      throw new BotMemoryError(400, 'extraction_rules_too_long');
+    }
+  }
+  if (hasRemoveRejection && (typeof req.removeRejectionId !== 'string' || !req.removeRejectionId)) {
+    throw new BotMemoryError(400, 'invalid_rejection_id');
+  }
 
   if (hasAutoCompile) {
     if (!isPlainObject(req.autoCompile) || typeof req.autoCompile.enabled !== 'boolean') {
@@ -8569,6 +9301,21 @@ export async function updateBotMemorySettings(
       };
       writeBotMemoryState(resolved.stateDir, appId, nextState);
     }
+    if (hasExtractionRules) {
+      writeMemoryExtractionRules(resolved.stateDir, appId, req.extractionRules ?? null);
+    }
+    if (hasRemoveRejection) {
+      const store = readBotMemoryProposalStore(resolved.stateDir, appId);
+      if (store.pending?.retryResetPending) {
+        finishProposalRetryReset(resolved.stateDir, appId, store);
+      } else if (store.pending?.submittedChoices && !store.pending.rejectionsRecorded) {
+        persistProposalRejections(resolved.stateDir, appId, store.pending);
+        store.pending.rejectionsRecorded = true;
+        writeBotMemoryProposalStore(resolved.stateDir, appId, store);
+      }
+      const entries = readMemoryRejections(resolved.stateDir, appId);
+      writeMemoryRejections(resolved.stateDir, appId, entries.filter((entry) => entry.id !== req.removeRejectionId));
+    }
   };
 
   // R3-P1-03: Never trust a pre-lock root comparison (`needsPriorWikiLock` / `rootChanged`).
@@ -8583,7 +9330,7 @@ export async function updateBotMemorySettings(
         () => runUpdate(true),
       ),
     );
-  } else if (hasTraceIncludePrivate) {
+  } else if (hasTraceIncludePrivate || hasRemoveRejection) {
     await withCoordinatedCurrentWikiLock(
       appId,
       initialBot,
@@ -8965,11 +9712,38 @@ export async function rollbackBotMemory(
         fresh.processedInbox = fresh.processedInbox.filter((k) => !activeInboxKeys.has(k));
         fresh.skippedInbox = fresh.skippedInbox.filter((k) => !activeInboxKeys.has(k));
       }
-      fresh.processedTraces = fresh.processedTraces.filter((k) =>
-        retainedTraceSources.has(k) || retainedTraceSources.has(sanitizeSourceRef(k)),
-      );
-      fresh.skippedTraces = [];
-      fresh.skippedTraceWatermark = null;
+      fresh.processedTraces = fresh.processedTraces.filter((k) => {
+        const sessionId = k.replace(/@t\d+$/, '');
+        return retainedTraceSources.has(k) || retainedTraceSources.has(sanitizeSourceRef(k))
+          || retainedTraceSources.has(sessionId) || retainedTraceSources.has(sanitizeSourceRef(sessionId));
+      });
+      const progress = readMemoryProgress(resolved.stateDir, appId);
+      const knownSessionIds = new Set(Object.keys(progress.sessions).map(sanitizeSourceRef));
+      const previous: Record<string, MemoryProgressEntry | null> = Object.create(null);
+      let rewound = false;
+      for (const [sessionId, entry] of Object.entries(progress.sessions)) {
+        const safeId = sanitizeSourceRef(sessionId);
+        const retained = [...retainedTraceSources].some((source) => {
+          if (source === sessionId || source === safeId) return true;
+          // An exact known session ID ending in -tN must not be treated as a
+          // turn suffix belonging to a different, shorter session ID.
+          if (knownSessionIds.has(source)) return false;
+          return source.startsWith(`${safeId}-t`) && /^\d+$/.test(source.slice(safeId.length + 2))
+            || source.startsWith(`${sessionId}@t`) && /^\d+$/.test(source.slice(sessionId.length + 2));
+        });
+        if (retained) continue;
+        const firstWritten = entry.history?.find((interval) => interval.kind === 'written');
+        if (!firstWritten) continue;
+        previous[sessionId] = { ...entry, ...(entry.history ? { history: [...entry.history] } : {}) };
+        entry.cursor = firstWritten.from;
+        entry.history = entry.history?.filter((interval) => interval.kind === 'ignored');
+        rewound = true;
+      }
+      if (rewound) {
+        const transactionId = `rollback-${randomBytes(12).toString('hex')}`;
+        writeMemoryProgress(resolved.stateDir, appId, { ...progress, pending: { transactionId, previous } });
+        fresh.lastProgressTransactionId = transactionId;
+      }
       fresh.traceScanCursor = null;
     });
 
@@ -9049,17 +9823,37 @@ export function startBotMemoryScheduler(opts: BotMemorySchedulerOptions): BotMem
       opts.onCompileError?.(err);
       return;
     }
-    if (!state.autoCompile.enabled) return;
-
-    // Single pending proposal invariant: never re-trigger or resend cards while waiting for review.
+    // Resume a decision that was durably submitted before interruption, even
+    // when automatic compilation itself is disabled.
     try {
-      if (readBotMemoryProposalStore(stateDir, appId).pending) {
+      await reconcilePendingProposalSettlementIfNeeded(stateDir, appId, undefined);
+      const pending = readBotMemoryProposalStore(stateDir, appId).pending;
+      if (pending?.submittedChoices) {
+        inFlight = true;
+        const task = (async () => {
+          try {
+            await approveBotMemoryProposal(appId, pending.id, {
+              homeDir, dataDir, stateDir, now: nowFn, choices: [...pending.submittedChoices!],
+              current: () => {
+                try { return opts.getAppId() === appId && getBot(appId).config === botCfg; }
+                catch { return false; }
+              },
+            });
+          } catch (err) { opts.onCompileError?.(err); }
+          finally { inFlight = false; }
+        })();
+        inFlightTriggers.add(task);
+        try { await task; } finally { inFlightTriggers.delete(task); }
+        return;
+      }
+      if (pending) {
         return;
       }
     } catch (err) {
       opts.onCompileError?.(err);
       return;
     }
+    if (!state.autoCompile.enabled) return;
 
     const availability = inspectBotMemoryCompilerAvailability(botCfg, dataDir, {
       analyzerFactory: opts.analyzerFactory,
@@ -9288,6 +10082,7 @@ registerProtectedResultBeginObserver((ctx) => {
  * module own model invocation, validation, batching, and single-flight job control.
  */
 export const __botMemoryCompilerBridge = {
+  activeOwnerNoteKeys,
   resolveOptions,
   formatUtcDate,
   getRegisteredBotOrThrow,
@@ -9323,6 +10118,10 @@ export const __botMemoryCompilerBridge = {
   loadPendingTraceMaterial,
   verifyTraceSessionSnapshot,
   persistTraceScanStateIfChanged,
+  persistMemoryTraceMigrations,
+  persistEmptyTraceProgress,
+  pruneExpiredMemoryProgress,
+  applyMemoryProgressUpdates,
   resolveAndVerifyRelativePath,
   WikiBackupTracker,
   renderFormalPageMarkdown,

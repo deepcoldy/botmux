@@ -14,8 +14,9 @@ import { activeSessionKey } from '../src/core/types.js';
 import * as docSubsStore from '../src/services/doc-subs-store.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { ensureSessionTempDir } from '../src/core/session-temp.js';
-import { pinSessionMcpGatewaySocketRoot, sessionMcpGatewaySocketDir } from '../src/core/plugins/mcp/socket-dir.js';
+import { pinSessionMcpGatewaySocketRoot, removeSessionMcpGatewayDir, sessionMcpGatewaySocketDir } from '../src/core/plugins/mcp/socket-dir.js';
 import { readMcpGatewayLaunchRecord, writeMcpGatewayLaunchRecord } from '../src/core/plugins/mcp/launch-record.js';
+import { readPersistedSessionRows, seedPersistedSessionRows } from './helpers/session-store-disk.js';
 
 // The daemon names Gateway dirs under its tmpdir(); pin a private short root
 // so these tests never create or remove anything in the shared one.
@@ -129,6 +130,59 @@ describe('daemon close barrier used by botmux delete', () => {
     }
   });
 
+  it('keeps another Bot’s same-id active generation when the old worker exits', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-close-cross-bot-'));
+    tempDirs.push(dataDir);
+    const previousDataDir = config.session.dataDir;
+    config.session.dataDir = dataDir;
+    sessionStore.init('app-close-owner');
+    const oldWorker = Object.assign(new EventEmitter(), {
+      killed: false, exitCode: null, signalCode: null, send: vi.fn(), kill: vi.fn(),
+    });
+    let ownedSessionId: string | undefined;
+    try {
+      const session = sessionStore.createSession('oc_old', 'om_old', 'old generation', 'group');
+      ownedSessionId = session.sessionId;
+      session.larkAppId = 'app-close-owner';
+      sessionStore.updateSession(session);
+      const scratch = ensureSessionTempDir(dataDir, session.sessionId);
+      tempDirs.push(dirname(scratch));
+      const liveFile = join(scratch, 'peer-live-artifact');
+      writeFileSync(liveFile, 'must-survive');
+      const gatewayDir = sessionMcpGatewaySocketDir(session.sessionId, dataDir);
+      mkdirSync(gatewayDir, { mode: 0o700 });
+      writeFileSync(join(gatewayDir, 'auth'), 'peer-live-token\n');
+      writeMcpGatewayLaunchRecord(dataDir, session.sessionId, join(gatewayDir, 'g.sock'));
+      const ds = { session, worker: oldWorker, workerGeneration: 1,
+        larkAppId: session.larkAppId, chatId: session.chatId, chatType: 'group', scope: 'thread',
+        spawnedAt: Date.now(), lastMessageAt: Date.now(), hasHistory: true,
+        initConfig: { backendType: 'pty' },
+      } as any;
+      workerPool.setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+      expect((await workerPool.closeSession(session.sessionId, { awaitWorkerExit: false })).outcome).toBe('closed');
+      // A different daemon owns a new active generation of the same path id.
+      seedPersistedSessionRows(dataDir, 'app-peer-owner', {
+        [session.sessionId]: { ...session, larkAppId: 'app-peer-owner', chatId: 'oc_new', rootMessageId: 'om_new', status: 'active' },
+      });
+      oldWorker.exitCode = 0 as any;
+      oldWorker.emit('exit', 0, null);
+      await new Promise(resolve => setTimeout(resolve, 20));
+
+      expect(sessionStore.getSessionFresh(session.sessionId)?.status).toBe('closed');
+      expect(readPersistedSessionRows(dataDir, 'app-peer-owner')[session.sessionId]).toMatchObject({
+        status: 'active', chatId: 'oc_new',
+      });
+      expect(existsSync(liveFile)).toBe(true);
+      expect(existsSync(join(gatewayDir, 'auth'))).toBe(true);
+      expect(readMcpGatewayLaunchRecord(dataDir, session.sessionId)).not.toBeNull();
+    } finally {
+      oldWorker.exitCode = 0 as any;
+      oldWorker.emit('exit', 0, null);
+      if (ownedSessionId) removeSessionMcpGatewayDir(ownedSessionId, dataDir);
+      config.session.dataDir = previousDataDir;
+    }
+  });
+
   it('evicts activeSessions and persists closed before awaited doc cleanup', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-delete-barrier-'));
     tempDirs.push(dataDir);
@@ -226,16 +280,17 @@ describe('daemon close barrier used by botmux delete', () => {
     }
   });
 
-  it('keeps a document watch when one comment-thread session closes', async () => {
+  it.each(['comment thread', 'default group'])('keeps a document watch when its %s session closes', async kind => {
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-doc-thread-close-'));
     tempDirs.push(dataDir);
     const previousDataDir = config.session.dataDir;
     config.session.dataDir = dataDir;
     sessionStore.init('app-doc-thread-close');
     const fileToken = 'doc-thread-close';
-    const watchAnchor = docSubsStore.docWatchAnchor(fileToken);
+    const watchAnchor = kind === 'default group' ? 'oc_doc_group' : docSubsStore.docWatchAnchor(fileToken);
     docSubsStore.putDocSubscription(dataDir, 'app-doc-thread-close', {
       fileToken,
+      routeKind: kind === 'default group' ? 'default-chat' : undefined,
       fileType: 'docx',
       sessionAnchor: watchAnchor,
       scope: 'chat',
@@ -247,11 +302,18 @@ describe('daemon close barrier used by botmux delete', () => {
     const unsubscribe = vi.spyOn(docComment, 'unsubscribeDocFile');
 
     try {
-      const commentAnchor = docSubsStore.docCommentThreadAnchor(fileToken, 'comment-1');
+      const commentAnchor = kind === 'default group' ? watchAnchor : docSubsStore.docCommentThreadAnchor(fileToken, 'comment-1');
       const session = sessionStore.createSession(commentAnchor, commentAnchor, 'doc comment thread', 'group');
       session.larkAppId = 'app-doc-thread-close';
       session.scope = 'chat';
       sessionStore.updateSession(session);
+      const watch = docSubsStore.getDocSubscription(dataDir, session.larkAppId, fileToken)!;
+      docSubsStore.putDocSubscription(dataDir, session.larkAppId, {
+        ...watch, routeKind: undefined, fileToken: 'explicit', sessionAnchor: commentAnchor, chatId: commentAnchor, sessionId: session.sessionId,
+      });
+      docSubsStore.putDocSubscription(dataDir, session.larkAppId, {
+        ...watch, routeKind: undefined, fileToken: 'legacy', sessionAnchor: commentAnchor, chatId: commentAnchor,
+      });
       const ds = {
         session,
         worker: null,
@@ -271,6 +333,8 @@ describe('daemon close barrier used by botmux delete', () => {
 
       await expect(workerPool.closeSession(session.sessionId)).resolves.toMatchObject({ ok: true });
 
+      expect(docSubsStore.getDocSubscription(dataDir, 'app-doc-thread-close', 'explicit')).toBeNull();
+      expect(docSubsStore.getDocSubscription(dataDir, 'app-doc-thread-close', 'legacy')).toBeNull();
       expect(docSubsStore.getDocSubscription(dataDir, 'app-doc-thread-close', fileToken)).toMatchObject({
         sessionAnchor: watchAnchor,
         managedBy: 'watch-comment',

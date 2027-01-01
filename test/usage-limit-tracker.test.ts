@@ -123,6 +123,7 @@ describe('usage-limit tracker — adopted 会话本地恢复后清除结构化 l
     tracker.noteStructuredLimit(limit);
     // 恢复前：working 帧仍重发（防 daemon 自愈误清的既有保护）。
     expect(tracker.classify('anything', 'working').status).toBe('limited');
+    expect(tracker.limitActiveThisTurn(seq)).toBe(true);
 
     // bridge 收获到本地 turn 的 final_output → noteTurnCompleted（与 daemon
     // final_output handler 清 ds.usageLimit 同一恢复路径）。
@@ -134,6 +135,7 @@ describe('usage-limit tracker — adopted 会话本地恢复后清除结构化 l
     // 历史事实保留：本轮确实命中过限额（detectedThisTurn 供 submit-confirmation
     // recheck 读取），latch 清除不影响该标记。
     expect(tracker.detectedThisTurn(seq)).toBe(true);
+    expect(tracker.limitActiveThisTurn(seq)).toBe(false);
   });
 
   it('noteTurnCompleted 后下一轮 beginTurn 行为不变', () => {
@@ -301,6 +303,7 @@ describe('usage-limit tracker — 屏幕上的旧限额横幅不得每轮重新�
     tracker.noteStructuredLimit(structuredLimit());
     expect(tracker.classify('模型正常输出', 'working').status).toBe('limited');
     tracker.noteTurnCompleted('failed');
+    expect(tracker.limitActiveThisTurn(tracker.currentTurn())).toBe(true);
     expect(tracker.classify('模型正常输出', 'working').status).toBe('limited');
     expect(tracker.classify('模型正常输出', 'idle').status).toBe('limited');
   });
@@ -308,11 +311,15 @@ describe('usage-limit tracker — 屏幕上的旧限额横幅不得每轮重新�
   it('answered 终态仍清结构化 latch（既有自愈不变）', () => {
     // 反向校准：failed 不清 latch 这条改动不能顺手把 answered 的自愈也关掉。
     const tracker = codexTracker();
-    tracker.beginTurn('');
+    const seq = tracker.beginTurn('');
     tracker.noteStructuredLimit(structuredLimit());
     expect(tracker.classify('模型正常输出', 'working').status).toBe('limited');
     tracker.noteTurnCompleted('answered');
+    expect(tracker.limitActiveThisTurn(seq)).toBe(false);
+    expect(tracker.detectedThisTurn(seq)).toBe(true);
     expect(tracker.classify('模型正常输出', 'working').status).toBe('working');
+    tracker.noteStructuredLimit(structuredLimit());
+    expect(tracker.limitActiveThisTurn(seq)).toBe(true);
   });
 
   it('ambiguous 终态同样不得置成功位', () => {
@@ -480,6 +487,38 @@ describe('usage-limit tracker — bridgeTurnOutcome 按终态而非 fallbackKind
   });
 });
 
+describe('active limit query keeps recovery distinct from detection history', () => {
+  it('clears a screen-detected active limit on recovery, but not while a structured limit remains', () => {
+    const tracker = createUsageLimitTracker({ isRateKindSuppressed: () => false });
+    const screenSeq = tracker.beginTurn('');
+    tracker.noteTurnDetected();
+    expect(tracker.detectedThisTurn(screenSeq)).toBe(true);
+    expect(tracker.limitActiveThisTurn(screenSeq)).toBe(true);
+    tracker.noteScreenRecovery();
+    expect(tracker.detectedThisTurn(screenSeq)).toBe(false);
+    expect(tracker.limitActiveThisTurn(screenSeq)).toBe(false);
+
+    const structuredSeq = tracker.beginTurn('');
+    tracker.noteStructuredLimit(structuredLimit());
+    tracker.noteScreenRecovery();
+    expect(tracker.detectedThisTurn(structuredSeq)).toBe(true);
+    expect(tracker.limitActiveThisTurn(structuredSeq)).toBe(true);
+  });
+  it('ignores a predecessor answered event until the matching current turn answers', () => {
+    const tracker = createUsageLimitTracker({ isRateKindSuppressed: () => true });
+    const predecessor = tracker.beginTurn('');
+    const current = tracker.beginTurn('');
+    tracker.noteStructuredLimit(structuredLimit());
+
+    tracker.noteTurnCompleted('answered', predecessor);
+    expect(tracker.limitActiveThisTurn(current)).toBe(true);
+
+    tracker.noteTurnCompleted('answered', current);
+    expect(tracker.limitActiveThisTurn(current)).toBe(false);
+    expect(tracker.detectedThisTurn(current)).toBe(true);
+  });
+});
+
 describe('structured limit replay stops (#4501)', () => {
   const transient = (retryAtMs: number) => ({
     limited: true as const, kind: 'rate' as const, retryAtMs, retryLabel: '5-10 min', retryReady: false,
@@ -488,12 +527,15 @@ describe('structured limit replay stops (#4501)', () => {
   it('stops re-emitting a 5-10 min cooldown once its own deadline passes', () => {
     let nowMs = 1_000_000;
     const tracker = createUsageLimitTracker({ isRateKindSuppressed: () => true, now: () => nowMs });
-    tracker.beginTurn('');
+    const seq = tracker.beginTurn('');
     tracker.noteStructuredLimit(transient(nowMs + 300_000));
     expect(tracker.classify('', 'idle').status).toBe('limited');
+    expect(tracker.limitActiveThisTurn(seq)).toBe(true);
     nowMs += 299_999;
     expect(tracker.classify('', 'working').usageLimit).toBeDefined();
     nowMs += 1;
+    // Scheduler can observe the deadline without an unrelated classify frame.
+    expect(tracker.limitActiveThisTurn(seq)).toBe(false);
     expect(tracker.classify('', 'idle')).toEqual({ status: 'idle' });
     expect(tracker.classify('', 'working')).toEqual({ status: 'working' });
   });
@@ -511,11 +553,15 @@ describe('structured limit replay stops (#4501)', () => {
 
   it('noteTurnSettled drops the replay; a fresh limit later is still reported', () => {
     const tracker = createUsageLimitTracker({ isRateKindSuppressed: () => true });
-    tracker.beginTurn('');
+    const seq = tracker.beginTurn('');
     tracker.noteStructuredLimit(transient(Date.now() + 300_000));
+    expect(tracker.limitActiveThisTurn(seq)).toBe(true);
     tracker.noteTurnSettled();
+    expect(tracker.limitActiveThisTurn(seq)).toBe(false);
+    expect(tracker.detectedThisTurn(seq)).toBe(true);
     expect(tracker.classify('', 'idle')).toEqual({ status: 'idle' });
     tracker.noteStructuredLimit(transient(Date.now() + 300_000));
+    expect(tracker.limitActiveThisTurn(seq)).toBe(true);
     expect(tracker.classify('', 'idle').status).toBe('limited');
   });
 });

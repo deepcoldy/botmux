@@ -5,8 +5,19 @@ export interface InboundTrustedCallerInput {
   senderOpenId?: string;
   senderUnionId?: string;
   senderIsBot?: boolean;
+  /** Feishu-stamped bot sender app_id. Callers must not fill this from
+   * cross-ref, bot configuration, or the receiving app's own id. */
+  senderAppId?: string;
+  /** Exact operate narrowing supplied by the ingress route. */
+  daemonCommandOperate?: TrustedCaller['daemonCommandOperate'];
   /** Exact signed inbound Lark message that opened the turn. */
   messageId?: string;
+  /** Skip the Bot-token message GET used to repair a missing union_id.
+   * Authenticated user-token/native-P2P ingress may come from a human P2P chat
+   * the Bot is not a member of: the lookup deterministically fails with
+   * 230002 ("Bot/User can NOT be out of the chat"), and the bridge/poller
+   * envelope is already the identity authority for that turn. */
+  skipMessageUnionRepair?: boolean;
 }
 
 export interface InboundTrustedCallerDeps {
@@ -21,6 +32,7 @@ export interface InboundTrustedCallerDeps {
 }
 
 const UNION_ID_RE = /^on_[A-Za-z0-9_-]{4,128}$/;
+const BOT_APP_ID_RE = /^cli_[A-Za-z0-9_-]{1,200}$/;
 
 /**
  * Build the host-owned caller snapshot for an ordinary inbound turn.
@@ -37,6 +49,7 @@ export async function trustedCallerFromInbound(
 ): Promise<TrustedCaller | undefined> {
   let unionId = input.senderUnionId;
   if (!unionId
+    && !input.skipMessageUnionRepair
     && input.senderIsBot === false
     && input.senderOpenId
     && input.messageId?.startsWith('om_')) {
@@ -65,7 +78,9 @@ export async function trustedCallerFromInbound(
     }
   }
 
-  if (!input.senderOpenId && !unionId) return undefined;
+  const stampedBotAppId = input.senderIsBot === true && input.senderAppId && BOT_APP_ID_RE.test(input.senderAppId)
+    ? input.senderAppId : undefined;
+  if (!input.senderOpenId && !unionId && !stampedBotAppId) return undefined;
   return {
     ...(input.senderOpenId ? { requestUserOpenId: input.senderOpenId } : {}),
     ...(unionId ? { requestUserUnionId: unionId } : {}),
@@ -74,5 +89,9 @@ export async function trustedCallerFromInbound(
     ...(input.senderIsBot === undefined
       ? {}
       : { senderType: input.senderIsBot ? 'bot' as const : 'user' as const }),
+    ...(stampedBotAppId ? { senderAppId: stampedBotAppId } : {}),
+    ...(input.daemonCommandOperate
+      ? { daemonCommandOperate: { ...input.daemonCommandOperate } }
+      : {}),
   };
 }

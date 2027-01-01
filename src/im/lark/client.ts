@@ -30,6 +30,7 @@ import { stampBotmuxCallbackMarkers } from './callback-button-marker.js';
 import { prepareLocalAddressContent, sanitizeLocalAddressNode } from './local-address-policy.js';
 import { prepareLarkMentionContent, prepareLarkMentionNode } from './mention-policy.js';
 import { linkFieldContext } from './local-address-context.js';
+import { withoutMessageSecrets, withoutNodeSecrets, withoutReplySecrets } from '../../core/guest-guard/secret-redaction.js';
 import { executeWithLarkGate } from './api-gate.js';
 import { getHostedProxyError } from './hosted/hosted-axios-adapter.js';
 import { readMessageWithinContext } from './message-read-context.js';
@@ -49,8 +50,11 @@ import {
   LARK_CODE_MESSAGE_RECALL_EXPIRED,
   LARK_CODE_MESSAGE_UPDATE_EXPIRED,
   LARK_CODE_MESSAGE_WITHDRAWN,
+  LARK_CODE_REACTION_TYPE_INVALID,
   LARK_CODE_USER_SCOPE_MISSING,
+  LarkInvalidReactionError,
   ResourceDownloadRefusedError,
+  ResourceAppTokenPermissionError,
   classifyLarkResourceRefusalCode,
   larkApiError,
   structuredLarkCode,
@@ -78,6 +82,14 @@ import { observeSessionHistoryLive } from '../../dashboard/session-history-live-
 // by every onboarding / allowedUsers write path) can use the same no-body GET
 // without importing this whole client graph. Re-exported for existing callers.
 import { larkGet, larkRequestDeadline, LarkCallTimeoutError, withLarkCallTimeout, type LarkRequestOptions } from './lark-get.js';
+import {
+  buildMessageListPartialGap,
+  isAbortCancellationError,
+  isRecoverableLaterPageError,
+  runBoundedOptionalRead,
+  type MessageListPartialRecovery,
+  type RecoverableMessageListOptions,
+} from './message-list-recovery.js';
 import { parseThreadMessagePosition, threadPositionCache } from './thread-position-cache.js';
 import { sessionHistoryThreadIdCache } from './session-history-thread-cache.js';
 import { assertExistingAncestorWithinRoot, assertWithinRoot, prepareRealAttachmentRoot, writeViaRename, type DownloadDirGuard } from '../../core/attachment-write.js';
@@ -169,6 +181,9 @@ function getAllBotClients(opts: { refresh?: boolean } = {}) {
 export function __testOnly_resetAllBotClients(): void {
   allBotClients = null;
   allBotClientsFingerprint = null;
+  listBotsApiFailures.clear();
+  chatBotMemberDisplayCache.clear();
+  chatBotMemberDisplayFlights.clear();
 }
 
 /**
@@ -232,6 +247,48 @@ export class MessageUpdateExpiredError extends Error {
  * getBotClient). apiOnly bots throw this on any Feishu client request.
  */
 export { LarkTransportDisabledError };
+export {
+  isLarkOutboundCancelledError,
+  LarkOutboundCancelledError,
+  type LarkOutboundCancelReason,
+} from './outbound-cancel.js';
+import { LarkOutboundCancelledError, wireRejectionMayHaveCommitted } from './outbound-cancel.js';
+
+function snapshotBotClient(larkAppId: string, kind: 'client' | 'upload'): unknown {
+  try {
+    const bot = getBot(larkAppId);
+    return kind === 'upload' ? bot?.uploadClient : bot?.client;
+  } catch {
+    return undefined;
+  }
+}
+
+function assertBotClientCurrent(
+  larkAppId: string,
+  kind: 'client' | 'upload',
+  expectedClient: unknown,
+  op: string,
+): void {
+  assertLarkTransport(larkAppId, op);
+  if (expectedClient === undefined || expectedClient === null) return;
+  let currentClient: unknown;
+  try {
+    const bot = getBot(larkAppId);
+    currentClient = kind === 'upload' ? bot?.uploadClient : bot?.client;
+  } catch (err) {
+    throw new LarkOutboundCancelledError(
+      'bot_removed',
+      `Lark bot ${larkAppId} is no longer registered during ${op}`,
+      { cause: err },
+    );
+  }
+  if (currentClient !== expectedClient) {
+    throw new LarkOutboundCancelledError(
+      'client_replaced',
+      `Lark ${kind === 'upload' ? 'upload ' : ''}client for ${larkAppId} was replaced during ${op}`,
+    );
+  }
+}
 
 /** Bot-level transport gate: an apiOnly bot must never make an outbound Feishu
  * call. Called at the top of every write primitive. `op` names the primitive
@@ -273,7 +330,7 @@ export function getLarkErrorCode(err: any): number | undefined {
 }
 
 // 具名业务码的单一来源是 lark-errors.ts；此处再导出保持 client.ts 的老出口。
-export { LARK_CODE_EPHEMERAL_NOT_GROUP };
+export { LARK_CODE_EPHEMERAL_NOT_GROUP, LARK_CODE_REACTION_TYPE_INVALID, LarkInvalidReactionError };
 // Capability cache for the undocumented `/members/bots` endpoint. It prevents
 // repeated hits while the tenant/gateway cannot serve the API, but per-request
 // business errors (bad chat id, permission denial) must not poison other chats.
@@ -295,8 +352,12 @@ export interface OutboundMessageOptions {
   singleAttempt?: boolean;
   /** Cap gate-internal retries for rate-limit responses (429 / 99991400 / 230020) without bypassing the token bucket or circuit breaker. */
   maxRateLimitRetries?: number;
+  /** Optional abort signal checked before acquiring tokens, during gate/retry waits, and before fallbacks. */
+  signal?: AbortSignal;
   /** Revalidate the frozen source immediately before every provider attempt. */
   beforeWrite?: (topicMessageLookup?: TopicMessageLookup) => void | Promise<void>;
+  /** Invoked when a wire message POST/PATCH succeeds or fails with a commit-unknown outcome (never on deterministic 4xx/429/230050/230011 rejections). */
+  onPossibleCommit?: () => void;
   onReplyRejected?: (error: unknown) => void;
   /** Exact native author, supplied only for model-authored public content. */
   groupContextAuthorOrigin?: GroupContextDeliveryBinding;
@@ -440,6 +501,28 @@ function protectedFinalReceipt(larkAppId: string, hookContext?: Record<string, u
   const store = new ProtectedResultStore(config.session.dataDir);
   if (store.hasUncertainFinal(larkAppId, hookContext.sessionId, hookContext.turnId)) {
     throw new Error('protected_final_delivery_uncertain');
+  }
+  return store.completedFinal(larkAppId, hookContext.sessionId, hookContext.turnId)?.[0];
+}
+
+/** Pure local pre-gate lookup for an ALREADY completed protected final receipt.
+ *  Returns the messageId when a completed final exists with no uncertain record;
+ *  leaves pending/unknown records to be evaluated after `beforeWrite` (or
+ *  immediately if `signal` is already aborted, so cancel/client-replace checks
+ *  never mask either a completed local receipt or an uncertain final state). */
+function protectedCompletedFinalReceiptBeforeGate(
+  larkAppId: string,
+  hookContext: Record<string, unknown> | undefined,
+  signal?: AbortSignal,
+): string | undefined {
+  if (hookContext?.protectedFinal !== true || typeof hookContext.sessionId !== 'string'
+    || typeof hookContext.turnId !== 'string') return undefined;
+  const store = new ProtectedResultStore(config.session.dataDir);
+  if (store.hasUncertainFinal(larkAppId, hookContext.sessionId, hookContext.turnId)) {
+    let transportDisabled = false;
+    try { transportDisabled = getBot(larkAppId).config.apiOnly === true; } catch { /* unregistered */ }
+    if (signal?.aborted || transportDisabled) throw new Error('protected_final_delivery_uncertain');
+    return undefined;
   }
   return store.completedFinal(larkAppId, hookContext.sessionId, hookContext.turnId)?.[0];
 }
@@ -705,6 +788,11 @@ function observeOutboundHistoryMessage(
   } catch { /* cache observation is strictly non-fatal */ }
 }
 
+type DirectMessageOptions = Pick<OutboundMessageOptions, 'beforeWrite' | 'onPossibleCommit' | 'signal'> & {
+  /** Goes to the Bot's owner, who has to see exactly what they decide on. */
+  toOwner?: true;
+};
+
 export async function sendMessage(
   larkAppId: string,
   chatId: string,
@@ -712,21 +800,44 @@ export async function sendMessage(
   msgType: string = 'text',
   uuid?: string,
   hookContext?: Record<string, unknown>,
-  options?: OutboundMessageOptions & { onRootTopic?: (id: string) => void },
+  options?: OutboundMessageOptions & { onRootTopic?: (id: string) => void; requireExactText?: boolean },
 ): Promise<string> {
+  const preCompleted = protectedCompletedFinalReceiptBeforeGate(larkAppId, hookContext, options?.signal);
+  if (preCompleted) return preCompleted;
   assertLarkTransport(larkAppId, 'sendMessage');
+  const expectedClient = snapshotBotClient(larkAppId, 'client');
+  const approvedText = content;
   content = guardReplyFooterSessionName({ chatId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
+  if (!options?.requireExactText) content = withoutMessageSecrets(larkAppId, content, msgType);
   content = prepareLarkMentionContent(larkAppId, content, msgType);
+  if (options?.requireExactText && (msgType !== 'text' || content !== approvedText)) throw new Error('approved_text_changed');
   const wireUuid = dedupeUuid(uuid);
   const explicitUuid = Boolean(uuid && uuid.trim());
-  return executeWithLarkGate(larkAppId, 'sendMessage', async () => {
-    // A retry gets a new cache after the gate wait, never a previous attempt's
-    // available result. Destination and source checks may share this lookup.
-    const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
-    if (options?.beforeWrite) await options.beforeWrite(topicLookup.lookup);
-    const completed = protectedFinalReceipt(larkAppId, hookContext);
-    if (completed) return completed;
+  try {
+    return await executeWithLarkGate(larkAppId, 'sendMessage', async (gateCtx) => {
+      // A retry gets a new cache after the gate wait, never a previous attempt's
+      // available result. Destination and source checks may share this lookup.
+      const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
+      if (options?.beforeWrite) await options.beforeWrite(topicLookup.lookup);
+      // Local protected-final receipt/uncertainty takes precedence over cancel
+      // or client-replacement checks: never mask an already-completed receipt
+      // or an uncertain protected-final state behind AbortError / client_replaced.
+      const completed = protectedFinalReceipt(larkAppId, hookContext);
+      if (completed) {
+        gateCtx.skipQuotaRecovery();
+        return completed;
+      }
+      if (options?.signal?.aborted) {
+        gateCtx.skipQuotaRecovery();
+        throw new LarkOutboundCancelledError('aborted', 'Outbound message send aborted before dispatch', { cause: options.signal.reason });
+      }
+      try {
+        assertBotClientCurrent(larkAppId, 'client', expectedClient, 'sendMessage');
+      } catch (err) {
+        gateCtx.skipQuotaRecovery();
+        throw err;
+      }
     const c = getBotClient(larkAppId);
     const body = msgType === 'text'
       ? JSON.stringify({ text: content })
@@ -744,6 +855,7 @@ export async function sendMessage(
         },
       });
     } catch (err: any) {
+      if (wireRejectionMayHaveCommitted(err)) options?.onPossibleCommit?.();
       if (getLarkErrorCode(err) === LARK_CODE_MESSAGE_WITHDRAWN) {
         throw withdrawnWriteError(larkAppId, chatId);
       }
@@ -751,9 +863,12 @@ export async function sendMessage(
     }
 
     if (res.code !== 0) {
+      const apiErr = larkApiError('send message', res);
+      if (wireRejectionMayHaveCommitted(apiErr)) options?.onPossibleCommit?.();
       if (res.code === LARK_CODE_MESSAGE_WITHDRAWN) throw withdrawnWriteError(larkAppId, chatId);
-      throw larkApiError('send message', res);
+      throw apiErr;
     }
+    options?.onPossibleCommit?.();
 
     const messageId = res.data?.message_id;
     if (!messageId) throw new Error('No message_id in response');
@@ -814,8 +929,17 @@ export async function sendMessage(
     return messageId;
   }, {
     singleAttempt: options?.singleAttempt,
+    ...(options?.signal ? { signal: options.signal } : {}),
     ...(options?.maxRateLimitRetries !== undefined ? { maxRateLimitRetries: options.maxRateLimitRetries } : {}),
   });
+  } catch (err) {
+    // If aborted during token-bucket / backoff wait after a protected final
+    // completed or entered uncertain state locally, surface that local truth
+    // instead of masking it behind AbortError.
+    const lateReceipt = protectedFinalReceipt(larkAppId, hookContext);
+    if (lateReceipt) return lateReceipt;
+    throw err;
+  }
 }
 
 /**
@@ -835,10 +959,14 @@ export async function replyMessage(
   hookContext?: Record<string, unknown>,
   options?: OutboundMessageOptions & { onAttemptStart?: () => void; requireExactText?: boolean },
 ): Promise<string> {
+  const preCompleted = protectedCompletedFinalReceiptBeforeGate(larkAppId, hookContext, options?.signal);
+  if (preCompleted) return preCompleted;
   assertLarkTransport(larkAppId, 'replyMessage');
+  const expectedClient = snapshotBotClient(larkAppId, 'client');
   const approvedText = content;
   content = guardReplyFooterSessionName({ messageId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
+  if (!options?.requireExactText) content = withoutMessageSecrets(larkAppId, content, msgType);
   content = prepareLarkMentionContent(larkAppId, content, msgType);
   if (options?.requireExactText && (msgType !== 'text' || content !== approvedText)) throw new Error('approved_text_changed');
   const wireUuid = dedupeUuid(uuid);
@@ -851,14 +979,31 @@ export async function replyMessage(
       throw new Error('reply rejection callback failed', { cause: error });
     }
   };
-  return executeWithLarkGate(larkAppId, 'replyMessage', async () => {
-    options?.onAttemptStart?.();
-    const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
-    await assertMessageWriteAllowed(larkAppId, messageId, topicLookup.lookup);
-    // The source/authority fence follows the awaited destination lookup.
-    if (options?.beforeWrite) await options.beforeWrite(topicLookup.lookup);
-    const completed = protectedFinalReceipt(larkAppId, hookContext);
-    if (completed) return completed;
+  try {
+    return await executeWithLarkGate(larkAppId, 'replyMessage', async (gateCtx) => {
+      options?.onAttemptStart?.();
+      const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
+      await assertMessageWriteAllowed(larkAppId, messageId, topicLookup.lookup);
+      // The source/authority fence follows the awaited destination lookup.
+      if (options?.beforeWrite) await options.beforeWrite(topicLookup.lookup);
+      // Local protected-final receipt/uncertainty takes precedence over cancel
+      // or client-replacement checks: never mask an already-completed receipt
+      // or an uncertain protected-final state behind AbortError / client_replaced.
+      const completed = protectedFinalReceipt(larkAppId, hookContext);
+      if (completed) {
+        gateCtx.skipQuotaRecovery();
+        return completed;
+      }
+      if (options?.signal?.aborted) {
+        gateCtx.skipQuotaRecovery();
+        throw new LarkOutboundCancelledError('aborted', 'Outbound reply aborted before dispatch', { cause: options.signal.reason });
+      }
+      try {
+        assertBotClientCurrent(larkAppId, 'client', expectedClient, 'replyMessage');
+      } catch (err) {
+        gateCtx.skipQuotaRecovery();
+        throw err;
+      }
     const c = getBotClient(larkAppId);
     const body = msgType === 'text'
       ? JSON.stringify({ text: content })
@@ -907,11 +1052,22 @@ export async function replyMessage(
       // authority fence must be revalidated immediately before it (its
       // contract covers every provider attempt, not just the first reply).
       await options?.beforeWrite?.(topicLookup.lookup);
+      if (options?.signal?.aborted) {
+        gateCtx.skipQuotaRecovery();
+        throw new LarkOutboundCancelledError('aborted', 'Outbound reply aborted before invisible-root fallback', { cause: options.signal.reason });
+      }
+      try {
+        assertBotClientCurrent(larkAppId, 'client', expectedClient, 'replyMessage');
+      } catch (err) {
+        gateCtx.skipQuotaRecovery();
+        throw err;
+      }
       effectiveTargetId = fallbackId;
       let retryRes: any;
       try {
         retryRes = await sendReply(fallbackId);
       } catch (retryErr: any) {
+        if (wireRejectionMayHaveCommitted(retryErr)) options?.onPossibleCommit?.();
         onReplyRejected(retryErr);
         if (getLarkErrorCode(retryErr) === LARK_CODE_MESSAGE_WITHDRAWN) {
           throw withdrawnWriteError(larkAppId, fallbackId);
@@ -920,16 +1076,19 @@ export async function replyMessage(
       }
       if (retryRes.code !== 0) {
         const retryError = larkApiError('reply message', retryRes);
+        if (wireRejectionMayHaveCommitted(retryError)) options?.onPossibleCommit?.();
         onReplyRejected(retryError);
         if (retryRes.code === LARK_CODE_MESSAGE_WITHDRAWN) throw withdrawnWriteError(larkAppId, fallbackId);
         throw retryError;
       }
+      options?.onPossibleCommit?.();
       return retryRes;
     };
 
     try {
       res = await sendReply(messageId);
     } catch (err: any) {
+      if (wireRejectionMayHaveCommitted(err)) options?.onPossibleCommit?.();
       if (getLarkErrorCode(err) === LARK_CODE_MESSAGE_INVISIBLE) {
         const retried = await tryFallbackForInvisibleRoot();
         if (retried) res = retried;
@@ -950,11 +1109,13 @@ export async function replyMessage(
       }
       if (res.code !== 0) {
         const error = larkApiError('reply message', res);
+        if (wireRejectionMayHaveCommitted(error)) options?.onPossibleCommit?.();
         onReplyRejected(error);
         if (res.code === LARK_CODE_MESSAGE_WITHDRAWN) throw withdrawnWriteError(larkAppId, messageId);
         throw error;
       }
     }
+    options?.onPossibleCommit?.();
 
     const replyId = res.data?.message_id;
     if (!replyId) throw new Error('No message_id in reply response');
@@ -1034,10 +1195,18 @@ export async function replyMessage(
     return replyId;
   }, {
     singleAttempt: options?.singleAttempt,
+    ...(options?.signal ? { signal: options.signal } : {}),
     ...(options?.maxRateLimitRetries !== undefined ? { maxRateLimitRetries: options.maxRateLimitRetries } : {}),
   }).catch(error => {
     throw callbackFailure ? callbackFailure.error : error;
   });
+  } catch (err) {
+    if (!callbackFailure) {
+      const lateReceipt = protectedFinalReceipt(larkAppId, hookContext);
+      if (lateReceipt) return lateReceipt;
+    }
+    throw err;
+  }
 }
 
 export type MessageUrgentMode = 'app' | 'sms' | 'phone';
@@ -1167,11 +1336,29 @@ export async function addReaction(larkAppId: string, messageId: string, emojiTyp
   return executeWithLarkGate(larkAppId, 'addReaction', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
     const c = getBotClient(larkAppId);
-    const res = await (c as any).im.v1.messageReaction.create({
-      path: { message_id: messageId },
-      data: { reaction_type: { emoji_type: emojiType } },
-    });
+    let res: any;
+    try {
+      res = await (c as any).im.v1.messageReaction.create({
+        path: { message_id: messageId },
+        data: { reaction_type: { emoji_type: emojiType } },
+      });
+    } catch (err: any) {
+      if (getLarkErrorCode(err) === LARK_CODE_REACTION_TYPE_INVALID) {
+        const httpStatus = err?.response?.status ?? err?.status;
+        const larkMsg = err?.response?.data?.msg ?? err?.msg;
+        throw new LarkInvalidReactionError(emojiType, {
+          larkMsg: typeof larkMsg === 'string' ? larkMsg : undefined,
+          httpStatus: typeof httpStatus === 'number' ? httpStatus : undefined,
+        });
+      }
+      throw err;
+    }
     if (res.code !== 0) {
+      if (res.code === LARK_CODE_REACTION_TYPE_INVALID) {
+        throw new LarkInvalidReactionError(emojiType, {
+          larkMsg: typeof res.msg === 'string' ? res.msg : undefined,
+        });
+      }
       throw larkApiError('add reaction', res);
     }
     const reactionId = res.data?.reaction_id;
@@ -1202,20 +1389,28 @@ export interface LarkMessageReactionItem {
   actionTime?: string;
 }
 
+export interface LarkMessageReactionList {
+  items: LarkMessageReactionItem[];
+  /** False when the bounded fetch stopped before the provider's final page. */
+  reactionsComplete: boolean;
+}
+
 /**
  * List emoji reactions on a message via `im.v1.messageReaction.list` (routed
  * through `larkGet` to avoid empty-GET-body 411s). Caps at 2 pages (100 items)
- * so high-traffic reactions never stall history rendering.
+ * so high-traffic reactions never stall history rendering. The completeness
+ * bit is part of the result: aggregate counts alone cannot reveal truncation.
  */
 export async function listMessageReactions(
   larkAppId: string,
   messageId: string,
   options?: LarkRequestOptions,
-): Promise<LarkMessageReactionItem[]> {
+): Promise<LarkMessageReactionList> {
   assertLarkTransport(larkAppId, 'listMessageReactions');
   const c = getBotClient(larkAppId);
   const items: LarkMessageReactionItem[] = [];
   let pageToken: string | undefined;
+  let reactionsComplete = true;
   const MAX_PAGES = 2;
   for (let page = 0; page < MAX_PAGES; page++) {
     options?.signal?.throwIfAborted();
@@ -1245,10 +1440,15 @@ export async function listMessageReactions(
         ...(typeof raw?.action_time === 'string' ? { actionTime: raw.action_time } : {}),
       });
     }
-    if (!res.data?.has_more || !res.data?.page_token) break;
-    pageToken = res.data.page_token;
+    if (!res.data?.has_more) break;
+    const nextPageToken = res.data?.page_token;
+    if (!nextPageToken || page === MAX_PAGES - 1) {
+      reactionsComplete = false;
+      break;
+    }
+    pageToken = nextPageToken;
   }
-  return items;
+  return { items, reactionsComplete };
 }
 
 /**
@@ -1466,7 +1666,7 @@ export async function sendUserMessage(
   msgType: string = 'text',
   uuid?: string,
   requestOptions?: LarkRequestOptions,
-  options?: Pick<OutboundMessageOptions, 'beforeWrite'>,
+  options?: DirectMessageOptions,
 ): Promise<string> {
   return (await sendUserMessageReceipt(larkAppId, openId, content, msgType, uuid, requestOptions, options)).messageId;
 }
@@ -1478,19 +1678,32 @@ export async function sendUserMessageReceipt(
   msgType = 'text',
   uuid?: string,
   requestOptions?: LarkRequestOptions,
-  options?: Pick<OutboundMessageOptions, 'beforeWrite'>,
+  options?: DirectMessageOptions,
 ): Promise<{ messageId: string; chatId?: string }> {
   assertLarkTransport(larkAppId, 'sendUserMessage');
+  const expectedClient = snapshotBotClient(larkAppId, 'client');
   content = guardReplyFooterSessionName({ userOpenId: openId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
+  if (!options?.toOwner) content = withoutMessageSecrets(larkAppId, content, msgType);
   content = prepareLarkMentionContent(larkAppId, content, msgType);
   const wireUuid = dedupeUuid(uuid);
+  const gateSignal = options?.signal ?? requestOptions?.signal;
   return executeWithLarkGate(
     larkAppId,
     'sendUserMessage',
-    async () => {
+    async (gateCtx) => {
       // The permission proof must follow every gate wait, including retries.
       if (options?.beforeWrite) await options.beforeWrite();
+      if (gateSignal?.aborted) {
+        gateCtx.skipQuotaRecovery();
+        throw new LarkOutboundCancelledError('aborted', 'Outbound DM aborted before dispatch', { cause: gateSignal.reason });
+      }
+      try {
+        assertBotClientCurrent(larkAppId, 'client', expectedClient, 'sendUserMessage');
+      } catch (err) {
+        gateCtx.skipQuotaRecovery();
+        throw err;
+      }
       const c = getBotClient(larkAppId);
       // Stamp callback-button ownership markers on interactive DMs too: this is the
       // FIFTH card egress surface (config / write-link / substitute / overload / …
@@ -1510,22 +1723,31 @@ export async function sendUserMessageReceipt(
         uuid: wireUuid,
       };
 
-      const res = requestOptions
-        ? await c.request({
-          method: 'POST',
-          url: '/open-apis/im/v1/messages',
-          params: { receive_id_type: 'open_id' },
-          data,
-          ...larkRequestDeadline(requestOptions),
-        })
-        : await c.im.v1.message.create({
-          params: { receive_id_type: 'open_id' },
-          data,
-        });
+      let res: any;
+      try {
+        res = requestOptions
+          ? await c.request({
+            method: 'POST',
+            url: '/open-apis/im/v1/messages',
+            params: { receive_id_type: 'open_id' },
+            data,
+            ...larkRequestDeadline(requestOptions),
+          })
+          : await c.im.v1.message.create({
+            params: { receive_id_type: 'open_id' },
+            data,
+          });
+      } catch (err) {
+        if (wireRejectionMayHaveCommitted(err)) options?.onPossibleCommit?.();
+        throw err;
+      }
 
       if (res.code !== 0) {
-        throw larkApiError('send user message', res);
+        const apiErr = larkApiError('send user message', res);
+        if (wireRejectionMayHaveCommitted(apiErr)) options?.onPossibleCommit?.();
+        throw apiErr;
       }
+      options?.onPossibleCommit?.();
 
       const messageId = res.data?.message_id;
       if (!messageId) throw new Error('No message_id in response');
@@ -1534,7 +1756,7 @@ export async function sendUserMessageReceipt(
       logger.info(`Sent DM ${messageId} to user ${openId}`);
       return { messageId, chatId: res.data?.chat_id };
     },
-    requestOptions?.signal ? { signal: requestOptions.signal } : undefined,
+    gateSignal ? { signal: gateSignal } : undefined,
   );
 }
 
@@ -2107,7 +2329,7 @@ function isTransientChatModeTransportError(error: unknown): boolean {
 /** `strict` records provenance: true only when the mode came from a successful
  *  chat.get classification (getChatModeStrict / getChatContext). Lenient
  *  getChatMode fallbacks are not cached, so callers that need proof (e.g. the
- *  substitute-card topicGroups gate) never treat a failed lookup as a confirmed
+ *  substitute-card write gate) never treat a failed lookup as a confirmed
  *  flat group. */
 const chatModeCache = new BoundedMap<string, { mode: ChatMode; cachedAt: number; strict: boolean }>(1000);
 const CHAT_MODE_TTL_MS = 5 * 60 * 1000; // 5 min — chat_mode can change when a group is converted to topic mode
@@ -2364,12 +2586,13 @@ export async function deleteMessage(
     deleteCardSnapshot(messageId);
     observeSessionHistoryLive({ kind: 'recall', larkAppId, messageId });
   };
-  const outcome = await executeWithLarkGate(larkAppId, 'deleteMessage', async () => {
+  const outcome = await executeWithLarkGate(larkAppId, 'deleteMessage', async (gateCtx) => {
     const c = getBotClient(larkAppId);
     try {
       if (options?.beforeWrite) await options.beforeWrite();
       const res: any = await c.im.v1.message.delete({ path: { message_id: messageId } });
       if (res && typeof res.code === 'number' && res.code !== 0) {
+        gateCtx.observeQuotaError(larkApiError('delete message', res), { op: 'deleteMessage' });
         logger.debug(`Delete message ${messageId} returned non-zero code: ${res.code} ${res.msg ?? ''}`);
         if (withdrawalConfirmed(res.code)) emitRecallTombstone();
         return outcomeFor(res.code);
@@ -2377,6 +2600,7 @@ export async function deleteMessage(
       emitRecallTombstone();
       return true;
     } catch (err) {
+      gateCtx.observeQuotaError(err, { op: 'deleteMessage' });
       logger.debug(`Failed to delete message ${messageId}: ${err}`);
       const code = getLarkErrorCode(err);
       if (withdrawalConfirmed(code)) emitRecallTombstone();
@@ -2520,6 +2744,7 @@ export async function sendEphemeralCard(
 ): Promise<string> {
   assertLarkTransport(larkAppId, 'sendEphemeralCard');
   cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
+  cardJson = withoutMessageSecrets(larkAppId, cardJson, 'interactive');
   cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
   return executeWithLarkGate(larkAppId, 'sendEphemeralCard', async () => {
     const c = getBotClient(larkAppId);
@@ -2555,7 +2780,7 @@ export async function sendEphemeralCard(
  */
 export async function deleteEphemeralCard(larkAppId: string, messageId: string, options?: { acceptWithdrawn?: boolean }): Promise<boolean> {
   assertLarkTransport(larkAppId, 'deleteEphemeralCard');
-  return executeWithLarkGate(larkAppId, 'deleteEphemeralCard', async () => {
+  return executeWithLarkGate(larkAppId, 'deleteEphemeralCard', async (gateCtx) => {
     const c = getBotClient(larkAppId);
     try {
       const res: any = await (c as any).request({
@@ -2564,12 +2789,14 @@ export async function deleteEphemeralCard(larkAppId: string, messageId: string, 
         data: { message_id: messageId },
       });
       if (res && typeof res.code === 'number' && res.code !== 0) {
+        gateCtx.observeQuotaError(larkApiError('delete ephemeral card', res), { op: 'deleteEphemeralCard' });
         if (options?.acceptWithdrawn && res.code === LARK_CODE_EPHEMERAL_DELETED) return true;
         logger.debug(`Delete ephemeral card ${messageId} returned non-zero code: ${res.code} ${res.msg ?? ''}`);
         return false;
       }
       return true;
     } catch (err) {
+      gateCtx.observeQuotaError(err, { op: 'deleteEphemeralCard' });
       if (options?.acceptWithdrawn && getLarkErrorCode(err) === LARK_CODE_EPHEMERAL_DELETED) return true;
       logger.debug(`Failed to delete ephemeral card ${messageId}: ${err}`);
       return false;
@@ -2578,25 +2805,40 @@ export async function deleteEphemeralCard(larkAppId: string, messageId: string, 
 }
 
 export interface MessageUpdateAcknowledgement { update_time?: string | number }
+export type UpdateMessageOptions = Pick<OutboundMessageOptions, 'beforeWrite' | 'maxRateLimitRetries' | 'signal' | 'onPossibleCommit'>;
 export function updateMessage(larkAppId: string, messageId: string, cardJson: string): Promise<void>;
-export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: Pick<OutboundMessageOptions, 'beforeWrite' | 'maxRateLimitRetries'>): Promise<void>;
+export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: UpdateMessageOptions): Promise<void>;
 export function updateMessage(larkAppId: string, messageId: string, cardJson: string, returnAcknowledgement: true): Promise<MessageUpdateAcknowledgement | undefined>;
-export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: Pick<OutboundMessageOptions, 'beforeWrite' | 'maxRateLimitRetries'> & { returnAcknowledgement: true }): Promise<MessageUpdateAcknowledgement | undefined>;
+export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: UpdateMessageOptions & { returnAcknowledgement: true }): Promise<MessageUpdateAcknowledgement | undefined>;
 export async function updateMessage(
   larkAppId: string, messageId: string, cardJson: string,
-  optionsOrAck: (Pick<OutboundMessageOptions, 'beforeWrite' | 'maxRateLimitRetries'> & { returnAcknowledgement?: boolean }) | boolean = {},
+  optionsOrAck: (UpdateMessageOptions & { returnAcknowledgement?: boolean }) | boolean = {},
 ): Promise<MessageUpdateAcknowledgement | void> {
   const beforeWrite = typeof optionsOrAck === 'object' ? optionsOrAck.beforeWrite : undefined;
   const maxRateLimitRetries = typeof optionsOrAck === 'object' ? optionsOrAck.maxRateLimitRetries : undefined;
+  const signal = typeof optionsOrAck === 'object' ? optionsOrAck.signal : undefined;
+  const onPossibleCommit = typeof optionsOrAck === 'object' ? optionsOrAck.onPossibleCommit : undefined;
   const returnAcknowledgement = optionsOrAck === true || (typeof optionsOrAck === 'object' && optionsOrAck.returnAcknowledgement === true);
   assertLarkTransport(larkAppId, 'updateMessage');
+  const expectedClient = snapshotBotClient(larkAppId, 'client');
   cardJson = guardReplyFooterSessionName({ messageId }, cardJson, 'interactive');
   cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
+  cardJson = withoutMessageSecrets(larkAppId, cardJson, 'interactive');
   cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
-  return executeWithLarkGate(larkAppId, 'updateMessage', async () => {
+  return executeWithLarkGate(larkAppId, 'updateMessage', async (gateCtx) => {
     const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
     await assertMessageWriteAllowed(larkAppId, messageId, topicLookup.lookup);
     if (beforeWrite) await beforeWrite(topicLookup.lookup);
+    if (signal?.aborted) {
+      gateCtx.skipQuotaRecovery();
+      throw new LarkOutboundCancelledError('aborted', 'Outbound card update aborted before dispatch', { cause: signal.reason });
+    }
+    try {
+      assertBotClientCurrent(larkAppId, 'client', expectedClient, 'updateMessage');
+    } catch (err) {
+      gateCtx.skipQuotaRecovery();
+      throw err;
+    }
     const c = getBotClient(larkAppId);
     const stampedContent = stampBotmuxCallbackMarkers(cardJson);
     let res: any;
@@ -2606,6 +2848,7 @@ export async function updateMessage(
         data: { content: stampedContent },
       });
     } catch (err: any) {
+      if (wireRejectionMayHaveCommitted(err)) onPossibleCommit?.();
       const code = getLarkErrorCode(err);
       if (code === LARK_CODE_MESSAGE_WITHDRAWN) {
         throw withdrawnWriteError(larkAppId, messageId);
@@ -2616,27 +2859,41 @@ export async function updateMessage(
       throw err;
     }
     if (res.code !== 0) {
+      const apiErr = larkApiError('update message', res);
+      if (wireRejectionMayHaveCommitted(apiErr)) onPossibleCommit?.();
       if (res.code === LARK_CODE_MESSAGE_WITHDRAWN) throw withdrawnWriteError(larkAppId, messageId);
       if (res.code === LARK_CODE_MESSAGE_UPDATE_EXPIRED) throw new MessageUpdateExpiredError(messageId);
-      throw larkApiError('update message', res);
+      throw apiErr;
     }
+    onPossibleCommit?.();
     recordCardSnapshot(messageId, stampedContent, { larkAppId });
     if (returnAcknowledgement) return res.data;
-  }, maxRateLimitRetries !== undefined ? { maxRateLimitRetries } : undefined);
+  }, {
+    ...(maxRateLimitRetries !== undefined ? { maxRateLimitRetries } : {}),
+    ...(signal ? { signal } : {}),
+  });
+}
+
+/** What every card going out as a click's result passes through, whichever way it travels. */
+export function prepareClickedCard(larkAppId: string, card: Record<string, unknown>): Record<string, unknown> {
+  let cardJson = JSON.stringify(card);
+  cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
+  cardJson = withoutMessageSecrets(larkAppId, cardJson, 'interactive');
+  cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
+  return JSON.parse(stampBotmuxCallbackMarkers(cardJson)) as Record<string, unknown>;
 }
 
 export async function updateInteractiveCardByToken(
   larkAppId: string,
   token: string,
   card: Record<string, unknown>,
+  options?: { singleAttempt?: boolean },
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'updateInteractiveCardByToken');
-  let cardJson = JSON.stringify(card);
-  cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
-  cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
-  const stampedCard = JSON.parse(stampBotmuxCallbackMarkers(cardJson)) as Record<string, unknown>;
-  // A callback token permits at most two delayed updates: one initial request
-  // plus one retry. The generic gate default (three retries) can exhaust it.
+  const stampedCard = prepareClickedCard(larkAppId, card);
+  // A callback token permits at most two delayed updates. The generic gate
+  // default (three retries) can exhaust it; the post-lock caller marks its last
+  // permitted request singleAttempt so nested retries cannot add a third use.
   return executeWithLarkGate(larkAppId, 'updateInteractiveCardByToken', async () => {
     const c = getBotClient(larkAppId);
     const res: any = await c.request({
@@ -2645,7 +2902,7 @@ export async function updateInteractiveCardByToken(
       data: { token, card: stampedCard },
     });
     if (res.code !== 0) throw larkApiError('update interactive card by token', res);
-  }, { retryMaxAttempts: 1 });
+  }, { retryMaxAttempts: options?.singleAttempt ? 0 : 1 });
 }
 
 export interface CardStreamingSettings {
@@ -2694,6 +2951,7 @@ export async function updateCardJson(larkAppId: string, cardId: string, messageI
   sequence: number, uuid: string, options?: OutboundMessageOptions): Promise<void> {
   assertLarkTransport(larkAppId, 'updateCardJson');
   content = prepareLocalAddressContent(content, 'interactive', linkFieldContext(larkAppId));
+  content = withoutMessageSecrets(larkAppId, content, 'interactive');
   content = prepareLarkMentionContent(larkAppId, content, 'interactive');
   return executeWithLarkGate(larkAppId, 'updateCardJson', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
@@ -2723,7 +2981,7 @@ export async function updateCardStreamingSettings(
   settings: CardStreamingSettings,
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'updateCardStreamingSettings');
-  settings = sanitizeLocalAddressNode(settings, linkFieldContext(larkAppId));
+  settings = withoutNodeSecrets(larkAppId, sanitizeLocalAddressNode(settings, linkFieldContext(larkAppId)));
   settings = prepareLarkMentionNode(larkAppId, settings);
   return executeWithLarkGate(larkAppId, 'updateCardStreamingSettings', async () => {
     await assertMessageWriteAllowed(larkAppId, settings.messageId);
@@ -2764,6 +3022,7 @@ export async function updateCardStreamElementContent(
   messageId?: string,
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'updateCardStreamElementContent');
+  content = withoutReplySecrets(larkAppId, content);
   content = prepareLarkMentionContent(larkAppId, content, 'text');
   return executeWithLarkGate(larkAppId, 'updateCardStreamElementContent', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
@@ -2790,7 +3049,7 @@ export async function patchCardStreamElement(
   messageId?: string,
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'patchCardStreamElement');
-  partialElement = sanitizeLocalAddressNode(partialElement, linkFieldContext(larkAppId));
+  partialElement = withoutNodeSecrets(larkAppId, sanitizeLocalAddressNode(partialElement, linkFieldContext(larkAppId)));
   partialElement = prepareLarkMentionNode(larkAppId, partialElement);
   return executeWithLarkGate(larkAppId, 'patchCardStreamElement', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
@@ -2826,7 +3085,7 @@ export async function insertCardElements(
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'insertCardElements');
   elements = elements.map(element => stampedCardNode(prepareLarkMentionNode(larkAppId,
-    sanitizeLocalAddressNode(element, linkFieldContext(larkAppId)))));
+    withoutNodeSecrets(larkAppId, sanitizeLocalAddressNode(element, linkFieldContext(larkAppId))))));
   return executeWithLarkGate(larkAppId, 'insertCardElements', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
     const res: any = await getBotClient(larkAppId).cardkit.v1.cardElement.create({
@@ -2856,7 +3115,7 @@ export async function replaceCardElement(
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'replaceCardElement');
   element = stampedCardNode(prepareLarkMentionNode(larkAppId,
-    sanitizeLocalAddressNode(element, linkFieldContext(larkAppId))));
+    withoutNodeSecrets(larkAppId, sanitizeLocalAddressNode(element, linkFieldContext(larkAppId)))));
   return executeWithLarkGate(larkAppId, 'replaceCardElement', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
     const res: any = await getBotClient(larkAppId).cardkit.v1.cardElement.update({
@@ -3049,7 +3308,7 @@ export async function getMessageThreadId(
  * token authorized for this bot), which is what the paths without a per-turn
  * sender still rely on.
  */
-export async function downloadMessageResource(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file' | 'video', savePath: string, senderOpenId?: string, options?: { allowUserTokenFallback?: boolean; fallbackMessageIds?: readonly string[]; withinRoot?: string; realRootAnchor?: string; maxBytes?: number; signal?: AbortSignal; quiet?: boolean }): Promise<void> {
+export async function downloadMessageResource(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file' | 'video', savePath: string, senderOpenId?: string, options?: { allowUserTokenFallback?: boolean; fallbackMessageIds?: readonly string[]; withinRoot?: string; realRootAnchor?: string; maxBytes?: number; signal?: AbortSignal; quiet?: boolean; classifyPermissionDenied?: boolean }): Promise<void> {
   // apiOnly hard-gate BEFORE the app→user token fallback. Without this, the
   // App Token attempt (getBotClient) throws LarkTransportDisabledError, gets
   // caught below as a "failed app download", and silently falls through to the
@@ -3159,9 +3418,26 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
         if (!options?.quiet) logger.info(`Downloaded ${type} ${fileKey} → ${savePath} (via App Token Range)`);
         return;
       }
-      // Passive history is only entitled to the observing app's visibility.
-      // It must never borrow a historical sender's OAuth credentials.
-      if (options?.allowUserTokenFallback === false) throw appErr;
+      // Passive history and non-human senders are only entitled to the
+      // observing app's visibility: never borrow a historical sender's OAuth
+      // credentials. For a definitive provider permission denial (the same
+      // 400/403 class that would otherwise trigger User Token fallback) throw a
+      // classified error so callers can skip just this resource while keeping
+      // siblings; transient/ownership failures (503, 234003, local write
+      // errors) stay hard failures.
+      if (options?.allowUserTokenFallback === false) {
+        // Opt-in classification for callers that need to distinguish a
+        // definitive provider permission denial from hard failures while
+        // keeping the original error-object propagation contract for all
+        // other app-only callers (passive history, internal tasks, etc.).
+        if (options?.classifyPermissionDenied) {
+          const deniedStatus = resourceHttpStatus(appErr);
+          if (deniedStatus === 400 || deniedStatus === 403) {
+            throw new ResourceAppTokenPermissionError(deniedStatus, errorCode, { cause: appErr });
+          }
+        }
+        throw appErr;
+      }
       // A missing status (e.g. timeout or local write failure) is not a refusal.
       const status = resourceHttpStatus(appErr);
       if (status !== 400 && status !== 403) throw appErr;
@@ -3453,6 +3729,10 @@ export type UploadFileOptions = {
   sensitive?: boolean;
   /** Outbound Feishu/Lark `msg_type` that will carry the returned `file_key` (default: `'file'`). */
   msgType?: LarkFileUploadMessageType;
+  /** Cancel before staging, during gate/retry waits, or after upload before returning the key. */
+  signal?: AbortSignal;
+  /** Revalidate caller liveness before staging, before every upload attempt, and after upload resolves. */
+  beforeWrite?: () => void | Promise<void>;
 };
 
 // Document extensions accepted by `/im/v1/files` for `msg_type: 'file'`.
@@ -3484,9 +3764,32 @@ export function resolveLarkUploadFileType(
   return Object.hasOwn(FILE_MSG_EXT_TO_FILE_TYPE, ext) ? FILE_MSG_EXT_TO_FILE_TYPE[ext]! : 'stream';
 }
 
-export async function uploadImage(larkAppId: string, imagePath: string | Buffer, opts?: { sensitive?: boolean; signal?: AbortSignal }): Promise<string> {
+export async function uploadImage(
+  larkAppId: string,
+  imagePath: string | Buffer,
+  opts?: { sensitive?: boolean; signal?: AbortSignal; beforeWrite?: () => void | Promise<void> },
+): Promise<string> {
   assertLarkTransport(larkAppId, 'uploadImage');
-  return executeWithLarkGate(larkAppId, 'uploadImage', async () => {
+  const expectedUploadClient = snapshotBotClient(larkAppId, 'upload');
+  const assertUploadActive = async (stage: string): Promise<void> => {
+    if (opts?.signal?.aborted) {
+      throw new LarkOutboundCancelledError('aborted', `Lark image upload aborted (${stage})`, { cause: opts.signal.reason });
+    }
+    assertBotClientCurrent(larkAppId, 'upload', expectedUploadClient, 'uploadImage');
+    if (opts?.beforeWrite) await opts.beforeWrite();
+    if (opts?.signal?.aborted) {
+      throw new LarkOutboundCancelledError('aborted', `Lark image upload aborted (${stage})`, { cause: opts.signal.reason });
+    }
+    assertBotClientCurrent(larkAppId, 'upload', expectedUploadClient, 'uploadImage');
+  };
+  await assertUploadActive('before_upload');
+  return executeWithLarkGate(larkAppId, 'uploadImage', async (gateCtx) => {
+    try {
+      await assertUploadActive('before_attempt');
+    } catch (cancelErr) {
+      gateCtx.skipQuotaRecovery();
+      throw cancelErr;
+    }
     const c = getBotUploadClient(larkAppId);
     const buf = Buffer.isBuffer(imagePath) ? imagePath : readFileSync(imagePath);
     // SDK returns { image_key } directly (not wrapped in { code, data })
@@ -3497,6 +3800,12 @@ export async function uploadImage(larkAppId: string, imagePath: string | Buffer,
     if (!imageKey) throw new Error(opts?.sensitive
       ? 'Protected result image upload failed'
       : `Failed to upload image: no image_key in response (${JSON.stringify(res)})`);
+    try {
+      await assertUploadActive('after_upload');
+    } catch (cancelErr) {
+      gateCtx.skipQuotaRecovery();
+      throw cancelErr;
+    }
     if (!opts?.sensitive) logger.info(`Uploaded image ${Buffer.isBuffer(imagePath) ? '(buffer)' : imagePath} → ${imageKey}`);
     return imageKey;
   }, opts?.signal ? { signal: opts.signal } : undefined);
@@ -3504,6 +3813,19 @@ export async function uploadImage(larkAppId: string, imagePath: string | Buffer,
 
 export async function uploadFile(larkAppId: string, source: string | { name: string; bytes: Buffer }, opts?: UploadFileOptions): Promise<string> {
   assertLarkTransport(larkAppId, 'uploadFile');
+  const expectedUploadClient = snapshotBotClient(larkAppId, 'upload');
+  const assertUploadActive = async (stage: string): Promise<void> => {
+    if (opts?.signal?.aborted) {
+      throw new LarkOutboundCancelledError('aborted', `Lark file upload aborted (${stage})`, { cause: opts.signal.reason });
+    }
+    assertBotClientCurrent(larkAppId, 'upload', expectedUploadClient, 'uploadFile');
+    if (opts?.beforeWrite) await opts.beforeWrite();
+    if (opts?.signal?.aborted) {
+      throw new LarkOutboundCancelledError('aborted', `Lark file upload aborted (${stage})`, { cause: opts.signal.reason });
+    }
+    assertBotClientCurrent(larkAppId, 'upload', expectedUploadClient, 'uploadFile');
+  };
+  await assertUploadActive('before_staging');
   const fileName = basename(typeof source === 'string' ? source : source.name);
   const fileType = resolveLarkUploadFileType(fileName, opts?.msgType);
   // `duration` (ms) only applies to opus voice uploads — it sets the length
@@ -3537,19 +3859,24 @@ export async function uploadFile(larkAppId: string, source: string | { name: str
       filePath = join(tmpDir, fileName);
       writeFileSync(filePath, source.bytes);
     }
-    return await executeWithLarkGate(larkAppId, 'uploadFile', async () => {
+    return await executeWithLarkGate(larkAppId, 'uploadFile', async (gateCtx) => {
+      try {
+        await assertUploadActive('before_attempt');
+      } catch (cancelErr) {
+        gateCtx.skipQuotaRecovery();
+        throw cancelErr;
+      }
       const c = getBotUploadClient(larkAppId);
       const size = statSync(filePath).size;
       const file = createReadStream(filePath);
+      let fileKey: string | undefined;
       try {
         // SDK returns { file_key } directly (not wrapped in { code, data })
         const res: { file_key?: string } | null | undefined = await c.im.v1.file.create({
           data: { file_type: fileType, file_name: fileName, file, ...(duration ? { duration } : {}) },
         });
-        const fileKey = res?.file_key;
+        fileKey = res?.file_key;
         if (!fileKey) throw new Error(`Failed to upload file: no file_key in response (${JSON.stringify(res)})`);
-        if (!opts?.sensitive) logger.info(`Uploaded file ${fileName} (${size} bytes) → ${fileKey}`);
-        return fileKey;
       } catch (err) {
         if (opts?.sensitive) logger.warn('Protected result upload failed');
         else logger.warn(`Upload file ${fileName} failed (size=${size} bytes, file_type=${fileType}): ${formatLarkError(err) ?? (err instanceof Error ? err.message : String(err))}`);
@@ -3567,7 +3894,15 @@ export async function uploadFile(larkAppId: string, source: string | { name: str
           });
         }
       }
-    });
+      try {
+        await assertUploadActive('after_upload');
+      } catch (cancelErr) {
+        gateCtx.skipQuotaRecovery();
+        throw cancelErr;
+      }
+      if (!opts?.sensitive) logger.info(`Uploaded file ${fileName} (${size} bytes) → ${fileKey}`);
+      return fileKey;
+    }, opts?.signal ? { signal: opts.signal } : undefined);
   } finally {
     if (tmpDir) {
       try {
@@ -4065,7 +4400,10 @@ export async function resolveAllowedUsers(larkAppId: string, raw: string[]): Pro
  *  by-root_id fallback scan can't see the 话题 either, since its replies carry
  *  `thread_id` but no `root_id` pointing at the missing root). */
 export async function listMessagesByThreadId(
-  larkAppId: string, threadId: string, pageSize: number = 50, options?: LarkRequestOptions,
+  larkAppId: string,
+  threadId: string,
+  pageSize: number = 50,
+  options?: LarkRequestOptions & RecoverableMessageListOptions & { expectedChatId?: string },
 ): Promise<any[]> {
   return listByThread(getBotClient(larkAppId), threadId, pageSize, options);
 }
@@ -4121,13 +4459,25 @@ export async function dispatchConsentCardAvailable(appId: string, chatId: string
     && ['app', 'bot'].includes(item.sender.sender_type);
 }
 
-export async function listThreadMessages(larkAppId: string, chatId: string, rootMessageId: string, pageSize: number = 50): Promise<any[]> {
-  return (await listThreadMessagesWithContext(larkAppId, chatId, rootMessageId, pageSize)).messages;
+export async function listThreadMessages(
+  larkAppId: string,
+  chatId: string,
+  rootMessageId: string,
+  pageSize: number = 50,
+  options?: LarkRequestOptions & RecoverableMessageListOptions,
+): Promise<any[]> {
+  return (await listThreadMessagesWithContext(larkAppId, chatId, rootMessageId, pageSize, options)).messages;
 }
 
 /** Preserve whether membership was proved by a native thread container. A
  * root-only chat scan also matches ordinary quoted replies, so is not proof. */
-export async function listThreadMessagesWithContext(larkAppId: string, chatId: string, rootMessageId: string, pageSize: number = 50): Promise<{
+export async function listThreadMessagesWithContext(
+  larkAppId: string,
+  chatId: string,
+  rootMessageId: string,
+  pageSize: number = 50,
+  options?: LarkRequestOptions & RecoverableMessageListOptions,
+): Promise<{
   messages: any[];
   threadId?: string;
   verifiedThread: boolean;
@@ -4136,23 +4486,52 @@ export async function listThreadMessagesWithContext(larkAppId: string, chatId: s
 
   // Resolve the thread_id (omt_xxx) from a known thread reply.
   // container_id_type="thread" is faster and more reliable than scanning the whole chat.
-  const threadId = await resolveThreadId(c, rootMessageId);
+  const threadId = await resolveThreadId(c, rootMessageId, chatId, options);
 
   if (threadId) {
-    return { messages: await listByThread(c, threadId, pageSize), threadId, verifiedThread: true };
+    return {
+      messages: await listByThread(c, threadId, pageSize, { ...options, expectedChatId: chatId }),
+      threadId,
+      verifiedThread: true,
+    };
   }
   // Fallback: scan chat messages and filter by root_id
-  return { messages: await listByChatFilter(c, chatId, rootMessageId, pageSize), verifiedThread: false };
+  return { messages: await listByChatFilter(c, chatId, rootMessageId, pageSize, options), verifiedThread: false };
 }
 
 /** Get the thread_id (omt_xxx) from the root message via message.get. */
-async function resolveThreadId(c: any, rootMessageId: string): Promise<string | undefined> {
-  try {
-    const res = await larkGet(c, `/open-apis/im/v1/messages/${encodeURIComponent(rootMessageId)}`);
+async function resolveThreadId(
+  c: any,
+  rootMessageId: string,
+  expectedChatId?: string,
+  options?: LarkRequestOptions & RecoverableMessageListOptions,
+): Promise<string | undefined> {
+  options?.signal?.throwIfAborted();
+  const rootTimeout = options?.rootResolveTimeoutMs ?? options?.timeoutMs;
+  const fetchRoot = async (signal?: AbortSignal): Promise<string | undefined> => {
+    const res = await larkGet(
+      c,
+      `/open-apis/im/v1/messages/${encodeURIComponent(rootMessageId)}`,
+      {},
+      { ...(rootTimeout ? { timeoutMs: rootTimeout } : {}), ...(signal ? { signal } : {}) },
+    );
+    options?.signal?.throwIfAborted();
     if (res.code === 0) {
-      return res.data?.items?.[0]?.thread_id;
+      const item = res.data?.items?.[0];
+      if (expectedChatId && typeof item?.chat_id === 'string' && item.chat_id && item.chat_id !== expectedChatId) {
+        throw new Error(`Thread root message ${rootMessageId} belongs to a different chat`);
+      }
+      return item?.thread_id;
     }
-  } catch {
+    return undefined;
+  };
+  try {
+    return rootTimeout || options?.signal
+      ? await runBoundedOptionalRead(fetchRoot, rootTimeout, 'resolve topic thread_id', options?.signal)
+      : await fetchRoot();
+  } catch (err) {
+    if (isAbortCancellationError(err, options?.signal)) throw err;
+    if (err instanceof Error && err.message.includes('belongs to a different chat')) throw err;
     // Ignore — fallback to chat scan
   }
   return undefined;
@@ -4176,6 +4555,8 @@ interface MessagePageScan {
   requireCompletePages?: boolean;
   containerType: 'thread' | 'chat';
   containerId: string;
+  /** Optional chat boundary check: rows carrying a different explicit `chat_id` fail closed. */
+  expectedChatId?: string;
   /** page_size sent on every request (already within the API max of 50). */
   pageSize: number;
   /** `Failed to <errorAction>: …` text of the thrown {@link LarkApiError}. Differs
@@ -4191,6 +4572,10 @@ interface MessagePageScan {
   endTimeMs?: number;
   /** Awaited before every page request (e.g. a caller-side request pacer). */
   beforePage?: () => Promise<void>;
+  /** Opt-in partial-read recovery; disabled whenever `requireCompletePages` is true. */
+  partialRecovery?: MessageListPartialRecovery;
+  /** Returns the caller's current retained message count; recovery requires > 0. */
+  retainedCount?: () => number;
 }
 
 /**
@@ -4206,10 +4591,32 @@ interface MessagePageScan {
  * paying for the next one).
  */
 async function* iterateMessagePages(c: any, scan: MessagePageScan): AsyncGenerator<any[], void, void> {
+  const MAX_RECOVERY_EMPTY_PAGES = 8;
   let pageToken: string | undefined;
+  let pageIndex = 0;
+  let consecutiveEmptyPages = 0;
+  const recovery = scan.requireCompletePages ? undefined : scan.partialRecovery;
   const visited = scan.requireCompletePages ? new Set<string>() : undefined;
+  const seenRecoveryTokens = recovery ? new Set<string>() : undefined;
   do {
     scan.signal?.throwIfAborted();
+    if (seenRecoveryTokens && pageToken) {
+      if (seenRecoveryTokens.has(pageToken)) {
+        const loopErr = new Error('Repeated message page token');
+        const retained = scan.retainedCount?.() ?? 0;
+        if (pageIndex > 0 && retained > 0) {
+          recovery!.recordGap(buildMessageListPartialGap({
+            failedPage: pageIndex + 1,
+            pagesFetched: pageIndex,
+            retainedCount: retained,
+            error: loopErr,
+          }), loopErr);
+          return;
+        }
+        throw loopErr;
+      }
+      seenRecoveryTokens.add(pageToken);
+    }
     if (scan.beforePage) {
       await scan.beforePage();
       scan.signal?.throwIfAborted();
@@ -4220,31 +4627,102 @@ async function* iterateMessagePages(c: any, scan: MessagePageScan): AsyncGenerat
       ...(Number.isFinite(scan.endTimeMs)
         ? { end_time: String(Math.ceil((scan.endTimeMs as number) / 1000)) } : {}),
     } : {};
-    const res = await larkGet(c, '/open-apis/im/v1/messages', {
-      container_id_type: scan.containerType,
-      container_id: scan.containerId,
-      ...timeBounds,
-      page_size: scan.pageSize,
-      sort_type: 'ByCreateTimeDesc',
-      with_sender_name: 'true',
-      ...(pageToken ? { page_token: pageToken } : {}),
-    }, { timeoutMs: scan.timeoutMs, signal: scan.signal });
-    scan.signal?.throwIfAborted();
-
-    if (res.code !== 0) {
-      throw larkApiError(scan.errorAction, res);
+    let res: any;
+    try {
+      res = await larkGet(c, '/open-apis/im/v1/messages', {
+        container_id_type: scan.containerType,
+        container_id: scan.containerId,
+        ...timeBounds,
+        page_size: scan.pageSize,
+        sort_type: 'ByCreateTimeDesc',
+        with_sender_name: 'true',
+        ...(pageToken ? { page_token: pageToken } : {}),
+      }, { timeoutMs: scan.timeoutMs, signal: scan.signal });
+      scan.signal?.throwIfAborted();
+      if (res.code !== 0) {
+        throw larkApiError(scan.errorAction, res);
+      }
+    } catch (err) {
+      const retained = scan.retainedCount?.() ?? 0;
+      if (recovery && pageIndex > 0 && retained > 0 && isRecoverableLaterPageError(err, scan.signal)) {
+        recovery.recordGap(buildMessageListPartialGap({
+          failedPage: pageIndex + 1,
+          pagesFetched: pageIndex,
+          retainedCount: retained,
+          error: err,
+        }), err);
+        return;
+      }
+      throw err;
     }
 
-    pageToken = res.data?.page_token;
+    const rawNextToken = typeof res.data?.page_token === 'string' && res.data.page_token.length > 0
+      ? res.data.page_token
+      : undefined;
     if (visited) {
-      if (!Array.isArray(res.data?.items) || (res.data.has_more && !pageToken)
-          || (pageToken && (visited.has(pageToken) || !res.data.items.length))) throw new Error('Incomplete message page');
-      if (pageToken) visited.add(pageToken);
+      if (!Array.isArray(res.data?.items) || (res.data.has_more && !rawNextToken)
+          || (rawNextToken && (visited.has(rawNextToken) || !res.data.items.length))) throw new Error('Incomplete message page');
+      if (rawNextToken) visited.add(rawNextToken);
+    }
+    pageToken = recovery
+      ? (res.data?.has_more === false ? undefined : rawNextToken)
+      : res.data?.page_token;
+
+    const rawItems: any[] = res.data?.items ?? [];
+    for (const item of rawItems) {
+      if (!item || typeof item !== 'object') continue;
+      // Boundary rejection is part of the opt-in partial-read contract. Legacy
+      // callers (oncall-trace followup, group-context, …) keep fetching and
+      // filter container rows themselves downstream, so an unexpected foreign
+      // row must not abort their scan.
+      if (recovery && scan.expectedChatId && typeof item.chat_id === 'string' && item.chat_id && item.chat_id !== scan.expectedChatId) {
+        throw new Error(`Message ${typeof item.message_id === 'string' ? item.message_id : '(unknown)'} belongs to a different chat`);
+      }
+      if (recovery && scan.containerType === 'thread' && typeof item.thread_id === 'string' && item.thread_id && item.thread_id !== scan.containerId) {
+        throw new Error(`Message ${typeof item.message_id === 'string' ? item.message_id : '(unknown)'} belongs to a different thread`);
+      }
     }
     const protection = new ProtectedResultStore(config.session.dataDir);
-    yield (res.data?.items ?? []).map((item: unknown) => protection.redactMessage(
+    yield rawItems.map((item: unknown) => protection.redactMessage(
       item, scan.containerType === 'chat' ? scan.containerId : undefined,
     ));
+    pageIndex += 1;
+
+    if (recovery) {
+      if (res.data?.has_more === true && !pageToken) {
+        const missingTokenErr = new Error('Incomplete message page: missing page_token while has_more=true');
+        const retained = scan.retainedCount?.() ?? 0;
+        if (retained > 0) {
+          recovery.recordGap(buildMessageListPartialGap({
+            failedPage: pageIndex + 1,
+            pagesFetched: pageIndex,
+            retainedCount: retained,
+            error: missingTokenErr,
+          }), missingTokenErr);
+          return;
+        }
+        throw missingTokenErr;
+      }
+      if (rawItems.length === 0 && pageToken) {
+        consecutiveEmptyPages += 1;
+        if (consecutiveEmptyPages >= MAX_RECOVERY_EMPTY_PAGES) {
+          const emptyLoopErr = new Error('Incomplete message page: too many consecutive empty pages');
+          const retained = scan.retainedCount?.() ?? 0;
+          if (retained > 0) {
+            recovery.recordGap(buildMessageListPartialGap({
+              failedPage: pageIndex + 1,
+              pagesFetched: pageIndex,
+              retainedCount: retained,
+              error: emptyLoopErr,
+            }), emptyLoopErr);
+            return;
+          }
+          throw emptyLoopErr;
+        }
+      } else if (rawItems.length > 0) {
+        consecutiveEmptyPages = 0;
+      }
+    }
   } while (pageToken);
 }
 
@@ -4253,19 +4731,34 @@ async function* iterateMessagePages(c: any, scan: MessagePageScan): AsyncGenerat
  *  {@link listByThread} and {@link listChatMessages}. */
 async function listContainerTail(
   c: any,
-  scan: Omit<MessagePageScan, 'pageSize'>,
+  scan: Omit<MessagePageScan, 'pageSize' | 'retainedCount'>,
   pageSize: number,
 ): Promise<any[]> {
+  const effectiveRecovery = scan.requireCompletePages ? undefined : scan.partialRecovery;
+  scan.partialRecovery?.reset();
   const allMessages: any[] = [];
+  const seenIds = effectiveRecovery ? new Set<string>() : undefined;
   const unlimited = wantsUnlimitedMessages(pageSize);
 
-  for await (const items of iterateMessagePages(c, { ...scan, pageSize: messageListRequestPageSize(pageSize) })) {
-    allMessages.push(...items);
+  for await (const items of iterateMessagePages(c, {
+    ...scan,
+    pageSize: messageListRequestPageSize(pageSize),
+    retainedCount: () => allMessages.length,
+  })) {
+    for (const item of items) {
+      if (seenIds && typeof item?.message_id === 'string' && item.message_id.length > 0) {
+        if (seenIds.has(item.message_id)) continue;
+        seenIds.add(item.message_id);
+      }
+      allMessages.push(item);
+    }
     if (!unlimited && allMessages.length >= pageSize) break;
   }
 
   // Cap to pageSize newest, then reverse to chronological for the caller.
-  return (unlimited ? allMessages : allMessages.slice(0, pageSize)).reverse();
+  const result = (unlimited ? allMessages : allMessages.slice(0, pageSize)).reverse();
+  if (effectiveRecovery?.gap) effectiveRecovery.updateRetainedCount(result.length);
+  return result;
 }
 
 /** List thread-container messages, most-recent first but returned chronologically
@@ -4276,10 +4769,23 @@ async function listContainerTail(
  *  to come back as its oldest N here while the chat-scope sibling returned its
  *  newest N — and the two ends are indistinguishable downstream, because both
  *  are N real messages in chronological order. */
-async function listByThread(c: any, threadId: string, pageSize: number, options?: LarkRequestOptions): Promise<any[]> {
+async function listByThread(
+  c: any,
+  threadId: string,
+  pageSize: number,
+  options?: LarkRequestOptions & RecoverableMessageListOptions & { expectedChatId?: string },
+): Promise<any[]> {
   return listContainerTail(
     c,
-    { ...options, containerType: 'thread', containerId: threadId, errorAction: 'list thread messages' },
+    {
+      timeoutMs: options?.timeoutMs,
+      signal: options?.signal,
+      partialRecovery: options?.partialRecovery,
+      expectedChatId: options?.expectedChatId,
+      containerType: 'thread',
+      containerId: threadId,
+      errorAction: 'list thread messages',
+    },
     pageSize,
   );
 }
@@ -4291,11 +4797,22 @@ async function listByThread(c: any, threadId: string, pageSize: number, options?
  *  not its head — that's the context the caller wants. The caller controls
  *  how much history they get via `pageSize`. */
 export async function listChatMessages(
-  larkAppId: string, chatId: string, pageSize: number = 50,
+  larkAppId: string,
+  chatId: string,
+  pageSize: number = 50,
+  options?: LarkRequestOptions & RecoverableMessageListOptions,
 ): Promise<any[]> {
   return listContainerTail(
     getBotClient(larkAppId),
-    { containerType: 'chat', containerId: chatId, errorAction: 'list chat messages' },
+    {
+      timeoutMs: options?.timeoutMs,
+      signal: options?.signal,
+      partialRecovery: options?.partialRecovery,
+      expectedChatId: chatId,
+      containerType: 'chat',
+      containerId: chatId,
+      errorAction: 'list chat messages',
+    },
     pageSize,
   );
 }
@@ -4561,6 +5078,8 @@ export interface ChatMessageScanOptions {
   endTimeMs?: number;
   /** Awaited before every page request; lets a caller pace a large scan. */
   beforePage?: () => Promise<void>;
+  /** Opt-in partial-read recovery (ignored when `requireCompletePages` is true). */
+  partialRecovery?: MessageListPartialRecovery;
 }
 
 /** Scan chat-container messages newest -> oldest until the caller's stop
@@ -4570,21 +5089,31 @@ export async function listChatMessagesUntil(
   chatId: string,
   options: ChatMessageScanOptions = {},
 ): Promise<any[]> {
+  const effectiveRecovery = options.requireCompletePages ? undefined : options.partialRecovery;
+  options.partialRecovery?.reset();
   const c = getBotClient(larkAppId);
   const allMessages: any[] = [];
+  const seenIds = effectiveRecovery ? new Set<string>() : undefined;
   const rawPageSize = Number.isFinite(options.pageSize) ? Math.floor(options.pageSize as number) : LARK_MESSAGE_LIST_MAX_PAGE;
   const pageSize = Math.min(Math.max(rawPageSize, 1), LARK_MESSAGE_LIST_MAX_PAGE);
 
   for await (const items of iterateMessagePages(c, {
-    containerType: options.threadId ? 'thread' : 'chat', containerId: options.threadId ?? chatId, pageSize, errorAction: 'list chat messages',
+    containerType: options.threadId ? 'thread' : 'chat', containerId: options.threadId ?? chatId,
+    expectedChatId: chatId, pageSize, errorAction: 'list chat messages',
     requireCompletePages: options.requireCompletePages,
     timeoutMs: options.timeoutMs,
     signal: options.signal,
     startTimeMs: options.startTimeMs,
     endTimeMs: options.endTimeMs,
     beforePage: options.beforePage,
+    partialRecovery: options.partialRecovery,
+    retainedCount: () => allMessages.length,
   })) {
     for (const item of items) {
+      if (seenIds && typeof item?.message_id === 'string' && item.message_id.length > 0) {
+        if (seenIds.has(item.message_id)) continue;
+        seenIds.add(item.message_id);
+      }
       allMessages.push(item);
       if (options.stopAfter?.(item, allMessages.length)) {
         return allMessages.reverse();
@@ -4592,10 +5121,12 @@ export async function listChatMessagesUntil(
     }
   }
 
-  return allMessages.reverse();
+  const result = allMessages.reverse();
+  if (effectiveRecovery?.gap) effectiveRecovery.updateRetainedCount(result.length);
+  return result;
 }
 
-export interface AmbientChatMessageOptions {
+export interface AmbientChatMessageOptions extends LarkRequestOptions, RecoverableMessageListOptions {
   /**
    * Exclude messages at/after this timestamp (Lark create_time, milliseconds as
    * a string). Used by `/t` thread sessions to fetch the chat tail that existed
@@ -4609,15 +5140,14 @@ export interface AmbientChatMessageOptions {
   scanLimit?: number;
 }
 
-export function filterAmbientChatMessages(
+function filterAmbientChatMessagesUnbounded(
   messages: any[],
-  pageSize: number,
   options: Pick<AmbientChatMessageOptions, 'beforeCreateTime' | 'excludeRootMessageId'> = {},
 ): any[] {
   const beforeMs = options.beforeCreateTime ? Number(options.beforeCreateTime) : undefined;
   const root = options.excludeRootMessageId;
 
-  const filtered = messages.filter((m: any) => {
+  return messages.filter((m: any) => {
     if (root && (m.message_id === root || m.root_id === root)) return false;
     if (Number.isFinite(beforeMs)) {
       const createdMs = Number(m.create_time);
@@ -4627,7 +5157,14 @@ export function filterAmbientChatMessages(
     }
     return true;
   });
+}
 
+export function filterAmbientChatMessages(
+  messages: any[],
+  pageSize: number,
+  options: Pick<AmbientChatMessageOptions, 'beforeCreateTime' | 'excludeRootMessageId'> = {},
+): any[] {
+  const filtered = filterAmbientChatMessagesUnbounded(messages, options);
   return filtered.slice(Math.max(0, filtered.length - pageSize));
 }
 
@@ -4646,20 +5183,60 @@ export async function listAmbientChatMessages(
   options: AmbientChatMessageOptions = {},
 ): Promise<any[]> {
   const scanLimit = Math.max(pageSize, options.scanLimit ?? Math.min(Math.max(pageSize * 4, 50), 200));
-  const raw = await listChatMessages(larkAppId, chatId, scanLimit);
-  return filterAmbientChatMessages(raw, pageSize, options);
+  const raw = await listChatMessages(larkAppId, chatId, scanLimit, {
+    timeoutMs: options.timeoutMs,
+    signal: options.signal,
+    partialRecovery: options.partialRecovery,
+  });
+  const matching = filterAmbientChatMessagesUnbounded(raw, options);
+  const filtered = matching.slice(Math.max(0, matching.length - pageSize));
+  if (options.partialRecovery?.gap) {
+    if (filtered.length === 0) {
+      const cause = options.partialRecovery.error ?? new Error(options.partialRecovery.gap.reason);
+      options.partialRecovery.reset();
+      throw cause;
+    }
+    if (pageSize > 0 && matching.length >= pageSize) {
+      // Earlier pages are strictly older than the newest `pageSize` matching
+      // ambient messages already collected, so the requested tail is complete.
+      options.partialRecovery.reset();
+    } else {
+      options.partialRecovery.updateRetainedCount(filtered.length);
+    }
+  }
+  return filtered;
 }
 
 /** Fallback: scan chat messages and filter by root_id. */
-async function listByChatFilter(c: any, chatId: string, rootMessageId: string, pageSize: number): Promise<any[]> {
+async function listByChatFilter(
+  c: any,
+  chatId: string,
+  rootMessageId: string,
+  pageSize: number,
+  options?: LarkRequestOptions & RecoverableMessageListOptions,
+): Promise<any[]> {
+  options?.partialRecovery?.reset();
   const allMessages: any[] = [];
+  const seenIds = options?.partialRecovery ? new Set<string>() : undefined;
   const unlimited = wantsUnlimitedMessages(pageSize);
 
   for await (const items of iterateMessagePages(c, {
-    containerType: 'chat', containerId: chatId, pageSize: messageListRequestPageSize(pageSize), errorAction: 'list messages',
+    containerType: 'chat',
+    containerId: chatId,
+    expectedChatId: chatId,
+    pageSize: messageListRequestPageSize(pageSize),
+    errorAction: 'list messages',
+    timeoutMs: options?.timeoutMs,
+    signal: options?.signal,
+    partialRecovery: options?.partialRecovery,
+    retainedCount: () => allMessages.length,
   })) {
     for (const item of items) {
       if (item.message_id === rootMessageId || item.root_id === rootMessageId) {
+        if (seenIds && typeof item?.message_id === 'string' && item.message_id.length > 0) {
+          if (seenIds.has(item.message_id)) continue;
+          seenIds.add(item.message_id);
+        }
         allMessages.push(item);
       }
     }
@@ -4682,7 +5259,9 @@ async function listByChatFilter(c: any, chatId: string, rootMessageId: string, p
   // `slice(negative)` counts from the end, dropping the OLDEST messages
   // instead. Without the guard this trades a rare bug for a common one.
   // Same idiom as `filterAmbientChatMessages` above.
-  return unlimited ? allMessages : allMessages.slice(Math.max(0, allMessages.length - pageSize));
+  const result = unlimited ? allMessages : allMessages.slice(Math.max(0, allMessages.length - pageSize));
+  if (options?.partialRecovery?.gap) options.partialRecovery.updateRetainedCount(result.length);
+  return result;
 }
 
 /**
@@ -5129,6 +5708,29 @@ function buildChatBotsFromMembersBotsApi(
   return out;
 }
 
+export interface ChatBotMemberListOptions {
+  /** Live-only authorization lookup: bypasses every display cache and flight. */
+  strict?: boolean;
+  /**
+   * Opt in to the short-lived presentation cache and singleflight. Deliberately
+   * off by default because invite/kickoff flows may need a fresh roster after a
+   * membership mutation. Never used when `strict` is true.
+   */
+  cache?: boolean;
+}
+
+type ChatBotMemberListResult = { members: ChatBotMember[]; reliable: boolean };
+
+const NON_STRICT_BOT_DISCOVERY_BUDGET_MS = 2_500;
+const NON_STRICT_LEGACY_FALLBACK_MIN_MS = 500;
+const BOT_MEMBER_DISPLAY_CACHE_TTL_MS = 15_000;
+const BOT_MEMBER_DISPLAY_CACHE_MAX = 128;
+const chatBotMemberDisplayCache = new BoundedMap<string, {
+  value: ChatBotMemberListResult;
+  expiresAt: number;
+}>(BOT_MEMBER_DISPLAY_CACHE_MAX);
+const chatBotMemberDisplayFlights = new Map<string, Promise<ChatBotMemberListResult>>();
+
 /**
  * Bot members of a chat with a reliability flag. `reliable` is true only when the
  * dedicated `/members/bots` discovery succeeded AND every raw row carried a valid
@@ -5146,11 +5748,11 @@ function buildChatBotsFromMembersBotsApi(
  * failures or observed history. The reliability flag still reflects malformed
  * raw rows.
  */
-export async function listChatBotMembersWithStatus(
+async function loadChatBotMembersWithStatus(
   larkAppId: string,
   chatId: string,
-  options: { strict?: boolean } = {},
-): Promise<{ members: ChatBotMember[]; reliable: boolean }> {
+  options: ChatBotMemberListOptions = {},
+): Promise<ChatBotMemberListResult> {
   // Single name-key normalizer used for EVERY cross-source name match below
   // (cross-ref ⇄ bots-info ⇄ observed). Trim-only: strips incidental leading/
   // trailing whitespace but stays case-sensitive, so two genuinely distinct bots
@@ -5189,48 +5791,62 @@ export async function listChatBotMembersWithStatus(
   } catch { /* ignore corrupt file */ }
 
   const clients = getAllBotClients();
-  const configuredResults = await Promise.all(
-    clients.map(async ({ appId, cliId, client }): Promise<ChatBotMember | null> => {
-      try {
-        const res = await larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/is_in_chat`);
-        if (res.code === 0 && res.data?.is_in_chat) {
-          const info = appIdToInfo.get(appId);
-          // Prefer cross-reference (correct per-app open_id), fall back to self-seen
-          const crossHit = info?.botName ? crossRef.get(norm(info.botName)) : undefined;
-          const openId = crossHit ?? info?.botOpenId ?? appId;
-          const isSelf = appId === larkAppId;
-          // Reliable @-mention only when the per-app open_id was learned via
-          // cross-ref; self-view open_id (info.botOpenId) is wrong for OTHER
-          // apps, and the appId fallback is no handle at all. Self is always fine.
-          const mentionSource: ChatBotMember['mentionSource'] = crossHit
-            ? 'cross-ref'
-            : (info?.botOpenId ? 'self' : 'fallback');
-          const mentionable = isSelf || mentionSource === 'cross-ref';
-          return {
-            larkAppId: appId,
-            openId,
-            name: cliId,
-            displayName: info?.botName ?? cliId,
-            source: 'configured',
-            capability: getBotCapability(config.session.dataDir, appId) ?? undefined,
-            hasTeamRole: resolveTeamRoleFile(appId) !== null,
-            mentionable,
-            mentionSource,
-          };
+  let nonStrictDeadline = options.strict ? undefined : Date.now() + NON_STRICT_BOT_DISCOVERY_BUDGET_MS;
+  const remainingMs = () => nonStrictDeadline === undefined
+    ? Number.POSITIVE_INFINITY
+    : nonStrictDeadline - Date.now();
+  const loadConfigured = async (onlyAppIds?: ReadonlySet<string>): Promise<ChatBotMember[]> => {
+    const selected = onlyAppIds ? clients.filter(({ appId }) => onlyAppIds.has(appId)) : clients;
+    if (selected.length === 0 || remainingMs() <= 0) return [];
+    const configuredResults = await Promise.all(
+      selected.map(async ({ appId, cliId, client }): Promise<ChatBotMember | null> => {
+        try {
+          const probeBudgetMs = remainingMs();
+          if (probeBudgetMs <= 0) return null;
+          const probe = larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/is_in_chat`);
+          const res = options.strict
+            ? await probe
+            : await withLarkCallTimeout(probe, probeBudgetMs, `is_in_chat for ${appId}`);
+          if (res.code === 0 && res.data?.is_in_chat) {
+            const info = appIdToInfo.get(appId);
+            // Prefer cross-reference (correct per-app open_id), fall back to self-seen
+            const crossHit = info?.botName ? crossRef.get(norm(info.botName)) : undefined;
+            const openId = crossHit ?? info?.botOpenId ?? appId;
+            const isSelf = appId === larkAppId;
+            // Reliable @-mention only when the per-app open_id was learned via
+            // cross-ref; self-view open_id (info.botOpenId) is wrong for OTHER
+            // apps, and the appId fallback is no handle at all. Self is always fine.
+            const mentionSource: ChatBotMember['mentionSource'] = crossHit
+              ? 'cross-ref'
+              : (info?.botOpenId ? 'self' : 'fallback');
+            const mentionable = isSelf || mentionSource === 'cross-ref';
+            return {
+              larkAppId: appId,
+              openId,
+              name: cliId,
+              displayName: info?.botName ?? cliId,
+              source: 'configured',
+              capability: getBotCapability(config.session.dataDir, appId) ?? undefined,
+              hasTeamRole: resolveTeamRoleFile(appId) !== null,
+              mentionable,
+              mentionSource,
+            };
+          }
+        } catch (err) {
+          logger.debug(`isInChat check failed for ${appId}: ${formatLarkError(err) ?? err}`);
         }
-      } catch (err) {
-        logger.debug(`isInChat check failed for ${appId}: ${formatLarkError(err) ?? err}`);
-      }
-      return null;
-    }),
-  );
-  const configured: ChatBotMember[] = configuredResults.filter((r): r is ChatBotMember => r !== null);
+        return null;
+      }),
+    );
+    return configuredResults.filter((r): r is ChatBotMember => r !== null);
+  };
 
-  const discovery = config.chatBotDiscovery;
   if (options.strict) {
     // Explicit cross-chat identity lookups are live-only: every returned openId
     // must come from this app's /members/bots response for this exact chat. Never
     // fall back to shared self-scoped registry identities or observed history.
+    const configured = await loadConfigured();
+    const discovery = config.chatBotDiscovery;
     const apiResult = await listChatBotsViaMembersBots(larkAppId, chatId, discovery?.listBotsApiTimeoutMs ?? 3_000);
     if (!apiResult.ok) throw new Error(`live members/bots lookup failed for ${larkAppId} in ${chatId}: ${apiResult.reason}`);
     return {
@@ -5238,6 +5854,8 @@ export async function listChatBotMembersWithStatus(
       reliable: apiResult.malformed === 0,
     };
   }
+
+  const discovery = config.chatBotDiscovery;
   if (discovery?.listBotsApiEnabled) {
     const failureKey = larkAppId;
     const cachedFailure = listBotsApiFailures.get(failureKey);
@@ -5246,21 +5864,44 @@ export async function listChatBotMembersWithStatus(
       logger.debug(`members/bots disabled by recent failure for ${larkAppId}: ${cachedFailure.reason}`);
     } else {
       if (cachedFailure) listBotsApiFailures.delete(failureKey);
-      const apiResult = await listChatBotsViaMembersBots(larkAppId, chatId, discovery.listBotsApiTimeoutMs);
+      // One observer-scoped live call is the primary discovery path. Configured
+      // probes afterwards are limited to rows that can actually bind metadata;
+      // unrelated bots are never blindly fanned out before this API.
+      const apiTimeoutMs = Math.max(1, Math.min(discovery.listBotsApiTimeoutMs, remainingMs()));
+      const apiResult = await listChatBotsViaMembersBots(larkAppId, chatId, apiTimeoutMs);
       if (apiResult.ok) {
         listBotsApiFailures.delete(failureKey);
+        const liveNames = new Set(apiResult.items.map(item => norm(item.botName)));
+        const liveOpenIds = new Set(apiResult.items.map(item => item.botId));
+        const candidateAppIds = new Set(clients.filter(({ appId, cliId }) => {
+          const info = appIdToInfo.get(appId);
+          const crossHit = info?.botName ? crossRef.get(norm(info.botName)) : undefined;
+          return Boolean(
+            liveNames.has(norm(info?.botName ?? cliId))
+            || (info?.botOpenId && liveOpenIds.has(info.botOpenId))
+            || (crossHit && liveOpenIds.has(crossHit)),
+          );
+        }).map(({ appId }) => appId));
+        const configured = await loadConfigured(candidateAppIds);
         return {
           members: buildChatBotsFromMembersBotsApi(apiResult.items, larkAppId, configured, crossRef, norm),
           // Malformed raw rows were dropped: the list is not a complete snapshot.
           reliable: apiResult.malformed === 0,
         };
       }
+      // A hung primary used to leave zero time for healthy legacy probes. Keep
+      // the overall non-strict path bounded (at most 3s with the default slice)
+      // while reserving a short fallback window after a primary failure.
+      const failedAt = Date.now();
+      nonStrictDeadline = Math.max(nonStrictDeadline ?? failedAt, failedAt + NON_STRICT_LEGACY_FALLBACK_MIN_MS);
       if (apiResult.cacheable) {
         listBotsApiFailures.set(failureKey, { reason: apiResult.reason, expiresAt: now + LIST_BOTS_API_FAILURE_TTL_MS });
       }
       logger.warn(`members/bots failed for ${larkAppId} in ${chatId}; falling back to legacy bot discovery: ${apiResult.reason}`);
     }
   }
+
+  const configured = await loadConfigured();
 
   // Merge observed entries (from /introduce), scoped to the caller's observer
   // app so open_ids match how THIS daemon should @-mention them (open_id is
@@ -5323,13 +5964,51 @@ export async function listChatBotMembersWithStatus(
   return { members: configured, reliable: false };
 }
 
+/**
+ * Non-strict display reads may explicitly share a short-lived result and one
+ * in-flight request per observer/chat. Strict lookups always take the uncached
+ * live-only path above, even when a display entry for the same key exists.
+ */
+export async function listChatBotMembersWithStatus(
+  larkAppId: string,
+  chatId: string,
+  options: ChatBotMemberListOptions = {},
+): Promise<ChatBotMemberListResult> {
+  if (options.strict || options.cache !== true) {
+    return loadChatBotMembersWithStatus(larkAppId, chatId, options);
+  }
+
+  const key = `${larkAppId}:${chatId}`;
+  const cached = chatBotMemberDisplayCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
+  if (cached) chatBotMemberDisplayCache.delete(key);
+
+  const existing = chatBotMemberDisplayFlights.get(key);
+  if (existing) return existing;
+
+  const pending = loadChatBotMembersWithStatus(larkAppId, chatId, options);
+  const tracked = pending.then(value => {
+    chatBotMemberDisplayCache.set(key, {
+      value,
+      expiresAt: Date.now() + BOT_MEMBER_DISPLAY_CACHE_TTL_MS,
+    });
+    return value;
+  }).finally(() => {
+    if (chatBotMemberDisplayFlights.get(key) === tracked) {
+      chatBotMemberDisplayFlights.delete(key);
+    }
+  });
+  chatBotMemberDisplayFlights.set(key, tracked);
+  return tracked;
+}
+
 /** Bot members of a chat (legacy entries-only shape). Use
  *  {@link listChatBotMembersWithStatus} when absence is used as evidence.
  *  Forwards `options.strict` (live-only lookup) to the status-aware implementation. */
 export async function listChatBotMembers(
   larkAppId: string,
   chatId: string,
-  options: { strict?: boolean } = {},
+  options: ChatBotMemberListOptions = {},
 ): Promise<ChatBotMember[]> {
   return (await listChatBotMembersWithStatus(larkAppId, chatId, options)).members;
 }

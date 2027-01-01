@@ -14,6 +14,16 @@ The fastest way is to send this in a group or topic:
 
 (`每日17:50` means "every day at 17:50"; the rest is the prompt.) The bot replies with the task ID, next run time and execution position. Use `/schedule list` to view tasks and `/schedule remove <id>` to delete one.
 
+You can split the prompt across lines in a single message. The bot names the task from the first line and keeps the remaining lines, including blank lines, for execution.
+
+```text
+/schedule 每30分钟 silent Check service health.
+Notify me only after two consecutive failures.
+  Include the most recent failure reason.
+```
+
+If a later line starts with `/`, the bot treats the message as ordinary text. If an older task is missing part of its prompt, edit it in the Dashboard to restore those lines.
+
 You can also just tell the agent "add a scheduled task to check deployment every day at 18:00". It uses the built-in `botmux-schedule` skill to create it.
 
 ## Four ways to create a task
@@ -31,7 +41,7 @@ When you run `botmux schedule add` inside a bot session, the chat is inferred. O
 
 ## Writing the schedule
 
-**The `/schedule` slash command only understands Chinese phrases** (schedule first, then the prompt):
+With `/schedule`, write the schedule first, followed by the prompt. Here are some common Chinese schedule phrases.
 
 | Phrase | Meaning |
 | --- | --- |
@@ -280,7 +290,7 @@ The Dashboard form has **Model** and **Reasoning effort** fields too; leave them
 | New topic each run | Every run starts a new session, so the model applies **every time** |
 | Dedicated task topic / specific topic / chat top level | Only the run that creates the session applies it; later runs keep the session's original model |
 
-Reasoning effort can be `low` / `medium` / `high` / `xhigh` / `max` / `ultra`; which levels work depends on the model. Per-task models are supported on Codex, Codex App, Claude Code, Grok, TRAE (TraeX), Kimi, ZCode and Remote Runner. If at run time the bot has switched to a CLI without support, or the model no longer supports the level, that setting is dropped with a warning and the task runs anyway; it is never skipped for this reason.
+Reasoning effort can be `low` / `medium` / `high` / `xhigh` / `max` / `ultra`; which levels work depends on the model. Per-task models are supported on Codex, Codex App, Claude Code, Grok, TRAE (TraeX), Kimi, ZCode, Antigravity and Remote Runner. If at run time the bot has switched to a CLI without support, or the model no longer supports the level, that setting is dropped with a warning and the task runs anyway; it is never skipped for this reason.
 
 ## Until done: stateful follow-up tasks
 

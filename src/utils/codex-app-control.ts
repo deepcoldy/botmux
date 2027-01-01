@@ -144,6 +144,8 @@ export class CodexAppControlProofDeadline {
  */
 export class CodexAppControlRecordApplicationGate {
   private readonly inFlight = new Map<string, Promise<boolean>>();
+  private readonly commitFences = new WeakMap<Promise<boolean>, () => boolean>();
+  private readonly commitFenceOutcomes = new WeakMap<Promise<boolean>, boolean>();
 
   run(
     generation: string,
@@ -156,6 +158,24 @@ export class CodexAppControlRecordApplicationGate {
     const application = Promise.resolve().then(apply);
     this.inFlight.set(key, application);
     return application;
+  }
+
+  /** Register synchronous proof that must still hold between application and
+   * the signed replay commit/ACK. Keying by the shared application (rather than
+   * generation/seq alone) keeps one decision across every replay waiter, even
+   * after the first waiter releases the coalescing entry. Weak keys let a fully
+   * released application and its outcome be garbage-collected. */
+  setCommitFence(generation: string, seq: number, fence: () => boolean): void {
+    const application = this.inFlight.get(this.key(generation, seq));
+    if (application) this.commitFences.set(application, fence);
+  }
+
+  validateCommitFence(generation: string, seq: number, application: Promise<boolean>): boolean {
+    const cached = this.commitFenceOutcomes.get(application);
+    if (cached !== undefined) return cached;
+    const outcome = this.commitFences.get(application)?.() ?? true;
+    this.commitFenceOutcomes.set(application, outcome);
+    return outcome;
   }
 
   release(generation: string, seq: number, application: Promise<boolean>): void {
@@ -3107,6 +3127,7 @@ export class CodexAppControlFinalAssembler {
  */
 export class CodexAppControlReplayWindow {
   private readonly highWaterByGeneration = new Map<string, number>();
+  private readonly rejectedReplays = new Set<string>();
 
   highWater(generation: string): number {
     return this.highWaterByGeneration.get(generation) ?? 0;
@@ -3114,6 +3135,18 @@ export class CodexAppControlReplayWindow {
 
   hasSeen(generation: string, seq: number): boolean {
     return seq <= this.highWater(generation);
+  }
+
+  /** A committed-but-unreceived submitted ACK must not be replayed after its
+   * dispatch retires. This is separate from the cumulative high-water: ordinary
+   * completed records remain idempotent, while this exact replay is refused. */
+  rejectReplay(generation: string, seq: number): void {
+    if (!isValidGeneration(generation) || !Number.isSafeInteger(seq) || seq <= 0) return;
+    this.rejectedReplays.add(`${generation}\0${seq}`);
+  }
+
+  isReplayRejected(generation: string, seq: number): boolean {
+    return this.rejectedReplays.has(`${generation}\0${seq}`);
   }
 
   commit(generation: string, seq: number): void {
@@ -3127,6 +3160,9 @@ export class CodexAppControlReplayWindow {
     const retained = this.highWaterByGeneration.get(generation);
     this.highWaterByGeneration.clear();
     if (retained !== undefined) this.highWaterByGeneration.set(generation, retained);
+    for (const key of this.rejectedReplays) {
+      if (!key.startsWith(`${generation}\0`)) this.rejectedReplays.delete(key);
+    }
   }
 }
 

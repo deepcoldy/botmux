@@ -19,8 +19,7 @@
  *  - Clock 1 (`quietMs`): resets on transcript progress OR PTY/screen output.
  *  - Clock 2 (`maxNoProgressMs`): resets ONLY on transcript `activitySeq`
  *    progress (or an authoritative busy hold such as OSC 7501 `working`,
- *    visible busy footer, pending background agents, or a non-composer screen
- *    like a permission dialog).
+ *    visible busy footer, or a non-composer screen like a permission dialog).
  *
  * Pure and clock-injectable (no fs / IPC / timers) so unit tests can drive
  * every tier and race deterministically with fake clocks.
@@ -68,8 +67,6 @@ export interface ClaudeOpenTurnObservation extends ClaudeOpenTurnQueueEvidence {
   busyPatternVisible: boolean;
   /** True while OSC 7501 holds `working` or `blocked`. */
   programStatusHeldBusy: boolean;
-  /** True while background subagents launched by the current turn are still running. */
-  pendingBackgroundAgents: boolean;
   /** True while the 2s flush-lag settle timer is actively polling. */
   idleSettleInFlight: boolean;
   /** Process liveness probe (`false` = dead, `true` = alive, `undefined` = unknown). */
@@ -352,14 +349,14 @@ export class ClaudeOpenTurnWatchdog {
     }
     const effectiveUserStop = obs.userStopRequested || this.episode.userStopRequested;
     // Authoritative busy hold (OSC 7501 working/blocked, visible busy footer,
-    // pending background subagents, or non-composer screen like permission/AskUser):
-    // never time out an actively busy or interactively blocked CLI. When the
-    // user explicitly requested a stop (`ctrlc` / `interrupt_turn`), do not let
-    // lingering background agents or stale OSC 7501 starve the bounded user_stop
-    // fallback forever.
+    // or non-composer screen like permission/AskUser): never time out an
+    // actively busy or interactively blocked CLI. Background work (shell,
+    // Monitor, or agent) does not hold the turn open. When the user explicitly
+    // requested a stop (`ctrlc` / `interrupt_turn`), do not let stale OSC 7501
+    // starve the bounded user_stop fallback forever.
     const authoritativeHold = obs.busyPatternVisible
       || !obs.readyPatternVisible
-      || (!effectiveUserStop && (obs.programStatusHeldBusy || obs.pendingBackgroundAgents));
+      || (!effectiveUserStop && obs.programStatusHeldBusy);
     if (authoritativeHold) {
       this.episode.lastActivitySeq = obs.activitySeq;
       this.episode.lastPtyGen = obs.ptyOutputGeneration;

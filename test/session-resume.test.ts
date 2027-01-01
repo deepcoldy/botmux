@@ -14,6 +14,13 @@ import { mkdtempSync, rmSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { createTakeoverFailureBudget, TAKEOVER_PRE_READY_FAILURE_LIMIT } from '../src/core/takeover-failure-budget.js';
+import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
+import { createDurableSessionFacade } from '../src/services/durable-session-facade.js';
+import {
+  admitDurableLarkSession, checkpointDurableLarkSession, claimDurableLarkActiveSession,
+  commitDurableLarkRemoteSnapshot, parseDurablePrimarySessionRecord,
+} from '../src/services/durable-session-primary.js';
+import { clearRecoveredRemoteTurnMarker } from '../src/services/failed-turn-retry.js';
 
 const archiveRpc = vi.hoisted(() => vi.fn());
 vi.mock('../src/services/codex-app-threads.js', async importOriginal => ({
@@ -55,6 +62,9 @@ const wp = vi.hoisted(() => ({ registry: null as Map<string, any> | null }));
 vi.mock('../src/core/worker-pool.js', () => ({
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   forkWorker: vi.fn(),
+  // takeOverDurableActiveRemoteSession wraps forkWorker with the spawn-retry
+  // seam; the mocked fork owns admission reporting, so run it once directly.
+  withWorkerSpawnRetry: vi.fn(async (_ds: any, operation: (attempt: number) => any) => operation(0)),
   forkAdoptWorker: vi.fn(),
   adoptSandboxBlocked: vi.fn((botCfg: any, session?: any) =>
     botCfg?.sandbox === true || botCfg?.readIsolation === true || session?.sandbox === true || process.env.BOTMUX_SANDBOX === '1'),
@@ -202,6 +212,7 @@ import {
   restoreActiveSessions,
   resumeSession,
   takeOverDurableActiveRemoteSession,
+  reuseClaimedDurableActiveRemoteSession,
 } from '../src/core/session-manager.js';
 import {
   closeSession,
@@ -321,6 +332,156 @@ describe('takeOverDurableActiveRemoteSession', () => {
     expect(map.get(sessionKey('om_remote_root', 'app_test'))?.session.sessionId)
       .toBe(canonical.sessionId);
     expect(sessionStore.getOwnedSession(canonical.sessionId)?.status).toBe('active');
+  });
+
+  it('checkpoints the first same-generation report from a materialized takeover', async () => {
+    const store = new SqliteDurableCoordinationStore(join(tempDir, 'coordination.db'));
+    const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+    const message = {
+      eventType: 'lark.im.message.receive_v1' as const, eventId: 'im.message.receive_v1:app_test:om_seed',
+      partitionKey: 'lark-message-routing:app_test:oc_remote', larkAppId: 'app_test', messageId: 'om_seed',
+      attempts: 1, data: { message: { message_id: 'om_seed' } },
+    };
+    try {
+      const canonical = activeRemoteCanonical();
+      await admitDurableLarkSession({ facade, message, session: canonical });
+      vi.mocked(forkWorker).mockImplementationOnce((ds: any, _prompt, _resume, opts: any) => {
+        ds.worker = { killed: false };
+        opts?.onAdmission?.('accepted');
+        return true;
+      });
+      const result = await takeOverDurableActiveRemoteSession(canonical, new Map());
+      if (!result.ok) throw new Error(result.error);
+      const session = result.ds.session;
+      session.remoteRunnerUsage = { generation: 7, snapshot: { context: null, tokens: { in: 12, out: 3 } } };
+      await checkpointDurableLarkSession({ facade, message, session });
+      const record = await store.readSession(sessionKey('om_remote_root', 'app_test'));
+      expect(parseDurablePrimarySessionRecord(record!).session.remoteRunnerUsage).toEqual(session.remoteRunnerUsage);
+    } finally {
+      await facade.stop();
+      await store.close();
+    }
+  });
+
+  it('checkpoints consecutive reports when a re-claim reuses the existing local owner', async () => {
+    const store = new SqliteDurableCoordinationStore(join(tempDir, 'coordination.db'));
+    const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+    const message = {
+      eventType: 'lark.im.message.receive_v1' as const, eventId: 'im.message.receive_v1:app_test:om_seed',
+      partitionKey: 'lark-message-routing:app_test:oc_remote', larkAppId: 'app_test', messageId: 'om_seed',
+      attempts: 1, data: { message: { message_id: 'om_seed' } },
+    };
+    const usage = (tokens: number) => ({
+      generation: 7, snapshot: { context: null, tokens: { in: tokens, out: 1 } },
+    });
+    const todos = (version: number) => ({
+      total: 1, done: 0, remaining: 1, hasInProgress: false,
+      items: [{ status: 'pending' as const, text: `todo-${version}` }],
+    });
+    try {
+      const live = activeRemoteCanonical({
+        remoteRunnerUsage: usage(1), openTodos: todos(1),
+        lastFailedTurn: {
+          turnId: 'om_failed', userPrompt: 'prompt', cliInput: 'cli', status: 'ambiguous',
+          failedAt: '2026-10-05T00:02:00.000Z', retryCount: 0, recoveredRemoteTurn: true,
+        },
+      });
+      await admitDurableLarkSession({ facade, message, session: live });
+      sessionStore.updateSession(live);
+      const detached = structuredClone(live);
+      detached.remoteRunnerUsage = usage(2);
+      detached.openTodos = todos(2);
+      clearRecoveredRemoteTurnMarker(detached);
+      await commitDurableLarkRemoteSnapshot({ facade, session: detached });
+      const claimed = await claimDurableLarkActiveSession({
+        facade, sessionKey: sessionKey('om_remote_root', 'app_test'),
+        expectedSessionId: live.sessionId, expectedLarkAppId: 'app_test',
+      });
+      if (claimed.kind !== 'claimed') throw new Error(claimed.kind);
+      const owner = { session: live } as DaemonSession;
+      const reused = reuseClaimedDurableActiveRemoteSession(
+        owner, claimed.session, session => sessionStore.updateSession(session),
+      );
+      expect(reused.session).toBe(live);
+      expect(reused.owner).toBe(owner);
+      expect(live.remoteRunnerUsage).toEqual(usage(2));
+      expect(live.openTodos).toEqual(todos(2));
+      expect(live.lastFailedTurn?.recoveredRemoteTurn).toBeUndefined();
+      expect(sessionStore.getOwnedSession(live.sessionId)?.remoteRunnerUsage).toEqual(usage(2));
+      await checkpointDurableLarkSession({ facade, message: { ...message, messageId: 'om_claimed' }, session: live });
+      const claimedRecord = await store.readSession(sessionKey('om_remote_root', 'app_test'));
+      expect(parseDurablePrimarySessionRecord(claimedRecord!).session).toMatchObject({
+        remoteRunnerUsage: usage(2), openTodos: todos(2),
+      });
+      expect(parseDurablePrimarySessionRecord(claimedRecord!).session.lastFailedTurn?.recoveredRemoteTurn).toBeUndefined();
+
+      live.remoteRunnerUsage = usage(3);
+      await checkpointDurableLarkSession({ facade, message: { ...message, messageId: 'om_three' }, session: live });
+      live.remoteRunnerUsage = usage(4);
+      await checkpointDurableLarkSession({ facade, message: { ...message, messageId: 'om_four' }, session: live });
+      const record = await store.readSession(sessionKey('om_remote_root', 'app_test'));
+      expect(parseDurablePrimarySessionRecord(record!).session.remoteRunnerUsage).toEqual(usage(4));
+    } finally {
+      await facade.stop();
+      await store.close();
+    }
+  });
+
+  it('retries the local write on the next re-claim after a persistence failure', async () => {
+    const store = new SqliteDurableCoordinationStore(join(tempDir, 'coordination.db'));
+    const facade = createDurableSessionFacade({ store, ownerId: 'owner' });
+    const message = {
+      eventType: 'lark.im.message.receive_v1' as const, eventId: 'im.message.receive_v1:app_test:om_seed',
+      partitionKey: 'lark-message-routing:app_test:oc_remote', larkAppId: 'app_test', messageId: 'om_seed',
+      attempts: 1, data: { message: { message_id: 'om_seed' } },
+    };
+    const usage = (tokens: number) => ({
+      generation: 7, snapshot: { context: null, tokens: { in: tokens, out: 1 } },
+    });
+    const claim = async () => {
+      const result = await claimDurableLarkActiveSession({
+        facade, sessionKey: sessionKey('om_remote_root', 'app_test'),
+        expectedSessionId: 'session-remote-takeover', expectedLarkAppId: 'app_test',
+      });
+      if (result.kind !== 'claimed') throw new Error(result.kind);
+      return result.session;
+    };
+    try {
+      const live = activeRemoteCanonical({ remoteRunnerUsage: usage(1) });
+      await admitDurableLarkSession({ facade, message, session: live });
+      sessionStore.updateSession(live);
+      const detached = structuredClone(live);
+      detached.remoteRunnerUsage = usage(2);
+      await commitDurableLarkRemoteSnapshot({ facade, session: detached });
+      const owner = { session: live } as DaemonSession;
+      let persistCalls = 0;
+      let failNext = true;
+      const persist = (session: typeof live) => {
+        persistCalls += 1;
+        if (failNext) {
+          failNext = false;
+          throw new Error('injected local write failure');
+        }
+        sessionStore.updateSession(session);
+      };
+      const firstClaim = await claim();
+      expect(() => reuseClaimedDurableActiveRemoteSession(owner, firstClaim, persist)).toThrow(/injected/);
+      expect(live.remoteRunnerUsage).toEqual(usage(2));
+      sessionStore.init('app_test');
+      expect(sessionStore.getOwnedSession(live.sessionId)?.remoteRunnerUsage).toEqual(usage(1));
+
+      const secondClaim = await claim();
+      expect(() => reuseClaimedDurableActiveRemoteSession(owner, secondClaim, persist)).not.toThrow();
+      expect(persistCalls).toBe(2);
+      sessionStore.init('app_test');
+      expect(sessionStore.getOwnedSession(live.sessionId)?.remoteRunnerUsage).toEqual(usage(2));
+      await checkpointDurableLarkSession({ facade, message, session: live });
+      const record = await store.readSession(sessionKey('om_remote_root', 'app_test'));
+      expect(parseDurablePrimarySessionRecord(record!).session.remoteRunnerUsage).toEqual(usage(2));
+    } finally {
+      await facade.stop();
+      await store.close();
+    }
   });
 
   it('counts real pre-ready exits and clears the budget only at worker readiness', async () => {

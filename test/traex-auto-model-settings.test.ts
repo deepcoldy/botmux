@@ -11,7 +11,8 @@ import { setLarkAppId, startIpcServer } from '../src/core/dashboard-ipc-server.j
 import { __testOnly_sessionAgentConfig } from '../src/core/worker-pool.js';
 import * as sessionStore from '../src/services/session-store.js';
 import { resolveSessionLaunchModelChoice } from '../src/core/session-model.js';
-import { TraexAutoModelController } from '../src/services/traex-auto-model.js';
+import { TraexAutoModelController, resolveTraexAutoModelRuntimeSettings } from '../src/services/traex-auto-model.js';
+import { createTraexAdapter } from '../src/adapters/cli/traex.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -24,6 +25,10 @@ vi.mock('../src/adapters/cli/model-catalog-json.js', async importOriginal => ({
       contextVariants: [{ id: 'standard', contextWindow: 272000, reasoningEfforts: ['low', 'medium', 'high', 'xhigh'] }] },
     { slug: 'gpt-6-astra', serviceTiers: [], reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
       contextVariants: [{ id: 'standard', contextWindow: 272000 }, { id: 'max', contextWindow: 800000 }] },
+    // Custom provider endpoint (e.g. Ark): only a base context window is
+    // reported; standard/max windows are null and max mode is unsupported.
+    { slug: 'custom-ark-model', serviceTiers: [], reasoningEfforts: ['low', 'high', 'max'],
+      contextWindow: 1048576 },
   ]),
 }));
 
@@ -134,6 +139,88 @@ describe('TraeX auto-model settings', () => {
       expect(resolveSessionLaunchModelChoice({ session: { cliId: 'claude-code' } }, {
         cliId: 'claude-code', model: 'auto', traexAutoModel: pool as any,
       })).toEqual({ model: 'auto' });
+    } finally {
+      await server.close();
+      setLarkAppId('');
+      __testOnly_resetBotRegistry();
+      if (previous === undefined) delete process.env.BOTS_CONFIG; else process.env.BOTS_CONFIG = previous;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('accepts an explicit Standard variant for a variant-less catalog model and rejects Max', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-auto-variant-'));
+    const path = join(root, 'bots.json');
+    const previous = process.env.BOTS_CONFIG;
+    process.env.BOTS_CONFIG = path;
+    writeFileSync(path, JSON.stringify([{ larkAppId: 'auto_variant', larkAppSecret: 'secret', cliId: 'traex' }]));
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(registerBot);
+    setLarkAppId('auto_variant');
+    const server = await startIpcServer({ host: '127.0.0.1', port: 0 });
+    const base = `http://127.0.0.1:${server.port}`;
+    const save = (body: object) => fetch(`${base}/api/bot-agent`, {
+      method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    try {
+      const pool = {
+        enabled: true, trigger: 'quota' as const, queueTimeoutMs: 30_000,
+        models: ['custom-ark-model', 'gpt-6-astra'],
+        modelSettings: {
+          // Catalog reports only context_window for the custom endpoint.
+          'custom-ark-model': { reasoningEffort: 'max', modelBackendVariant: 'standard' },
+          // A catalog model with real variant rows keeps its explicit Max.
+          'gpt-6-astra': { reasoningEffort: 'high', modelBackendVariant: 'max' },
+        },
+      };
+      const saved = await save({ cliId: 'traex', model: 'auto', traexAutoModel: pool });
+      expect(saved.status).toBe(200);
+      const body = await saved.json();
+      expect(body.ok, JSON.stringify(body)).toBe(true);
+      expect(body.traexAutoModel).toEqual(pool);
+      expect(JSON.parse(readFileSync(path, 'utf8'))[0].traexAutoModel).toEqual(pool);
+      expect(getBot('auto_variant').config.traexAutoModel).toEqual(pool);
+      const defaults = await fetch(`${base}/api/bot-default-oncall`);
+      expect(defaults.status).toBe(200);
+      expect((await defaults.json()).traexAutoModel).toMatchObject(pool);
+      // Max is not declared for the custom model: atomic 400, disk untouched.
+      const before = readFileSync(path, 'utf8');
+      const rejectedMax = await save({ cliId: 'traex', model: 'auto', traexAutoModel: {
+        ...pool, modelSettings: { 'custom-ark-model': { modelBackendVariant: 'max' } },
+      } });
+      expect(rejectedMax.status).toBe(400);
+      expect(await rejectedMax.json()).toMatchObject({ error: 'invalid_traex_auto_model' });
+      expect(readFileSync(path, 'utf8')).toBe(before);
+      // Unsupported reasoning effort is still rejected by the same catalog rule.
+      const rejectedEffort = await save({ cliId: 'traex', model: 'auto', traexAutoModel: {
+        ...pool, modelSettings: { 'custom-ark-model': { reasoningEffort: 'ultra' } },
+      } });
+      expect(rejectedEffort.status).toBe(400);
+      expect(readFileSync(path, 'utf8')).toBe(before);
+      // Preflight mode keeps its strongest-effort rule for the variant-less model.
+      const preflightPool = {
+        enabled: true, trigger: 'capacity' as const, queueTimeoutMs: 30_000,
+        preflightLoadCheck: true, models: ['custom-ark-model'],
+        modelSettings: { 'custom-ark-model': { reasoningEffort: 'max' as const, modelBackendVariant: 'standard' as const } },
+      };
+      const preflightOk = await save({ cliId: 'traex', model: 'auto', traexAutoModel: preflightPool });
+      expect(preflightOk.status, await preflightOk.text()).toBe(200);
+      const preflightLower = await save({ cliId: 'traex', model: 'auto', traexAutoModel: {
+        ...preflightPool,
+        modelSettings: { 'custom-ark-model': { reasoningEffort: 'high', modelBackendVariant: 'standard' } },
+      } });
+      expect(preflightLower.status).toBe(400);
+      // The rejected save is atomic: the previously accepted max-effort entry survives.
+      const persisted = JSON.parse(readFileSync(path, 'utf8'))[0].traexAutoModel;
+      expect(persisted.preflightLoadCheck).toBe(true);
+      expect(persisted.modelSettings['custom-ark-model']).toEqual({
+        reasoningEffort: 'max', modelBackendVariant: 'standard',
+      });
+      // The accepted Standard entry survives a config reload.
+      const reloaded = loadBotConfigs()[0]!;
+      expect(reloaded.traexAutoModel?.modelSettings?.['custom-ark-model']).toEqual({
+        reasoningEffort: 'max', modelBackendVariant: 'standard',
+      });
     } finally {
       await server.close();
       setLarkAppId('');
@@ -353,5 +440,32 @@ describe('Auto shared defaults on daemon launch', () => {
   it('keeps shared effort for an inheriting backup when the preferred model has native defaults', () => {
     const parsed = parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'shared_defaults', larkAppSecret: 'fixture', cliId: 'traex', model: 'auto', reasoningEffort: 'high', traexAutoModel: { enabled: true, models: ['seed-code', 'gpt-5.5'], modelSettings: { 'seed-code': {} } } }]))[0]!;
     expect(parsed.reasoningEffort).toBe('high');
+  });
+
+  it('resolves an explicit Standard candidate while backups keep their tiers and unset candidates stay default', () => {
+    const pool = {
+      enabled: true as const,
+      models: ['custom-ark-model', 'deepseek-backup', 'plain-model'],
+      queueTimeoutMs: 30_000,
+      modelSettings: {
+        'custom-ark-model': { reasoningEffort: 'max' as const, modelBackendVariant: 'standard' as const },
+        'deepseek-backup': { reasoningEffort: 'max' as const, modelBackendVariant: 'max' as const },
+        'plain-model': {},
+      },
+    };
+    expect(resolveTraexAutoModelRuntimeSettings(pool, 'custom-ark-model')).toEqual({
+      reasoningEffort: 'max', modelBackendVariant: 'standard',
+    });
+    expect(resolveTraexAutoModelRuntimeSettings(pool, 'deepseek-backup')).toEqual({
+      reasoningEffort: 'max', modelBackendVariant: 'max',
+    });
+    // An explicit empty entry is the model-native-default sentinel.
+    expect(resolveTraexAutoModelRuntimeSettings(pool, 'plain-model')).toEqual({});
+    const args = createTraexAdapter('/bin/traex').buildArgs({
+      sessionId: 'traex-standard', resume: false, modelBackendVariant: 'standard',
+    });
+    const variantIndex = args.indexOf('model_backend_variant="standard"');
+    expect(variantIndex).toBeGreaterThan(0);
+    expect(args[variantIndex - 1]).toBe('-c');
   });
 });

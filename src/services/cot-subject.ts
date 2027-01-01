@@ -21,7 +21,8 @@ import {
 
 /** 按「对人类读者辨识度」排序的字段：优先显式 `toolSummary`，其后 `command`
  *  覆盖 Claude 的 Bash 与 Codex 的 local_shell_call action；`description` /
- *  `prompt` 兜住没有路径或命令的子代理 / 任务类调用。 */
+ *  `prompt` 兜住没有路径或命令的子代理 / 任务类调用；末尾兼容 Antigravity
+ *  subagent / swarm 字段。 */
 export const COT_SUBJECT_FIELDS = COT_TOOL_SUBJECT_FIELDS;
 
 /** Fields whose value is a filesystem path. Syntax-highlight language is derived
@@ -152,7 +153,6 @@ export function boundSubjectForTitle(full: string): ToolSubject {
   const f = collapseDisplayWhitespace(full);
   if (f.length === 0) return { display: '', full: '' };
   const display = sanitizeToolSubject(f, {
-    shortenHomePath: false,
     maxChars: COT_TOOL_TITLE_SUBJECT_MAX_CHARS,
   });
   return { display, full: f };

@@ -14,7 +14,7 @@ describe('worker reattach digest alias wiring (K4)', () => {
   it('passes the full digest set through the helper at the marker reattach gate', () => {
     const worker = readFileSync(join(repoRoot, 'src', 'worker.ts'), 'utf8');
     const start = worker.indexOf('const isolationMarkerMatches');
-    const end = worker.indexOf('const paneRelayBoundByInode');
+    const end = worker.indexOf('const relayReattach = decideSandboxPaneRelayReattachSafety({');
     expect(start).toBeGreaterThan(-1);
     expect(end).toBeGreaterThan(start);
     const gateBlock = worker.slice(start, end);

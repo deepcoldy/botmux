@@ -117,7 +117,11 @@ import {
   initWorkerPool,
   setActiveSessionsRegistry,
 } from '../src/core/worker-pool.js';
-import { __resetPrincipalLaneAdmissions } from '../src/core/principal-lane-admission.js';
+import {
+  __resetPrincipalLaneAdmissions,
+  principalLanePendingAdmissionKey,
+  withPrincipalLaneAdmission,
+} from '../src/core/principal-lane-admission.js';
 import {
   activeSessionKey,
   sessionKey,
@@ -145,6 +149,15 @@ import {
   type CardHandlerDeps,
 } from '../src/im/lark/card-handler.js';
 import * as sessionStore from '../src/services/session-store.js';
+import {
+  attachOrdinaryTurnRecovery,
+  beginOrdinaryTurnRecovery,
+  cancelOrdinaryTurnRecoveryForStop,
+  cancelOrdinaryTurnRecoveryForUserInput,
+  disposeOrdinaryTurnRecovery,
+  handleOrdinaryTurnRecoveryTerminal,
+  ordinaryTurnRecoveryArmed,
+} from '../src/services/ordinary-turn-recovery.js';
 import {
   _resetForTest as resetAskBroker,
   registerAsk,
@@ -457,6 +470,214 @@ describe('principal lane production live acceptance', () => {
     expect(activeSessions.size).toBe(0);
   }, 30_000);
 
+  function waitForSourceRecovery(bootstrap = true) {
+    const live = sourceDs.session;
+    if (bootstrap) {
+      expect(sessionStore.ensurePrincipalLaneSource({
+        sourceSessionId: live.sessionId,
+        caller: { senderType: 'user', kind: 'union', unionId: 'on_a' },
+      }).status).toBe('ready');
+    }
+    const timers: Array<() => void> = [];
+    const cancel = vi.fn();
+    const enqueue = vi.fn(() => true);
+    const persist = vi.fn(() => sessionStore.updateSession(live));
+    const fail = (turnId: string) => handleOrdinaryTurnRecoveryTerminal(sourceDs.session, {
+      turnId, status: 'failed', errorCode: 'provider_unexpected_eof', retryable: true,
+    });
+    live.turnReplyContexts = { om_waiting: { target: { mode: 'thread', rootMessageId: 'om_root' } } };
+    live.replyTargets = { om_waiting: { updatedAt: '2026-08-13T00:00:00.000Z', senderOpenId: 'ou_a' } };
+    attachOrdinaryTurnRecovery(live, {
+      schedule: (_delay, run) => { timers.push(run); return run; },
+      cancel, enqueue, warn: vi.fn(), persist,
+      now: () => 1_000, backoffMs: [2_000],
+    });
+    beginOrdinaryTurnRecovery(live, 'om_waiting');
+    expect(fail('om_waiting')?.status).toBe('backoff');
+    return { live, timers, cancel, enqueue, persist, fail };
+  }
+
+  function duringSourceHydration(...actions: Array<() => void>) {
+    const hydrate = sessionStore.hydratePrincipalLaneForIngress;
+    const spy = vi.spyOn(sessionStore, 'hydratePrincipalLaneForIngress');
+    for (const action of actions) {
+      spy.mockImplementationOnce(async (...args) => {
+        const result = await hydrate(...args);
+        action();
+        return result;
+      });
+    }
+    return spy;
+  }
+
+  it('keeps source recovery bound across hydration and disposes its timer on close (#6834)', async () => {
+    const { live, timers, cancel, enqueue, fail } = waitForSourceRecovery();
+    try {
+      live.title = 'stale local title';
+      await dispatch('a', 'om_resume_source', 'Next turn');
+      expect(mocks.workerInputs.map(row => row.turnId)).toEqual(['om_resume_source']);
+      expect(ordinaryTurnRecoveryArmed(sourceDs.session)).toBe(true);
+      expect(sourceDs.session.title).toBe('source');
+      expect(cancelOrdinaryTurnRecoveryForUserInput(sourceDs.session, 'om_resume_source')?.status)
+        .toBe('cancelled');
+      expect(cancel).toHaveBeenCalledWith(timers[0]);
+      expect(beginOrdinaryTurnRecovery(sourceDs.session, 'om_resume_source')?.status).toBe('running');
+      expect(fail('om_resume_source')?.status).toBe('backoff');
+      expect(timers).toHaveLength(2);
+      disposeOrdinaryTurnRecovery(sourceDs.session);
+      expect(cancel).toHaveBeenCalledWith(timers[1]);
+      expect(ordinaryTurnRecoveryArmed(live)).toBe(false);
+      for (const run of timers) run();
+      expect(enqueue).not.toHaveBeenCalled();
+    } finally {
+      disposeOrdinaryTurnRecovery(live);
+    }
+  });
+
+  it.each([false, true])('preserves a stop whose write failed (source already bound=%s) (#6834)', async bound => {
+    const { live, timers, persist, enqueue } = waitForSourceRecovery(bound);
+    try {
+      persist.mockImplementationOnce(() => { throw new Error('stop write failed'); });
+      expect(() => cancelOrdinaryTurnRecoveryForStop(live)).toThrow('stop write failed');
+      expect(sessionStore.getSessionFresh(live.sessionId)?.ordinaryTurnRecovery?.status).toBe('backoff');
+      const turnId = bound ? 'om_stop_bound' : 'om_stop_first';
+      await dispatch('a', turnId);
+      expect(mocks.workerInputs.map(row => row.turnId)).toEqual([turnId]);
+      expect(sourceDs.session.ordinaryTurnRecovery?.status).toBe('cancelled');
+      expect(sessionStore.getSessionFresh(live.sessionId)?.ordinaryTurnRecovery?.status).toBe('cancelled');
+      persist.mockImplementationOnce(() => { throw new Error('begin write failed'); });
+      expect(() => beginOrdinaryTurnRecovery(live, turnId)).toThrow('begin write failed');
+      for (const run of timers) run();
+      expect(enqueue).not.toHaveBeenCalled();
+    } finally {
+      disposeOrdinaryTurnRecovery(live);
+    }
+  });
+
+  it.each(['stop', 'continue'] as const)('keeps the whole row after a concurrent %s (#6834)', async mode => {
+    const { live, timers } = waitForSourceRecovery();
+    const spy = duringSourceHydration(() => {
+      if (mode === 'stop') cancelOrdinaryTurnRecoveryForStop(live);
+      else timers[0]();
+    });
+    try {
+      const turnId = mode === 'stop' ? 'om_after_stop' : 'om_after_continue';
+      await dispatch('a', turnId);
+      expect(mocks.workerInputs.map(row => row.turnId)).toEqual([turnId]);
+      for (const row of [sourceDs.session, sessionStore.getSessionFresh(live.sessionId)!]) {
+        expect(row.ordinaryTurnRecovery?.status).toBe(mode === 'stop' ? 'cancelled' : 'running');
+        if (mode === 'continue') {
+          const retry = row.ordinaryTurnRecovery!.currentTurnId;
+          expect(retry).not.toBe('om_waiting');
+          expect(row.turnReplyContexts?.[retry]?.target).toEqual({ mode: 'thread', rootMessageId: 'om_root' });
+          expect(row.replyTargets?.[retry]?.senderOpenId).toBe('ou_a');
+        }
+      }
+    } finally {
+      spy.mockRestore();
+      disposeOrdinaryTurnRecovery(live);
+    }
+  });
+
+  it('rejects the stale message if the recovery changes again during the re-read (#6834)', async () => {
+    const { live, timers } = waitForSourceRecovery();
+    const spy = duringSourceHydration(timers[0], () => cancelOrdinaryTurnRecoveryForStop(live));
+    try {
+      await dispatch('a', 'om_twice_stale');
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(mocks.workerInputs).toEqual([]);
+      expect(live.ordinaryTurnRecovery?.status).toBe('cancelled');
+      expect(sessionStore.getSessionFresh(live.sessionId)?.ordinaryTurnRecovery?.status).toBe('cancelled');
+    } finally {
+      spy.mockRestore();
+      disposeOrdinaryTurnRecovery(live);
+    }
+  });
+
+  it.each(['close', 'replace runtime', 'replace session', 'change id'] as const)('refuses stale hydration on %s (#6834)', async action => {
+    const live = sourceDs.session;
+    const id = live.sessionId;
+    const spy = duringSourceHydration(() => {
+      if (action === 'close') {
+        live.status = 'closed';
+        sessionStore.updateSession(live);
+      } else if (action === 'replace runtime') {
+        activeSessions.set(sessionKey(chatId, appId), sourceDaemonSession(live));
+      } else if (action === 'change id') {
+        live.sessionId = 'replacement';
+      } else {
+        sourceDs.session = structuredClone(live);
+      }
+    });
+    try {
+      await dispatch('a', 'om_late_' + action.replace(' ', '_'));
+      expect(spy).toHaveBeenCalledWith(id, 'source');
+      if (action === 'close') expect(live.status).toBe('closed');
+      expect(mocks.workerInputs).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  function replaceSourceInChat(): DaemonSession {
+    const key = sessionKey(chatId, appId);
+    sessionStore.closeSession(sourceDs.session.sessionId, { cleanupBridgeMarkers: false });
+    activeSessions.delete(key);
+    const next = sessionStore.createSession(
+      chatId, 'om_new_source', 'replacement', 'group', 'chat', { source: 'ordinary-feishu' },
+    );
+    Object.assign(next, {
+      larkAppId: appId, ownerOpenId: 'ou_a', ownerUnionId: 'on_a',
+      creatorOpenId: 'ou_a', lastCallerOpenId: 'ou_a', workingDir: repo, workerGeneration: 1,
+    });
+    sessionStore.updateSession(next);
+    const replacement = sourceDaemonSession(next);
+    activeSessions.set(key, replacement);
+
+    return replacement;
+  }
+
+  it('leaves the chat admission key free for a replacement source after a stale first read (#6834)', async () => {
+    const spy = duringSourceHydration(replaceSourceInChat);
+    try {
+      await dispatch('a', 'om_stale_first');
+      expect(mocks.workerInputs).toEqual([]);
+      // Keep the retired queue busy so idle rebinding cannot conceal an
+      // alias published before the stale hydration was rejected.
+      const retired = principalLanePendingAdmissionKey({
+        larkAppId: appId,
+        sourceSessionId: sourceDs.session.sessionId,
+        principalKey: sourceDs.session.principalLane!.principalKey,
+      });
+      await withPrincipalLaneAdmission(retired, () => dispatch('a', 'om_fresh_first'));
+      expect(mocks.workerInputs.map(row => row.turnId)).toEqual(['om_fresh_first']);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each([false, true])('keeps turns in order after replacing a bound source in the same chat (ready=%s)', async ready => {
+    const initial = `om_before_close_${ready}`;
+    await dispatch('a', initial);
+    expect(sourceDs.activeInteractiveTurn?.turnId).toBe(initial);
+
+    const replacement = replaceSourceInChat();
+    const replacementId = replacement.session.sessionId;
+    if (ready) {
+      const result = sessionStore.bootstrapPrincipalLaneSourceForIngress({
+        sourceSessionId: replacementId, caller: { kind: 'union', senderType: 'user', unionId: 'on_a' },
+      });
+      expect(result.status).toBe('ready');
+    }
+
+    const turns = Array.from({ length: 5 }, (_, i) => `om_after_close_${ready}_${i}`);
+    await Promise.all(turns.map(id => dispatch('a', id)));
+    expect(mocks.workerInputs.map(row => row.turnId)).toEqual([initial, turns[0]]);
+    expect(replacement.activeInteractiveTurn?.turnId).toBe(turns[0]);
+    expect(replacement.session.sessionId).toBe(replacementId);
+    expect(replacement.session.principalLaneQueuedTurns?.map(row => row.turnId)).toEqual(turns.slice(1));
+  });
+
   it('drives the real live handler through durable B/C lanes and isolated worker turns', async () => {
     await dispatch('a', 'om_a1', 'A long task');
     expect(sourceDs.activeInteractiveTurn?.turnId).toBe('om_a1');
@@ -716,7 +937,9 @@ describe('principal lane production live acceptance', () => {
     expect(mocks.workerInputs.filter(row => row.turnId === 'om_retry_head')).toHaveLength(1);
     expect(mocks.forkWorker).toHaveBeenLastCalledWith(c, expect.objectContaining({
       content: 'retry head', codexAppReceiveSteer: true,
-    }), expect.objectContaining({ turnId: 'om_retry_head' }));
+    }), expect.objectContaining({ turnId: 'om_retry_head' }), {
+      onExecutionCapacityRejected: expect.any(Function),
+    });
     expect(mocks.workerInputs.some(row => row.turnId === 'om_retry_follower')).toBe(false);
   }, 30_000);
 

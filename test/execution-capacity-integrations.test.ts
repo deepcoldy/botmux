@@ -20,7 +20,10 @@ vi.mock('../src/bot-registry.js', async original => ({
 import { registerBot } from '../src/bot-registry.js';
 import { replyMessage } from '../src/im/lark/client.js';
 import * as store from '../src/services/session-store.js';
-import { initWorkerPool, sendWorkerInput, drainExecutionCapacityQueue, setActiveSessionsRegistry } from '../src/core/worker-pool.js';
+import { initWorkerPool, sendWorkerInput, drainExecutionCapacityQueue, setActiveSessionsRegistry, selectExecutionCapacityQueueNoticeTemplate } from '../src/core/worker-pool.js';
+import { setDefaultLocale, t } from '../src/i18n/index.js';
+import { messages as zhMessages } from '../src/i18n/zh.js';
+import { messages as enMessages } from '../src/i18n/en.js';
 import { admitExecutionCapacity, releaseExecutionCapacityAfterTeardown, seedExistingExecutionCapacity } from '../src/services/execution-capacity.js';
 import { resolveExecutionConcurrencyPolicy } from '../src/core/execution-capacity-policy.js';
 const APP = 'capacity_integrations';
@@ -41,6 +44,7 @@ function admit(sessionId: string, p = policy(), id = sessionId) {
   return admitExecutionCapacity({ botId: APP, sessionId, request: { id, kind: 'input', payload: { content: id }, turnId: id, state: 'prepared', admittedAt: Date.now() }, policy: p, bootId: 'birth-boot' });
 }
 beforeEach(() => {
+  setDefaultLocale('zh');
   dataDir = mkdtempSync(join(tmpdir(), 'capacity-integrations-'));
   registerBot({ ...bot, executionConcurrency: { enabled: true, defaultPerInitiator: 1, totalPerBot: 1 } });
   store.init(APP); setActiveSessionsRegistry(undefined);
@@ -59,15 +63,86 @@ describe('approved queue notice and cron integration through production ingress'
     expect(sendWorkerInput(later, 'later', 'later')).toBe(true);
     await tick();
     const record = store.readExecutionCapacityState(APP)!.records[waiting.session.sessionId] as any;
-    expect(record.queueNotice).toMatchObject({ requestId: '["waiting",null]', position: 1, state: 'sent', messageId: 'om_queue_notice' });
+    expect(record.queueNotice).toMatchObject({ requestId: '["waiting",null]', position: 1, activeCount: 1, state: 'sent', messageId: 'om_queue_notice' });
+    const laterRecord = store.readExecutionCapacityState(APP)!.records[later.session.sessionId] as any;
+    expect(laterRecord.queueNotice).toMatchObject({ requestId: '["later",null]', position: 2, activeCount: 1, state: 'sent', messageId: 'om_queue_notice' });
     expect(native.reply).toHaveBeenCalledTimes(2);
     expect(native.reply.mock.calls[0][0].data.msg_type).toBe('text');
-    expect(JSON.parse(native.reply.mock.calls[0][0].data.content).text).toContain('1');
+    const renderedNotice = (call: number, notice: any) => {
+      const template = selectExecutionCapacityQueueNoticeTemplate(notice);
+      const expected = t(template.key, template.params, 'zh');
+      const text = JSON.parse(native.reply.mock.calls[call][0].data.content).text as string;
+      expect(text).toBe(expected);
+    };
+    renderedNotice(0, record.queueNotice);
+    renderedNotice(1, laterRecord.queueNotice);
     expect(record.pending[0].payload.content).toBe('exact waiting input');
     sendWorkerInput(waiting, 'duplicate', 'waiting');
     drainExecutionCapacityQueue(); drainExecutionCapacityQueue(); store.init(APP); drainExecutionCapacityQueue();
     await tick(); expect(native.reply).toHaveBeenCalledTimes(2);
   });
+  it('renders the original wording when a persisted notice predates activeCount', async () => {
+    const busy = runtime(0), waiting = runtime(1);
+    expect(sendWorkerInput(busy, 'busy', 'busy')).toBe(true);
+    expect(sendWorkerInput(waiting, 'waiting', 'waiting')).toBe(true);
+    await tick();
+    expect(native.reply).toHaveBeenCalledTimes(1);
+    // Simulate a notice persisted by an older release: no activeCount field,
+    // left pending for a later housekeeping tick after restart.
+    store.mutateExecutionCapacity(APP, state => {
+      const notice = state.records[waiting.session.sessionId]!.queueNotice!;
+      delete (notice as { activeCount?: number }).activeCount;
+      notice.state = 'pending';
+    });
+    store.init(APP);
+    native.reply.mockClear();
+    drainExecutionCapacityQueue();
+    await tick();
+    expect(native.reply).toHaveBeenCalledTimes(1);
+    const text = JSON.parse(native.reply.mock.calls[0][0].data.content).text as string;
+    const notice = store.readExecutionCapacityState(APP)!.records[waiting.session.sessionId]!.queueNotice!;
+    const template = selectExecutionCapacityQueueNoticeTemplate(notice);
+    expect(template.key).toBe('worker.execution_capacity_queued');
+    expect(text).toBe(t(template.key, template.params, 'zh'));
+  });
+  it('selects the active-count template only for a finite number', () => {
+    const withCount = selectExecutionCapacityQueueNoticeTemplate({ position: 1, activeCount: 0 });
+    expect(withCount.key).toBe('worker.execution_capacity_queued_with_active');
+    expect(withCount.params).toEqual({ position: 1, activeCount: 0 });
+    for (const activeCount of [undefined, null, '1', Number.NaN]) {
+      const selected = selectExecutionCapacityQueueNoticeTemplate({ position: 2, activeCount: activeCount as number | undefined });
+      expect(selected.key).toBe('worker.execution_capacity_queued');
+      expect(selected.params).toEqual({ position: 2 });
+    }
+  });
+  it('ships the active-count template with both placeholders in zh and en', () => {
+    const key = 'worker.execution_capacity_queued_with_active';
+    for (const dictionary of [zhMessages, enMessages]) {
+      const template = dictionary[key];
+      expect(template).toBeTruthy();
+      expect(template).toContain('{position}');
+      expect(template).toContain('{activeCount}');
+      const rendered = t(key, { position: 2, activeCount: 3 }, dictionary === zhMessages ? 'zh' : 'en');
+      expect(rendered).not.toMatch(/\{[^}]*\}/);
+    }
+  });
+  it('reports capacity waiting through onDeferred so callers must not record consumed', () => {
+    const busy = runtime(0);
+    sendWorkerInput(busy, 'busy', 'busy');
+
+    const waitingLive = runtime(1);
+    const deferredLive = vi.fn();
+    expect(sendWorkerInput(waitingLive, 'waiting-live', 'waiting-live', { onDeferred: deferredLive })).toBe(true);
+    expect(deferredLive).toHaveBeenCalledWith('capacity_waiting');
+
+    const waitingCold = runtime(2);
+    waitingCold.worker = null;
+    (waitingCold.session as any).executionCapacity = { enabled: true };
+    const deferredCold = vi.fn();
+    expect(sendWorkerInput(waitingCold, 'waiting-cold', 'waiting-cold', { onDeferred: deferredCold })).toBe(true);
+    expect(deferredCold).toHaveBeenCalledWith('capacity_waiting');
+  });
+
   it('never blind-replays a queue notice whose provider outcome is unknown after restart/tick', async () => {
     native.reply.mockRejectedValue(new Error('provider ACK lost'));
     const busy = runtime(0), waiting = runtime(1);
