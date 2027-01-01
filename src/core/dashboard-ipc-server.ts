@@ -18922,6 +18922,8 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyFooterEffortSource?: unknown;
     replyFooterUsage?: unknown;
     replyFooterTokens?: unknown;
+    replyFooterQuotaRemaining?: unknown;
+    replyFooterQuotaReset?: unknown;
     replyFooterCost?: unknown;
     replyFooterTemplate?: unknown;
     replyFooterRecipients?: unknown;
