@@ -452,6 +452,7 @@ describe('final answers sent outside the turn\'s own conversation while feedback
   it.each([
     { name: '--into another topic', args: ['--into', 'om_elsewhere'] },
     { name: '--top-level', args: ['--top-level'] },
+    { name: '--chat-id another chat', args: ['--chat-id', 'oc_other'] },
     { name: '--into another topic of a shared group session', args: ['--into', 'om_elsewhere'], scope: 'chat', row: inTopic('om_topic') },
     { name: '--into a topic a shared group session has no record of', args: ['--into', 'om_elsewhere'], scope: 'chat' },
     { name: '--into another topic when nobody is known to have asked', args: ['--into', 'om_elsewhere'],
