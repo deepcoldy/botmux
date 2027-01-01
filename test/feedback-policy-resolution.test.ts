@@ -259,6 +259,22 @@ describe('feedback policy layered resolution', () => {
       expect('buttonVariant' in bordered).toBe(false);
     });
 
+    it('drops a bad icon or color a layer got away with, instead of losing the buttons when another layer is plain', () => {
+      const layer = {
+        ...enabled, visibleSemantics: ['positive', 'negative'], buttons: [
+          { key: 'good', label: '好', semantic: 'positive', icon: '👍', color: 'green' },
+          { key: 'bad', label: '不好', semantic: 'negative', icon: 'thumbdown_outlined', color: '#f00' },
+        ],
+      };
+      const shown = [
+        { key: 'good', label: '好', semantic: 'positive', style: 'primary', color: 'green' },
+        { key: 'bad', label: '不好', semantic: 'negative', style: 'default', icon: 'thumbdown_outlined' },
+      ];
+      expect(resolveEffectiveFeedbackPolicy({ team: { buttonVariant: 'plain' }, bot: layer })).toMatchObject({ buttonVariant: 'plain' });
+      expect(resolveEffectiveFeedbackPolicy({ team: { buttonVariant: 'plain' }, bot: layer })?.buttons).toEqual(shown);
+      expect(resolveEffectiveFeedbackPolicy({ team: layer, chat: { buttonVariant: 'plain' } })?.buttons).toEqual(shown);
+    });
+
     it('validates a layer without filling defaults', () => {
       expect(normalizeFeedbackPolicyLayer({ buttonVariant: 'button' })).toEqual({ buttonVariant: 'button' });
       expect(() => normalizeFeedbackPolicyLayer({ buttonVariant: 'flat' })).toThrow('feedback.buttonVariant must be button or plain');

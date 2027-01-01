@@ -1,5 +1,5 @@
 import type { BotConfig } from '../bot-registry.js';
-import { normalizeFeedbackPolicy, validateButtonAlign, validateButtonPlacement, validateButtonVariant, validateReviewerEntries, type FeedbackButtonAlign, type FeedbackButtonPlacement, type FeedbackButtonVariant, type FeedbackPolicy } from './feedback-policy.js';
+import { buttonLook, normalizeFeedbackPolicy, validateButtonAlign, validateButtonPlacement, validateButtonVariant, validateReviewerEntries, type FeedbackButtonAlign, type FeedbackButtonPlacement, type FeedbackButtonVariant, type FeedbackPolicy } from './feedback-policy.js';
 import { getTeam } from './team-store.js';
 import { listTeamGroups } from './team-groups-store.js';
 
@@ -105,6 +105,13 @@ function mergeLayer(target: Record<string, unknown>, raw: FeedbackPolicyLayer | 
   const layer = normalizeFeedbackPolicyLayer(raw);
   for (const field of ['enabled', 'audience', 'reviewers', 'visibleSemantics', 'buttons', 'allowReselect', 'buttonAlign', 'buttonPlacement', 'buttonVariant'] as const) {
     if (layer[field] !== undefined) target[field] = structuredClone(layer[field]);
+  }
+  // This layer did not ask for plain buttons, so a bad icon or color in it was
+  // let through. Another layer may turn them plain: drop it there, rather than
+  // have the merged policy fail and the whole row of buttons disappear.
+  if (layer.buttons !== undefined) {
+    target.buttons = (target.buttons as Record<string, unknown>[])
+      .map(({ icon, color, ...button }) => ({ ...button, ...buttonLook({ icon, color }, false, 'feedback.buttons') }));
   }
   if (layer.negativeFollowup) {
     const prior = (target.negativeFollowup ?? {}) as Record<string, unknown>;

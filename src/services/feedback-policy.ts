@@ -122,7 +122,7 @@ export function validateButtonVariant(value: unknown, path = 'feedback.buttonVar
  * Elsewhere they are left out, as they were before the fields existed; good ones
  * are kept because another layer may turn the merged policy plain.
  */
-function buttonLook(button: Record<string, unknown>, plain: boolean, path: string): Pick<FeedbackButton, 'icon' | 'color'> {
+export function buttonLook(button: Record<string, unknown>, plain: boolean, path: string): Pick<FeedbackButton, 'icon' | 'color'> {
   const look: Pick<FeedbackButton, 'icon' | 'color'> = {};
   for (const [field, format, hint] of [
     ['icon', ICON_TOKEN, 'icon token such as thumbsup_outlined'],
