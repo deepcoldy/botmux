@@ -372,12 +372,77 @@ function findTomlAssignmentEquals(text: string, start: number): number {
 }
 
 interface RootInlineMcpServersSpan {
-  /** First character of the `mcp_servers` key (indentation before it is kept). */
-  keyStart: number;
+  /** Start of the whole assignment line (including indentation). */
+  lineStart: number;
   /** Index of the opening `{` of the inline table. */
   braceStart: number;
   /** Index just after the matching closing `}`. */
   braceEnd: number;
+  /** Start of the next root-scope table header after the inline table, or length. */
+  headerStart: number;
+}
+
+// Returns the span of a root-scope `mcp_servers = { ... }` assignment starting at
+// `keyIndex` (the key's first character), or null when the line is not such an
+// assignment. Quote/dotted-key aware.
+function matchRootInlineMcpServersAt(text: string, keyIndex: number): { braceStart: number; braceEnd: number } | null {
+  const n = text.length;
+  const eq = findTomlAssignmentEquals(text, keyIndex);
+  if (eq === -1) return null;
+  const keyRaw = text.slice(keyIndex, eq).trim();
+  const segments = parseTomlDottedKey(keyRaw);
+  if (!segments || segments.length !== 1 || segments[0] !== 'mcp_servers') return null;
+  let j = eq + 1;
+  while (j < n && /\s/.test(text[j])) j += 1;
+  if (text[j] !== '{') return null;
+  const braceEnd = matchTomlBalanced(text, j);
+  if (braceEnd === -1) return null;
+  return { braceStart: j, braceEnd };
+}
+
+// Finds the first table header at root scope after `from`, respecting strings,
+// comments, and multi-line array/inline-table values. Returns `text.length` when
+// the remainder is only root key/value lines.
+function findRootHeaderStart(text: string, from: number): number {
+  const n = text.length;
+  let i = from;
+  let atLineStart = true;
+  let depth = 0;
+  while (i < n) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
+      const end = skipTomlString(text, i);
+      if (end === -1) return n;
+      i = end;
+      atLineStart = false;
+      continue;
+    }
+    if (ch === '#') {
+      while (i < n && text[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '\n') {
+      atLineStart = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '\r') {
+      i += 1;
+      continue;
+    }
+    if (atLineStart && (ch === ' ' || ch === '\t')) {
+      i += 1;
+      continue;
+    }
+    if (atLineStart) {
+      if (ch === '[' && depth === 0) return i;
+      atLineStart = false;
+    }
+    if (ch === '{' || ch === '[') depth += 1;
+    else if (ch === '}' || ch === ']') depth = Math.max(0, depth - 1);
+    i += 1;
+  }
+  return n;
 }
 
 /**
@@ -397,6 +462,18 @@ function findRootInlineMcpServers(text: string): RootInlineMcpServersSpan | null
   while (i < n) {
     const ch = text[i];
     if (ch === '"' || ch === "'") {
+      // A quoted root key (`"mcp_servers" = {...}`) reaches this branch before
+      // the generic line-start assignment check; try matching it explicitly.
+      if (atLineStart && depth === 0 && !seenHeader) {
+        const match = matchRootInlineMcpServersAt(text, i);
+        if (match) {
+          return {
+            lineStart: text.lastIndexOf('\n', i - 1) + 1,
+            ...match,
+            headerStart: findRootHeaderStart(text, match.braceEnd),
+          };
+        }
+      }
       const end = skipTomlString(text, i);
       if (end === -1) return null;
       i = end;
@@ -432,18 +509,13 @@ function findRootInlineMcpServers(text: string): RootInlineMcpServersSpan | null
         continue;
       }
       if (!seenHeader && depth === 0) {
-        const eq = findTomlAssignmentEquals(text, i);
-        if (eq !== -1) {
-          const keyRaw = text.slice(i, eq).trim();
-          const segments = parseTomlDottedKey(keyRaw);
-          if (segments && segments.length === 1 && segments[0] === 'mcp_servers') {
-            let j = eq + 1;
-            while (j < n && /\s/.test(text[j])) j += 1;
-            if (text[j] === '{') {
-              const braceEnd = matchTomlBalanced(text, j);
-              if (braceEnd !== -1) return { keyStart: i, braceStart: j, braceEnd };
-            }
-          }
+        const match = matchRootInlineMcpServersAt(text, i);
+        if (match) {
+          return {
+            lineStart: text.lastIndexOf('\n', i - 1) + 1,
+            ...match,
+            headerStart: findRootHeaderStart(text, match.braceEnd),
+          };
         }
       }
       atLineStart = false;
@@ -562,21 +634,31 @@ function expandInlineTableFields(inner: string): string {
     .join('\n');
 }
 
-function renderInlineEntry(entry: ParsedInlineEntry): string {
+function entryLeadingTrailing(entry: ParsedInlineEntry): { leading: string; trailing: string } {
+  return { leading: entry.leading.trim(), trailing: entry.trailing.trim() };
+}
+
+// Renders a table-valued entry as an absolute `[mcp_servers.<key>]` header.
+function renderTableEntry(entry: ParsedInlineEntry): string {
+  const { leading, trailing } = entryLeadingTrailing(entry);
   const parts: string[] = [];
-  const leading = entry.leading.trim();
   if (leading) parts.push(leading);
-  if (entry.valueIsTable) {
-    parts.push(`[mcp_servers.${entry.keyRaw}]`);
-    const body = entry.tableInner !== undefined ? expandInlineTableFields(entry.tableInner) : '';
-    if (body.trim()) parts.push(body.trim());
-  } else {
-    // Non-table values (or dotted keys) cannot become a named table header;
-    // keep them as dotted assignments at the document root.
-    const assignment = `mcp_servers.${entry.keyRaw} = ${entry.value.trim()}`;
-    parts.push(assignment);
-  }
-  const trailing = entry.trailing.trim();
+  parts.push(`[mcp_servers.${entry.keyRaw}]`);
+  const body = entry.tableInner !== undefined ? expandInlineTableFields(entry.tableInner) : '';
+  if (body.trim()) parts.push(body.trim());
+  if (trailing) parts.push(trailing);
+  return parts.join('\n');
+}
+
+// Renders a non-table entry (scalar/array leaf or dotted key) as an absolute
+// dotted assignment. It must only be emitted while the document is still at
+// root scope (before any `[mcp_servers.*]` header); `normalizeRootInlineMcpServers`
+// groups these entries ahead of the table headers for that reason.
+function renderScalarEntry(entry: ParsedInlineEntry): string {
+  const { leading, trailing } = entryLeadingTrailing(entry);
+  const parts: string[] = [];
+  if (leading) parts.push(leading);
+  parts.push(`mcp_servers.${entry.keyRaw} = ${entry.value.trim()}`);
   if (trailing) parts.push(trailing);
   return parts.join('\n');
 }
@@ -586,15 +668,27 @@ function renderInlineEntry(entry: ParsedInlineEntry): string {
  * `[mcp_servers.<name>]` tables (or dotted assignments for non-table values),
  * preserving entry order, nested values, and comments. Entries whose first key
  * segment is in `dropNames` (Botmux-owned and legacy plugin names) are omitted
- * so the header-based stripping logic can own them. Returns the input
- * unchanged when no root inline table exists.
+ * so the header-based stripping logic can own them; their leading comments are
+ * kept as standalone comments. Returns the input unchanged when no root inline
+ * table exists.
+ *
+ * A table header changes the active TOML table for every following line until
+ * the next header. Root key/value lines written after the inline assignment
+ * (before any following header) would therefore be re-parented into the last
+ * expanded server table if the headers were inserted in place. The expanded
+ * block is instead inserted after that whole root-key region, immediately
+ * before the next header (or at EOF). Non-table leaf entries are emitted as
+ * absolute dotted assignments before the per-server headers, while the block is
+ * still at document root, so their paths stay at the intended scope.
  */
 function normalizeRootInlineMcpServers(text: string, dropNames: ReadonlySet<string>): string {
   const span = findRootInlineMcpServers(text);
   if (!span) return text;
   const inner = text.slice(span.braceStart + 1, span.braceEnd - 1);
-  const blocks: string[] = [];
+  const scalarBlocks: string[] = [];
+  const tableBlocks: string[] = [];
   const trailingTrivia: string[] = [];
+  let keptEntries = 0;
   for (const segment of splitInlineTableSegments(inner)) {
     const entry = parseInlineEntry(segment);
     if (!entry) {
@@ -605,16 +699,54 @@ function normalizeRootInlineMcpServers(text: string, dropNames: ReadonlySet<stri
       if (trivia) trailingTrivia.push(trivia);
       continue;
     }
-    if (entry.segments[0] && dropNames.has(entry.segments[0])) continue;
-    blocks.push(renderInlineEntry(entry));
+    if (entry.segments[0] && dropNames.has(entry.segments[0])) {
+      // The owned/legacy entry itself is removed, but a comment attached to it
+      // is user content and must survive as a standalone comment.
+      const leading = entry.leading.trim();
+      if (leading) tableBlocks.push(leading);
+      continue;
+    }
+    keptEntries += 1;
+    if (entry.valueIsTable) tableBlocks.push(renderTableEntry(entry));
+    else scalarBlocks.push(renderScalarEntry(entry));
   }
-  // Keep an empty parent table when every entry was dropped (or the inline
-  // table had no entries): deleting the assignment entirely would make removal
-  // rewrite a user's empty `mcp_servers` table even with nothing owned.
-  const replacement = blocks.length > 0
-    ? [...blocks, ...trailingTrivia].join('\n')
-    : ['[mcp_servers]', ...trailingTrivia].join('\n');
-  return text.slice(0, span.keyStart) + replacement + text.slice(span.braceEnd);
+
+  const blockLines: string[] = [];
+  // Non-table leaves are emitted first, while the block is still at document
+  // root, as absolute dotted assignments (`mcp_servers.other.command = ...`).
+  // Table entries then switch scope via their absolute `[mcp_servers.*]`
+  // headers.
+  blockLines.push(...scalarBlocks);
+  blockLines.push(...tableBlocks);
+  blockLines.push(...trailingTrivia);
+  if (keptEntries === 0) {
+    // Keep an empty parent table when every entry was dropped (or the inline
+    // table had no entries): deleting the assignment entirely would make removal
+    // rewrite a user's empty `mcp_servers` table even with nothing owned.
+    blockLines.unshift('[mcp_servers]');
+  }
+  const replacement = blockLines.join('\n');
+
+  // Root key/value lines after the inline assignment and before the next header
+  // must remain at document root; move the expanded block after them.
+  const lineEnd = text.indexOf('\n', span.braceEnd);
+  const eol = lineEnd === -1 ? text.length : lineEnd;
+  const sameLineTail = text.slice(span.braceEnd, eol).trim();
+  const rootTail = text.slice(eol === text.length ? eol : eol + 1, span.headerStart);
+  const prefix = text.slice(0, span.lineStart);
+  const suffix = text.slice(span.headerStart);
+
+  let head = prefix + rootTail;
+  if (head.length > 0 && !head.endsWith('\n')) head += '\n';
+  const lines: string[] = [];
+  if (sameLineTail) lines.push(sameLineTail);
+  lines.push(replacement);
+  let output = head + lines.join('\n');
+  if (suffix.length > 0) {
+    if (!output.endsWith('\n')) output += '\n';
+    output += suffix;
+  }
+  return output;
 }
 
 function legacyMaterializedCodexNames(): Set<string> {
