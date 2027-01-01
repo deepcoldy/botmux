@@ -1,6 +1,7 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { isNativeTopicId } from '../../core/native-topic-id.js';
+import { readDeferredTopicBinding, type DeferredTopicBinding } from '../../core/deferred-topic-binding.js';
 import { parseScheduledTurnId } from '../../core/scheduled-turn-id.js';
 import { chatAppLink, threadAppLink } from '../../im/lark/lark-hosts.js';
 import type { BotConfig } from '../../bot-registry.js';
@@ -9,6 +10,7 @@ import { listUnmigratedAppIds } from '../session-store.js';
 import { openDatabaseSyncOrThrow } from '../sqlite-compat.js';
 import { timeMs } from './documents.js';
 import { openTopicIndex } from './index-store.js';
+import { readOutputJournalPage, type OutputCursor, type OutputPagePosition } from './output-journal.js';
 import { configuredBots, TopicQueryError } from './query.js';
 import { enumerateSources, sessionQueueAnchor } from './sources.js';
 
@@ -59,6 +61,26 @@ function readScheduledMarkers(dataDir: string): { scheduled: Set<string>; unknow
         else if (parseScheduledTurnId(row.turnId)) { scheduled.add(row.messageId); known.add(row.messageId); }
         else known.add(row.messageId);
       } catch { malformed++; }
+    }
+  }
+  const journals = enumerateSources(dataDir, 'output_journal');
+  unreadable += journals.skipped;
+  for (const journal of journals.files) {
+    let after: OutputCursor | undefined;
+    let pageAfter: OutputPagePosition | undefined;
+    while (true) {
+      const page = readOutputJournalPage(journal.path, after, pageAfter);
+      malformed += page.malformedLines;
+      if (page.status !== 'ready' && page.status !== 'empty') { unreadable++; break; }
+      for (const change of page.changes) {
+        if (change.kind !== 'upsert' || !change.value.messageId) continue;
+        known.add(change.value.messageId);
+        if (parseScheduledTurnId(change.value.turnId)) scheduled.add(change.value.messageId);
+      }
+      if (!page.hasMore) break;
+      if (!page.nextPage) { unreadable++; break; }
+      after = page.cursor ?? after;
+      pageAfter = page.nextPage;
     }
   }
   for (const id of known) unknown.delete(id);
@@ -117,10 +139,20 @@ export function listRecentTopics(dataDir: string, request: RecentTopicsRequest =
   const markers = request.excludeScheduled ? readScheduledMarkers(dataDir) : { scheduled: new Set<string>(), unknown: new Set<string>(), notes: [] };
   const store = readSessions(dataDir);
   const byAnchor = new Map<string, Session[]>();
+  const deferredBindings = new Map<string, DeferredTopicBinding>();
   for (const session of store.sessions) {
-    const anchor = sessionQueueAnchor(session);
-    const group = byAnchor.get(anchor);
-    if (group) group.push(session); else byAnchor.set(anchor, [session]);
+    const run = session.deferredScheduleRun;
+    const binding = run ? readDeferredTopicBinding(dataDir, session.sessionId) : undefined;
+    const matchingBinding = run && binding && binding.turnId === run.turnId && binding.routingAnchor === run.routingAnchor
+      && binding.chatId === session.chatId && binding.larkAppId === session.larkAppId ? binding : undefined;
+    if (matchingBinding) deferredBindings.set(session.sessionId, matchingBinding);
+    // Materialized new-topic runs retain their virtual queue anchor, while
+    // replies/finals carry the binding's real root as an explicit target.
+    const anchors = new Set([sessionQueueAnchor(session), ...(matchingBinding ? [matchingBinding.rootMessageId] : [])]);
+    for (const anchor of anchors) {
+      const group = byAnchor.get(anchor);
+      if (group) group.push(session); else byAnchor.set(anchor, [session]);
+    }
   }
   const rowSchema = z.object({ anchor: z.string(), message_id: z.string().nullable(), kind: z.string(),
     sender_type: z.string().nullable(), time_ms: z.number() });
@@ -149,8 +181,10 @@ export function listRecentTopics(dataDir: string, request: RecentTopicsRequest =
       (timeMs(b.lastMessageAt ?? b.createdAt) ?? 0) - (timeMs(a.lastMessageAt ?? a.createdAt) ?? 0)
       || a.sessionId.localeCompare(b.sessionId))[0];
     const bot = bots.find(item => item.larkAppId === session.larkAppId);
-    const scope = session.scope ?? 'thread';
-    const threadId = sessions.map(item => item.larkThreadId).find(isNativeTopicId);
+    const binding = sessions.map(item => deferredBindings.get(item.sessionId))
+      .find(candidate => candidate?.rootMessageId === anchor);
+    const scope = binding ? 'thread' : session.scope ?? 'thread';
+    const threadId = binding?.threadId ?? sessions.map(item => item.larkThreadId).find(isNativeTopicId);
     const source: RecentTopic['lastUpdateSource'] = row.sender_type === 'user' ? 'human'
       : row.kind === 'reply' || row.kind === 'final' || ['bot', 'app'].includes(row.sender_type ?? '') ? 'bot' : 'unknown';
     topics.push({ anchor, scope, chatId: session.chatId,

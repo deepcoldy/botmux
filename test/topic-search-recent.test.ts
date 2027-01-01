@@ -5,6 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveChatNameWithBots, topicSearchCommand, type TopicSearchCommandDeps } from '../src/cli/topic-search.js';
 import { chatAppLink, threadAppLink } from '../src/im/lark/lark-hosts.js';
 import { createSession, init, updateSession } from '../src/services/session-store.js';
+import { OutputDeliveryJournal } from '../src/services/output-delivery-journal.js';
+import { outputSnapshot } from '../src/services/universal-output-handoff.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
+import { writeDeferredTopicBinding } from '../src/core/deferred-topic-binding.js';
 import { syncTopicIndex } from '../src/services/topic-search/index-store.js';
 import { listRecentTopics } from '../src/services/topic-search/recent.js';
 
@@ -33,10 +37,22 @@ function received(anchor: string, at: number, senderType = 'user') {
   appendFileSync(join(dataDir, 'queues', `${anchor}.jsonl`), JSON.stringify({ messageId: `om_in_${anchor}_${at}`,
     rootId: anchor, content: 'message', senderType, createTime: String(at) }) + '\n');
 }
-function sent(sessionId: string, at: number, turnId?: string) {
+function sent(sessionId: string, at: number, turnId?: string, targetRootMessageId?: string) {
   mkdirSync(join(dataDir, 'turn-sends'), { recursive: true });
   appendFileSync(join(dataDir, 'turn-sends', `${sessionId}.jsonl`), JSON.stringify({ messageId: `om_out_${sessionId}_${at}`,
-    sentAtMs: at, previewText: 'reply', ...(turnId ? { turnId } : {}) }) + '\n');
+    sentAtMs: at, previewText: 'reply', ...(turnId ? { turnId } : {}), ...(targetRootMessageId ? { targetRootMessageId } : {}) }) + '\n');
+}
+function journalFinal(session: ReturnType<typeof topic>, at: number, turnId: string) {
+  const journal = new OutputDeliveryJournal(dataDir, 'cli_recent_a');
+  try {
+    const snapshot = outputSnapshot('cli_recent_a', { type: 'final_output', sessionId: session.sessionId,
+      turnId, lastUuid: `uuid_${at}`, content: `final ${session.rootMessageId}` }, at);
+    const record = journal.accept(snapshot, { kind: 'im', context: { target: { mode: 'thread', rootMessageId: session.rootMessageId } },
+      chatId: session.chatId, chatType: 'group' });
+    if (!journal.claim(record.id, 'test') || !journal.complete(record.id, 'test', {
+      status: 'delivered', messageId: `om_final_${session.rootMessageId}_${at}`,
+    })) throw new Error('failed to settle journal fixture');
+  } finally { journal.close(); }
 }
 const list = (request: Parameters<typeof listRecentTopics>[1] = {}) => listRecentTopics(dataDir, request, bots);
 const anchors = (request: Parameters<typeof listRecentTopics>[1] = {}) => list(request).results.map(item => item.anchor);
@@ -64,6 +80,46 @@ describe('indexed recent topics', () => {
     expect(anchors()).toEqual(['om_mixed', 'om_only']);
     expect(list({ excludeScheduled: true }).results).toMatchObject([{ anchor: 'om_mixed', lastUpdatedAt: 5_000, status: 'closed' }]);
     expect(anchors({ excludeScheduled: true })).toEqual(['om_mixed']);
+  });
+  it('filters scheduled output-journal finals without turn-send markers', async () => {
+    const only = topic('om_journal_only');
+    const mixed = topic('om_journal_mixed'); received('om_journal_mixed', 5_000);
+    journalFinal(only, 9_000, scheduled);
+    journalFinal(mixed, 10_000, 'schedule:task1:11234567-89ab-cdef-0123-456789abcdef');
+    await syncTopicIndex(dataDir);
+    expect(anchors()).toEqual(['om_journal_mixed', 'om_journal_only']);
+    expect(list({ excludeScheduled: true }).results).toMatchObject([
+      { anchor: 'om_journal_mixed', lastUpdatedAt: 5_000 },
+    ]);
+  });
+  it('collects scheduled final markers beyond the first output-journal page', async () => {
+    const target = topic('om_journal_paged');
+    journalFinal(target, 9_000, scheduled);
+    const db = openDatabaseSyncOrThrow(join(dataDir, 'output-delivery-journals', 'cli_recent_a.db'));
+    try {
+      const insert = db.prepare("INSERT INTO outputs(id,session_id,turn_id,value,state,created_at,updated_at) VALUES(?,?,?,?,'pending',0,?)");
+      const value = JSON.stringify({ output: { content: 'pending' }, sink: { kind: 'im', chatId: 'oc_a' } });
+      db.exec('BEGIN');
+      for (let i = 0; i < 2_000; i++) insert.run(`pending_${i}`, target.sessionId, 'normal', value, i);
+      db.exec('COMMIT');
+    } finally { db.close(); }
+    await syncTopicIndex(dataDir);
+    expect(anchors()).toEqual(['om_journal_paged']);
+    expect(anchors({ excludeScheduled: true })).toEqual([]);
+  });
+  it('resolves materialized deferred new topics and links to the real native thread', async () => {
+    init('cli_recent_a');
+    const session = createSession('oc_a', 'om_real_root', 'deferred new topic', 'group', 'chat');
+    session.deferredScheduleRun = { taskId: 'task1', turnId: scheduled,
+      routingAnchor: 'schedule-run:task1:run1', createdAt: new Date(0).toISOString() };
+    updateSession(session); init('cli_detached', { owner: false });
+    writeDeferredTopicBinding(dataDir, { sessionId: session.sessionId, turnId: scheduled, chatId: 'oc_a',
+      larkAppId: 'cli_recent_a', routingAnchor: 'schedule-run:task1:run1', rootMessageId: 'om_real_root',
+      threadId: 'omt_real_root', createdAt: new Date(1_000).toISOString() });
+    sent(session.sessionId, 3_000, 'normal', 'om_real_root');
+    await syncTopicIndex(dataDir);
+    expect(list()).toMatchObject({ results: [{ anchor: 'om_real_root', title: 'deferred new topic', scope: 'thread',
+      link: threadAppLink('oc_a', 'omt_real_root', 'lark') }], summary: { topicsWithoutSession: 0 } });
   });
   it('retains a reply with no turnId and counts only displayed topics whose latest update is uncertain', async () => {
     const missing = topic('om_missing'); received('om_missing', 1_000);
