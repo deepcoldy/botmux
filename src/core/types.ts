@@ -1230,6 +1230,14 @@ export interface DaemonSession {
    *  waiting for the answer delivery and retained when a newer turn supersedes
    *  it; released only after all bounded send attempts fail. */
   terminalReceiptTurnIds?: Set<string>;
+  /** Current native Pi transcript published by the attached worker. In-memory
+   *  and generation-scoped: null is an explicit detach/rotation gap and must
+   *  not fall back to the original adopt identity. */
+  piTranscriptRuntime?: {
+    path: string | null;
+    writableTreeRoot?: string;
+    workerGeneration: number;
+  };
   /** Latest model reported by the live executor. In-memory and rehydrated from
    *  the CLI transcript after worker restart; unlike Session.model it follows
    *  in-session `/model` switches. */
@@ -1656,6 +1664,10 @@ export interface DaemonSession {
    *  turn_terminal clears the entry; bounded in trigger-session for crash
    *  paths that never produce a terminal. */
   suppressedFinalOutputTurns?: Map<string, number>;
+  /** Bounded per-turn cache of native CLI session identifiers observed via
+   *  `native_input_consumed`. Unlike the current global session, this preserves
+   *  the transcript that owns each exact turn/attempt across native rotation. */
+  turnNativeSessionIds?: Map<string, string>;
   /** Bounded per-turn cache of opaque native CLI turn identifiers observed via
    *  `native_input_consumed` (keyed by `turnId` or `turnId\0dispatchAttempt`). */
   turnNativeTurnIds?: Map<string, string>;

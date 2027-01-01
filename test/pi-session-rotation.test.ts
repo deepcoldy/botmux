@@ -343,6 +343,30 @@ describe('decidePiSessionRotation', () => {
     });
   });
 
+  it('does not replay history when a model/tree event arrives before the first attach', () => {
+    const fileA = join(root, `2026-12-16T00-00-00-000Z_${SID_A}.jsonl`);
+    writeFileSync(fileA, '');
+    const decide = (reason: string, sessionFileOffset?: number) => decidePiSessionRotation({
+      observed: { sessionId: SID_A, sessionFile: fileA, reason, ...(sessionFileOffset !== undefined ? { sessionFileOffset } : {}) },
+      boundPath: undefined,
+      pendingSessionId: SID_A,
+      pendingSessionFile: undefined,
+      resumeTargetSessionId: SID_A,
+      adopted: false,
+      isResumedSpawn: false,
+      hasPendingTurn: false,
+      resolveBySessionId: () => fileA,
+    });
+    expect(decide('model-select', 128)).toEqual({
+      kind: 'attach-or-rotate', sessionId: SID_A, path: fileA,
+      attachMode: 'fresh-empty', fromOffset: 128, detachCurrent: false,
+    });
+    expect(decide('tree')).toEqual({
+      kind: 'attach-or-rotate', sessionId: SID_A, path: fileA,
+      attachMode: 'baseline-existing', detachCurrent: false,
+    });
+  });
+
   it('uses the session_start offset to hide old same-text history while delivering the pending new turn', () => {
     const fileA = join(root, `2026-12-16T00-00-00-000Z_${SID_A}.jsonl`);
     const now = Date.now();

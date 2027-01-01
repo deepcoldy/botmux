@@ -13,6 +13,7 @@ import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-har
 describe('same-process runtime observation rebind and post-restart card model identity', () => {
   it.each([
     { type: 'active_runtime', model: 'Gemini 4 Carbon (High)', reasoningEffort: null },
+    { type: 'pi_transcript_runtime', path: '/tmp/native-1.jsonl', writableTreeRoot: '/tmp/root' },
     { type: 'native_reasoning', nativeSessionId: 'native-1', reasoningEffort: 'high' },
     { type: 'claude_effort', claudeSessionId: 'native-1', reasoningEffort: 'high' },
     { type: 'model_fallback', claudeSessionId: 'native-1', servingModel: 'claude-opus-5' },

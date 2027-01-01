@@ -9940,30 +9940,6 @@ function applySendModelDisplayNames(larkAppId: string, snapshot: CardUsageSnapsh
   }
 }
 
-/** Offline/old-daemon fallback for `botmux send` in Pi sessions: resolve the
- *  newest execution model from Pi's session JSONL tail without loading usage. */
-function readSendPiLiveReplyModel(session: SessionData, larkAppId: string): string | undefined {
-  const cliId = session.cliId ?? session.adoptedFrom?.cliId;
-  if (cliId !== 'pi' || session.backendType === 'remote-runner') return undefined;
-  try {
-    const isManagedResumeImport = session.projectImportSource === 'resume_import';
-    const cliSessionId = isManagedResumeImport
-      ? session.cliSessionId
-      : session.adoptedFrom?.sessionId ?? session.cliSessionId;
-    const resolved = resolveSessionTranscriptPath({
-      cliId: 'pi',
-      sessionId: session.sessionId,
-      cliSessionId,
-      cwd: session.workingDir ?? session.adoptedFrom?.cwd,
-      larkAppId: larkAppId || session.larkAppId,
-      fresh: true,
-    });
-    return resolved?.path ? readLatestPiRuntime(resolved.path).model : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 /** A render snapshot owns display policy and timing independently from usage. */
 async function readReplyCardRenderSnapshotForSend(
   session: SessionData, larkAppId: string, turnId?: string, dispatchAttempt?: number, finalSend = false,
@@ -9994,7 +9970,7 @@ async function readReplyCardRenderSnapshotForSend(
   const consoleUrl = buildReplyConsoleUrl();
   const traceUrl = buildReplyTraceUrl(session.sessionId);
   const rawUsage = await readCardUsageSnapshotForSend(session, larkAppId);
-  const piLiveModel = readSendPiLiveReplyModel(session, larkAppId);
+  const piLiveModel = readSendPiLiveReplyModel(session, larkAppId, turnId, dispatchAttempt, resolveDataDir());
   const usage = applySendModelDisplayNames(larkAppId, piLiveModel
     ? { ...rawUsage, model: piLiveModel }
     : rawUsage);
@@ -13921,8 +13897,8 @@ import { getSessionUsageSnapshot } from './core/cost-calculator.js';
 import { daemonUsageHasExtensionField, normalizeCardUsageSnapshot } from './cli/card-usage-normalize.js';
 import { mergeStatuslineAndCostIntoCardUsage } from './services/card-statusline-merge.js';
 import { mergeCardFooterExtensionSegments } from './services/card-footer-extension.js';
-import { resolveSessionTranscriptPath, sessionTraexHome } from './services/transcript-resolver.js';
-import { readLatestPiRuntime } from './services/pi-transcript.js';
+import { sessionTraexHome } from './services/transcript-resolver.js';
+import { readSendPiLiveReplyModel } from './services/pi-live-reply-model.js';
 import {
   resolveQuoteTarget,
   shouldSuppressImplicitReplyTarget,

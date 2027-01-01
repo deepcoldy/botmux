@@ -75,7 +75,8 @@ import { fileURLToPath } from 'node:url';
 import { writeFileAtomic0600 } from './cli-credential-source.js';
 import { codexTaskFailureCode, safeFailureSummary, type CodexCotEntry } from './codex-transcript.js';
 import { boundSubjectForTransport, isCodemodeToolName, subjectFromInputObject } from './cot-subject.js';
-import { baselineJsonlCursor, beginJsonlDrain, iterateJsonlLines, scanJsonlBackward } from './jsonl-cursor.js';
+import { baselineJsonlCursor, beginJsonlDrain, iterateJsonlLines, scanJsonlBackward, scanJsonlBackwardFd } from './jsonl-cursor.js';
+import { openSafeRegularFileFd } from './safe-transcript-open.js';
 import { contentHasToolCall, messageContentText } from './pi-family-content.js';
 import { listProcessOpenFiles } from '../utils/process-open-files.js';
 import {
@@ -434,6 +435,10 @@ export interface PiActiveSessionState {
   /** Byte size captured by the extension at session_start, before its own
    *  declaration marker and any subsequent turn. */
   sessionFileOffset?: number;
+  /** Pi's actual current selection from extension `ctx.model.id`. Unlike an
+   *  assistant's physical routing model, this preserves virtual selections and
+   *  the model restored from Pi's current branch. */
+  runtimeModel?: string;
   reason?: string;
   updatedAtMs?: number;
 }
@@ -476,6 +481,7 @@ export function readPiSessionStateFile(stateFile: string): PiActiveSessionState 
     && Number.isSafeInteger(record.sessionFileOffset) && record.sessionFileOffset >= 0
     ? record.sessionFileOffset
     : undefined;
+  const runtimeModel = normalizePiModel(record.runtimeModel);
   const reason = typeof record.reason === 'string' && record.reason.trim()
     ? record.reason.trim()
     : undefined;
@@ -486,6 +492,7 @@ export function readPiSessionStateFile(stateFile: string): PiActiveSessionState 
     sessionId,
     ...(sessionFile ? { sessionFile } : {}),
     ...(sessionFileOffset !== undefined ? { sessionFileOffset } : {}),
+    ...(runtimeModel ? { runtimeModel } : {}),
     ...(reason ? { reason } : {}),
     ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
   };
@@ -497,6 +504,25 @@ function canonicalPiPath(p: string): string {
 
 function defaultSamePiFile(a: string, b: string): boolean {
   return a === b || canonicalPiPath(a) === canonicalPiPath(b);
+}
+
+/** Accept a native runtime selection only for the exact transcript being
+ *  attached. The extension observes Pi's own `ctx.model`, so this preserves
+ *  virtual selections and current-branch restore semantics without guessing
+ *  from a possibly unrelated file tail. Missing proof fails closed to no seed. */
+export function piRuntimeModelForAttach(
+  observed: PiActiveSessionState | undefined,
+  rolloutPath: string,
+  mapSessionFile?: (path: string) => string,
+): string | undefined {
+  if (!observed?.runtimeModel) return undefined;
+  const rolloutId = piSessionIdFromPath(rolloutPath);
+  if (!rolloutId || rolloutId.toLowerCase() !== observed.sessionId.toLowerCase()) return undefined;
+  if (observed.sessionFile) {
+    const mapped = mapSessionFile ? mapSessionFile(observed.sessionFile) : observed.sessionFile;
+    if (!defaultSamePiFile(mapped, rolloutPath)) return undefined;
+  }
+  return observed.runtimeModel;
 }
 
 export interface PiSessionRotationInput {
@@ -616,11 +642,16 @@ export function decidePiSessionRotation(input: PiSessionRotationInput): PiSessio
   const isResumedStartupWithOffset = (observed.reason === 'startup' || observed.reason === 'reload')
     && input.isResumedSpawn === true
     && !input.boundPath;
+  // Model/tree events update runtime on the same native session. If the worker
+  // has not bound its file yet, never replay history from zero for these new
+  // event reasons: use the exact event offset, or a conservative EOF baseline.
+  const isRuntimeObservationReason = observed.reason === 'model-select'
+    || observed.reason === 'model-restore' || observed.reason === 'tree';
   const useSessionStartOffset = observed.sessionFileOffset !== undefined
-    && (isExistingTargetReason || isResumedStartupWithOffset);
+    && (isExistingTargetReason || isResumedStartupWithOffset || isRuntimeObservationReason);
   const attachMode: 'fresh-empty' | 'baseline-existing' = useSessionStartOffset
     ? 'fresh-empty'
-    : isExistingTargetReason || isResumedStartupLateAttach
+    : isExistingTargetReason || isResumedStartupLateAttach || isRuntimeObservationReason
       ? 'baseline-existing'
       : 'fresh-empty';
   const fromOffset = useSessionStartOffset ? observed.sessionFileOffset : undefined;
@@ -1392,31 +1423,87 @@ export function drainPiTranscript(
   };
 }
 
-/** One-shot bounded backward scan of Pi's session JSONL for the newest active
- *  model (`assistant` message.model or `model_change.modelId`). Mirrors
- *  `readLatestRolloutRuntime` for attach/resume seeding and mid-turn early
- *  `botmux send --response-kind final` snapshots. */
+export interface PiRuntimeReadOptions {
+  scanMaxBytes?: number;
+  /** Set by the transcript resolver when any path component is writable by the
+   *  sandboxed agent. Baseline and backward scan then share one pinned fd. */
+  writableTreeRoot?: string;
+}
+
+function piRuntimeModelFromLine(lineBytes: Buffer): string | undefined {
+  const line = lineBytes.toString('utf8');
+  if (!line.trim()) return undefined;
+  try { return piRuntimeModelFromRecord(JSON.parse(line)); } catch { return undefined; }
+}
+
+/** Complete-line frontier equivalent to baselineJsonlCursor, computed without
+ *  reopening the path. A trailing partial line is excluded; a tail with no
+ *  newline at all retains the legacy whole-window historical boundary. */
+function completeJsonlEndFd(fd: number, size: number): number {
+  if (size === 0) return 0;
+  const last = Buffer.alloc(1);
+  readSync(fd, last, 0, 1, size - 1);
+  if (last[0] === 0x0a) return size;
+  const floor = Math.max(0, size - 64 * 1024);
+  let completeEnd = size;
+  scanJsonlBackwardFd(fd, {
+    endOffset: size,
+    floor,
+    dropPartialAtFloor: true,
+    onLine: (_line, start) => { completeEnd = start; return true; },
+  });
+  return completeEnd;
+}
+
+/** One-shot bounded backward scan for the newest per-turn execution model
+ *  (`assistant` message.model or `model_change.modelId`). This intentionally
+ *  does NOT seed Pi's active selection: virtual models and current-branch
+ *  restore semantics come from the extension's own `ctx.model` observation. */
 export function readLatestPiRuntime(
   path: string,
-  scanMaxBytes = PI_RUNTIME_SCAN_MAX_BYTES,
+  options: number | PiRuntimeReadOptions = {},
 ): PiRuntimeSnapshot {
-  if (!path || !existsSync(path)) return {};
-  let completeEnd: number;
-  try { completeEnd = baselineJsonlCursor(path).newOffset; } catch { return {}; }
-  if (completeEnd <= 0) return {};
+  const scanMaxBytes = typeof options === 'number'
+    ? options
+    : options.scanMaxBytes ?? PI_RUNTIME_SCAN_MAX_BYTES;
+  const writableTreeRoot = typeof options === 'number' ? undefined : options.writableTreeRoot;
+  if (!writableTreeRoot) {
+    if (!path || !existsSync(path)) return {};
+    let completeEnd: number;
+    try { completeEnd = baselineJsonlCursor(path).newOffset; } catch { return {}; }
+    if (completeEnd <= 0) return {};
+    let latestModel: string | undefined;
+    try {
+      scanJsonlBackward(path, {
+        endOffset: completeEnd,
+        floor: Math.max(0, completeEnd - scanMaxBytes),
+        dropPartialAtFloor: true,
+        onLine: lineBytes => {
+          const model = piRuntimeModelFromLine(lineBytes);
+          if (!model) return false;
+          latestModel = model;
+          return true;
+        },
+      });
+    } catch {
+      return latestModel ? { model: latestModel } : {};
+    }
+    return latestModel ? { model: latestModel } : {};
+  }
 
+  let fd: number | undefined;
   let latestModel: string | undefined;
   try {
-    scanJsonlBackward(path, {
+    const opened = openSafeRegularFileFd(path, writableTreeRoot);
+    fd = opened.fd;
+    const completeEnd = completeJsonlEndFd(fd, opened.stat.size);
+    if (completeEnd <= 0) return {};
+    scanJsonlBackwardFd(fd, {
       endOffset: completeEnd,
       floor: Math.max(0, completeEnd - scanMaxBytes),
       dropPartialAtFloor: true,
-      onLine: (lineBytes) => {
-        const line = lineBytes.toString('utf8');
-        if (!line.trim()) return false;
-        let obj: any;
-        try { obj = JSON.parse(line); } catch { return false; }
-        const model = piRuntimeModelFromRecord(obj);
+      onLine: lineBytes => {
+        const model = piRuntimeModelFromLine(lineBytes);
         if (!model) return false;
         latestModel = model;
         return true;
@@ -1424,6 +1511,8 @@ export function readLatestPiRuntime(
     });
   } catch {
     return latestModel ? { model: latestModel } : {};
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
   return latestModel ? { model: latestModel } : {};
 }

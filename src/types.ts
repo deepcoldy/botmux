@@ -3993,7 +3993,7 @@ export type WorkerToDaemonBase =
   /** Observability-only mid-turn native turn anchor reported when a structured
    *  transcript matches an owned user turn without changing input-consumption,
    *  replay, or activation gating. */
-  | { type: 'turn_native_anchor'; turnId: string; dispatchAttempt?: number; nativeTurnId: string }
+  | { type: 'turn_native_anchor'; turnId: string; dispatchAttempt?: number; nativeTurnId: string; nativeSessionId?: string }
   | { type: 'traex_native_context_receipt'; receipt: import('./core/traex-native-context.js').TraexNativeContextReceipt }
   /** The CLI's UserPromptSubmit hook submitted a prompt that is, or starts
    * with, the text this worker wrote for this turn. Read before the model
@@ -4178,6 +4178,14 @@ export type WorkerToDaemonBase =
       traexAutoModelRuntime?: import('./services/traex-auto-model.js').TraexAutoModelRuntimeState;
       /** True when re-seeded from historical pre-spawn conversation metadata rather than a live post-spawn turn. */
       seeded?: boolean;
+    }
+  /** Current native Pi transcript used by early-final rendering. This channel
+   *  carries no model value and never mutates activeModel; null marks a detach
+   *  or rotation gap so the daemon cannot fall back to an older native id. */
+  | {
+      type: 'pi_transcript_runtime';
+      path: string | null;
+      writableTreeRoot?: string;
     }
   /** Claude statusline effort.level, independent of the transcript's serving model.
    * null means the current native session has no usable effort reading. */

@@ -5,7 +5,7 @@
  * toggles, and early `botmux send --response-kind final` snapshot reads.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { appendFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DaemonSession } from '../src/core/types.js';
@@ -18,6 +18,7 @@ const SESSION_UUID = '5d2875b4-41d7-4f08-9fd2-5c4fd8e47b3c';
 
 let currentBotConfig: Record<string, unknown> = {};
 let currentTranscriptPath: string | null = null;
+let currentTranscriptRoot: string | undefined;
 
 vi.mock('../src/bot-registry.js', () => ({
   resolveUsageDisplay: () => 'off',
@@ -29,7 +30,9 @@ vi.mock('../src/bot-registry.js', () => ({
 vi.mock('../src/services/transcript-resolver.js', () => ({
   cliSupportsNativeUsage: () => true,
   traexHomeFromSpawn: () => undefined,
-  resolveSessionTranscriptPath: () => (currentTranscriptPath ? { path: currentTranscriptPath } : null),
+  resolveSessionTranscriptPath: () => (currentTranscriptPath
+    ? { path: currentTranscriptPath, ...(currentTranscriptRoot ? { writableTreeRoot: currentTranscriptRoot } : {}) }
+    : null),
 }));
 
 const { getDaemonReplyCardRenderSnapshot } = await import('../src/core/worker-pool.js');
@@ -52,10 +55,10 @@ function makePiSession(overrides: Partial<DaemonSession> = {}): DaemonSession {
   } as unknown as DaemonSession;
 }
 
-function writePiJsonl(records: object[]): string {
+function writePiJsonl(records: object[], sessionUuid = SESSION_UUID): string {
   const dir = join(TEST_ROOT, 'sessions');
   mkdirSync(dir, { recursive: true });
-  const path = join(dir, `2026-10-20T01-00-00-000Z_${SESSION_UUID}.jsonl`);
+  const path = join(dir, `2026-10-20T01-00-00-000Z_${sessionUuid}.jsonl`);
   writeFileSync(path, records.map(r => JSON.stringify(r)).join('\n') + '\n');
   return path;
 }
@@ -81,6 +84,7 @@ describe('Pi reply-card footer model in legacy final-only mode', () => {
     rmSync(TEST_ROOT, { recursive: true, force: true });
     resetPiPendingTurnState();
     currentTranscriptPath = null;
+    currentTranscriptRoot = undefined;
     currentBotConfig = {
       cliId: 'pi',
       disableStreamingCard: true,
@@ -207,6 +211,7 @@ describe('Pi reply-card footer model in legacy final-only mode', () => {
     ].join('\n') + '\n');
 
     const ds = makePiSession({ activeModel: 'deepseek-4.1-flash', statuslineActiveModelStale: true });
+    ds.turnNativeSessionIds = new Map([['om_turn_2', SESSION_UUID]]);
     const earlyCard = renderLegacyFinalCard(ds, { turnId: 'om_turn_2', finalSend: true }, 'early final');
     expect(earlyCard).toContain('**gpt-6.2-sol**');
     expect(earlyCard).not.toContain('deepseek-4.1-flash');
@@ -220,6 +225,102 @@ describe('Pi reply-card footer model in legacy final-only mode', () => {
     currentBotConfig = { cliId: 'pi', disableStreamingCard: true, replyFooterEnabled: true, replyFooterModel: false };
     const hiddenEarlyCard = renderLegacyFinalCard(ds, { turnId: 'om_turn_2', finalSend: true }, 'early final');
     expect(hiddenEarlyCard).not.toContain('gpt-6.2-sol');
+  });
+
+  it('keeps early-final model bound to the exact native turn across managed and adopt rotation', () => {
+    const nativeA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const nativeB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const pathA = writePiJsonl([
+      { type: 'session', version: 3, id: nativeA, cwd: '/tmp/pi-work' },
+      { type: 'model_change', provider: 'probe', modelId: 'native-A-model' },
+    ], nativeA);
+    const pathB = writePiJsonl([
+      { type: 'session', version: 3, id: nativeB, cwd: '/tmp/pi-work' },
+      { type: 'model_change', provider: 'probe', modelId: 'native-B-model' },
+    ], nativeB);
+    currentTranscriptPath = pathA;
+
+    // Managed pre-attach: neither the B anchor nor the B path exists yet.
+    const managed = makePiSession({ activeModel: 'native-A-model' });
+    managed.piTranscriptRuntime = { path: pathA, workerGeneration: 1 };
+    expect(getDaemonReplyCardRenderSnapshot(managed, { turnId: 'managed-pre-attach', finalSend: true }, 'pi').usage.model)
+      .toBeUndefined();
+    managed.turnNativeSessionIds = new Map([['managed-pre-attach', nativeB]]);
+    expect(getDaemonReplyCardRenderSnapshot(managed, { turnId: 'managed-pre-attach', finalSend: true }, 'pi').usage.model)
+      .toBeUndefined();
+    managed.piTranscriptRuntime = { path: pathB, workerGeneration: 1 };
+    expect(getDaemonReplyCardRenderSnapshot(managed, { turnId: 'managed-pre-attach', finalSend: true }, 'pi').usage.model)
+      .toBe('native-B-model');
+
+    const ds = makePiSession({ activeModel: 'daemon-previous-model', statuslineActiveModelStale: true });
+    ds.session.cliSessionId = nativeA;
+    ds.session.adoptedFrom = { cliId: 'pi', sessionId: nativeA, cwd: '/tmp/pi-work' } as any;
+
+    // With no per-turn anchor, an adopt may not borrow the current global A.
+    ds.piTranscriptRuntime = { path: pathA, workerGeneration: 1 };
+    expect(getDaemonReplyCardRenderSnapshot(ds, { turnId: 'early-no-anchor', finalSend: true }, 'pi').usage.model)
+      .toBeUndefined();
+
+    // The turn itself is known as B, but the worker's next rotation poll has
+    // not advanced the daemon's cached A path yet. Never render A as B.
+    ds.turnNativeSessionIds = new Map([
+      ['early-poll-gap', nativeB], ['early-B', nativeB], ['early-retired-A', nativeA],
+    ]);
+    const pollGap = getDaemonReplyCardRenderSnapshot(ds, { turnId: 'early-poll-gap', finalSend: true }, 'pi');
+    expect(pollGap.usage.model).toBeUndefined();
+    expect(pollGap.usage.model).not.toBe('native-A-model');
+
+    ds.piTranscriptRuntime = { path: pathB, workerGeneration: 1 };
+    expect(getDaemonReplyCardRenderSnapshot(ds, { turnId: 'early-B', finalSend: true }, 'pi').usage.model)
+      .toBe('native-B-model');
+
+    // A delayed final from retired A must not inherit B either.
+    const retiredTurn = getDaemonReplyCardRenderSnapshot(ds, { turnId: 'early-retired-A', finalSend: true }, 'pi');
+    expect(retiredTurn.usage.model).toBeUndefined();
+
+    ds.piTranscriptRuntime = { path: null, workerGeneration: 1 };
+    const detached = getDaemonReplyCardRenderSnapshot(ds, { turnId: 'early-detached', finalSend: true }, 'pi');
+    expect(detached.usage.model).toBeUndefined();
+    expect(detached.usage.model).not.toBe('native-A-model');
+
+    // An older worker has no current-path channel. The unchanged adopt id fails
+    // closed; a durable id actually advanced to B is still valid evidence.
+    ds.piTranscriptRuntime = undefined;
+    currentTranscriptPath = pathA;
+    const unproven = getDaemonReplyCardRenderSnapshot(ds, { turnId: 'old-unproven', finalSend: true }, 'pi');
+    expect(unproven.usage.model).toBeUndefined();
+    expect(unproven.usage.model).not.toBe('native-A-model');
+    ds.session.cliSessionId = nativeB;
+    ds.turnNativeSessionIds.set('old-durable-B', nativeB);
+    currentTranscriptPath = pathB;
+    expect(getDaemonReplyCardRenderSnapshot(ds, { turnId: 'old-durable-B', finalSend: true }, 'pi').usage.model)
+      .toBe('native-B-model');
+  });
+
+  it('does not render a model from outside the current transcript trust root', () => {
+    const nativeA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const trustRoot = join(TEST_ROOT, 'trust');
+    const nativeDir = join(trustRoot, 'native');
+    const outsideDir = join(TEST_ROOT, 'outside');
+    const filename = `2027-01-01T00-00-00-000Z_${nativeA}.jsonl`;
+    const writeModel = (dir: string, model: string) => {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, filename), JSON.stringify({ type: 'model_change', provider: 'probe', modelId: model }) + '\n');
+    };
+    writeModel(nativeDir, 'inside-model');
+    writeModel(outsideDir, 'outside-model');
+    const insidePath = join(nativeDir, filename);
+    const ds = makePiSession({ activeModel: 'inside-model', statuslineActiveModelStale: true });
+    ds.turnNativeSessionIds = new Map([['safe-before', nativeA], ['safe-after', nativeA]]);
+    ds.piTranscriptRuntime = { path: insidePath, writableTreeRoot: trustRoot, workerGeneration: 1 };
+
+    expect(getDaemonReplyCardRenderSnapshot(ds, { turnId: 'safe-before', finalSend: true }, 'pi').usage.model)
+      .toBe('inside-model');
+    renameSync(nativeDir, `${nativeDir}-held`);
+    symlinkSync(outsideDir, nativeDir, 'dir');
+    const escaped = getDaemonReplyCardRenderSnapshot(ds, { turnId: 'safe-after', finalSend: true }, 'pi');
+    expect(escaped.usage.model).toBe('inside-model');
+    expect(escaped.usage.model).not.toBe('outside-model');
   });
 
   it('applies bot modelDisplayNames to Pi replyModel and clears stale labels after model switch', () => {

@@ -3,7 +3,9 @@ import { matchesSteerScope, codexAppRootCanReceiveSteer, codexAppSteerFields } f
 import { normalizeBackendType } from '../../src/core/backend-type.js';
 import { createSubmitFailureChainController } from '../../src/services/submit-failure-chain.js';
 import { resolveStructuredBridgeReplyRuntime } from '../../src/services/codex-bridge-queue.js';
-import { readLatestPiRuntime } from '../../src/services/pi-transcript.js';
+import { readLatestPiRuntime, piRuntimeModelForAttach } from '../../src/services/pi-transcript.js';
+import { claudeWritableTreeRoot } from '../../src/services/transcript-resolver.js';
+import { scratchViewPath } from '../../src/services/scratch-host-view.js';
 import { CodexRunnerFreshnessInputQueue } from '../../src/services/codex-runner-freshness.js';
 import { readClaudeCapacityObservationPrefix, readClaudeCapacityObservationAppend, selectClaudeCapacityObservationReplay } from '../../src/services/claude-capacity-observation.js';
 import { ActiveTurnAuthority, hasQueuedOtherSenderAhead, waitsBehindOtherSender } from '../../src/core/active-turn-authority.js';
@@ -431,6 +433,12 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'normalizeBackendType') return normalizeBackendType;
   if (key === 'resolveStructuredBridgeReplyRuntime') return resolveStructuredBridgeReplyRuntime;
   if (key === 'readLatestPiRuntime') return readLatestPiRuntime;
+  if (key === 'piRuntimeModelForAttach') return piRuntimeModelForAttach;
+  if (key === 'claudeWritableTreeRoot') return claudeWritableTreeRoot;
+  if (key === 'scratchViewPath') return scratchViewPath;
+  if (['publishPiTranscriptRuntime', 'publishPiRuntimeForAttach', 'publishPiLiveRuntimeObservation', 'readFreshPiSessionState'].includes(String(key))) {
+    return loadWorkerFunction(String(key), scope);
+  }
   if (key === 'submitFailureChains') return (scope.submitFailureChains ??= createSubmitFailureChainController());
   if (key === 'argvDurableInitialPromptCompletion') return (scope.argvDurableInitialPromptCompletion ??= undefined);
   if (key === 'spawnArgvTurnStartCancelled') return (scope.spawnArgvTurnStartCancelled ??= false);

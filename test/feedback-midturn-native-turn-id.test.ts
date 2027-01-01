@@ -16,8 +16,10 @@ import {
 } from '../src/services/session-turns.js';
 import {
   lookupTurnNativeTurnId,
+  lookupTurnNativeSessionId,
   publishObservedTurnNativeAnchor,
   rememberTurnNativeTurnId,
+  rememberTurnNativeSessionId,
   type TurnNativeAnchorMessage,
 } from '../src/core/turn-native-anchor.js';
 import { recordRelayedTurnDelivery } from '../src/core/relayed-turn-delivery.js';
@@ -261,6 +263,7 @@ describe('Mid-turn nativeTurnId wiring for Pi and ordinary Codex', () => {
           sentIpc.push(frame);
           if (frame?.type === 'turn_native_anchor') {
             rememberTurnNativeTurnId(daemonSession, frame.turnId, frame.dispatchAttempt, frame.nativeTurnId);
+            rememberTurnNativeSessionId(daemonSession, frame.turnId, frame.dispatchAttempt, frame.nativeSessionId);
           }
         },
         log: vi.fn(),
@@ -292,11 +295,13 @@ describe('Mid-turn nativeTurnId wiring for Pi and ordinary Codex', () => {
         type: 'turn_native_anchor',
         turnId,
         nativeTurnId: 'pi_entry_open_01',
+        nativeSessionId,
       });
 
       // Both turns.sqlite (direct cmdSend path) and daemon cache (relayed path) are populated mid-turn!
       expect(readSessionTurnNativeAnchor(dataDir, sessionId, turnId)?.cliEntryId).toBe('pi_entry_open_01');
       expect(lookupTurnNativeTurnId(daemonSession, turnId)).toBe('pi_entry_open_01');
+      expect(lookupTurnNativeSessionId(daemonSession, turnId)).toBe(nativeSessionId);
 
       // 4. Mid-turn `botmux send --response-kind final` (both direct and relayed paths).
       const store = await SkillFeedbackStore.open(dataDir);
@@ -514,6 +519,7 @@ describe('Mid-turn nativeTurnId wiring for Pi and ordinary Codex', () => {
           sentIpc.push(frame);
           if (frame?.type === 'turn_native_anchor') {
             rememberTurnNativeTurnId(daemonSession, frame.turnId, frame.dispatchAttempt, frame.nativeTurnId);
+            rememberTurnNativeSessionId(daemonSession, frame.turnId, frame.dispatchAttempt, frame.nativeSessionId);
           }
         },
         log: vi.fn(),
@@ -547,9 +553,11 @@ describe('Mid-turn nativeTurnId wiring for Pi and ordinary Codex', () => {
         type: 'turn_native_anchor',
         turnId,
         nativeTurnId: 'codex_native_turn_77',
+        nativeSessionId,
       });
       expect(readSessionTurnNativeAnchor(dataDir, sessionId, turnId)?.cliEntryId).toBe('codex_native_turn_77');
       expect(lookupTurnNativeTurnId(daemonSession, turnId)).toBe('codex_native_turn_77');
+      expect(lookupTurnNativeSessionId(daemonSession, turnId)).toBe(nativeSessionId);
 
       const store = await SkillFeedbackStore.open(dataDir);
       try {
