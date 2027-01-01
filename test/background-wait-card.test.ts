@@ -1330,7 +1330,9 @@ describe('background-wait label on the live card', () => {
     queue.ingest(drainTraexRollout(path, 0).events);
     await Promise.all(pending);
     await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
-    expect(published).toEqual([{ type: 'turn_progress', ...input, stage: 'tool_started' }]);
+    // read_file is classified as the coarse `read` activity label by
+    // classifyToolActivity; only the enum crosses the bridge, never its args.
+    expect(published).toEqual([{ type: 'turn_progress', ...input, stage: 'tool_started', toolActivity: 'read' }]);
     expect(streamCardLabel(ds)).toMatchObject({ activity: 'tool' });
     expect(JSON.stringify(published)).not.toContain('private-argument');
   });
