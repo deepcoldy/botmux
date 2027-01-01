@@ -255,7 +255,7 @@ import {
 } from './core/host-overload-alert.js';
 import { readOverloadHostReading } from './core/overload-host-reading.js';
 import { registerOverloadNonce } from './im/lark/overload-nonce.js';
-import { cotSweepDisposition, settleCotMessageForShutdown, sweepOrphanCotMessages } from './im/lark/cot-message.js';
+import { cotSweepDisposition, rotateCotMessageForInterruption, settleCotMessageForShutdown, sweepOrphanCotMessages } from './im/lark/cot-message.js';
 import { settleTurnReplyCards, sweepInterruptedReplyCards, sweepSettledReplyCardProcess } from './core/turn-reply-card.js';
 import { resolveBrowserTargets, detectRunningBrowsers } from './core/browser-restart.js';
 import { countHostOverload } from './im/lark/card-handler.js';
@@ -40262,6 +40262,21 @@ async function handleThreadReplyAdmittedInner(
   // blocker. Do this before command, callback, workflow, and ask-custom early
   // returns so those paths cannot leave stale needs-you rows behind.
   clearAgentAttentionForHumanInbound();
+
+  // Same-topic interruption: a real message landed in the same conversation
+  // surface while a CoT bubble is actively streaming above it. Close the old
+  // bubble cleanly so any subsequent thinking/tool calls lazily restart in a
+  // fresh CoT bubble below the interrupting message.
+  if (!ctx.crossChatThreadFollowUp
+    && !ctx.completionProposalContinuation
+    && !ctx.reactionEventTrigger
+    && !ctx.cascadeBodyReentry
+    && !ctx.effortTaskReentry) {
+    const activeDs = activeSessions.get(runtimeSessionKey);
+    if (activeDs && activeDs.chatId === threadChatId) {
+      rotateCotMessageForInterruption(activeDs, { reason: 'same_topic_message' });
+    }
+  }
 
   const threadHeaderParse = parseTopicHeader(stripBotMentions(
     cmdContent,
