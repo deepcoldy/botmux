@@ -338,15 +338,22 @@ describe('feedback surface event reconciliation', () => {
       }
     } finally { source.close(); rmSync(directory, { recursive: true, force: true }); }
   });
-  it.each([null, [], 'button', { buttonVariant: 'plain' }, { buttonPlacement: 'footer' }, { extra: true }])(
-    'rejects an invalid relay downgrade before touching storage: %j', async feedbackDowngrade => {
+  it.each([
+    { name: 'null', value: null },
+    { name: 'empty array', value: [] },
+    { name: 'string', value: 'button' },
+    { name: 're-enabled plain', value: { buttonVariant: 'plain' } },
+    { name: 'footer placement', value: { buttonPlacement: 'footer' } },
+    { name: 'unknown key', value: { extra: true } },
+  ])(
+    'rejects an invalid relay downgrade before touching storage: $name', async ({ value }) => {
       const findDeliveryByPlatformMessage = vi.fn();
       const recordTurnDelivery = vi.fn();
       const policy = normalizeFeedbackPolicy({ enabled: true, audience: 'everyone', buttonVariant: 'plain' });
       const ds = { larkAppId: 'app', chatId: 'oc_chat', session: { sessionId: 'session', rootMessageId: 'om_root', status: 'active',
         cliId: 'claude-code' }, managedTurnOrigin: { turnId: 'turn' } } as any;
       await expect(recordRelayedTurnDelivery({
-        ds, body: { messageId: 'om_invalid', content: 'answer', feedbackDowngrade },
+        ds, body: { messageId: 'om_invalid', content: 'answer', feedbackDowngrade: value },
         store: { findDeliveryByPlatformMessage, recordTurnDelivery } as any,
         feedback: { policy },
       })).rejects.toThrow('invalid_feedback_downgrade');
