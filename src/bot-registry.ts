@@ -4854,6 +4854,35 @@ export function loadBotConfigs(): BotConfig[] {
   return parseBotConfigFile(resolveBotConfigPath());
 }
 
+export type BotConfigSnapshot = {
+  configs: readonly BotConfig[];
+  raw: any[];
+  botIndexByConfig: ReadonlyMap<BotConfig, number>;
+};
+
+/** One registry generation for consumers that need raw rows AND parsed configs.
+ * Core-only follows the exact synthetic/ambient-isolation branch as the normal
+ * loader. File mode resolves the authoritative path first, then reads once, so
+ * pinned-missing and default-absent errors keep their registry classification. */
+export function readBotConfigSnapshot(readText?: () => string): BotConfigSnapshot {
+  const synthetic = maybeSynthesizeCoreOnlyConfig();
+  if (synthetic) {
+    return {
+      configs: synthetic,
+      raw: synthetic.map(config => ({ ...config })),
+      botIndexByConfig: new Map(synthetic.map((config, rawIndex) => [config, rawIndex] as const)),
+    };
+  }
+  const text = readText ? readText() : readFileSync(resolveBotConfigPath(), 'utf8');
+  const raw = JSON.parse(text);
+  if (!Array.isArray(raw)) throw new Error('Bot config file must contain a JSON array');
+  const botIndexByConfig = new Map<BotConfig, number>();
+  const configs = parseBotConfigsFromText(text, (config, rawIndex) => {
+    botIndexByConfig.set(config, rawIndex);
+  });
+  return { configs, raw, botIndexByConfig };
+}
+
 /**
  * Core-only headless config: when BOTMUX_CORE_ONLY=1, synthesize ONE apiOnly bot
  * from env so the daemon boots with zero Feishu credentials and no on-disk config.
@@ -5324,13 +5353,20 @@ export function loadBotConfigsCached(options: { strictRead?: boolean } = {}): re
   return configs;
 }
 
-/** Pure parser: bots.json text → BotConfig[]. Exported for testing & reuse. */
+/**
+ * Pure parser: bots.json text → BotConfig[]. Exported for testing & reuse.
+ * `onConfig` receives the exact returned object and its unfiltered raw slot, so
+ * a caller reading one text snapshot never has to reconstruct indexes by appId.
+ */
 // Uncached config loads re-parse bots.json several times per turn; warn once
 // per bot and value for the life of the process.
 const warnedInvalidSubstituteAppIds = new Set<string>();
 const warnedInvalidTraceScopes = new Set<string>();
 
-export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
+export function parseBotConfigsFromText(
+  jsonText: string,
+  onConfig?: (config: BotConfig, rawIndex: number) => void,
+): BotConfig[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(jsonText);
@@ -5357,12 +5393,14 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // surfaces use this array position as the stable BOTMUX_BOT_INDEX. A
       // disabled row is never launched, so its stale secret/CLI/transport
       // details must not make the rest of the registry fail to parse.
-      configs.push({
+      const config = {
         ...entry,
         larkAppSecret: typeof entry.larkAppSecret === 'string' ? entry.larkAppSecret : '',
         cliId: typeof entry.cliId === 'string' && entry.cliId ? entry.cliId : LEGACY_DEFAULT_CLI_ID,
         disabled: true,
-      } as BotConfig);
+      } as BotConfig;
+      configs.push(config);
+      onConfig?.(config, i);
       continue;
     }
     // This is a safety switch: a typo must not silently degrade to fail-open.
@@ -5433,7 +5471,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     ) {
       continue;
     }
-    // A removed CLI (gemini): the row stays in bots.json for the owner to fix,
+    // A removed CLI: the row stays in bots.json for the owner to fix,
     // but the Bot is not loaded, so nothing builds an adapter for it. The
     // fleet skips it the same way (fleet-runtime) and start/restart/Dashboard
     // show the notice.
@@ -6686,6 +6724,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
           : 'invalid';
     parsedNativeSubagentRuntimeStatus.set(config, nativeSubagentRuntimeStatus);
     configs.push(config);
+    onConfig?.(config, i);
   }
   validateCodexInstanceRoster(configs);
   return configs;

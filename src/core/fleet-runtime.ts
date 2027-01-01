@@ -336,7 +336,7 @@ export function resolveFleetBotsFromEntries(
   options: { includeDisabled?: boolean } = {},
 ): FleetBotSpec[] {
   const cyclicAppIds = new Set(findQuotaFallbackCycles(list as any[]).flat());
-  // Rows on a removed CLI (gemini) are not started either: their daemon would
+  // Rows on a removed CLI are not started either: their daemon would
   // only exit on the same notice in a restart loop (see retired-cli.ts).
   const retiredIndexes = new Set(findRetiredCliBots(list).map(bot => bot.index));
   return list.map((b, index) => {

@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { getBot, getLoadedConfigPath, loadBotConfigs } from '../bot-registry.js';
 import { createCliAdapterSync, resolveEffectiveCliId } from '../adapters/cli/registry.js';
+import { retiredCli } from '../adapters/cli/retired-cli.js';
 import { config } from '../config.js';
 import { resolveBotsConfigFile } from '../core/config-dir.js';
 import {
@@ -216,6 +217,9 @@ export function resolveDashboardCompiledWikiHostDenyRoots(
 
   try {
     for (const bot of bots) {
+      // Disabled rows deliberately survive the loader as raw-slot placeholders.
+      // Their removed adapters must not be constructed for credential planning.
+      if (retiredCli(bot.cliId)) continue;
       const cfg = bot;
       const adapter = createCliAdapterSync(
         resolveEffectiveCliId(cfg.cliId, cfg.dshRuntime),
