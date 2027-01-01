@@ -1,26 +1,36 @@
 import { existsSync,lstatSync,readdirSync,rmSync } from 'node:fs';
 import { resolveBotmuxDataDir } from '../core/data-dir.js';
 import { parseTopicQuery,searchTopics,showTopic,TopicQueryError,type SearchRequest } from '../services/topic-search/query.js';
+import { fillChatNames,listRecentTopics,RECENT_TOPICS_DEFAULT_LIMIT,RECENT_TOPICS_MAX_LIMIT } from '../services/topic-search/recent.js';
 import { openTopicIndex,syncTopicIndex,topicIndexPath,TopicIndexError,assertTopicIndexEngine } from '../services/topic-search/index-store.js';
 import { readTopicStatus,topicSearchEnabled } from '../services/topic-search/status.js';
 
 type Format = 'json'|'text';
 export type TopicArguments = { command: 'search'; request: SearchRequest; format: Format }
   | { command: 'show'; target: string; limit: number; format: Format }
+  | { command: 'recent'; limit: number; includePrivate: boolean; excludeScheduled: boolean; allChats: boolean;
+      since?: string; until?: string; format: Format }
   | { command: 'status' } | { command: 'reindex'; rebuild: boolean };
 export function parseTopicArguments(args: readonly string[]): TopicArguments {
   const command = args[0];
-  if (!['search','show','status','reindex'].includes(command ?? '')) throw new TopicQueryError('用法：botmux topic search|show|status|reindex');
+  if (!['search','recent','show','status','reindex'].includes(command ?? '')) throw new TopicQueryError('用法：botmux topic search|recent|show|status|reindex');
   const words: string[] = [];
   const values = new Map<string,string>();
   let rebuild = false;
   let exactTag = false;
+  let includePrivate = false;
+  let excludeScheduled = false;
+  let allChats = false;
   for (let i=1;i<args.length;i++) {
     const arg = args[i];
     if (arg === '--rebuild' && command === 'reindex' && !rebuild) { rebuild = true; continue; }
     if (arg === '--exact-tag' && command === 'search' && !exactTag) { exactTag = true; continue; }
+    if (arg === '--include-p2p' && command === 'recent' && !includePrivate) { includePrivate = true; continue; }
+    if (arg === '--exclude-scheduled' && command === 'recent' && !excludeScheduled) { excludeScheduled = true; continue; }
+    if (arg === '--all-chats' && command === 'recent' && !allChats) { allChats = true; continue; }
     if (!arg.startsWith('-')) { words.push(arg); continue; }
     const allowed = command === 'search' ? ['--limit','--hits','--since','--until','--bot','--format','--tag','--exclude-anchor']
+      : command === 'recent' ? ['--limit','--format','--since','--until']
       : command === 'show' ? ['--limit','--format'] : [];
     if (!allowed.includes(arg) || values.has(arg)) throw new TopicQueryError(`未知或重复参数：${arg}`);
     const value = args[++i];
@@ -48,6 +58,13 @@ export function parseTopicArguments(args: readonly string[]): TopicArguments {
     return { command,target: words[0],limit,format };
   }
   if (words.length) throw new TopicQueryError('多余的位置参数');
+  if (command === 'recent') {
+    const limit = number('--limit',RECENT_TOPICS_DEFAULT_LIMIT);
+    if (limit < 1 || limit > RECENT_TOPICS_MAX_LIMIT) throw new TopicQueryError(`recent 的 limit 为 1..${RECENT_TOPICS_MAX_LIMIT}`);
+    const since = values.get('--since'); const until = values.get('--until');
+    parseTopicQuery({ query: ['recent'], since, until });
+    return { command,limit,includePrivate,excludeScheduled,allChats,since,until,format };
+  }
   if (command === 'status') return { command };
   return { command: 'reindex',rebuild };
 }
@@ -56,6 +73,16 @@ function localTime(value: number | null | undefined): string {
   const date = new Date(value);
   const pad = (part: number) => String(part).padStart(2,'0');
   return `${date.getFullYear()}-${pad(date.getMonth()+1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+function recentNote(note: string): string {
+  const [key, count] = note.split(':');
+  const descriptions: Record<string, string> = {
+    send_markers_unreadable: '发送记录不可读',
+    send_markers_malformed: '发送记录有坏行', session_stores_unreadable: '会话库不可读',
+    session_stores_unmigrated: '会话库尚未迁移', session_rows_malformed: '会话记录有坏行',
+    chat_names_unresolved: '群名未能查到',
+  };
+  return `${descriptions[key] ?? key}${count ? `（${count}）` : ''}`;
 }
 function prepareRebuild(dataDir: string): void {
   const path = topicIndexPath(dataDir);
@@ -75,6 +102,18 @@ function prepareRebuild(dataDir: string): void {
 export interface TopicSearchCommandDeps {
   beforeThreadRootLookup?(): Promise<void>;
   resolveThreadRoot?(threadId: string): Promise<string | undefined>;
+  /** Absent or null: the group name stays unknown and the chat id is shown. */
+  resolveChatName?(chatId: string): Promise<string | null>;
+}
+
+/** Try each bot once; a permission error from one bot must not hide a group. */
+export async function resolveChatNameWithBots(chatId: string, appIds: readonly string[],
+  lookup: (appId: string, chatId: string) => Promise<string | null>): Promise<string | null> {
+  for (const appId of new Set(appIds)) {
+    try { const name = await lookup(appId, chatId); if (name) return name; }
+    catch { /* Another bot may have access. */ }
+  }
+  return null;
 }
 
 export async function topicSearchCommand(args: readonly string[], io: {
@@ -87,6 +126,36 @@ export async function topicSearchCommand(args: readonly string[], io: {
   try {
     if (parsed.command === 'status') { io.out(JSON.stringify({ schema: 'botmux.topic-search.v1',...readTopicStatus(dataDir) })+'\n'); return 0; }
     readdirSync(dataDir);
+    if (parsed.command === 'recent') {
+      if (!topicSearchEnabled()) throw new TopicIndexError('话题检索已关闭');
+      const status = readTopicStatus(dataDir,'query');
+      if (!status.available) throw new TopicIndexError('索引尚未建立或不可用：确认 botmux status 里有 topic-index，或执行 botmux topic reindex --rebuild');
+      if (!parsed.allChats && process.env.BOTMUX_SESSION_ID?.trim()
+        && !['group', 'p2p'].includes(process.env.BOTMUX_CHAT_TYPE ?? '')) {
+        throw new Error('当前会话的聊天类型不可用，无法确定查询范围');
+      }
+      const currentGroup = process.env.BOTMUX_CHAT_TYPE === 'group' && !parsed.allChats;
+      const chatId = currentGroup ? process.env.BOTMUX_CHAT_ID?.trim() : undefined;
+      if (currentGroup && !chatId) throw new Error('当前群的 ID 不可用，无法限定查询范围');
+      const value = listRecentTopics(dataDir,{ limit: parsed.limit,includePrivate: parsed.includePrivate,
+        excludeScheduled: parsed.excludeScheduled, since: parsed.since, until: parsed.until, chatId });
+      const unresolved = await fillChatNames(value.results,deps.resolveChatName ?? (async () => null));
+      if (unresolved) value.summary.notes.push(`chat_names_unresolved:${unresolved}`);
+      if (parsed.format === 'json') io.out(JSON.stringify({ schema: 'botmux.topic-recent.v1',limit: parsed.limit,...value,index: status.index,coverage: status.coverage })+'\n');
+      else {
+        const sourceNames = { human: '人', bot: '机器人', unknown: '未知来源' };
+        value.results.forEach((topic,index) => io.out(`${index+1}. ${topic.title}\n   ${topic.chatName ?? topic.chatId}\t${localTime(topic.lastUpdatedAt)}\t${sourceNames[topic.lastUpdateSource]}\n   ${topic.link}\n`));
+        const coverage = value.summary;
+        io.out(`\n共 ${coverage.totalTopics} 个有更新记录的话题，显示 ${value.results.length} 个。仅含本机记录（不含系统代发回复）；`
+          + `最早记录 ${coverage.earliestRecordAt === null ? '未知' : localTime(coverage.earliestRecordAt)}，更早的情况未知。\n`);
+        if (coverage.hiddenPrivateTopics) io.out(`已隐藏 ${coverage.hiddenPrivateTopics} 个私聊或类型未知的话题，加 --include-p2p 显示。\n`);
+        if (coverage.topicsWithoutSession) io.out(`另有 ${coverage.topicsWithoutSession} 个收到消息的话题没有本机会话，无法列出（全本机计数）。\n`);
+        if (parsed.excludeScheduled && coverage.unknownTurnIdTopics) io.out(`显示的话题中有 ${coverage.unknownTurnIdTopics} 个最近更新缺少 turnId，无法判断是否定时任务；符合条件的共有 ${coverage.unknownTurnIdTopicsTotal} 个。\n`);
+        if (status.index.stale) io.out(`索引可能过期：${status.index.staleSources} 个来源有变化。\n`);
+        if (coverage.notes.length) io.out(`结果可能不完整：${coverage.notes.map(recentNote).join('、')}\n`);
+      }
+      return value.results.length ? 0 : 1;
+    }
     if (parsed.command === 'reindex') {
       if (!topicSearchEnabled()) throw new TopicIndexError('话题检索已关闭');
       assertTopicIndexEngine();

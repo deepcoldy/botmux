@@ -540,7 +540,7 @@ import {
   turnHasOwnDurableFinal,
 } from './superseded-turn-origin.js';
 import { captureTerminalReplyContext } from './terminal-reply-context.js';
-import { replyCardAnswerGoesApart, ReplyCardWithdrawnError, replyCardIsTerminal, TurnReplyCardStore } from '../services/turn-reply-card.js';
+import { normalizeReplyCardMode, replyCardAnswerGoesApart, ReplyCardWithdrawnError, replyCardIsTerminal, supportsUnifiedReplyCardCli, TurnReplyCardStore } from '../services/turn-reply-card.js';
 import { takeLarkDeliveryTarget } from '../im/lark/delivery-target.js';
 import { groupContextSharingStatus, type GroupContextSharingStatus } from '../services/group-context-settings-store.js';
 import { readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
@@ -34642,6 +34642,7 @@ function forkWorkerPrepared(
     noProgressNotify: isCodexAppCliId(agentCfg.cliId) || agentCfg.cliId === 'codex' || agentCfg.cliId === 'onlyloops' ? botCfg.noProgressNotify : undefined,
     codexAppProgress: (isCodexFamilyCliId(agentCfg.cliId) || agentCfg.cliId === 'traex'
       || isClaudeFamilyCliId(agentCfg.cliId)) ? botCfg.codexAppProgress : undefined,
+    cotMaxSegments: (!supportsUnifiedReplyCardCli(agentCfg.cliId) || normalizeReplyCardMode(botCfg.replyCardMode) === 'legacy') ? 5 : undefined,
     cotShowThinking: botCfg.cotShowThinking === false ? false : undefined,
     codexBrowser: botCfg.codexBrowser,
     // Existing App Server attachment owns neither an app-server nor a JSON-RPC
@@ -42144,10 +42145,15 @@ function setupWorkerHandlers(
         if (msg.sessionId && msg.sessionId !== ds.session.sessionId) break;
         // Cache even when the CoT switches are off — `/cot show` uses this to
         // summon the bubble mid-turn with everything accumulated so far.
+        const cotWorkerGeneration = typeof ds.initConfig?.cotMaxSegments === 'number' && ds.initConfig.cotMaxSegments > 1
+          ? ds.workerGeneration
+          : undefined;
         ds.lastThinkingUpdate = {
           entries: msg.entries,
           turnId: msg.turnId,
           dispatchAttempt: msg.dispatchAttempt,
+          ...(msg.cotSegment !== undefined ? { cotSegment: msg.cotSegment } : {}),
+          ...(cotWorkerGeneration !== undefined ? { cotWorkerGeneration } : {}),
           workerGeneration: ds.workerGeneration,
         };
         const replyMode = replyCardModeFor(ds, msg.turnId);
@@ -42159,12 +42165,18 @@ function setupWorkerHandlers(
           }
           break;
         }
-        const deferred = isCodexAppCliId(effectiveCliId) && deferToStreamingCard(ds, msg,
+        // Rollover-capable native CoT uses the daemon-attested worker lifetime
+        // as its persisted display lineage. The worker itself never supplies
+        // this value, so a replacement cannot impersonate an older generation.
+        // Always overwrite the internal field, including undefined: the worker
+        // cannot self-assert a lineage on non-rollover paths.
+        const cotMsg = { ...msg, cotWorkerGeneration };
+        const deferred = isCodexAppCliId(effectiveCliId) && deferToStreamingCard(ds, cotMsg,
           () => ownsLifecycleMutation() && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt));
         // Grok public activity is enabled for dynamic replies. Preserve its
         // legacy message layout unless the user explicitly requests /cot show.
         if (!deferred && (effectiveCliId !== 'grok' || ds.cotForced)) {
-          handleCotThinkingUpdate(ds, msg);
+          handleCotThinkingUpdate(ds, cotMsg);
         }
         if (isBotTaskProgressEnabled(ds.larkAppId) && usageRefreshShouldRun(ds)) {
           const nextProg = readRenderableSessionTaskProgress({
@@ -55008,6 +55020,7 @@ function forkAdoptWorkerUnmetered(
     noProgressNotify: isCodexAppCliId(adoptedCliId) ? botCfg.noProgressNotify : undefined,
     codexAppProgress: (isCodexFamilyCliId(adoptedCliId) || adoptedCliId === 'traex'
       || isClaudeFamilyCliId(adoptedCliId)) ? botCfg.codexAppProgress : undefined,
+    cotMaxSegments: (!supportsUnifiedReplyCardCli(adoptedCliId) || normalizeReplyCardMode(botCfg.replyCardMode) === 'legacy') ? 5 : undefined,
     cotShowThinking: botCfg.cotShowThinking === false ? false : undefined,
     // 同主 init：adopt 重新 fork 时带上已探测版本（按 adopt 的 CLI id 取）。
     cliVersion: getCurrentCliVersion(runtimeInstallationKey({

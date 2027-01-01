@@ -3486,6 +3486,7 @@ export const messages: Record<string, string> = {
   'card.usage.ctx': 'ctx',
   'card.usage.quota_5h': '5h',
   'card.usage.quota_7d': '7d',
+  'card.usage.quota_remaining': '{pct}% left',
   'card.usage.turn': 'This turn',
   'card.usage.total': 'Total',
   'card.usage.cache_hit': 'Cache hit',

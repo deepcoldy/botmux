@@ -3447,6 +3447,7 @@ type DaemonToWorkerBase =
       traexAutoModel?: import('./services/traex-auto-model.js').TraexAutoModelConfig;
       resumeInWorkingDir?: true;
       codexAppProgress?: 'compact' | 'detailed';
+      cotMaxSegments?: number;
       cotShowThinking?: boolean;
       traexModelLoadCache?: true;
       codexModelPinApply?: import('./services/codex-model-selection.js').CodexModelPinApply }
@@ -4423,7 +4424,7 @@ export type WorkerToDaemonBase =
    * settlement, final_output attribution, or durable receipts. */
   /** Cosmetic closure when a structured attribution lease retires without a task terminal. */
   | { type: 'turn_display_retired'; turnId: string; dispatchAttempt?: number; message: string; silent?: boolean; noticeId?: string }
-  | { type: 'thinking_update'; sessionId?: string; entries: CotEntry[]; turnId: string; dispatchAttempt?: number }
+  | { type: 'thinking_update'; sessionId?: string; entries: CotEntry[]; turnId: string; dispatchAttempt?: number; cotSegment?: number }
   /** A confirmed steer retired this exact timeline. Cosmetic only: this is
    * not a turn_terminal or a successful durable-delivery receipt. */
   | {
