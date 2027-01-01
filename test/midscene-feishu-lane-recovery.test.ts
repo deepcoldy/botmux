@@ -23,6 +23,7 @@ const fake = vi.hoisted(() => ({
   // When true the lane context reports closed even though the mock close event
   // never fires, exercising the isClosed() race conjunct.
   contextClosed: false,
+  closeOnListen: false,
   contextClose: undefined as undefined | (() => Promise<void>),
 }));
 
@@ -37,11 +38,18 @@ vi.mock('./e2e-browser/helpers.js', async (importOriginal) => {
   const helpers = await importOriginal<typeof import('./e2e-browser/helpers.js')>();
   const makeContext = () => {
     const context: any = {
+      closed: false,
       // close() resolves for teardown but deliberately never dispatches the
       // 'close' event, so the lane cannot be retired by the event listener.
-      once: () => {},
+      once: (event: string, listener: () => void) => {
+        if (event === 'close' && fake.closeOnListen) {
+          fake.closeOnListen = false;
+          context.closed = true;
+          listener();
+        }
+      },
       close: () => fake.contextClose?.() ?? Promise.resolve(),
-      isClosed: () => fake.contextClosed,
+      isClosed: () => context.closed || fake.contextClosed,
     };
     fake.contexts.push(context);
     return context;
@@ -57,6 +65,9 @@ vi.mock('./e2e-browser/helpers.js', async (importOriginal) => {
     createContext: async () => makeContext(),
     createPage: async (_b: any, existing?: any) => {
       const context = existing ?? makeContext();
+      if (context.closed) {
+        throw new Error('browserContext.newPage: browserContext.close: Target page, context or browser has been closed');
+      }
       const page: any = { close: async () => {}, once: () => {}, context: () => context };
       fake.pages.push(page);
       return { context, page };
@@ -75,6 +86,7 @@ afterEach(async () => {
   fake.pages.length = 0;
   fake.navigate.mockReset();
   fake.contextClosed = false;
+  fake.closeOnListen = false;
   fake.contextClose = undefined;
   vi.useRealTimers();
 });
@@ -129,18 +141,35 @@ describe('Feishu lane recovery after a failed navigation', () => {
     expect(second.context).not.toBe(fake.contexts[0]);
   });
 
+  it('rebuilds a new lane whose context closes while acquisition is completing', async () => {
+    // Live retry 53146006448 reached createPage with a closed fresh context
+    // after a white-screen rebuild. Reproduce that close before acquisition
+    // returns, so the old guard fails with the same Target closed error.
+    fake.closeOnListen = true;
+
+    const session = await openFeishuSession(undefined, { laneKey: 'lane-closed-during-acquire' });
+
+    expect(fake.contexts).toHaveLength(2);
+    expect(fake.contexts[0].closed).toBe(true);
+    expect(session.context).toBe(fake.contexts[1]);
+    expect(fake.pages).toHaveLength(1);
+  });
+
   it('retires a lane whose context is already closed even on a non-discarded error', async () => {
     // Race: the navigation classified the load as slow-but-alive
     // (contextDiscarded=false), but the context itself reports closed. The
     // isClosed() conjunct must still force retirement/rebuild.
-    fake.contextClosed = true;
     fake.navigate.mockImplementationOnce(async () => {
+      fake.contextClosed = true;
       throw new MessengerNavigationError('still syncing', { contextDiscarded: false });
     });
 
     await expect(openFeishuSession(undefined, { laneKey: 'lane-closed-race' }))
       .rejects.toMatchObject({ contextDiscarded: false });
 
+    // The closed state belongs to the discarded generation, not its fresh
+    // replacement; otherwise every rebuilt context would report closed too.
+    fake.contextClosed = false;
     const second = await openFeishuSession(undefined, { laneKey: 'lane-closed-race' });
     expect(fake.browsers).toHaveLength(2);
     expect(fake.browsers[0].close).toHaveBeenCalledOnce();
