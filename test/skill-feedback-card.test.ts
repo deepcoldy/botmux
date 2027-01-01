@@ -876,4 +876,79 @@ describe('feedback button alignment', () => {
       expect(cardUnset).not.toContain('"size":"small"');
     });
   });
+
+  describe('buttonVariant plain (borderless icons)', () => {
+    const plainPolicy = (extra: Record<string, unknown> = {}) => normalizeFeedbackPolicy({
+      enabled: true, buttonVariant: 'plain', buttonPlacement: 'footer', visibleSemantics: ['positive', 'negative'],
+      buttons: [
+        { key: 'good', label: '好', semantic: 'positive', icon: 'thumbsup_outlined', color: 'green' },
+        { key: 'bad', label: '不好', semantic: 'negative', icon: 'thumbdown_outlined', color: 'red' },
+      ],
+      negativeFollowup: { reasons: [{ key: 'r1', label: '缺信息' }] }, ...extra,
+    });
+    const render = (policy: ReturnType<typeof plainPolicy>) =>
+      JSON.parse(buildCanonicalFinalReplyCard({ markdown: 'answer', feedback: { policy }, brand: 'botmux' }));
+    const cells = (element: any) => element.columns.map((column: any) => column.elements[0]);
+    const icon = (cell: any) => cell.elements.find((item: any) => item.icon)?.icon;
+    const words = (cell: any) => cell.elements.map((item: any) => item.text.content).join('');
+
+    it('puts icon-only cells on the signature line without letting the row wrap', () => {
+      const row = render(plainPolicy()).body.elements.at(-1);
+      expect(row).toMatchObject({ element_id: 'botmux_reply_actions', flex_mode: 'none' });
+      expect(row.columns[0].elements[0].element_id).toBe('botmux_reply_footer');
+      const feedback = row.columns[1].elements[0];
+      expect(feedback).toMatchObject({ element_id: 'botmux_feedback', flex_mode: 'none' });
+      expect(JSON.stringify(feedback)).not.toContain('"tag":"button"');
+      expect(cells(feedback).map((cell: any) => cell.element_id)).toEqual(['botmux_act_fb_0', 'botmux_act_fb_1']);
+      expect(cells(feedback).map((cell: any) => [icon(cell), words(cell), cell.hover_tips.content, cell.behaviors[0].value])).toEqual([
+        [expect.objectContaining({ token: 'thumbsup_outlined', color: 'green' }), '', '好', { action: 'feedback_submit', result: 'good' }],
+        [expect.objectContaining({ token: 'thumbdown_outlined', color: 'red' }), '', '不好', { action: 'feedback_submit', result: 'bad' }],
+      ]);
+    });
+
+    it('keeps an existing controls row on one line', () => {
+      const card = JSON.parse(buildCanonicalFinalReplyCard({
+        markdown: 'answer', feedback: { policy: plainPolicy() }, brand: 'botmux',
+        cardActions: { larkAppId: 'cli_a', chatId: 'oc_1', rootId: 'om_r', sessionId: 's1' },
+      }));
+      expect(card.body.elements.at(-1)).toMatchObject({ flex_mode: 'none', columns: { length: 3 } });
+    });
+
+    it('marks the choice, greys the rest, and keeps reasons and comment as before', () => {
+      const policy = plainPolicy();
+      const clicked = renderFeedbackCard(render(policy), policy, { feedbackId: 'fb_1', result: 'bad' }) as any;
+      const index = clicked.body.elements.findIndex((element: any) => element.element_id === 'botmux_reply_actions');
+      const [good, bad] = cells(clicked.body.elements[index].columns[1].elements[0]);
+      expect([words(good), icon(good).color, words(bad), icon(bad).color]).toEqual(['', 'grey', '✓', 'red']);
+      // Locked, without `disabled`: a disabled container is covered by a grey block.
+      for (const cell of [good, bad]) {
+        expect(cell.behaviors).toEqual([]);
+        expect('disabled' in cell).toBe(false);
+      }
+      expect(clicked.body.elements.slice(index + 1).map((element: any) => element.element_id))
+        .toEqual(['botmux_feedback_status', 'botmux_feedback_reasons', 'botmux_feedback_comment']);
+      expect(clicked.body.elements[index + 1].content).toBe('已选择：**不好**');
+    });
+
+    it('stays clickable after a choice when reselecting is allowed', () => {
+      const policy = plainPolicy({ allowReselect: true });
+      const [good] = cells(buildFeedbackElement(policy, { feedbackId: 'fb_1', result: 'bad' }));
+      expect(good.behaviors[0].value).toEqual({ action: 'feedback_submit', result: 'good', expected_feedback_id: 'fb_1' });
+    });
+
+    it('shows the label when a button has no icon, and wraps on its own row', () => {
+      const policy = normalizeFeedbackPolicy({ enabled: true, buttonVariant: 'plain', buttonAlign: 'right' });
+      const element = buildFeedbackElement(policy, { result: 'incorrect' }) as any;
+      expect(element).toMatchObject({ flex_mode: 'flow', horizontal_align: 'right' });
+      expect(cells(element).map(words)).toEqual(['结论可用', '有效推进', '✓ 结论有误']);
+    });
+
+    it('does not change a card by icon or color alone', () => {
+      const bordered = (buttons: unknown) => buildCanonicalFinalReplyCard({
+        markdown: 'answer', brand: 'botmux', feedback: { policy: normalizeFeedbackPolicy({ enabled: true, visibleSemantics: ['positive', 'negative'], buttons }) },
+      });
+      const withIcons = plainPolicy().buttons;
+      expect(bordered(withIcons)).toBe(bordered(withIcons.map(({ icon: _icon, color: _color, ...button }) => button)));
+    });
+  });
 });

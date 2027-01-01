@@ -687,6 +687,8 @@ With `feedback.enabled: true`, final answer cards get three buttons (default "Co
 }
 ```
 
+To take up less space, add `"buttonPlacement": "footer"` (same row as the signature) and `"buttonVariant": "plain"` (no border), and give each button an `icon` (a Feishu icon token such as `thumbsup_outlined`) and a `color` (such as `green`). The buttons then show as icons only, stay on the signature row on a phone too, and the chosen one gets a ✓.
+
 Edit it visually in Dashboard "Bot Config → Message Cards → Final answer feedback", or with `/botconfig set feedback '<json>'`. By default feedback is stored locally in `botmux-feedback.sqlite` and can be reviewed on the Dashboard "Feedback" page. To switch to PostgreSQL or migrate the data, see [Feedback storage & migration](/en/feedback-storage). Implementation notes: [`docs/feedback-capability-current-implementation.md`](https://github.com/deepcoldy/botmux/blob/master/docs/feedback-capability-current-implementation.md).
 
 ## Reply delivery and prompt injection

@@ -250,4 +250,18 @@ describe('feedback policy layered resolution', () => {
       expect(trace.effective && 'buttonPlacement' in trace.effective).toBe(false);
     });
   });
+
+  describe('buttonVariant layering', () => {
+    it('lets a later layer override an earlier one, including back to bordered buttons', () => {
+      expect(resolveEffectiveFeedbackPolicy({ team: enabled, bot: { buttonVariant: 'plain' } })?.buttonVariant).toBe('plain');
+      expect(resolveEffectiveFeedbackPolicy({ team: { ...enabled, buttonVariant: 'plain' }, bot: {}, chat: {} })?.buttonVariant).toBe('plain');
+      const bordered = resolveEffectiveFeedbackPolicy({ team: enabled, bot: { buttonVariant: 'plain' }, chat: { buttonVariant: 'button' } })!;
+      expect('buttonVariant' in bordered).toBe(false);
+    });
+
+    it('validates a layer without filling defaults', () => {
+      expect(normalizeFeedbackPolicyLayer({ buttonVariant: 'button' })).toEqual({ buttonVariant: 'button' });
+      expect(() => normalizeFeedbackPolicyLayer({ buttonVariant: 'flat' })).toThrow('feedback.buttonVariant must be button or plain');
+    });
+  });
 });

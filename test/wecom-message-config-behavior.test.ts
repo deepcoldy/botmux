@@ -141,6 +141,11 @@ describe('WeCom native feedback identity and generation fences', () => {
       .toThrow('unsupported_wecom_feedback_button_placement');
     expect(validateWecomMessageConfig({ feedback: { enabled: true, buttonPlacement: 'native' } }).feedback?.enabled).toBe(true);
   });
+  it('rejects non-native feedback buttonVariant on WeCom', () => {
+    expect(() => validateWecomMessageConfig({ feedback: { enabled: true, buttonVariant: 'plain' } }))
+      .toThrow('unsupported_wecom_feedback_button_variant');
+    expect(validateWecomMessageConfig({ feedback: { enabled: true, buttonVariant: 'native' } }).feedback?.enabled).toBe(true);
+  });
   it('stops exact running turn, hides configured buttons, and refuses a callback whose actor loses ACL while poll waits', async () => {
     const f = setup({ replyCardActions: true }), bridge = f.create(); f.setResult({ ok: true, state: 'running' });
     await bridge.receive(message()); await bridge.tick();

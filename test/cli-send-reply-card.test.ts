@@ -1519,7 +1519,7 @@ describe('real CLI send into a running reply card', () => {
       }));
       writeFileSync(join(root, 'bots.json'), JSON.stringify([{
         larkAppId: key.larkAppId, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'legacy',
-        feedback: { enabled: true, audience: 'everyone', buttonPlacement: 'footer' },
+        feedback: { enabled: true, audience: 'everyone', buttonPlacement: 'footer', buttonVariant: 'plain' },
       }]));
       seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
         sessionId: key.sessionId, status: 'active', cliId: 'claude-code', larkAppId: key.larkAppId,
@@ -1538,8 +1538,10 @@ describe('real CLI send into a running reply card', () => {
       const card = JSON.parse(request.body.content);
       const feedback = card.body.elements.find((element: any) => element.element_id === 'botmux_feedback');
       expect(feedback).toBeDefined();
+      expect(feedback.columns[0].elements[0].tag).toBe('button');
       expect(feedback.columns[0].elements[0].size).toBeUndefined();
       expect(String(result.stderr)).toContain('capability_check_failed');
+      expect(String(result.stderr)).toContain('本次已改用带边框按钮');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

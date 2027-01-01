@@ -1,4 +1,7 @@
 export const FEEDBACK_FOOTER_PLACEMENT_CAPABILITY = 'feedback_footer_placement_v1';
+export const FEEDBACK_BUTTON_VARIANT_CAPABILITY = 'feedback_button_variant_v1';
+/** Everything this version's storage understands beyond the original policy shape. */
+export const FEEDBACK_STORAGE_CAPABILITIES: readonly string[] = [FEEDBACK_FOOTER_PLACEMENT_CAPABILITY, FEEDBACK_BUTTON_VARIANT_CAPABILITY];
 
 export interface PostgresTarget {
   host: string;

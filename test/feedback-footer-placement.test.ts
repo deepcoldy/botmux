@@ -2,10 +2,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { gateFeedbackFooterPlacement } from '../src/services/feedback-footer-placement.js';
+import { gateFeedbackButtonVariant, gateFeedbackFooterPlacement } from '../src/services/feedback-footer-placement.js';
 import { normalizeFeedbackPolicy } from '../src/services/feedback-policy.js';
 import { closeAllFeedbackStorage } from '../src/services/feedback-storage.js';
-import { FEEDBACK_FOOTER_PLACEMENT_CAPABILITY } from '../src/services/feedback-storage-types.js';
+import { FEEDBACK_BUTTON_VARIANT_CAPABILITY, FEEDBACK_FOOTER_PLACEMENT_CAPABILITY } from '../src/services/feedback-storage-types.js';
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -54,5 +54,32 @@ describe('feedback footer placement storage capability gate', () => {
     expect(result).toEqual({ policy: footer, downgraded: false });
     const { getFeedbackStorage } = await import('../src/services/feedback-storage.js');
     expect((await getFeedbackStorage(dataDir)).capabilities).toContain(FEEDBACK_FOOTER_PLACEMENT_CAPABILITY);
+  });
+});
+
+describe('feedback button variant storage capability gate', () => {
+  const plain = normalizeFeedbackPolicy({ enabled: true, buttonPlacement: 'footer', buttonVariant: 'plain' });
+  const gate = (hasButtonVariant: () => Promise<boolean>, policy: typeof plain | undefined = plain) =>
+    gateFeedbackButtonVariant({ dataDir: '/not/read', policy, hasButtonVariant });
+
+  it('does not query storage for bordered buttons', async () => {
+    const bordered = normalizeFeedbackPolicy({ enabled: true, buttonPlacement: 'footer' });
+    const result = await gate(async () => { throw new Error('must not be called'); }, bordered);
+    expect(result).toEqual({ policy: bordered, downgraded: false });
+  });
+
+  it('keeps the policy when supported and drops only the variant otherwise', async () => {
+    expect((await gate(async () => true)).policy).toBe(plain);
+    const bordered = normalizeFeedbackPolicy({ enabled: true, buttonPlacement: 'footer' });
+    expect(await gate(async () => false)).toEqual({ policy: bordered, downgraded: true, reason: 'capability_missing' });
+    expect(await gate(async () => { throw new Error('offline'); })).toEqual({ policy: bordered, downgraded: true, reason: 'capability_check_failed' });
+  });
+
+  it('is advertised by a fresh SQLite backend', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'feedback-variant-capability-'));
+    directories.push(dataDir);
+    expect(await gateFeedbackButtonVariant({ dataDir, policy: plain })).toEqual({ policy: plain, downgraded: false });
+    const { getFeedbackStorage } = await import('../src/services/feedback-storage.js');
+    expect((await getFeedbackStorage(dataDir)).capabilities).toContain(FEEDBACK_BUTTON_VARIANT_CAPABILITY);
   });
 });

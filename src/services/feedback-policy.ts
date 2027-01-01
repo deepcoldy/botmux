@@ -4,6 +4,8 @@ export type FeedbackButtonStyle = 'primary' | 'default' | 'danger';
 export type FeedbackButtonAlign = 'left' | 'right';
 /** Vertical placement of the feedback buttons on final reply cards. Unset is the same as `standalone`. */
 export type FeedbackButtonPlacement = 'standalone' | 'footer';
+/** Look of the feedback buttons. Unset is the same as `button` (bordered). `plain` is a borderless icon or short word. */
+export type FeedbackButtonVariant = 'button' | 'plain';
 
 /**
  * Who may click the feedback buttons.
@@ -26,6 +28,10 @@ export interface FeedbackButton {
   label: string;
   semantic: FeedbackSemantic;
   style: FeedbackButtonStyle;
+  /** Feishu standard icon token, shown in place of the label by the `plain` variant. */
+  icon?: string;
+  /** Feishu color name for the `plain` variant's icon (or its label when there is no icon). */
+  color?: string;
 }
 
 export interface FeedbackReason { key: string; label: string }
@@ -65,6 +71,8 @@ export interface FeedbackPolicy {
    * above the footer divider), preserving legacy policy snapshots byte for byte.
    */
   buttonPlacement?: 'footer';
+  /** Only present when non-default. Absent means the bordered buttons, as before this field existed. */
+  buttonVariant?: 'plain';
 }
 
 export interface FeedbackPolicyInput {
@@ -77,6 +85,7 @@ export interface FeedbackPolicyInput {
   allowReselect?: unknown;
   buttonAlign?: unknown;
   buttonPlacement?: unknown;
+  buttonVariant?: unknown;
 }
 
 const SEMANTICS: FeedbackSemantic[] = ['positive', 'progress', 'negative'];
@@ -86,6 +95,9 @@ const DEFAULT_BUTTONS: FeedbackButton[] = [
   { key: 'incorrect', label: '结论有误', semantic: 'negative', style: 'danger' },
 ];
 const KEY = /^[a-z0-9_-]+$/;
+/** Format only: whether Feishu ships an icon of that name is not known here. */
+export const ICON_TOKEN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}_(outlined|filled|colorful)$/;
+export const COLOR_NAME = /^(neutral|blue|wathet|turquoise|green|yellow|orange|red|carmine|violet|purple|indigo|grey)(-(50|[1-9]00))?$/;
 
 /** Shared by the full normalizer and the partial layer validator. */
 export function validateButtonAlign(value: unknown, path = 'feedback.buttonAlign'): FeedbackButtonAlign {
@@ -96,6 +108,22 @@ export function validateButtonAlign(value: unknown, path = 'feedback.buttonAlign
 /** Shared by the full normalizer and the partial layer validator. */
 export function validateButtonPlacement(value: unknown, path = 'feedback.buttonPlacement'): FeedbackButtonPlacement {
   if (value !== 'standalone' && value !== 'footer') throw new Error(`${path} must be standalone or footer`);
+  return value;
+}
+
+/** Shared by the full normalizer and the partial layer validator. */
+export function validateButtonVariant(value: unknown, path = 'feedback.buttonVariant'): FeedbackButtonVariant {
+  if (value !== 'button' && value !== 'plain') throw new Error(`${path} must be button or plain`);
+  return value;
+}
+
+export function validateIconToken(value: unknown, path: string): string {
+  if (typeof value !== 'string' || !ICON_TOKEN.test(value)) throw new Error(`${path} must be a Feishu icon token such as thumbsup_outlined`);
+  return value;
+}
+
+export function validateColorName(value: unknown, path: string): string {
+  if (typeof value !== 'string' || !COLOR_NAME.test(value)) throw new Error(`${path} must be a Feishu color name such as green or grey-500`);
   return value;
 }
 
@@ -193,6 +221,7 @@ export function normalizeFeedbackPolicy(raw: unknown): FeedbackPolicy {
 
   const buttonAlign = input.buttonAlign === undefined ? 'left' : validateButtonAlign(input.buttonAlign);
   const buttonPlacement = input.buttonPlacement === undefined ? 'standalone' : validateButtonPlacement(input.buttonPlacement);
+  const buttonVariant = input.buttonVariant === undefined ? 'button' : validateButtonVariant(input.buttonVariant);
 
   let visibleSemantics = [...SEMANTICS];
   if (input.visibleSemantics !== undefined) {
@@ -213,7 +242,11 @@ export function normalizeFeedbackPolicy(raw: unknown): FeedbackPolicy {
       const normalizedSemantic = semantic(value, `feedback.buttons[${index}]`);
       const style = button.style ?? (normalizedSemantic === 'positive' ? 'primary' : 'default');
       if (style !== 'primary' && style !== 'default' && style !== 'danger') throw new Error(`feedback.buttons[${index}].style is invalid`);
-      return { key: key(button.key, `feedback.buttons[${index}]`), label: text(button.label, `feedback.buttons[${index}].label`, 24), semantic: normalizedSemantic, style };
+      return {
+        key: key(button.key, `feedback.buttons[${index}]`), label: text(button.label, `feedback.buttons[${index}].label`, 24), semantic: normalizedSemantic, style,
+        ...(button.icon !== undefined ? { icon: validateIconToken(button.icon, `feedback.buttons[${index}].icon`) } : {}),
+        ...(button.color !== undefined ? { color: validateColorName(button.color, `feedback.buttons[${index}].color`) } : {}),
+      };
     });
     unique(buttons.map(button => button.key), 'feedback.buttons');
   }
@@ -245,6 +278,7 @@ export function normalizeFeedbackPolicy(raw: unknown): FeedbackPolicy {
     allowReselect: input.allowReselect === true,
     ...(buttonAlign === 'left' ? {} : { buttonAlign }),
     ...(buttonPlacement === 'standalone' ? {} : { buttonPlacement }),
+    ...(buttonVariant === 'button' ? {} : { buttonVariant }),
     visibleSemantics,
     buttons,
     negativeFollowup: {

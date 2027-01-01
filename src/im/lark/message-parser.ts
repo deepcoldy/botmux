@@ -20,6 +20,7 @@ import {
 } from './reply-card-footer-signature.js';
 import { hasBotmuxCallbackMarker } from './callback-button-marker.js';
 import { isWorkflowSidebarEntryUrl } from '../../core/workflow-sidebar-link.js';
+import { isCompactActionCell } from './compact-action.js';
 import { NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
 import { TURN_RECAP_ELEMENT_ID } from './turn-recap-card.js';
 import { isTaskProgressElementId } from './task-progress-element-id.js';
@@ -4193,6 +4194,7 @@ function extractElementText(el: any, parts: CardPart[], imgLabel: (key: string) 
   // bot reading the card gets the reply itself, not a summary of it.
   if (el.element_id === TURN_RECAP_ELEMENT_ID && tag === 'collapsible_panel') return;
   if (isTaskProgressElementId(el.element_id)) return;
+  if (isCompactActionCell(el)) return;
 
   // Promoted H1/H2 heading widgets: Lark strips `text_size` when a message is
   // read back, so the ATX prefix is rebuilt from the element id (the only

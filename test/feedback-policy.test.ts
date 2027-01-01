@@ -317,4 +317,38 @@ describe('feedback policy', () => {
       expect(normalizeFeedbackPolicy(JSON.parse(JSON.stringify(policy)))).toEqual(policy);
     });
   });
+
+  describe('buttonVariant, icon and color', () => {
+    const buttons = [
+      { key: 'good', label: '好', semantic: 'positive', icon: 'thumbsup_outlined', color: 'green' },
+      { key: 'bad', label: '不好', semantic: 'negative', icon: 'down-small-ccm_outlined', color: 'grey-500' },
+    ];
+
+    it('treats button and unset the same and adds no key for either', () => {
+      const unset = normalizeFeedbackPolicy({ enabled: true });
+      expect('buttonVariant' in unset).toBe(false);
+      expect(JSON.stringify(normalizeFeedbackPolicy({ enabled: true, buttonVariant: 'button' }))).toBe(JSON.stringify(unset));
+      expect(unset.buttons.every(button => !('icon' in button) && !('color' in button))).toBe(true);
+    });
+
+    it('keeps the plain variant with its icons and colors through a persisted snapshot', () => {
+      const policy = normalizeFeedbackPolicy({ enabled: true, visibleSemantics: ['positive', 'negative'], buttonVariant: 'plain', buttons });
+      expect(policy.buttonVariant).toBe('plain');
+      expect(policy.buttons).toMatchObject(buttons);
+      expect(normalizeFeedbackPolicy(JSON.parse(JSON.stringify(policy)))).toEqual(policy);
+    });
+
+    it.each(['borderless', 'PLAIN', '', 1, null, true, {}])('rejects variant %j', value => {
+      expect(() => normalizeFeedbackPolicy({ enabled: true, buttonVariant: value })).toThrow('feedback.buttonVariant must be button or plain');
+    });
+
+    it.each([
+      ['icon', 'thumbsup'], ['icon', '_outlined'], ['icon', 'thumbs up_outlined'], ['icon', "a'_outlined"], ['icon', 7], ['icon', null],
+      ['color', '#00ff00'], ['color', 'pink'], ['color', 'green-1000'], ['color', 'green-55'], ['color', null],
+    ])('rejects button %s %j', (field, value) => {
+      const bad = [{ ...buttons[0], [field]: value }, buttons[1]];
+      expect(() => normalizeFeedbackPolicy({ enabled: true, visibleSemantics: ['positive', 'negative'], buttons: bad }))
+        .toThrow(`feedback.buttons[0].${field} must be a Feishu`);
+    });
+  });
 });

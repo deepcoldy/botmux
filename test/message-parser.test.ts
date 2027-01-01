@@ -2594,6 +2594,16 @@ describe('Inbound card link targets across formats', () => {
     expect(out).toContain('备注：[变更记录](https://example.com/changelog)');
   });
 
+  it('drops borderless signature-row cells but keeps other containers', () => {
+    const cell = (element_id: string, text: string) => ({
+      tag: 'interactive_container', element_id, behaviors: [], elements: [{ tag: 'div', text: { tag: 'plain_text', content: text } }],
+    });
+    const out = extractCardContent(JSON.stringify({ schema: '2.0', body: { elements: [
+      { tag: 'markdown', content: '正文' }, cell('botmux_act_fb_0', '好'), cell('their_cell', '保留'),
+    ] } }));
+    expect(out).toBe('正文\n保留');
+  });
+
   it('extracts interactive_container open_url targets without duplicating embedded URLs or leaking callback payloads', () => {
     const card = {
       schema: '2.0',

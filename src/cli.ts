@@ -18801,6 +18801,12 @@ async function cmdSend(
     feedbackPolicy = gated.policy;
     if (gated.downgraded) console.error(`botmux send: 反馈存储未确认页脚内联能力（${gated.reason}），本次已降级为独立反馈行；Supabase 请重新生成并执行 botmux feedback storage supabase-schema SQL，然后重启常驻进程`);
   }
+  if (feedbackPolicy?.buttonVariant === 'plain' && effectiveResponseKind === 'final') {
+    const { gateFeedbackButtonVariant } = await import('./services/feedback-footer-placement.js');
+    const gated = await gateFeedbackButtonVariant({ dataDir: resolveDataDir(), policy: feedbackPolicy });
+    feedbackPolicy = gated.policy;
+    if (gated.downgraded) console.error(`botmux send: 反馈存储未确认无边框按钮能力（${gated.reason}），本次已改用带边框按钮；Supabase 请重新生成并执行 botmux feedback storage supabase-schema SQL，然后重启常驻进程`);
+  }
   // Oncall is session-scoped even when the CLI's turn lease has retired.
   // Reuse a proven existing turn for card indexing without changing send authority.
   const oncallTurnId = currentTurnId ?? new OncallGroupStore(resolveDataDir()).latest(appId, sid)?.questionId;

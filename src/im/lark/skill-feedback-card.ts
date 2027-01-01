@@ -3,6 +3,7 @@ import { normalizeCardActionData } from './card-action-data.js';
 import { resolveCardOperatorUnionId } from './card-operator-identity.js';
 import type { FeedbackPolicy } from '../../services/feedback-policy.js';
 import type { CompatibleFeedbackStore } from '../../services/feedback-storage-types.js';
+import { buildCompactActionCell } from './compact-action.js';
 import { buildOncallGroupColumn } from './oncall-group.js';
 import { REPLY_CARD_ACTIONS_ELEMENT_ID } from './reply-card-actions.js';
 import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
@@ -30,8 +31,31 @@ function alignProps(policy: FeedbackPolicy, key: 'horizontal_align' | 'text_alig
   return policy.buttonAlign ? { [key]: policy.buttonAlign } : {};
 }
 
+/** Borderless variant: the icon alone when one is set, else the label. After a
+ * click the chosen option keeps its color with a ✓ and the others turn grey. */
+function plainFeedbackElement(policy: FeedbackPolicy, state: FeedbackCardState, locked: boolean): Record<string, unknown> {
+  return {
+    tag: 'column_set', element_id: 'botmux_feedback', horizontal_spacing: '0px', ...alignProps(policy, 'horizontal_align'),
+    // In the footer row the cells stay on the signature's line; on their own row long labels may wrap.
+    flex_mode: policy.buttonPlacement === 'footer' ? 'none' : 'flow',
+    columns: policy.buttons.map((option, index) => {
+      const chosen = state.result === option.key;
+      const color = state.result && !chosen ? 'grey' : option.color;
+      return {
+        tag: 'column', width: 'auto', vertical_align: 'center', elements: [buildCompactActionCell({
+          id: `fb_${index}`, icon: option.icon, tip: option.label,
+          label: option.icon ? (chosen ? '✓' : undefined) : chosen ? `✓ ${option.label}` : option.label,
+          iconColor: color, labelColor: color,
+          value: locked ? undefined : versionedValue(state, { action: 'feedback_submit', result: option.key }),
+        })],
+      };
+    }),
+  };
+}
+
 export function buildFeedbackElement(policy: FeedbackPolicy, state: FeedbackCardState = {}): Record<string, unknown> {
   const locked = !!state.result && !policy.allowReselect;
+  if (policy.buttonVariant === 'plain') return plainFeedbackElement(policy, state, locked);
   const inlineInFooter = policy.buttonPlacement === 'footer';
   return {
     tag: 'column_set', element_id: 'botmux_feedback', flex_mode: 'flow', horizontal_spacing: 'small', ...alignProps(policy, 'horizontal_align'),
