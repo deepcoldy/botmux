@@ -142,9 +142,12 @@ export function planPersonalReplyForAdmission(
     // The chat reader marks a verified root and normalizes it to itself. Id
     // equality without that internal proof remains malformed, never a plain DM.
     const verifiedRoot = source.nativeTopicRoot === true;
+    // Inside a topic the parent is whichever message was replied to. Only the
+    // root decides where the answer goes.
     if (!isNativeTopicId(threadId) || !rootMessageId || !/^om_[\w-]+$/.test(rootMessageId)
         || verifiedRoot !== (rootMessageId === messageId)
-        || (parentMessageId !== undefined && parentMessageId !== rootMessageId)) return;
+        || (verifiedRoot ? parentMessageId !== undefined && parentMessageId !== rootMessageId
+          : parentMessageId === messageId)) return;
     return { scope: 'thread', anchor: rootMessageId, target: { mode: 'thread', rootMessageId } };
   }
   const mode = config.dmReplyMode ?? (config.replyMode === 'thread' ? 'plain' : 'quote');

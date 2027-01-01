@@ -58,6 +58,7 @@ let detail: object[];
 let children: object[];
 let requests: URL[];
 let turns: RoutingContext[];
+let inboundEvents: unknown[];
 let errors: unknown[];
 let sessions: Set<string>;
 let previousDir: string | undefined;
@@ -89,6 +90,7 @@ beforeEach(() => {
   children = [];
   requests = [];
   turns = [];
+  inboundEvents = [];
   errors = [];
   sessions = new Set();
 });
@@ -104,6 +106,7 @@ async function tick({ chatId = chat, peerId = peer, messages = chats, reply = se
   const readMode = () => runtime.resolveEffectiveSubstituteMode(app);
   async function route(_data: unknown, ctx: RoutingContext) {
     turns.push(ctx);
+    inboundEvents.push(_data);
     const rejection = await prepare(ctx.larkAppId, ctx.chatId, ctx.substituteTrigger!,
       { cliId: 'codex-app', model: 'fixture' }, ctx.personalBridgeInbound);
     if (rejection) throw new Error(rejection);
@@ -126,6 +129,8 @@ async function tick({ chatId = chat, peerId = peer, messages = chats, reply = se
     bot: () => ({ larkAppId: app, larkAppSecret: 'fixture', brand: 'feishu' }), now: () => now,
     checkScopes: () => ({ state: 'ready', grantedScopes: scopes, missingScopes: [] }),
     resolveToken: async () => ({ accessToken: 'fixture', scopes }),
+    // The daemon records each turn it takes on.
+    hasPersistedAdmission: (_chatId, messageId) => turns.some(turn => turn.messageId === messageId),
     get: async path => {
       const url = new URL(path);
       requests.push(url);
@@ -231,6 +236,18 @@ it('finds a manually opened thread independently of the chat watermark and rejec
   expect(turns.every(t => t.anchor === 'om_root')).toBe(true);
 });
 
+it('answers a reply to a particular message of a topic in that same topic', async () => {
+  peer = 'ou_guest';
+  chats = [{ ...message('om_root', 'ordinary'), thread_id: 'omt_topic', thread_message_position: '-1' }];
+  children = [child('om_detail', 1, 'ordinary'), { ...child('om_question', 2), parent_id: 'om_detail' },
+    { ...child('om_itself', 3), parent_id: 'om_itself' }];
+  await tick();
+  expect(turns.map(t => [t.messageId, t.anchor])).toEqual([['om_question', 'om_root']]);
+  expect(fixture.post).toHaveBeenCalledOnce();
+  expect(fixture.post.mock.calls[0][0]).toContain('/messages/om_root/reply');
+  expect(fixture.post.mock.calls[0][1]).toMatchObject({ reply_in_thread: true });
+});
+
 it('keeps a verified colleague on the same read-only native topic across follow-ups', async () => {
   peer = 'ou_guest';
   chats = [message('om_root')];
@@ -278,6 +295,40 @@ it('isolates two topics and the timeline even when the DM setting changes', asyn
   ]);
 });
 
+it('restores root context when the topic privilege lane changes', async () => {
+  peer = 'ou_guest';
+  const root = {
+    ...message('om_root', 'root context', peer),
+    thread_id: 'omt_topic', thread_message_position: '-1',
+  };
+  chats = [root];
+  detail = [root];
+  children = [child('om_first', 1, 'ask first', peer)];
+  await tick();
+  expect(turns).toHaveLength(1);
+  expect(turns[0]).toMatchObject({
+    messageId: 'om_first', runtimeRoutingAnchor: 'om_root::personal-substitute:read-only',
+  });
+  expect(inboundEvents[0]).toMatchObject({
+    __personalSubstituteQuotedMessageId: 'om_root',
+    __personalSubstituteQuotedMessage: { messageId: 'om_root', text: 'root context' },
+  });
+
+  // Each tick is a fresh reader; the policy edit additionally creates a new lane.
+  fixture.settings.effectiveGuestToolPolicy = 'guarded';
+  chats = [];
+  children = [child('om_second', 2, 'ask second', peer)];
+  await tick();
+  expect(turns).toHaveLength(2);
+  expect(turns[1]).toMatchObject({
+    messageId: 'om_second', runtimeRoutingAnchor: 'om_root::personal-substitute:guarded',
+  });
+  expect(inboundEvents[1]).toMatchObject({
+    __personalSubstituteQuotedMessageId: 'om_root',
+    __personalSubstituteQuotedMessage: { messageId: 'om_root', text: 'root context' },
+  });
+});
+
 it.each([true, false])('resolves a missing thread id once without resending (valid root %s)', async valid => {
   fixture.post.mockResolvedValueOnce({ status: 200, json: { code: 0, data: { message_id: 'om_accepted' } } });
   detail = [{ chat_id: valid ? chat : 'oc_wrong', message_id: 'om_root', thread_id: 'omt_topic' }];
@@ -286,7 +337,11 @@ it.each([true, false])('resolves a missing thread id once without resending (val
   children = [child('om_child', 1)];
   await tick();
   await tick();
-  expect(requests.filter(url => url.pathname.endsWith('/messages/om_root'))).toHaveLength(1);
+  const rootReads = requests.filter(url => url.pathname.endsWith('/messages/om_root'));
+  // Resolving a missing thread id and reading root context for the first child are
+  // separate operations; the former still happens once and neither resends the root.
+  expect(rootReads.filter(url => !url.searchParams.has('with_sender_name'))).toHaveLength(1);
+  expect(rootReads.filter(url => url.searchParams.get('with_sender_name') === 'true')).toHaveLength(valid ? 1 : 0);
   expect(fixture.post).toHaveBeenCalledTimes(valid ? 2 : 1);
   expect(turns.map(t => t.messageId)).toEqual(valid ? ['om_root', 'om_child'] : ['om_root']);
 });

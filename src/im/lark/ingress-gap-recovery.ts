@@ -61,11 +61,15 @@ export type IngressGapDecision =
   | 'bot-sender'
   | 'system'
   | 'not-mentioned'
+  | 'substitute-expired'
   | 'control-command'
   | 'already-replied'
   | 'deduped'
   | 'dedup-expired'
   | 'identity-unresolved';
+
+/** 群里给 AI 分身的提问：可以补答，或太久以前、不再以机主身份回答。 */
+export type IngressGapSubstituteQuestion = 'answerable' | 'expired';
 
 export interface IngressGapVerdict {
   messageId: string;
@@ -335,6 +339,9 @@ export function classifyIngressGapMessages(input: {
   /** 恢复期只读详情增强视图；目前用于让卡片正文里的控制命令与文本同口径。
    * 不得改写交回原入口的 event/message。 */
   messageForControlCommand?: (event: any) => any;
+  /** 原入口会按 AI 分身提问处理的群消息；它 @ 的通常是机主而不是本 bot。与免 @ 续聊、@ 本 bot
+   * 无关，先于它们判定：在本 bot 持有的话题里问分身，也只补答近期的。 */
+  substituteQuestion?: (event: any) => IngressGapSubstituteQuestion | undefined;
 }): IngressGapVerdict[] {
   const repliedBy = new Map<string, string>();
   for (const event of input.events) {
@@ -359,9 +366,11 @@ export function classifyIngressGapMessages(input: {
       && input.mayDispatchBotMessage?.(event) === true;
     if (botSender && !botCandidate) return verdict('bot-sender');
     if ((message.message_type ?? message.msg_type) === 'system') return verdict('system');
-    if (message.chat_type !== 'p2p' && !messageMentionsBot(message, input.larkAppId, input.botOpenId)
-        && !botCandidate && !input.mayContinueWithoutMention?.(message)) {
-      return verdict('not-mentioned');
+    if (message.chat_type !== 'p2p') {
+      const question = botSender ? undefined : input.substituteQuestion?.(event);
+      if (question === 'expired') return verdict('substitute-expired');
+      if (!question && !botCandidate && !messageMentionsBot(message, input.larkAppId, input.botOpenId)
+          && !input.mayContinueWithoutMention?.(message)) return verdict('not-mentioned');
     }
     if (isControlCommand(input.messageForControlCommand?.(event) ?? message, input.isExecutedSlashCommand)) {
       return verdict('control-command');

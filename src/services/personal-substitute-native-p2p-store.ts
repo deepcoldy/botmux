@@ -42,6 +42,8 @@ export type NativeP2pThread = {
   lastActivityMs: number;
   settled: string[];
   pending?: string;
+  /** Registered, but its replies have not been read yet. */
+  unread?: true;
 };
 
 type SettledMessage = { id: string; createdAtMs: number };
@@ -127,20 +129,31 @@ function normalizeThread(raw: unknown): NativeP2pThread {
       || !validId(t.rootMessageId) || !/^om_[\w-]+$/.test(t.rootMessageId)
       || (t.threadId !== undefined && (!isNativeTopicId(t.threadId) || !validId(t.threadId)))
       || !validTimestamp(t.lastActivityMs) || !Array.isArray(t.settled) || !t.settled.every(validId)
-      || (t.pending !== undefined && !validId(t.pending))) throw new Error('invalid_native_p2p_thread');
+      || (t.pending !== undefined && !validId(t.pending))
+      || (t.unread !== undefined && typeof t.unread !== 'boolean')) throw new Error('invalid_native_p2p_thread');
   return {
     chatId: t.chatId, rootMessageId: t.rootMessageId, threadId: t.threadId,
     lastActivityMs: t.lastActivityMs, settled: t.settled.slice(-MAX_THREAD_SETTLED_IDS), pending: t.pending,
+    ...(t.unread === true ? { unread: true as const } : {}),
   };
+}
+
+/** Dropping this topic could lose a question: one is being handled, or its
+ * replies have not been read and may still be recent enough to answer. */
+function threadOwesWork(thread: NativeP2pThread, now: number): boolean {
+  return !!thread.pending || (thread.unread === true && thread.lastActivityMs >= now - NATIVE_CATCH_UP_MS);
 }
 
 function pruneThreads(owner: OwnerCursor, now: number): void {
   if (!owner.threads) return;
   const recent = owner.threads.filter(t => t.lastActivityMs >= now - THREAD_TTL_MS);
   // Preserve round-robin order independently of LRU retention. Prefer work
-  // interrupted before settlement, but never exceed the per-owner bound.
+  // interrupted before settlement, then topics nobody has read yet, but never
+  // exceed the per-owner bound.
   const keep = new Set([...recent].sort((a, b) =>
-    Number(!!b.pending) - Number(!!a.pending) || b.lastActivityMs - a.lastActivityMs)
+    Number(!!b.pending) - Number(!!a.pending)
+    || Number(threadOwesWork(b, now)) - Number(threadOwesWork(a, now))
+    || b.lastActivityMs - a.lastActivityMs)
     .slice(0, MAX_TRACKED_THREADS_PER_OWNER));
   owner.threads = recent.filter(t => keep.has(t));
 }
@@ -513,6 +526,7 @@ export class PersonalSubstituteNativeP2pStore {
         // Give a new topic its first read immediately. Stable pruning also
         // favors it over equally recent idle topics when the queue is full.
         next.lastActivityMs = Math.max(next.lastActivityMs, now);
+        next.unread = true;
         threads.unshift(next);
       }
       pruneThreads(owner, now);
@@ -528,10 +542,31 @@ export class PersonalSubstituteNativeP2pStore {
     });
   }
 
-  /** Rotate after a read or an isolated failure. Never advance the chat
-   * watermark from a thread. SQLite remains authoritative after eviction. */
+  /** Where the owner's chats and topics stand, from a single read of the file. */
+  snapshot(appId: string, ownerId: string, now: number): {
+    /** Nothing before this position is ever answered for the owner. */
+    baselineAtMs: number;
+    chats: ReadonlyMap<string, { chat: NativeP2pChatMetadata; watermarkMs: number }>;
+    trackedThreadIds: ReadonlySet<string>;
+    /** How many more topics fit without dropping one that still owes work. */
+    threadRoom: number;
+  } {
+    const owner = this.owner(this.read(), appId, ownerId);
+    return {
+      baselineAtMs: owner.baselineAtMs,
+      chats: new Map(Object.values(owner.chats).map(chat =>
+        [chat.chatId, { chat: this.metadata(chat), watermarkMs: chat.watermarkMs }])),
+      trackedThreadIds: new Set((owner.threads ?? []).flatMap(thread => thread.threadId ?? [])),
+      threadRoom: MAX_TRACKED_THREADS_PER_OWNER
+        - (owner.threads ?? []).filter(thread => threadOwesWork(thread, now)).length,
+    };
+  }
+
+  /** Rotate after an isolated failure, and after a read, which also records that
+   * the topic has been read. Never advance the chat watermark from a thread.
+   * SQLite remains authoritative after eviction. */
   updateThread(appId: string, ownerId: string, epoch: number, thread: NativeP2pThread,
-    action: 'rotate' | 'claim' | 'settle' | 'discard'): boolean {
+    action: 'read' | 'rotate' | 'claim' | 'settle' | 'discard'): boolean {
     return this.mutate(store => {
       const owner = store.bots[appId]?.[ownerId];
       if (!owner || owner.epoch !== epoch || !owner.threads) return false;
@@ -539,7 +574,8 @@ export class PersonalSubstituteNativeP2pStore {
       if (index < 0) return false;
       const current = owner.threads[index]!;
       if (current.threadId !== thread.threadId) return false;
-      if (action === 'rotate') {
+      if (action === 'read') delete current.unread;
+      if (action === 'read' || action === 'rotate') {
         owner.threads.push(...owner.threads.splice(index, 1));
       } else if (action === 'discard') {
         if (!current.threadId) owner.threads.splice(index, 1);
