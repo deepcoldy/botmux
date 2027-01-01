@@ -297,7 +297,9 @@ Claude Code 会话的实时卡上可以加最多 4 个按钮，每个按钮点�
 | `replyFooterModel` | 模型名、思考强度、后端规格 | 开 |
 | `replyFooterUsage` | 用量信息 | 开 |
 | `replyFooterTokens` | 会话累计 Token 消耗与缓存命中率（独立于 `usageDisplay`，不显示上下文占用） | 关 |
-| `replyFooterTemplate` | 自定义页脚模板（支持 `{model}` / `{cost}` / `{tokensRaw}` / `{cacheHitPct}` / `{waiting}` / `{duration}` / `{extra}` 等占位符；配合 `botmux send --footer-extra` 可传入单条回复自定义信息；收件人固定在末尾） | 关 |
+| `replyFooterQuotaRemaining` | 5h / 7d 账号额度改为显示剩余百分比（如 `5h 剩98% · 7d 剩17%`） | 关 |
+| `replyFooterQuotaReset` | 5h / 7d 账号额度后附带重置倒计时（如 `(4h17m)`、`(2d)`） | 关 |
+| `replyFooterTemplate` | 自定义页脚模板（支持 `{model}` / `{cost}` / `{tokensRaw}` / `{cacheHitPct}` / `{quota}` / `{quotaRemaining}` / `{quota5hPct}` / `{quota5hRemainingPct}` / `{quota5hReset}` / `{quota7dPct}` / `{quota7dRemainingPct}` / `{quota7dReset}` / `{waiting}` / `{duration}` / `{extra}` 等占位符；配合 `botmux send --footer-extra` 可传入单条回复自定义信息；收件人固定在末尾） | 关 |
 | `replyFooterRecipients` | 收件人及 @ 通知；关掉后页脚不再 @，正文里显式写的 @ 不受影响 | 开 |
 | `replyFooterSession` | 会话名；本会话有名字时只显示名字，没有名字时显示会话 ID 前 8 位，发出本会话话题时换回短 ID；没有可用短 ID 时省略 | 关 |
 | `replyFooterContextSharing` | 本群漏读提示与历史查阅状态的显示开关（同时控制实时状态卡；群功能为 off 时状态本身不渲染） | 开 |

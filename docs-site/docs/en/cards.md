@@ -297,7 +297,9 @@ The footer at the bottom of the final reply card can show the items below; toggl
 | `replyFooterModel` | Model name, reasoning effort, backend spec | On |
 | `replyFooterUsage` | Usage | On |
 | `replyFooterTokens` | Session-cumulative token usage and cache hit rate (independent of `usageDisplay`, without showing context occupancy) | Off |
-| `replyFooterTemplate` | Custom footer template (`{model}`, `{cost}`, `{tokensRaw}`, `{cacheHitPct}`, `{waiting}`, `{duration}`, `{extra}`, etc.; pair `{extra}` with `botmux send --footer-extra` for per-reply custom text; recipients always stay last) | Off |
+| `replyFooterQuotaRemaining` | Render 5h / 7d account quota as remaining percentage (`5h 98% left · 7d 17% left`) instead of used percentage | Off |
+| `replyFooterQuotaReset` | Append compact reset countdowns (e.g. `(4h17m)`, `(2d)`) beside 5h / 7d account quota when reset timestamps are available | Off |
+| `replyFooterTemplate` | Custom footer template (`{model}`, `{cost}`, `{tokensRaw}`, `{cacheHitPct}`, `{quota}`, `{quotaRemaining}`, `{quota5hPct}`, `{quota5hRemainingPct}`, `{quota5hReset}`, `{quota7dPct}`, `{quota7dRemainingPct}`, `{quota7dReset}`, `{waiting}`, `{duration}`, `{extra}`, etc.; pair `{extra}` with `botmux send --footer-extra` for per-reply custom text; recipients always stay last) | Off |
 | `replyFooterRecipients` | Recipients and their @ notifications; when off the footer no longer @-mentions anyone, while explicit @ in the body is unaffected | On |
 | `replyFooterSession` | Session name. A named session shows only its name in its own chat/thread; an unnamed session shows the first 8 characters of its ID, replaced by that short ID when leaving the session. Omitted without a usable short ID | Off |
 | `replyFooterContextSharing` | Display switch for this group's missed-message hint and history-lookup status (also on the live status card; the status itself is not rendered when the group feature is off) | On |

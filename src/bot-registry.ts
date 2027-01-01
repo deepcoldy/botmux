@@ -2752,6 +2752,10 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   replyFooterUsage?: boolean;
   /** Show session cumulative token counts and cache hit rate in reply footers. Default off; display only. */
   replyFooterTokens?: boolean;
+  /** Display 5h/7d account quota in reply footers as remaining percentage (`100 - used`) instead of used percentage. Default off; display only. */
+  replyFooterQuotaRemaining?: boolean;
+  /** Append compact reset countdowns (e.g. `(4h17m)`) beside 5h/7d account quota in reply footers when reset timestamps are available. Default off; display only. */
+  replyFooterQuotaReset?: boolean;
   /** Custom template for reply-card footers (supports `{model}`, `{cost}`, `{tokens}`, `{tokensRaw}`, `{cacheHit}`, `{cacheHitPct}`, `{waiting}`, `{duration}`, `{extra}`, etc.). Recipients always stay last. */
   replyFooterTemplate?: string;
   replyFooterCost?: import('./services/reply-turn-cost.js').ReplyFooterCost;

@@ -386,7 +386,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.replyCardRecap', 'botDefaults.taskProgressInCard', 'botDefaults.taskProgressMinSteps',
       'botDefaults.cotEnabled', 'botDefaults.cotShowThinking', 'botDefaults.replyCardTools', 'botDefaults.replyCardShowTools',
       'botDefaults.replyFooterEnabled', 'botDefaults.replyFooterBrand', 'botDefaults.replyFooterConsole', 'botDefaults.replyFooterModel', 'botDefaults.replyFooterEffortSource',
-      'botDefaults.replyFooterUsage', 'botDefaults.replyFooterTokens', 'botDefaults.replyFooterCost',
+      'botDefaults.replyFooterUsage', 'botDefaults.replyFooterTokens', 'botDefaults.replyFooterQuotaRemaining', 'botDefaults.replyFooterQuotaReset', 'botDefaults.replyFooterCost',
       'botDefaults.turnCostMode', 'botDefaults.turnCurrency', 'botDefaults.turnSession',
       'botDefaults.replyFooterTemplate', 'botDefaults.replyFooterRecipients', 'botDefaults.replyFooterSession', 'botDefaults.replyFooterContextSharing', 'botDefaults.replyFooterVoice',
       'botDefaults.streamingButton.output', 'botDefaults.streamingButton.terminal',
@@ -904,6 +904,8 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   replyFooterEffortSource?: boolean;
   replyFooterUsage?: boolean;
   replyFooterTokens?: boolean;
+  replyFooterQuotaRemaining?: boolean;
+  replyFooterQuotaReset?: boolean;
   replyFooterTemplate?: string;
   replyFooterRecipients?: boolean;
   replyFooterSession?: boolean;
