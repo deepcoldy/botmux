@@ -2011,6 +2011,40 @@ describe('normal CLI send reply rendering snapshot', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  it('keeps the session-global native state out of the per-turn render query', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-send-pi-native-query-'));
+    const dataDir = join(root, 'data');
+    const nativeA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const nativeB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    try {
+      mkdirSync(join(root, '.botmux'), { recursive: true, mode: 0o700 });
+      writeFileSync(join(root, '.botmux', '.dashboard-secret'), 'host-secret', { mode: 0o600 });
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{ larkAppId: key.larkAppId, larkAppSecret: 'test-secret', cliId: 'pi' }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        sessionId: key.sessionId, status: 'active', cliId: 'pi', cliSessionId: nativeA, larkAppId: key.larkAppId,
+        adoptedFrom: { cliId: 'pi', sessionId: nativeA, cwd: root },
+        chatId: 'oc_test', rootMessageId: 'om_root', scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: key.sessionId, turnId: key.turnId }));
+      const stateFile = join(root, 'pi-active-session.json');
+      writeFileSync(stateFile, JSON.stringify({ sessionId: nativeB, sessionFile: join(root, `session_${nativeB}.jsonl`), updatedAtMs: Date.now() }));
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', '--reply-format', 'text', 'BODY'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
+          BOTMUX_DAEMON_IPC_PORT: '7951', BOTMUX_PI_SESSION_STATE_FILE: stateFile,
+          BOTMUX_TEST_REPLY_RENDER_SNAPSHOT: JSON.stringify({ usage: { context: null, tokens: null }, footerPreferences: {} }) },
+        timeout: 30_000,
+      });
+      expect(result.status, String(result.stderr)).toBe(0);
+      const query = new URLSearchParams(String(result.stdout).match(/CAPTURE_RENDER_QUERY=(.*)/)?.[1]);
+      expect(query.get('turnId')).toBe('om_turn');
+      expect(query.get('final')).toBe('1');
+      expect(query.get('piNativeSessionId')).toBeNull();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 35_000);
+
   it.concurrent.each([
     { name: 'home chat', args: [], shown: true, sharing: 'on' },
     { name: 'off status hidden in home chat', args: [], shown: false, sharing: 'off' },

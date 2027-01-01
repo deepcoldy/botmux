@@ -9969,7 +9969,11 @@ async function readReplyCardRenderSnapshotForSend(
   } catch { /* old/offline/isolated: retain local policy, omit unknown timing */ }
   const consoleUrl = buildReplyConsoleUrl();
   const traceUrl = buildReplyTraceUrl(session.sessionId);
-  const usage = applySendModelDisplayNames(larkAppId, await readCardUsageSnapshotForSend(session, larkAppId));
+  const rawUsage = await readCardUsageSnapshotForSend(session, larkAppId);
+  const piLiveModel = readSendPiLiveReplyModel(session, larkAppId, turnId, dispatchAttempt, resolveDataDir());
+  const usage = applySendModelDisplayNames(larkAppId, piLiveModel
+    ? { ...rawUsage, model: piLiveModel }
+    : rawUsage);
   const contextSharing = session.chatType === 'group'
     ? groupContextSharingStatus(larkAppId, session.chatId, resolveDataDir()) : undefined;
   return { usage, ...replyFooterPresentation(resolveReplyFooterPreferences(larkAppId), session.sessionId,
@@ -13894,6 +13898,7 @@ import { daemonUsageHasExtensionField, normalizeCardUsageSnapshot } from './cli/
 import { mergeStatuslineAndCostIntoCardUsage } from './services/card-statusline-merge.js';
 import { mergeCardFooterExtensionSegments } from './services/card-footer-extension.js';
 import { sessionTraexHome } from './services/transcript-resolver.js';
+import { readSendPiLiveReplyModel } from './services/pi-live-reply-model.js';
 import {
   resolveQuoteTarget,
   shouldSuppressImplicitReplyTarget,

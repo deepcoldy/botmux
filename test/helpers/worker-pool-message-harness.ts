@@ -1,4 +1,5 @@
 import type ts from 'typescript';
+import { isAbsolute } from 'node:path';
 import { scheduledSessionRun, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { clearWebhookToolCredential, forgetWebhookGitPreDispatchProcesses } from '../../src/core/webhook-tool-credential.js';
@@ -33,6 +34,7 @@ import {
 } from '../../src/services/qoder-live-notifications.js';
 import { rememberHostedTurnSource } from '../../src/core/hosted-turn-provenance.js';
 import { sessionAnchorId } from '../../src/core/types.js';
+import { rememberTurnNativeSessionId, rememberTurnNativeTurnId } from '../../src/core/turn-native-anchor.js';
 import { shouldEmitAntigravityBackgroundReply } from '../../src/services/antigravity-background-reply.js';
 import { sessionPromptInjection } from '../../src/core/prompt-injection.js';
 import { effectiveReplyDelivery } from '../../src/core/reply-delivery.js';
@@ -74,6 +76,7 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('config' in scope)) scope.config = { terminalEffortWriteback: false };
   if (!('collectSessionTurnGarbage' in scope)) scope.collectSessionTurnGarbage = () => {};
   if (!('cb' in scope)) scope.cb = {};
+  if (!('isAbsolute' in scope)) scope.isAbsolute = isAbsolute;
   // setupWorkerHandlers owns this per-worker controller. Unrelated sliced IPC
   // cases need a no-op default; tests asserting trigger timing inject a spy.
   if (!('cliAutoTitlePoller' in scope)) scope.cliAutoTitlePoller = { trigger: () => {}, dispose: () => {} };
@@ -88,6 +91,8 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // The absorbed_reply background-delivery identity keys on the same anchor the
   // worker received at init; sliced clauses cannot see worker-pool's import.
   if (!('sessionAnchorId' in scope)) scope.sessionAnchorId = sessionAnchorId;
+  if (!('rememberTurnNativeTurnId' in scope)) scope.rememberTurnNativeTurnId = rememberTurnNativeTurnId;
+  if (!('rememberTurnNativeSessionId' in scope)) scope.rememberTurnNativeSessionId = rememberTurnNativeSessionId;
   if (!('shouldEmitAntigravityBackgroundReply' in scope)) scope.shouldEmitAntigravityBackgroundReply = shouldEmitAntigravityBackgroundReply;
   if (!('sessionPromptInjection' in scope)) scope.sessionPromptInjection = sessionPromptInjection;
   if (!('effectiveReplyDelivery' in scope)) scope.effectiveReplyDelivery = effectiveReplyDelivery;

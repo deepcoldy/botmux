@@ -17108,9 +17108,9 @@ describe('GET /api/sessions/:sessionId/reply-render-snapshot', () => {
     try {
       handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
       const base = `http://127.0.0.1:${handle.port}/api/sessions/s-render/reply-render-snapshot`;
-      const response = await fetch(`${base}?turnId=om_exact&dispatchAttempt=2`);
+      const response = await fetch(`${base}?turnId=om_exact&dispatchAttempt=2&final=1`);
       expect(await response.json()).toEqual({ snapshot });
-      expect(renderSpy).toHaveBeenCalledWith(ds, { turnId: 'om_exact', dispatchAttempt: 2 });
+      expect(renderSpy).toHaveBeenCalledWith(ds, { turnId: 'om_exact', dispatchAttempt: 2, finalSend: true });
       const invalid = await fetch(`${base}?turnId=om_exact&dispatchAttempt=NaN`);
       expect(invalid.status).toBe(400);
       findSpy.mockReturnValue(undefined);

@@ -15,8 +15,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdirSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
-import { drainPiTranscript, piAnswerCanPublishWhileBusy, resetPiPendingTurnState, PI_TURN_BOUNDARY_TIMEOUT_MS, type PiBridgeEvent } from '../src/services/pi-transcript.js';
+import { CodexBridgeQueue, resolveStructuredBridgeReplyRuntime } from '../src/services/codex-bridge-queue.js';
+import { drainPiTranscript, piAnswerCanPublishWhileBusy, readLatestPiRuntime, resetPiPendingTurnState, PI_TURN_BOUNDARY_TIMEOUT_MS, type PiBridgeEvent } from '../src/services/pi-transcript.js';
 import { PI_TURN_BOUNDARY_CUSTOM_TYPE } from '../src/adapters/cli/pi-turn-boundary-extension.js';
 import { shouldEmitEmptyCompletedBridgeFallback } from '../src/services/bridge-fallback-gate.js';
 
@@ -822,5 +822,109 @@ describe('drainPiTranscript: queued input and settle markers', () => {
     const events = drainAll(path).filter(ev => ev.kind !== 'cot');
     expect(events.map(ev => ev.kind)).toEqual(['user', 'input_queued', 'user', 'assistant_final', 'cli_settled']);
     expect(events[1]).toMatchObject({ timestampMs: Date.parse('2026-08-03T05:13:41.000Z'), sourceSessionId: SESSION_ID });
+  });
+});
+
+describe('drainPiTranscript & readLatestPiRuntime: per-turn model propagation', () => {
+  beforeEach(() => { rmSync(ROOT, { recursive: true, force: true }); resetPiPendingTurnState(); });
+  afterEach(() => { rmSync(ROOT, { recursive: true, force: true }); resetPiPendingTurnState(); });
+
+  it('captures per-turn replyModel across mid-session model switches and tracks latestModel', () => {
+    const path = writeTranscript([
+      sessionHeader(),
+      { type: 'model_change', timestamp: '2026-08-03T05:13:01.000Z', provider: 'relay', modelId: 'deepseek-4.1-flash' },
+      userMsg('turn one', '2026-08-03T05:13:10.000Z'),
+      {
+        type: 'message',
+        timestamp: '2026-08-03T05:13:12.000Z',
+        message: { role: 'assistant', provider: 'relay', model: 'deepseek-4.1-flash', content: [{ type: 'text', text: 'first answer' }], stopReason: 'stop' },
+      },
+      { type: 'model_change', timestamp: '2026-08-03T05:13:20.000Z', provider: 'relay', modelId: 'gpt-6.2-sol' },
+      userMsg('turn two', '2026-08-03T05:13:21.000Z'),
+      {
+        type: 'message',
+        timestamp: '2026-08-03T05:13:23.000Z',
+        message: { role: 'assistant', provider: 'relay', model: 'gpt-6.2-sol', content: [{ type: 'text', text: 'second answer' }], stopReason: 'stop' },
+      },
+    ]);
+    const drained = drainPiTranscript(path, 0);
+    const finals = drained.events.filter(ev => ev.kind === 'assistant_final');
+    expect(finals.map(ev => ({ text: ev.text, replyModel: ev.replyModel }))).toEqual([
+      { text: 'first answer', replyModel: 'deepseek-4.1-flash' },
+      { text: 'second answer', replyModel: 'gpt-6.2-sol' },
+    ]);
+    expect(drained.latestModel).toBe('gpt-6.2-sol');
+    expect(readLatestPiRuntime(path)).toEqual({ model: 'gpt-6.2-sol' });
+  });
+
+  it('preserves replyModel on held error flushes and ignores empty or synthetic model placeholders', () => {
+    const path = writeTranscript([
+      sessionHeader(),
+      turnSettled(null, '2026-08-03T05:13:00.000Z'),
+      userMsg('synthetic turn', '2026-08-03T05:13:01.000Z'),
+      {
+        type: 'message',
+        timestamp: '2026-08-03T05:13:02.000Z',
+        message: { role: 'assistant', model: '<synthetic>', content: [{ type: 'text', text: 'ok' }], stopReason: 'stop' },
+      },
+      userMsg('failing turn', '2026-08-03T05:13:10.000Z'),
+      {
+        type: 'message',
+        id: 'err-1',
+        timestamp: '2026-08-03T05:13:11.000Z',
+        message: { role: 'assistant', model: 'deepseek-4.1-flash', content: [], stopReason: 'error', errorMessage: 'gateway 502' },
+      },
+      turnSettled('error', '2026-08-03T05:13:12.000Z'),
+    ]);
+    const drained = drainPiTranscript(path, 0);
+    const finals = drained.events.filter(ev => ev.kind === 'assistant_final');
+    expect(finals).toHaveLength(2);
+    expect(finals[0].replyModel).toBeUndefined();
+    expect(finals[1].terminalStatus).toBe('failed');
+    expect(finals[1].replyModel).toBe('deepseek-4.1-flash');
+    expect(drained.latestModel).toBe('deepseek-4.1-flash');
+  });
+
+  it('reads mid-turn toolUse and model_change records while ignoring an incomplete trailing line', () => {
+    const path = writeTranscript([
+      sessionHeader(),
+      { type: 'model_change', timestamp: '2026-08-03T05:13:01.000Z', provider: 'relay', modelId: 'deepseek-4.1-flash' },
+      userMsg('run send', '2026-08-03T05:13:10.000Z'),
+      {
+        type: 'message',
+        timestamp: '2026-08-03T05:13:11.000Z',
+        message: {
+          role: 'assistant',
+          model: 'claude-sonnet-4-6',
+          content: [{ type: 'toolCall', name: 'bash', arguments: { command: 'botmux send --response-kind final hi' } }],
+          stopReason: 'toolUse',
+        },
+      },
+    ]);
+    appendFileSync(path, '{"type":"model_change","modelId":"partial-unterminated-model"');
+    expect(readLatestPiRuntime(path)).toEqual({ model: 'claude-sonnet-4-6' });
+
+    const drained = drainPiTranscript(path, 0);
+    expect(drained.latestModel).toBe('claude-sonnet-4-6');
+    expect(drained.events.filter(ev => ev.kind === 'assistant_final')).toHaveLength(0);
+
+    const switchOnlyPath = writeTranscript([
+      sessionHeader(),
+      { type: 'model_change', timestamp: '2026-08-03T05:13:01.000Z', provider: 'relay', modelId: 'deepseek-4.1-flash' },
+      { type: 'model_change', timestamp: '2026-08-03T05:13:05.000Z', provider: 'relay', modelId: 'gemini-4-neon' },
+    ]);
+    expect(readLatestPiRuntime(switchOnlyPath)).toEqual({ model: 'gemini-4-neon' });
+    expect(readLatestPiRuntime(join(ROOT, 'does-not-exist.jsonl'))).toEqual({});
+  });
+
+  it('gates structured-bridge replyRuntime propagation to ordinary Pi turns and adopt turns', () => {
+    expect(resolveStructuredBridgeReplyRuntime({ replyModel: 'deepseek-4.1-flash' }, { adoptMode: false, cliId: 'pi' }))
+      .toEqual({ replyModel: 'deepseek-4.1-flash' });
+    expect(resolveStructuredBridgeReplyRuntime({ replyModel: 'gpt-6.2-sol', replyReasoningEffort: 'high' }, { adoptMode: false, cliId: 'codex' }))
+      .toEqual({});
+    expect(resolveStructuredBridgeReplyRuntime({ replyModel: 'gpt-6.2-sol', replyReasoningEffort: 'high' }, { adoptMode: true, cliId: 'codex' }))
+      .toEqual({ replyModel: 'gpt-6.2-sol', replyReasoningEffort: 'high' });
+    expect(resolveStructuredBridgeReplyRuntime({ replyModel: '   ' }, { adoptMode: true, cliId: 'pi' }))
+      .toEqual({});
   });
 });

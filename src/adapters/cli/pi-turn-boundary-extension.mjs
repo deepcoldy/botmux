@@ -37,6 +37,9 @@ function writeSessionState(event, ctx) {
     }
     if (!sessionId || typeof sessionId !== 'string') return;
     const reason = typeof event?.reason === 'string' && event.reason ? event.reason : undefined;
+    const selectedModel = ctx?.model ?? event?.model;
+    const runtimeModel = typeof selectedModel?.id === 'string' && selectedModel.id.trim()
+      && selectedModel.id.trim() !== '<synthetic>' ? selectedModel.id.trim() : undefined;
     // This offset is taken BEFORE our declaration marker and before any later
     // user turn. It is the exact boundary between resumed history and records
     // produced by the session that just started, even when the worker attaches late.
@@ -48,6 +51,7 @@ function writeSessionState(event, ctx) {
       sessionId,
       ...(typeof sessionFile === 'string' && sessionFile ? { sessionFile } : {}),
       ...(sessionFileOffset !== undefined ? { sessionFileOffset } : {}),
+      ...(runtimeModel ? { runtimeModel } : {}),
       ...(reason ? { reason } : {}),
       updatedAtMs: Date.now(),
     });
@@ -223,6 +227,17 @@ export default function registerBotmuxTurnBoundaryExtension(pi) {
     } catch { /* ignore */ }
     entryBaseline = snapshotEntryBaseline(ctx);
   });
+
+  try {
+    pi.on('model_select', (event, ctx) => {
+      writeSessionState({ ...event, reason: event?.source === 'restore' ? 'model-restore' : 'model-select' }, ctx);
+    });
+  } catch { /* 不支持 model_select 的旧版 pi：保持原有 session_start 行为 */ }
+  try {
+    pi.on('session_tree', (event, ctx) => {
+      writeSessionState({ ...event, reason: 'tree' }, ctx);
+    });
+  } catch { /* 不支持 session_tree 的旧版 pi：保持原有 session_start 行为 */ }
 
   pi.on('agent_end', (event, ctx) => {
     const stopReason = lastAssistantStopReason(event);

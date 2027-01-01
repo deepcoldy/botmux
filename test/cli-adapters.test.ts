@@ -300,7 +300,7 @@ describe('pi turn-boundary extension: queued input marker', () => {
         },
         appendEntry: vi.fn(),
       } as any);
-      expect(Object.keys(handlers).sort()).toEqual(['agent_end', 'agent_settled', 'before_agent_start', 'session_start']);
+      expect(Object.keys(handlers).sort()).toEqual(['agent_end', 'agent_settled', 'before_agent_start', 'model_select', 'session_start', 'session_tree']);
     });
   }
 });

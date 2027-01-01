@@ -683,7 +683,7 @@ import {
   SESSION_ID_FILENAME_RE,
   type PidFollowResult,
 } from './services/bridge-rotation-policy.js';
-import { CodexBridgeQueue, CodexMidTurnReplyCollector, CURSOR_BUSY_REFRESH_MAX_MS, codexBridgeEventRolloutOffset, preStartAttributionLeaseRemainingMs, pruneExpiredPreStartHeadsAndEmit, selectStaleRestoredJournalTurns, wholeInputHash, type CodexCotSupersededContext, type CodexPendingTurn } from './services/codex-bridge-queue.js';
+import { CodexBridgeQueue, CodexMidTurnReplyCollector, CURSOR_BUSY_REFRESH_MAX_MS, codexBridgeEventRolloutOffset, preStartAttributionLeaseRemainingMs, pruneExpiredPreStartHeadsAndEmit, resolveStructuredBridgeReplyRuntime, selectStaleRestoredJournalTurns, wholeInputHash, type CodexCotSupersededContext, type CodexPendingTurn } from './services/codex-bridge-queue.js';
 import { uncollectedTurnsNeedingNotice } from './services/structured-uncollected-notice.js';
 import { StructuredMissingFinalWatchdog } from './services/structured-missing-final.js';
 import {
@@ -724,6 +724,7 @@ import {
   piPersistentTranscriptDir,
   piPreviousTranscriptDir,
   piProfileTranscriptDir,
+  piRuntimeModelForAttach,
   piSessionIdFromPath,
   piSessionStateFilePath,
   piSessionUsesBotmuxDir,
@@ -3162,6 +3163,7 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   // its crash recovery while the worker itself remains alive. The same-process
   // proof still leaves delayed exits from a replaced backend in history.
   const sameProcessRuntimeObservation = msg.type === 'active_runtime'
+    || msg.type === 'pi_transcript_runtime'
     || msg.type === 'native_reasoning'
     || msg.type === 'claude_effort'
     || msg.type === 'model_fallback'
@@ -21094,6 +21096,20 @@ const codexServiceTierTracker = new CodexServiceTierTracker(
   snapshot => send({ type: 'codex_service_tier', snapshot }),
 );
 
+let publishedPiTranscriptRuntimePath: string | null | undefined;
+function publishPiTranscriptRuntime(path?: string): void {
+  if (path === undefined && publishedPiTranscriptRuntimePath === undefined) return;
+  const next = path ?? null;
+  if (next === publishedPiTranscriptRuntimePath) return;
+  const writableTreeRoot = path
+    ? claudeWritableTreeRoot(path, piSessionStateScratchMappings, lastInitConfig?.larkAppId)
+    : undefined;
+  publishedPiTranscriptRuntimePath = next;
+  if (typeof send === 'function') {
+    send({ type: 'pi_transcript_runtime', path: next, ...(writableTreeRoot ? { writableTreeRoot } : {}) });
+  }
+}
+
 function publishActiveRuntime(runtime: TraexRuntimeSnapshot & { mode?: string }, opts?: { seeded?: boolean }): void {
   const seeded = opts?.seeded === true;
   if (traexAutoModelRuntimeEligible() && runtime.model
@@ -28906,6 +28922,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     log(`Unified Grok baseline/recovery unavailable; will retry (${nativeId ?? 'unknown'}): ${error instanceof Error ? error.message : String(error)}`);
   };
   codexBridgeRolloutPath = rolloutPath;
+  if (structuredBridgeIs('pi')) publishPiTranscriptRuntime(rolloutPath);
   // The transcript path already names the chat. Start the thinking reader
   // here: a reattached Cursor session otherwise waits for the next write,
   // and a denied fd table may never have produced a pid→store.db hit. This
@@ -29083,6 +29100,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
         reasoningEffort: traex.latestReasoningEffort,
       });
     }
+    if (structuredBridgeIs('pi')) publishPiRuntimeForAttach(rolloutPath, true);
     log(`Codex bridge split-live: ${rolloutPath} (history=${history.length}, live=${live.length}, cutoff=${cutoff}, offset=${codexBridgeOffset})`);
     if (!antigravity) maybeEmitCodexAdoptPreamble(history);
   } else if (mode === 'split-live') {
@@ -29486,6 +29504,12 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
   ) {
     publishActiveRuntime(readLatestTraexRuntime(rolloutPath));
   }
+  if (structuredBridgeIs('pi') && mode !== 'split-live') {
+    // Both an empty new session and a positive-offset /resume have a native
+    // selection worth seeding now that live drain no longer guesses it from
+    // assistant records. Missing/stale proof still fails closed to no seed.
+    publishPiRuntimeForAttach(rolloutPath, false);
+  }
   if (mode === 'baseline-existing' && !scheduledRecoveryUsed && existsSync(rolloutPath)) {
     reconcileAntigravityDaemonStateAfterAttach(rolloutPath);
   }
@@ -29867,6 +29891,7 @@ function codexBridgeDetachFile(): void {
     codexBridgeWatcher = null;
   }
   codexBridgeRolloutPath = undefined;
+  publishPiTranscriptRuntime(undefined);
   codexBridgeOffset = 0;
   codexSubagentLimitTracker.clear();
   if (typeof clearCodexCapacityMonitor === 'function') clearCodexCapacityMonitor();
@@ -30781,6 +30806,35 @@ function readFreshPiSessionState(): ReturnType<typeof readPiSessionStateFile> {
   return state;
 }
 
+let publishedPiRuntimeObservationKey: string | undefined;
+
+function publishPiRuntimeForAttach(rolloutPath: string, splitLive: boolean): void {
+  const observed = readFreshPiSessionState();
+  const model = piRuntimeModelForAttach(observed, rolloutPath, piSessionStateScratchMappings
+    ? path => scratchViewPath(piSessionStateScratchMappings!, path)
+    : undefined);
+  if (!observed || !model) return;
+  const liveReason = observed.reason === 'model-select' || observed.reason === 'tree';
+  publishActiveRuntime({ model }, { seeded: !(splitLive || liveReason) });
+  publishedPiRuntimeObservationKey = [observed.updatedAtMs, observed.reason, observed.sessionId, model, rolloutPath].join(':');
+}
+
+/** Only native model/tree events are live runtime observations. A session_start
+ *  restore is seeded at attach instead, so history can never clear a new spawn's
+ *  stale launch fence. */
+function publishPiLiveRuntimeObservation(rolloutPath: string): void {
+  const observed = readFreshPiSessionState();
+  if (observed?.reason !== 'model-select' && observed?.reason !== 'tree') return;
+  const model = piRuntimeModelForAttach(observed, rolloutPath, piSessionStateScratchMappings
+    ? path => scratchViewPath(piSessionStateScratchMappings!, path)
+    : undefined);
+  if (!model) return;
+  const key = [observed.updatedAtMs, observed.reason, observed.sessionId, model, rolloutPath].join(':');
+  if (key === publishedPiRuntimeObservationKey) return;
+  publishActiveRuntime({ model });
+  publishedPiRuntimeObservationKey = key;
+}
+
 function currentPiObservedSessionId(): string | undefined {
   const state = readFreshPiSessionState();
   return state?.sessionId
@@ -31048,6 +31102,9 @@ function maybeFollowPiSessionRotation(): void {
     piPendingSessionOffset = action.fromOffset;
     log(`Pi session rotated${observed?.reason ? ` (${observed.reason})` : ''}: ${previousPath ?? 'unbound'} → pending ${action.sessionId}`);
     codexBridgeStartTimer();
+  }
+  if (action.kind === 'noop' && codexBridgeRolloutPath) {
+    publishPiLiveRuntimeObservation(codexBridgeRolloutPath);
   }
   if (!consumedRotationOrigin
     && (action.kind === 'attach-or-rotate' || action.kind === 'wait-pending')
@@ -33805,9 +33862,10 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         && typeof antigravityBackgroundReplyPreview !== 'undefined'
         && antigravityBackgroundReplyPreview.isPureSilent(turn.finalText ?? ''))
     );
-    const replyRuntime = adoptMode && turn.replyModel
-      ? { replyModel: turn.replyModel, ...(turn.replyReasoningEffort ? { replyReasoningEffort: turn.replyReasoningEffort } : {}) }
-      : {};
+    const replyRuntime = resolveStructuredBridgeReplyRuntime(turn, {
+      adoptMode,
+      cliId: lastInitConfig?.cliId,
+    });
     const sourceHermesSessionId = structuredBridgeIs('hermes') ? turn.sourceSessionId : undefined;
     const nextBoundaryMs = (i + 1 < ready.length ? ready[i + 1].markTimeMs : nextPendingMarkTimeMs);
     // A confirmed native abort still has uncertain effects; change only the
@@ -34552,6 +34610,8 @@ function stopCodexBridge(): void {
     clearInterval(codexBridgeTimer);
     codexBridgeTimer = null;
   }
+  publishPiTranscriptRuntime(undefined);
+  publishedPiRuntimeObservationKey = undefined;
   codexServiceTierTracker.detach();
   activeRuntimePublished = false;
   publishedActiveRuntimeSeeded = false;
@@ -53926,6 +53986,11 @@ async function spawnCliBody(
   });
   if (proxyError) throw new Error(proxyError + FROZEN_NETWORK_POLICY_HINT);
   const spawnGeneration = ++cliSpawnGeneration;
+  // Not every respawn passes through killCli()/stopCodexBridge(). Clear the
+  // previous generation's native path at the unified spawn boundary too;
+  // publishPiTranscriptRuntime(null → same path) will re-publish on reattach.
+  publishPiTranscriptRuntime(undefined);
+  publishedPiRuntimeObservationKey = undefined;
   if (typeof frozenCliEscalation !== 'undefined') frozenCliEscalation.reset(true);
   cursorSpawnDiscovery = undefined;
   bytedcliColdSandboxGeneration = undefined;

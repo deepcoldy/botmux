@@ -130,7 +130,7 @@ import { preStartDiagnosticDetail } from '../services/pre-start-diagnostic.js';
 import { existingImDeliveryOutput, recoverEmptyImReply, type ImRecoveryOutcome } from '../services/im-delivery-recovery.js';
 import { readImDeliveryRecoveryOrigin } from '../services/im-delivery-recovery-evidence.js';
 import { enqueueTurnTerminal } from '../services/turn-completion-events.js';
-import { lookupTurnNativeTurnId, rememberTurnNativeTurnId } from './turn-native-anchor.js';
+import { lookupTurnNativeTurnId, rememberTurnNativeTurnId, lookupTurnNativeSessionId, rememberTurnNativeSessionId } from './turn-native-anchor.js';
 import { canTalk, evaluateBotTalk, evaluateTalk, isKnownPeerBot, botCanRunDaemonCommand, humanCanRunDaemonCommand } from '../im/lark/event-dispatcher.js';
 import { cancelDeploymentContinuation, deploymentActivationConsumed, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
@@ -240,6 +240,8 @@ import { ensureSkills, ensureAskSkill, ensurePluginSkills, ensureWhiteboardSkill
 import { builtinSkillsOffered, shouldInstallGlobalSkills } from '../skills/injection-mode.js';
 import { whiteboardEnabled } from '../services/whiteboard-store.js';
 import { cliSupportsNativeUsage, resolveSessionTranscriptPath, traexHomeFromSpawn } from '../services/transcript-resolver.js';
+import { readResolvedPiLiveReplyModel } from '../services/pi-live-reply-model.js';
+import { piSessionIdFromPath } from '../services/pi-transcript.js';
 import { effectiveCodexInstanceBinding, resolveSessionFrozenCodexHome } from '../services/codex-instance-pool.js';
 import { confirmCodexModelLaunch, confirmCodexModelPinApplication, readCodexModelLaunchReceipt, readCodexModelSettingsCursor, refreshCodexModelSelection, recordCodexModelLaunch, resetCodexModelSelection, supportsCodexModelSelection } from '../services/codex-model-selection.js';
 import { mergeStatuslineAndCostIntoCardUsage } from '../services/card-statusline-merge.js';
@@ -1491,6 +1493,71 @@ export function getDaemonReplyCardUsageSnapshot(
   return withDaemonModelDisplayName(ds, withCardRuntimeIdentity(codexAppCardRuntime(ds, effectiveCliId), base, effectiveCliId));
 }
 
+/** Bounded tail lookup for a Pi session's live runtime model when an early
+ *  `botmux send --response-kind final` requests a render snapshot before the
+ *  worker's 1s transcript poller has published `active_runtime`. */
+interface PiLiveReplyModel {
+  model?: string;
+  /** Request-side native identity disagrees with every host-readable path.
+   *  Suppress the older base model rather than presenting it as this turn. */
+  suppressBaseModel?: boolean;
+}
+
+function readDaemonPiLiveReplyModel(
+  ds: DaemonSession,
+  turnId?: string,
+  dispatchAttempt?: number,
+): PiLiveReplyModel {
+  if ((ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner') return {};
+  const requested = lookupTurnNativeSessionId(ds, turnId, dispatchAttempt)?.toLowerCase();
+  // A turn-scoped early final has no safe global fallback. In particular, the
+  // pre-attach poll window has neither the new anchor nor the new path yet;
+  // suppress the older model until this exact turn is anchored.
+  if (turnId && !requested) return { suppressBaseModel: true };
+  const adoptedId = ds.session.projectImportSource === 'resume_import'
+    ? undefined
+    : ds.session.adoptedFrom?.sessionId ?? ds.adoptedFrom?.sessionId;
+  const durableId = ds.session.cliSessionId;
+  const unprovenAdopt = !!adoptedId
+    && (!durableId || durableId.toLowerCase() === adoptedId.toLowerCase());
+  const matchesRequest = (path: string | null | undefined): boolean => {
+    if (!requested) return true;
+    return !!path && piSessionIdFromPath(path)?.toLowerCase() === requested;
+  };
+  const current = ds.piTranscriptRuntime;
+  if (current && current.workerGeneration === ds.workerGeneration
+    && current.workerGeneration === ds.session.workerGeneration) {
+    // An adopt without a per-turn native anchor cannot borrow the current
+    // global session. This also covers state-file-free adopt poll gaps.
+    if (unprovenAdopt && !requested) return { suppressBaseModel: true };
+    const path = current.path;
+    if (!matchesRequest(path)) return { suppressBaseModel: true };
+    if (!path) return requested ? { suppressBaseModel: true } : {};
+    return { model: readResolvedPiLiveReplyModel({ path, writableTreeRoot: current.writableTreeRoot }) };
+  }
+  try {
+    // Compatibility with older workers that do not publish the current native
+    // path. An unchanged adopt id is not current-session proof; fail closed
+    // instead of displaying A after an unobserved A→B rotation.
+    if (unprovenAdopt) return { suppressBaseModel: true };
+    const resolved = resolveSessionTranscriptPath({
+      cliId: 'pi',
+      sessionId: ds.session.sessionId,
+      cliSessionId: durableId ?? adoptedId,
+      cwd: ds.workingDir
+        ?? ds.session.workingDir
+        ?? ds.session.adoptedFrom?.cwd
+        ?? ds.adoptedFrom?.cwd,
+      larkAppId: ds.larkAppId,
+      fresh: true,
+    });
+    if (!matchesRequest(resolved?.path)) return { suppressBaseModel: true };
+    return { model: readResolvedPiLiveReplyModel(resolved) };
+  } catch {
+    return requested || unprovenAdopt ? { suppressBaseModel: true } : {};
+  }
+}
+
 /** Presentation and timing have their own IPC/snapshot contract, separate from /usage. */
 export function getDaemonReplyCardRenderSnapshot(
   ds: DaemonSession,
@@ -1539,9 +1606,17 @@ export function getDaemonReplyCardRenderSnapshot(
   const usage = getDaemonReplyCardUsageSnapshot(ds, effectiveCliId, canQuote
     ? { replyQuote: { startedAtMs, settings, completedAtMs: duration === undefined ? undefined : startedAtMs + duration } }
     : undefined);
-  if (options.replyModel) {
-    usage.model = options.replyModel;
-    if (effectiveCliId === 'codex' || options.replyReasoningEffort) {
+  const resolvedCliId = effectiveCliId ?? ds.session.cliId ?? ds.adoptedFrom?.cliId;
+  const livePiReply = options.replyModel === undefined
+    && !options.finalTiming && resolvedCliId === 'pi' && (options.finalSend || !ds.statuslineActiveModelStale)
+    ? readDaemonPiLiveReplyModel(ds, options.turnId, options.dispatchAttempt)
+    : undefined;
+  const effectiveReplyModel = options.replyModel ?? livePiReply?.model;
+  if (livePiReply?.suppressBaseModel) {
+    usage.model = undefined;
+  } else if (effectiveReplyModel) {
+    usage.model = effectiveReplyModel;
+    if (resolvedCliId === 'codex' || options.replyReasoningEffort) {
       usage.reasoningEffort = options.replyReasoningEffort;
       usage.reasoningEffortSource = options.replyReasoningEffort ? 'last-execution' : undefined;
     }
@@ -38861,6 +38936,9 @@ function setupWorkerHandlers(
         if (msg.nativeTurnId && msg.turnId) {
           rememberTurnNativeTurnId(ds, msg.turnId, msg.dispatchAttempt, msg.nativeTurnId);
         }
+        if (msg.nativeSessionId && msg.turnId) {
+          rememberTurnNativeSessionId(ds, msg.turnId, msg.dispatchAttempt, msg.nativeSessionId);
+        }
         noteNativeAcceptedInputTurn(ds, msg.turnId, msg.dispatchAttempt, workerGeneration);
         if (observeDelivery(ds, msg)) publishWaitingStateChange(ds);
         observeCapacity(ds, ownerEpoch => observeExecutionCapacityInput(ds.larkAppId, ds.session.sessionId,
@@ -38917,6 +38995,9 @@ function setupWorkerHandlers(
         }
         if (msg.turnId && msg.nativeTurnId) {
           rememberTurnNativeTurnId(ds, msg.turnId, msg.dispatchAttempt, msg.nativeTurnId);
+        }
+        if (msg.turnId && msg.nativeSessionId) {
+          rememberTurnNativeSessionId(ds, msg.turnId, msg.dispatchAttempt, msg.nativeSessionId);
         }
         break;
       }
@@ -41710,6 +41791,28 @@ function setupWorkerHandlers(
           ...(msg.wikiIndexFingerprint ? { wikiIndexFingerprint: msg.wikiIndexFingerprint } : {}),
         };
         sessionStore.updateSession(ds.session);
+        break;
+      }
+
+      case 'pi_transcript_runtime': {
+        if (ds.worker !== worker
+          || ds.workerGeneration !== workerGeneration
+          || ds.session.workerGeneration !== workerGeneration) break;
+        if (effectiveCliId !== 'pi') {
+          ds.piTranscriptRuntime = undefined;
+          break;
+        }
+        if (msg.path === null) {
+          ds.piTranscriptRuntime = { path: null, workerGeneration };
+          break;
+        }
+        if (!isAbsolute(msg.path)
+          || (msg.writableTreeRoot !== undefined && !isAbsolute(msg.writableTreeRoot))) break;
+        ds.piTranscriptRuntime = {
+          path: msg.path,
+          ...(msg.writableTreeRoot ? { writableTreeRoot: msg.writableTreeRoot } : {}),
+          workerGeneration,
+        };
         break;
       }
 
