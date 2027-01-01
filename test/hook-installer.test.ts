@@ -12,6 +12,8 @@ import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'n
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
+import { PEER_SCAN_BUDGET_MS } from '../src/core/loopback-peer-process.js';
+import { NATIVE_WAKE_CLAIM_RETRY_MS } from '../src/services/claude-native-wake.js';
 import { botmuxShellCommand } from '../src/adapters/hook-command.js';
 import {
   cleanupTraexAskHooks,
@@ -337,9 +339,9 @@ describe('installHook — claude-settings', () => {
     let ups: any[] = settings.hooks?.UserPromptSubmit ?? [];
     const entry = ups.find((g) => g.hooks?.some((e: any) => e.command === promptCmd));
     expect(entry).toBeDefined();
-    // 无 matcher（对所有 prompt 生效），timeout 10s
+    // 无 matcher（对所有 prompt 生效），留出完整的进程归属扫描、worker ACK 与进程启动时间。
     expect(entry.matcher).toBeUndefined();
-    expect(entry.hooks[0].timeout).toBe(10);
+    expect(entry.hooks[0].timeout * 1000).toBeGreaterThan(PEER_SCAN_BUDGET_MS + NATIVE_WAKE_CLAIM_RETRY_MS);
     expect(hasInstalledPromptHook(hookInstall)).toBe(true);
 
     // 幂等：换 cli.js 绝对路径再装，应替换而非叠加

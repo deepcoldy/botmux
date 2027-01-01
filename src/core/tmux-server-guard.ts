@@ -526,7 +526,7 @@ export function probeTmuxOwner(
 
 export interface UnixListenerRow { inode: string; path: string; listening: boolean }
 
-const PROC_NET_UNIX_ROW_RE = /^\s*\S+\s+\S+\s+\S+\s+([0-9a-fA-F]+)\s+(\S+)\s+(\S+)\s+([1-9]\d*)(?:\s+(.*))?$/;
+const PROC_NET_UNIX_ROW_RE = /^\s*\S+\s+\S+\s+\S+\s+([0-9a-fA-F]+)\s+(\S+)\s+(\S+)\s+(\d+)(?:\s+(.*))?$/;
 
 interface ProcNetUnixParseResult {
   rows: UnixListenerRow[];
@@ -558,7 +558,16 @@ function parseProcNetUnixResult(text: string): ProcNetUnixParseResult {
       malformed = true;
       continue;
     }
-    rows.push({ inode, path, listening: state === '01' && (flags & UNIX_LISTEN_FLAGS) === UNIX_LISTEN_FLAGS });
+    const listening = state === '01' && (flags & UNIX_LISTEN_FLAGS) === UNIX_LISTEN_FLAGS;
+    // Inode 0 is a normal kernel state for a socket no descriptor refers to yet
+    // (a connection still waiting for accept) or any more (one being closed).
+    // Any process on the host can be in it, so it must not void the census. A
+    // LISTENING socket always has an inode; one without is not a row we trust.
+    if (/^0+$/.test(inode)) {
+      if (listening) malformed = true;
+      continue;
+    }
+    rows.push({ inode, path, listening });
   }
   return { rows, malformed };
 }

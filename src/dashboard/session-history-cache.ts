@@ -144,7 +144,12 @@ function persistableMessage(message: StructuredHistoryMessage): StructuredHistor
   if (!message || typeof message.messageId !== 'string' || !message.messageId) return undefined;
   // Reactions are hydrated independently; merge-forward children can be large
   // and are loaded on demand, so neither belongs in this lightweight snapshot.
-  const { reactions: _reactions, children: _children, ...withoutVolatileFields } = message;
+  const {
+    reactions: _reactions,
+    reactionsComplete: _reactionsComplete,
+    children: _children,
+    ...withoutVolatileFields
+  } = message;
   const projected = boundedJson(withoutVolatileFields) as StructuredHistoryMessage;
   try {
     if (Buffer.byteLength(JSON.stringify(projected), 'utf8') <= DAEMON_HISTORY_MESSAGE_MAX_BYTES) return projected;

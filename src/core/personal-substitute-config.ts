@@ -80,9 +80,9 @@ export function unprefixedPluginError(config: Pick<PersonalSubstituteGlobalConfi
   | 'allowExternal' | 'groupRequirePrefix' | 'dmRequirePrefix' | 'triggerPrefixes' | 'groupTriggerPrefixes' | 'dmTriggerPrefixes'>) {
   if (config.transport !== 'platform' || (config.inboundTransport !== 'plugin' && config.inboundTransport !== 'auto')) return;
   const dm = config.enableDm !== false && !requiresPersonalSubstitutePrefix(config, 'p2p');
-  if (config.allowExternal && (dm || (config.enableGroup !== false && !requiresPersonalSubstitutePrefix(config, 'group')))) {
-    return 'personalSubstitute_unprefixed_internal_required';
-  }
+  // Plugin/native bridge groups always require a prefix. Only DMs can still
+  // create an unprefixed plugin subscription that external chats must not widen.
+  if (config.allowExternal && dm) return 'personalSubstitute_unprefixed_internal_required';
   // Self chat shares the DM scope. A plugin may bind it after this save.
   if (dm && !hasFixedSelfChatSignature(config)) {
     return 'personalSubstitute_self_chat_signature_required';

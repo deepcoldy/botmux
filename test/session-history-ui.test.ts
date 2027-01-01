@@ -8,12 +8,12 @@ import { FeishuHistoryView } from '../src/dashboard/web/session-history/FeishuHi
 import { FeishuQuoteBar } from '../src/dashboard/web/session-history/FeishuQuoteBar.js';
 import { FeishuReactionBar } from '../src/dashboard/web/session-history/FeishuReactionBar.js';
 import { renderFeishuMarkdownHtml } from '../src/dashboard/web/session-history/markdown.js';
-import type { HistoryMessageItem, HistoryState } from '../src/dashboard/web/session-history/types.js';
+import type { HistoryMessageItem, HistoryReaction, HistoryState } from '../src/dashboard/web/session-history/types.js';
 import { t } from '../src/dashboard/web/ui.js';
 import { HistoryModal } from '../src/dashboard/web/sessions-page.js';
 import { buildGrantCard } from '../src/im/lark/card-builder.js';
 import { buildFailedPromptEditCard } from '../src/im/lark/failed-prompt-card.js';
-import { buildStructuredHistoryMessage } from '../src/dashboard/session-history-structured.js';
+import { aggregateMessageReactions, buildStructuredHistoryMessage } from '../src/dashboard/session-history-structured.js';
 import { store } from '../src/dashboard/web/store.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -294,7 +294,7 @@ describe('FeishuHistoryView & message renderers', () => {
         sessionId: 'sess-reactions', messages, onReply, onReactionsChange, onRefreshHistory,
         userBridge: {
           pluginId: 'legacy-bridge', displayName: 'Legacy', platform: 'lark', ready: true,
-          authenticated: true, capabilities: ['status', 'send', 'react'], user: { id: 'ou_actor', name: 'Actor' },
+          authenticated: true, capabilities: ['status', 'send', 'react'], user: { id: 'ou_actor', reactionOpenId: 'ou_actor', name: 'Actor' },
         },
       }));
     });
@@ -335,7 +335,7 @@ describe('FeishuHistoryView & message renderers', () => {
     vi.stubGlobal('fetch', fetchMock);
     const baseBridge = {
       pluginId: 'legacy-bridge', displayName: 'Legacy', platform: 'lark', ready: true,
-      authenticated: true, user: { id: 'ou_actor', name: 'Actor' },
+      authenticated: true, user: { id: 'ou_actor', reactionOpenId: 'ou_actor', name: 'Actor' },
     };
     const messages: HistoryMessageItem[] = [{
       messageId: 'om_legacy_reaction', msgType: 'text', content: 'legacy',
@@ -393,7 +393,7 @@ describe('FeishuHistoryView & message renderers', () => {
         userBridge: {
           pluginId: 'feature-bridge', displayName: 'Feature', platform: 'lark', ready: true,
           authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true, quote: false },
-          user: { id: 'ou_actor', name: 'Actor' },
+          user: { id: 'ou_actor', reactionOpenId: 'ou_actor', name: 'Actor' },
         },
       }));
     });
@@ -807,6 +807,247 @@ describe('FeishuHistoryView & message renderers', () => {
     expect(count()).toEqual(['1']);
   });
 
+  it.each(['1002384756', 'ou_actor'])('does not count a peer add during my POST as confirmation (%s)', async id => {
+    stubBrowserWindow();
+    const post = Promise.withResolvers<Response>();
+    const send = vi.fn((_url: string, _options: RequestInit) => post.promise);
+    vi.stubGlobal('fetch', send);
+    const bridge = {
+      pluginId: 'feature-bridge', displayName: 'Feature', platform: 'lark', ready: true,
+      authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
+      user: { id, ...(id.startsWith('ou_') ? { reactionOpenId: id } : {}), name: 'Actor' },
+    };
+    const render = (count: number) => React.createElement(FeishuReactionBar, {
+      sessionId: 'sess-peer', messageId: 'om_peer', bridge,
+      reactionsComplete: count <= 2,
+      reactions: [{
+        emojiType: 'DONE', count,
+        operators: ['ou_first', 'ou_peer'].slice(0, count).map(id => ({ id, type: 'user' })),
+      }],
+    });
+    await act(async () => { renderer = TestRenderer.create(render(1)); });
+    const pill = () => renderer!.root.findByProps({ className: 'fh-reaction-count' }).parent!;
+    await act(async () => { pill().props.onClick(); });
+    await act(async () => { renderer!.update(render(2)); }); // Peer reacted, POST still pending.
+    await act(async () => { post.resolve(Response.json({ ok: true })); });
+    expect(pill().props.disabled).toBe(true);
+    expect(pill().props['aria-pressed']).toBe(true);
+    await act(async () => { pill().props.onClick(); });
+    expect(send).toHaveBeenCalledTimes(1);
+
+    // A fresh array can still be the same stale peer-only snapshot. With
+    // comparable ids, a complete list rules out confirmation by count.
+    await act(async () => { renderer!.update(render(2)); });
+    expect(pill().props['aria-pressed']).toBe(true);
+    if (id === 'ou_actor') {
+      expect(pill().props.disabled).toBe(true);
+      await act(async () => { pill().props.onClick(); });
+      expect(send).toHaveBeenCalledTimes(1);
+    } else {
+      // Numeric ids cannot be matched. The count may already include our
+      // change, so never require one more increment to enable removal.
+      expect(pill().props.disabled).toBe(false);
+    }
+
+    // The post-success refresh includes our count but may truncate operators.
+    await act(async () => { renderer!.update(render(3)); });
+    expect(pill().props.disabled).toBe(false);
+    expect(pill().props['aria-pressed']).toBe(true);
+    await act(async () => { pill().props.onClick(); });
+    expect(send.mock.calls.map(([, opts]) => JSON.parse(String(opts.body)).action)).toEqual(['add', 'remove']);
+    expect(renderer!.root.findByProps({ className: 'fh-reaction-count' }).children).toEqual(['2']);
+  });
+
+  it('keeps an unconfirmed self-add marker across a stale complete peer-only list (ou_)', async () => {
+    stubBrowserWindow();
+    const fetchMock = vi.fn(async () => Response.json({ ok: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    const bridge = {
+      pluginId: 'feature-bridge', displayName: 'Feature', platform: 'lark', ready: true,
+      authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
+      user: { id: 'ou_actor', reactionOpenId: 'ou_actor', name: 'Actor' },
+    };
+    const render = (count: number, ids: string[], reactionsComplete: boolean) => React.createElement(FeishuReactionBar, {
+      sessionId: 'sess-complete-list', messageId: 'om_complete', bridge, reactionsComplete,
+      reactions: [{
+        emojiType: 'DONE', count,
+        operators: ids.map(id => ({ id, type: 'user' })),
+      }],
+    });
+    await act(async () => { renderer = TestRenderer.create(render(1, ['ou_other'], true)); });
+    const pill = () => renderer!.root.findByProps({ className: 'fh-reaction-count' }).parent!;
+
+    await act(async () => { pill().props.onClick(); });
+    await flushMicrotasks();
+
+    // A truncated post-success list can confirm the add by count and arm remove.
+    await act(async () => { renderer!.update(render(2, ['ou_other'], false)); });
+    expect(pill().props.disabled).toBe(false);
+    expect(pill().props['aria-pressed']).toBe(true);
+
+    // A stale peer-only complete list has never precisely confirmed our add.
+    // It must not turn the successful add back into a duplicate add request.
+    await act(async () => { renderer!.update(render(2, ['ou_other', 'ou_peer'], true)); });
+    expect(pill().props['aria-pressed']).toBe(true);
+    await act(async () => { pill().props.onClick(); });
+    expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).action)).toEqual(['add', 'remove']);
+  });
+
+  it('clears an exact-confirmed marker on complete absence without reviving it on a partial list', async () => {
+    stubBrowserWindow();
+    const fetchMock = vi.fn(async () => Response.json({ ok: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    const bridge = {
+      pluginId: 'feature-bridge', displayName: 'Feature', platform: 'lark', ready: true,
+      authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
+      user: { id: 'ou_actor', reactionOpenId: 'ou_actor', name: 'Actor' },
+    };
+    const render = (count: number, ids: string[], reactionsComplete: boolean) => React.createElement(FeishuReactionBar, {
+      sessionId: 'sess-confirmed-revoke', messageId: 'om_confirmed_revoke', bridge, reactionsComplete,
+      reactions: [{ emojiType: 'DONE', count, operators: ids.map(id => ({ id, type: 'user' })) }],
+    });
+    await act(async () => { renderer = TestRenderer.create(render(2, ['ou_other', 'ou_peer'], true)); });
+    const pill = () => renderer!.root.findByProps({ className: 'fh-reaction-count' }).parent!;
+    await act(async () => { pill().props.onClick(); });
+
+    // Exact identity confirms this round. A later complete list without us can
+    // represent a real external removal and permanently clears the marker.
+    await act(async () => { renderer!.update(render(3, ['ou_other', 'ou_peer', 'ou_actor'], true)); });
+    expect(pill().props.disabled).toBe(false);
+    await act(async () => { renderer!.update(render(2, ['ou_other', 'ou_peer'], true)); });
+    expect(pill().props['aria-pressed']).toBe(false);
+
+    // Same current count, but truncated operators: the old remove marker must
+    // not reappear; the user can add again.
+    await act(async () => { renderer!.update(render(2, ['ou_other'], false)); });
+    expect(pill().props['aria-pressed']).toBe(false);
+    await act(async () => { pill().props.onClick(); });
+    expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).action)).toEqual(['add', 'add']);
+  });
+
+  it('uses count reconciliation for an ou_ bridge id without same-app proof', async () => {
+    stubBrowserWindow();
+    const fetchMock = vi.fn(async () => Response.json({ ok: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    const bridge = {
+      pluginId: 'feature-bridge', displayName: 'Feature', platform: 'lark', ready: true,
+      authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
+      user: { id: 'ou_actor_bridge_app', name: 'Actor' },
+    };
+    const render = (count: number, ids: string[]) => React.createElement(FeishuReactionBar, {
+      sessionId: 'sess-cross-app', messageId: 'om_cross_app', bridge, reactionsComplete: true,
+      reactions: [{
+        emojiType: 'DONE', count,
+        operators: ids.map(id => ({ id, type: 'user' })),
+      }],
+    });
+    await act(async () => { renderer = TestRenderer.create(render(1, ['ou_other'])); });
+    const pill = () => renderer!.root.findByProps({ className: 'fh-reaction-count' }).parent!;
+    await act(async () => { pill().props.onClick(); });
+
+    // Dashboard app B sees this user as ou_actor_dashboard_app, not the raw
+    // bridge app A id. The count fallback still unlocks the successful round.
+    await act(async () => { renderer!.update(render(2, ['ou_other', 'ou_actor_dashboard_app'])); });
+    expect(pill().props.disabled).toBe(false);
+    expect(pill().props['aria-pressed']).toBe(true);
+    await act(async () => { pill().props.onClick(); });
+    expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).action)).toEqual(['add', 'remove']);
+  });
+
+  it('retains count reconciliation when bounded pagination makes completeness false', async () => {
+    stubBrowserWindow();
+    const fetchMock = vi.fn(async () => Response.json({ ok: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    const bridge = {
+      pluginId: 'feature-bridge', displayName: 'Feature', platform: 'lark', ready: true,
+      authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
+      user: { id: 'ou_actor', reactionOpenId: 'ou_actor', name: 'Actor' },
+    };
+    const items = (count: number) => Array.from({ length: count }, (_, i) => ({
+      emojiType: 'DONE', operatorId: `ou_${i}`, operatorType: 'user', reactionId: `r_${i}`,
+    }));
+    const initial = aggregateMessageReactions(items(99));
+    const cappedAfterAdd = aggregateMessageReactions(items(101).slice(0, 100));
+    expect(cappedAfterAdd[0]).toMatchObject({ count: 100 });
+    expect(cappedAfterAdd[0]?.operators).toHaveLength(100);
+
+    const render = (reactions: typeof initial, reactionsComplete: boolean) => React.createElement(FeishuReactionBar, {
+      sessionId: 'sess-capped', messageId: 'om_capped', bridge, reactions, reactionsComplete,
+    });
+    await act(async () => { renderer = TestRenderer.create(render(initial, true)); });
+    const pill = () => renderer!.root.findByProps({ className: 'fh-reaction-count' }).parent!;
+    await act(async () => { pill().props.onClick(); });
+    await act(async () => { renderer!.update(render(cappedAfterAdd, false)); });
+    expect(pill().props.disabled).toBe(false);
+    await act(async () => { pill().props.onClick(); });
+    expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).action)).toEqual(['add', 'remove']);
+  });
+
+  it.each([true, false] as const)('uses message completeness to distinguish empty removal from unknown empty (complete=%s)', async reactionsComplete => {
+    stubBrowserWindow();
+    const fetchMock = vi.fn(async () => Response.json({ ok: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    const bridge = {
+      pluginId: 'feature-bridge', displayName: 'Feature', platform: 'lark', ready: true,
+      authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
+      user: { id: 'ou_actor', reactionOpenId: 'ou_actor', name: 'Actor' },
+    };
+    const render = (reactions: HistoryReaction[], reactionsComplete: boolean) => React.createElement(FeishuReactionBar, {
+      sessionId: 'sess-empty-revoke', messageId: 'om_empty_revoke', bridge, reactions, reactionsComplete,
+    });
+    const initial: HistoryReaction[] = [{ emojiType: 'DONE', count: 1, operators: [{ id: 'ou_other', type: 'user' }] }];
+    await act(async () => { renderer = TestRenderer.create(render(initial, true)); });
+    const pill = () => renderer!.root.findByProps({ className: 'fh-reaction-count' }).parent!;
+    await act(async () => { pill().props.onClick(); });
+    await act(async () => {
+      renderer!.update(render([{
+        emojiType: 'DONE', count: 2,
+        operators: [{ id: 'ou_other', type: 'user' }, { id: 'ou_actor', type: 'user' }],
+      }], true));
+    });
+    expect(pill().props.disabled).toBe(false);
+
+    // External removal deletes the last DONE. A complete empty snapshot revokes
+    // the marker; an error/unknown empty snapshot must preserve it.
+    await act(async () => { renderer!.update(render([], reactionsComplete)); });
+    const tool = renderer!.root.findByProps({ className: 'fh-reaction-tool' });
+    await act(async () => { tool.props.onClick(); });
+    const paletteDone = renderer!.root.findAllByType('button').find(button =>
+      String(button.props['aria-label'] ?? '').includes('DONE'))!;
+    expect(paletteDone.props['aria-pressed']).toBe(!reactionsComplete);
+    await act(async () => { paletteDone.props.onClick(); });
+    expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).action)).toEqual(
+      reactionsComplete ? ['add', 'add'] : ['add', 'remove'],
+    );
+  });
+
+  it('revokes an exact-confirmed marker for a legacy complete nonempty list without metadata', async () => {
+    stubBrowserWindow();
+    const fetchMock = vi.fn(async () => Response.json({ ok: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    const bridge = {
+      pluginId: 'feature-bridge', displayName: 'Feature', platform: 'lark', ready: true,
+      authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
+      user: { id: 'ou_actor', reactionOpenId: 'ou_actor', name: 'Actor' },
+    };
+    const render = (count: number, ids: string[]) => React.createElement(FeishuReactionBar, {
+      sessionId: 'sess-legacy-revoke', messageId: 'om_legacy_revoke', bridge,
+      reactions: [{ emojiType: 'DONE', count, operators: ids.map(id => ({ id, type: 'user' })) }],
+    });
+    await act(async () => { renderer = TestRenderer.create(render(1, ['ou_other'])); });
+    const pill = () => renderer!.root.findByProps({ className: 'fh-reaction-count' }).parent!;
+    await act(async () => { pill().props.onClick(); });
+    await act(async () => { renderer!.update(render(2, ['ou_other', 'ou_actor'])); });
+    expect(pill().props.disabled).toBe(false);
+
+    // Old server shape: no completeness bit, but this round was exact-confirmed
+    // and the remaining nonempty list still has one operator per count.
+    await act(async () => { renderer!.update(render(1, ['ou_other'])); });
+    expect(pill().props['aria-pressed']).toBe(false);
+    await act(async () => { pill().props.onClick(); });
+    expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).action)).toEqual(['add', 'add']);
+  });
+
   it.each(['before', 'after'] as const)('reconciles my add when another user removes the same emoji (%s the POST resolves)', async when => {
     stubBrowserWindow();
     let accept!: (response: Response) => void;
@@ -815,7 +1056,7 @@ describe('FeishuHistoryView & message renderers', () => {
     const bridge = {
       pluginId: 'feature-bridge', displayName: 'Feature', platform: 'lark', ready: true,
       authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
-      user: { id: 'ou_actor', name: 'Actor' },
+      user: { id: 'ou_actor', reactionOpenId: 'ou_actor', name: 'Actor' },
     };
     const render = (id: string, type = 'user') => React.createElement(FeishuHistoryView, {
       sessionId: 'sess-swap', userBridge: bridge,
@@ -862,7 +1103,7 @@ describe('FeishuHistoryView & message renderers', () => {
     const bridge = {
       pluginId: 'feature-bridge', displayName: 'Feature', platform: 'lark', ready: true,
       authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
-      user: { id: 'ou_actor', name: 'Actor' },
+      user: { id: 'ou_actor', reactionOpenId: 'ou_actor', name: 'Actor' },
     };
     const messages: HistoryMessageItem[] = [{
       messageId: 'om_identity', msgType: 'text', content: 'identity',
@@ -928,7 +1169,7 @@ describe('FeishuHistoryView & message renderers', () => {
     const bridge = {
       pluginId: 'feature-bridge', displayName: 'Feature', platform: 'lark', ready: true,
       authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
-      user: { id: 'ou_actor', name: 'Actor' },
+      user: { id: 'ou_actor', reactionOpenId: 'ou_actor', name: 'Actor' },
     };
     const render = (reactions: typeof hydrated) => React.createElement(FeishuHistoryView, {
       sessionId: 'sess-overlap', onReactionsChange, userBridge: bridge,
@@ -967,7 +1208,7 @@ describe('FeishuHistoryView & message renderers', () => {
     const bridge = {
       pluginId: 'feature-bridge', displayName: 'Feature', platform: 'lark', ready: true,
       authenticated: true, capabilities: ['status', 'send', 'react'], features: { react: true },
-      user: { id: 'ou_actor', name: 'Actor' },
+      user: { id: 'ou_actor', reactionOpenId: 'ou_actor', name: 'Actor' },
     };
     const reactions = [{ emojiType: 'DONE', count: 1, operators: [{ id: 'ou_actor', type: 'user' }] }];
     const render = (messageId: string, value?: typeof reactions) => React.createElement(FeishuHistoryView, {

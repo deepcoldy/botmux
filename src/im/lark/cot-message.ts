@@ -1078,7 +1078,13 @@ export function sanitizeCotText(text: string, stripSentinels = true): string {
 
 function hasVisibleCotEntries(entries: readonly CotEntry[], showThinking: boolean, stripSentinels = true): boolean {
   return entries.some(entry => {
-    if (entry.kind === 'thinking') return showThinking;
+    if (entry.kind === 'thinking') {
+      // The terminal cap ellipsis is a size-limit notice rather than private
+      // reasoning: admit it even when thinking is hidden, otherwise a cap-only
+      // snapshot creates no bubble and the renderer's visible-text fallback is
+      // unreachable (old workers / a live `/cot thinking off`).
+      return showThinking || entry.text === '…';
+    }
     if (entry.kind === 'text') return sanitizeCotText(entry.text, stripSentinels).length > 0;
     return true;
   });
@@ -1555,6 +1561,8 @@ function toolMeta(name: string): { icon: string; labelKey: string } {
   if (n.includes('write') || n.includes('edit') || n.includes('patch')) return { icon: 'write', labelKey: 'cot.tool.write' };
   if (n.includes('read') || n.includes('notebook')) return { icon: 'read', labelKey: 'cot.tool.read' };
   if (n.includes('grep') || n.includes('glob') || n.includes('search') || n.includes('fetch')) return { icon: 'search', labelKey: 'cot.tool.search' };
+  if (n.includes('subagent')) return { icon: 'task', labelKey: 'cot.tool.subagent' };
+  if (n === 'swarm' || n.startsWith('swarm_') || n.endsWith('_swarm')) return { icon: 'task', labelKey: 'cot.tool.swarm' };
   if (n.includes('task') || n.includes('todo') || n.includes('plan')) return { icon: 'task', labelKey: 'cot.tool.task' };
   return { icon: 'default', labelKey: 'cot.tool.default' };
 }
@@ -1894,7 +1902,25 @@ function rewriteCotSidebarLinks(text: string, larkAppId: string): string {
 
 function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index: number): CotEvent[] {
   if (entry.kind === 'thinking') {
-    if (!cotThinkingEnabled(ds)) return [];
+    if (!cotThinkingEnabled(ds)) {
+      // Preserve the worker's terminal cap ellipsis even when internal thinking
+      // is hidden (e.g. live `/cot thinking off` or older workers), so users
+      // still see that the timeline reached its size cap instead of freezing silently.
+      if (entry.text !== '…') return [];
+      const mid = textId(state, index);
+      const events: CotEvent[] = [];
+      if (state.reasoningOpenId) {
+        events.push(ev('REASONING_END', { messageId: state.reasoningOpenId }, state));
+        state.reasoningOpenId = undefined;
+      }
+      state.lastParentId = mid;
+      events.push(
+        ev('TEXT_MESSAGE_START', { messageId: mid, role: 'assistant' }, state),
+        ...contentDeltaEvents('TEXT_MESSAGE_CONTENT', mid, '…', state),
+        ev('TEXT_MESSAGE_END', { messageId: mid }, state),
+      );
+      return events;
+    }
     const mid = reasoningId(state, index);
     const events: CotEvent[] = [];
     if (!state.reasoningOpenId) {

@@ -81,7 +81,11 @@ export function inboundPolicy(config: InboundPolicyConfig): ImUserBridgeEffectiv
       ...(config.enableDm === false ? [] : dm),
     ])],
     ...(split ? { groupTriggerPrefixes: group, dmTriggerPrefixes: dm } : {}),
-    groupRequirePrefix: group.length > 0 && config.groupRequirePrefix !== false,
+    // A bridge group cannot prove Bot membership. Always require a valid group
+    // prefix at the reader too; with no prefixes this fails closed instead of
+    // turning the group into an unprefixed subscription. Bot WS groups do not
+    // use this policy and retain groupRequirePrefix=false / empty-list opt-outs.
+    groupRequirePrefix: true,
     dmRequirePrefix: dm.length > 0 && config.dmRequirePrefix !== false,
   };
 }

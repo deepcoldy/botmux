@@ -6490,6 +6490,137 @@ describe('GET /api/sessions', () => {
     }
   });
 
+  it('posts the resume notice but no card write when an owner-DM conflict preserves the current card', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-resume-preserved-'));
+    const previousDir = config.session.dataDir;
+    const previousRegistry = workerPool.getActiveSessionsRegistry();
+    const registry = new Map<string, any>();
+    const replySpy = vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_resume_notice' as any);
+    const deleteSpy = vi.spyOn(larkClient, 'deleteMessage').mockResolvedValue(true as any);
+    const appId = 'cli_resume_preserved';
+    try {
+      config.session.dataDir = dir;
+      registerBot({ larkAppId: appId, larkAppSecret: 'secret', cliId: 'claude-code' });
+      setLarkAppId(appId);
+      sessionStore.init(appId);
+      workerPool.setActiveSessionsRegistry(registry);
+      const row = sessionStore.createSession('oc_resume_preserved', 'om_resume_preserved', 'Preserved task', 'group');
+      Object.assign(row, {
+        larkAppId: appId,
+        cliId: 'claude-code',
+        scope: 'thread',
+        workingDir: dir,
+        streamCardId: 'om_owner_closed',
+        streamCardNonce: 'runtime-conflict-nonce',
+        ownerDmStreamCard: {
+          messageId: 'om_owner_closed', turnId: 'om_owner_turn', ownerOpenId: 'ou_owner', nonce: 'persisted-proof-nonce',
+        },
+      });
+      sessionStore.updateSession(row);
+      sessionStore.closeSession(row.sessionId);
+
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const response = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/${row.sessionId}/resume`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ reconcileStreamingCard: true }),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, sessionId: row.sessionId });
+      await vi.waitFor(() => expect(replySpy).toHaveBeenCalledTimes(1));
+
+      // The generic text notice is the only public write. The conflicted private
+      // card keeps its exact runtime and durable identities without a successor.
+      expect(replySpy).toHaveBeenCalledWith(appId, row.rootMessageId, expect.any(String), 'text', true);
+      expect(replySpy.mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(0);
+      expect(deleteSpy).not.toHaveBeenCalled();
+      const resumed = registry.get(sessionKey(row.rootMessageId, appId));
+      expect(resumed).toMatchObject({
+        streamCardId: 'om_owner_closed', streamCardNonce: 'runtime-conflict-nonce',
+        session: { status: 'active' },
+      });
+      expect(sessionStore.getSessionFresh(row.sessionId)).toMatchObject({
+        status: 'active', streamCardId: 'om_owner_closed', streamCardNonce: 'runtime-conflict-nonce',
+        ownerDmStreamCard: { messageId: 'om_owner_closed', nonce: 'persisted-proof-nonce' },
+      });
+    } finally {
+      replySpy.mockRestore();
+      deleteSpy.mockRestore();
+      if (handle) await handle.close();
+      handle = null;
+      workerPool.setActiveSessionsRegistry(previousRegistry);
+      sessionStore.init('test-app');
+      config.session.dataDir = previousDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('stays silent when close wins between resume announcement and owner-DM preservation', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-resume-preserved-close-race-'));
+    const previousDir = config.session.dataDir;
+    const previousRegistry = workerPool.getActiveSessionsRegistry();
+    const registry = new Map<string, any>();
+    const replySpy = vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_resume_notice' as any);
+    const deleteSpy = vi.spyOn(larkClient, 'deleteMessage').mockResolvedValue(true as any);
+    const appId = 'cli_resume_preserved_close_race';
+    let closeRace: Promise<unknown> | null = null;
+    let offEvents: (() => void) | undefined;
+    try {
+      config.session.dataDir = dir;
+      registerBot({ larkAppId: appId, larkAppSecret: 'secret', cliId: 'claude-code' });
+      setLarkAppId(appId);
+      sessionStore.init(appId);
+      workerPool.setActiveSessionsRegistry(registry);
+      const row = sessionStore.createSession('oc_resume_close_race', 'om_resume_close_race', 'Close race task', 'group');
+      Object.assign(row, {
+        larkAppId: appId,
+        cliId: 'claude-code',
+        scope: 'thread',
+        workingDir: dir,
+        streamCardId: 'om_owner_close_race',
+        streamCardNonce: 'runtime-conflict-nonce',
+        ownerDmStreamCard: {
+          messageId: 'om_owner_close_race', turnId: 'om_owner_turn', ownerOpenId: 'ou_owner', nonce: 'persisted-proof-nonce',
+        },
+      });
+      sessionStore.updateSession(row);
+      sessionStore.closeSession(row.sessionId);
+
+      // resumeSession announces the reactivated row immediately before returning
+      // to the route. Win the lifecycle race from that real announcement, before
+      // reconcileResumedStreamingCard classifies the conflicted owner-DM card.
+      offEvents = dashboardEventBus.subscribe(event => {
+        if (event.type === 'session.spawned' && event.body?.session?.sessionId === row.sessionId && !closeRace) {
+          closeRace = workerPool.closeSession(row.sessionId, { awaitWorkerExit: false });
+        }
+      });
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const response = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/${row.sessionId}/resume`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ reconcileStreamingCard: true }),
+      });
+      expect(response.status).toBe(200);
+      expect(closeRace).not.toBeNull();
+      if (closeRace) await closeRace;
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(sessionStore.getSessionFresh(row.sessionId)?.status).toBe('closed');
+      expect(replySpy).not.toHaveBeenCalled();
+      expect(deleteSpy).not.toHaveBeenCalled();
+    } finally {
+      offEvents?.();
+      replySpy.mockRestore();
+      deleteSpy.mockRestore();
+      if (handle) await handle.close();
+      handle = null;
+      workerPool.setActiveSessionsRegistry(previousRegistry);
+      sessionStore.init('test-app');
+      config.session.dataDir = previousDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('clears the startup restore-failure marker on close then resume so the stale label cannot return', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-restore-failure-lifecycle-'));
     const previousDir = config.session.dataDir;

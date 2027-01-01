@@ -4,6 +4,7 @@ import {
   durableLarkMessageEvent,
   enqueueDurableLarkMessage,
   observeDurableLarkMessageClaim,
+  parseDurableLarkMessageClaim,
 } from '../src/services/durable-inbox-shadow.js';
 
 describe('durable Lark inbox shadow', () => {
@@ -105,6 +106,26 @@ describe('durable Lark inbox shadow', () => {
       eventId: 'im.message.updated_v1:cli_1:evt_edit_1',
       messageId: 'om_1',
     });
+  });
+
+  it('revalidates authoritative recall metadata against its exact routing chat', () => {
+    const event = durableLarkMessageEvent({
+      larkAppId: 'cli_1',
+      eventType: 'lark.im.message.updated_v1',
+      eventId: 'im.message.updated_v1:cli_1:evt_edit_gone',
+      partitionKey: 'lark-message-routing:cli_1:oc_1',
+      authoritativeRecall: true,
+      data: { event_id: 'evt_edit_gone', message: { message_id: 'om_1', chat_id: 'oc_1' } },
+      now: 10,
+    });
+    expect(parseDurableLarkMessageClaim({
+      event, workerId: 'worker-1', claimEpoch: 1, claimUntil: 100, attempts: 1,
+    })).toMatchObject({ messageId: 'om_1', authoritativeRecall: true });
+
+    expect(() => parseDurableLarkMessageClaim({
+      event: { ...event, partitionKey: 'lark-message-routing:cli_1:oc_other' },
+      workerId: 'worker-1', claimEpoch: 1, claimUntil: 100, attempts: 1,
+    })).toThrow(/invalid recall confirmation/);
   });
 
   it('persists and revalidates a recalled-message event for primary processing', () => {

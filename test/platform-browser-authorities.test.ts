@@ -88,6 +88,31 @@ describe('platformBrowserAuthorities', () => {
     bindTo(null);
     expect(platformBrowserAuthorities('terminal-upgrade')).toEqual([]);
   });
+
+  it('扁平分隔符 "-" 时派生 m-/t-<id>-<host> 权威、终端 URL 并认 flat Origin', () => {
+    readSecureHostFileSync.mockReset();
+    readSecureHostFileSync.mockImplementation((filePath: string) =>
+      String(filePath).endsWith('platform-binding-revision')
+        || String(filePath).endsWith('platform-binding-metadata-revision')
+        ? null
+        : JSON.stringify({
+          platformUrl: 'https://botmux.example.com',
+          machineId: MACHINE_ID,
+          machineToken: 'tkn',
+          subdomainSeparator: '-',
+        }),
+    );
+    expect(platformTerminalBaseUrl()).toBe(`https://t-${MACHINE_ID}-botmux.example.com`);
+    expect(platformBrowserAuthorities('terminal-upgrade')).toEqual([
+      `m-${MACHINE_ID}-botmux.example.com`,
+      `t-${MACHINE_ID}-botmux.example.com`,
+    ]);
+    const verdict = managementUpgradeOrigin({
+      origin: `https://t-${MACHINE_ID}-botmux.example.com`,
+      host: '127.0.0.1:7891',
+    }, 'terminal-upgrade');
+    expect(verdict.ok).toBe(true);
+  });
 });
 
 describe('#933 managementUpgradeOrigin 认平台子域', () => {

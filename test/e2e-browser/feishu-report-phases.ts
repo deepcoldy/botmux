@@ -10,7 +10,6 @@ import {
   closeSession,
   expectedReplyMarker,
   openChat,
-  openThreadForMessage,
   scrollThreadToBottom,
   sendMessage,
   showStreamingOutput,
@@ -25,6 +24,7 @@ import {
 } from './helpers.js';
 import { publishPageVideo } from './e2e-video.js';
 import { openFeishuSession, releaseFeishuSession } from './feishu-session.js';
+import { openTopicWithNativeFallback, type TopicOpenRoute } from './topic-opening.js';
 import { MOCK_CODEX_REPLY_PREFIX } from '../helpers/mock-llm-server/marker-extractor.js';
 
 export const FEISHU_PHASE_SCENARIOS = [
@@ -85,6 +85,7 @@ interface LiveSession {
   agent: PlaywrightAgent;
   msg: string;
   marker: string;
+  topicRoute?: TopicOpenRoute;
   released: boolean;
 }
 
@@ -220,8 +221,12 @@ export async function openAndSend(ctx: FeishuPhaseContext): Promise<{ summary: s
     await openChat(page, agent, meta.botName);
     await sendMessage(agent, msg, page);
     if (meta.kind === 'codex') {
-      await openThreadForMessage(agent, { timeoutMs: 120_000, msgHint: msg, page });
-      await clickDirectStartIfPresent(agent, page, { expectMs: 90_000 });
+      // core-codex.yaml runs through this phased node, not the bot factory.
+      session.topicRoute = await openTopicWithNativeFallback(agent, page, msg);
+      await clickDirectStartIfPresent(agent, page, {
+        expectMs: 90_000,
+        allowNativePanel: session.topicRoute === 'native',
+      });
     }
   });
   return { summary: `Sent ${msg}` };
@@ -249,7 +254,8 @@ export async function waitForBotResponse(ctx: FeishuPhaseContext): Promise<{ sum
   const session = sessionFor(ctx);
   registerCleanup(ctx, session);
   await withReportTraces(ctx, session.agent, async () => {
-    await scrollThreadToBottom(session.agent);
+    const allowNativePanel = session.kind === 'codex' && session.topicRoute === 'native';
+    await scrollThreadToBottom(session.agent, { allowNativePanel });
     if (session.kind === 'codex') {
       if (mockLlmEnabled()) {
         // The mock model's reply line exists only in Codex's answer. Polling
@@ -269,6 +275,7 @@ export async function waitForBotResponse(ctx: FeishuPhaseContext): Promise<{ sum
       await waitForCodexSideResponse(session.agent, {
         marker: session.marker,
         timeoutMs: 180_000,
+        allowNativePanel,
       });
       return;
     }

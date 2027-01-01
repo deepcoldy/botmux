@@ -30,7 +30,6 @@ import {
   sendMessage,
   navigateToMessenger,
   openChat,
-  openThreadForMessage,
   waitForStreamingCard,
   waitForCodexSideResponse,
   clickDirectStartIfPresent,
@@ -43,6 +42,7 @@ import {
   type BotName,
 } from './helpers.js';
 import { publishLabeledPageVideo } from './e2e-video.js';
+import { openTopicWithNativeFallback } from './topic-opening.js';
 
 type BotTestOptions = {
   allowCodexUsageLimitResponse?: boolean;
@@ -98,10 +98,11 @@ export function createBotTest(botName: BotName, opts?: BotTestOptions): void {
         const marker = `CODEX_E2E_MARKER_${Date.now()}`;
         const msg = `${testMessage('codex-marker', { plain: true })} 请在最终回复中原样包含 ${marker}`;
         await sendMessage(agent, msg, page);
-        await openThreadForMessage(agent, { timeoutMs: 120_000, msgHint: msg, page });
-        await clickDirectStartIfPresent(agent, page, { expectMs: 90_000 });
-        await scrollThreadToBottom(agent);
-        await waitForCodexSideResponse(agent, { marker, timeoutMs: 180_000 });
+        const topicRoute = await openTopicWithNativeFallback(agent, page, msg);
+        const allowNativePanel = topicRoute === 'native';
+        await clickDirectStartIfPresent(agent, page, { expectMs: 90_000, allowNativePanel });
+        await scrollThreadToBottom(agent, { allowNativePanel });
+        await waitForCodexSideResponse(agent, { marker, timeoutMs: 180_000, allowNativePanel });
         return;
       }
 

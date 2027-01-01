@@ -16,6 +16,11 @@
  *     — internal log shared by every Grok process under this home. Its
  *       `prompt.enqueue` line ({pid, ctx.len}) is written when the composer
  *       accepts a submit, idle or queued, so it is the busy-turn receipt.
+ *   $GROK_HOME/agent-host/sessions/<session-id>/
+ *     meta.json            — 2.x unified identity, workspaces and root revision
+ *     session.sqlite       — 2.x unified content-addressed transcript store
+ *   $GROK_HOME/agent-host/session-leases/<session-id>.lock
+ *   $GROK_HOME/agent-host/models_cache.json
  *   $GROK_HOME/sessions/session_search.sqlite
  *   $GROK_HOME/skills/
  *   $GROK_HOME/hooks/
@@ -39,7 +44,7 @@
  */
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 /** Resolve GROK_HOME (env override, else `~/.grok`). Only a supplied probe
  *  environment consults its own HOME; callers without one keep os.homedir(). */
@@ -49,16 +54,22 @@ export function grokHome(env?: NodeJS.ProcessEnv): string {
   return join(env?.HOME?.trim() ? env.HOME : homedir(), '.grok');
 }
 
-export function grokModelsCachePath(env?: NodeJS.ProcessEnv): string | undefined {
+export function grokModelsCachePaths(env?: NodeJS.ProcessEnv): string[] {
   // An explicit probe environment must not borrow the Dashboard's home.
-  if (env && !env.GROK_HOME?.trim() && !env.HOME?.trim()) return undefined;
-  return join(grokHome(env), 'models_cache.json');
+  if (env && !env.GROK_HOME?.trim() && !env.HOME?.trim()) return [];
+  const home = grokHome(env);
+  // Unified writes the agent-host copy. Keep the legacy path as a fallback for
+  // 1.x and for an upgrade where only one copy has been refreshed so far.
+  return [join(home, 'agent-host', 'models_cache.json'), join(home, 'models_cache.json')];
 }
 
-/** Use the cache entry itself: discovery does not follow symlinks. */
-export function grokConfigIdentity(env?: NodeJS.ProcessEnv): string {
-  const cachePath = grokModelsCachePath(env);
-  if (cachePath === undefined) return '';
+export function grokModelsCachePath(env?: NodeJS.ProcessEnv): string | undefined {
+  const paths = grokModelsCachePaths(env);
+  if (paths.length === 0) return undefined;
+  return paths.find(path => existsSync(path)) ?? paths[1];
+}
+
+function grokCacheFileIdentity(cachePath: string): string {
   try {
     const stat = lstatSync(cachePath, { bigint: true });
     return stat.isFile()
@@ -69,8 +80,38 @@ export function grokConfigIdentity(env?: NodeJS.ProcessEnv): string {
   }
 }
 
+/** Both cache copies participate: changing only the unified cache must bust
+ *  the Dashboard's TTL even while a stale legacy copy remains on disk. */
+export function grokConfigIdentity(env?: NodeJS.ProcessEnv): string {
+  return grokModelsCachePaths(env).map(grokCacheFileIdentity).join('|');
+}
+
 export function grokSessionsRoot(): string {
   return join(grokHome(), 'sessions');
+}
+
+export function grokAgentHostRoot(): string {
+  return join(grokHome(), 'agent-host');
+}
+
+export function grokUnifiedSessionsRoot(): string {
+  return join(grokAgentHostRoot(), 'sessions');
+}
+
+export function grokUnifiedSessionDir(sessionId: string): string {
+  return join(grokUnifiedSessionsRoot(), sessionId);
+}
+
+export function grokUnifiedSqlitePath(sessionId: string): string {
+  return join(grokUnifiedSessionDir(sessionId), 'session.sqlite');
+}
+
+export function grokUnifiedMetaPath(sessionId: string): string {
+  return join(grokUnifiedSessionDir(sessionId), 'meta.json');
+}
+
+export function grokUnifiedSessionLeasesRoot(): string {
+  return join(grokAgentHostRoot(), 'session-leases');
 }
 
 export function grokSkillsDir(): string {
@@ -107,6 +148,16 @@ function grokCwdMatchesMarker(marker: string, cwd: string): boolean {
   const markerTrim = marker.trim();
   if (marker === cwd || markerTrim === cwd) return true;
   return canonicalizeGrokCwd(markerTrim) === canonicalizeGrokCwd(cwd);
+}
+
+/** Compare logical and physical workspace paths (HOME symlinks and macOS
+ *  /var → /private/var included). A missing path remains comparable lexically
+ *  after resolve(); existing paths additionally use realpath. */
+export function grokSameWorkspace(left: string, right: string): boolean {
+  if (!left.trim() || !right.trim()) return false;
+  const a = resolve(left);
+  const b = resolve(right);
+  return a === b || canonicalizeGrokCwd(a) === canonicalizeGrokCwd(b);
 }
 
 function grokBucketHasPromptHistory(dir: string): boolean {

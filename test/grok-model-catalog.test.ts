@@ -73,6 +73,49 @@ describe('Grok model discovery', () => {
     expect((await probeAdapter.detectModelCapabilities?.(options))?.map(model => model.slug)).toEqual(['probe-model']);
   });
 
+  it('reads unified agent-host models and retains the legacy fallback', async () => {
+    writeCache({ models: { legacy: { info: { id: 'legacy-model' } } } });
+    expect(await adapter.detectModels?.()).toEqual(['legacy-model']);
+    const unifiedDir = join(home, 'agent-host');
+    mkdirSync(unifiedDir);
+    const unifiedPath = join(unifiedDir, 'models_cache.json');
+    writeFileSync(unifiedPath, JSON.stringify({ models: { unified: { info: { id: 'unified-model' } } } }));
+    expect(await adapter.detectModels?.()).toEqual(['unified-model']);
+    rmSync(unifiedPath);
+    expect(await adapter.detectModels?.()).toEqual(['legacy-model']);
+  });
+
+  it('changes the model-catalog identity when only the unified cache changes', async () => {
+    writeCache({ models: { legacy: { info: { id: 'legacy-model' } } } });
+    const unifiedDir = join(home, 'agent-host');
+    mkdirSync(unifiedDir);
+    const unifiedPath = join(unifiedDir, 'models_cache.json');
+    const modelCache = (id: string) => JSON.stringify({ models: { example: { info: { id } } } });
+    writeFileSync(unifiedPath, modelCache('unified-v1'));
+    const options = {
+      now: () => 200_000,
+      probeEnv: { GROK_HOME: home },
+      runtimeExecutable: executable,
+    };
+    expect((await buildModelChoicesResponse('grok', options)).models).toEqual(['unified-v1']);
+    const replacement = join(unifiedDir, 'replacement.json');
+    writeFileSync(replacement, modelCache('unified-v2'));
+    renameSync(replacement, unifiedPath);
+    const second = await buildModelChoicesResponse('grok', options);
+    expect(second.source).toBe('live');
+    expect(second.models).toEqual(['unified-v2']);
+  });
+
+  it('falls back safely when the unified cache is a symlink', async () => {
+    writeCache({ models: { legacy: { info: { id: 'legacy-model' } } } });
+    const unifiedDir = join(home, 'agent-host');
+    mkdirSync(unifiedDir);
+    const other = join(home, 'other.json');
+    writeFileSync(other, JSON.stringify({ models: { other: { info: { id: 'other-model' } } } }));
+    symlinkSync(other, join(unifiedDir, 'models_cache.json'));
+    expect(await adapter.detectModels?.()).toEqual(['legacy-model']);
+  });
+
   it('uses the supplied HOME when GROK_HOME is absent or blank', async () => {
     writeCache(cache);
     const probeHome = join(home, 'probe home ');
