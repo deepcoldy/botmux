@@ -55,7 +55,7 @@ describe('Oncall evidence collection', () => {
       sessions, conversation, read, signal,
       protection: { redactMessage: raw => raw, sessionHasProtection: () => false } });
     expect(conversation.mock.calls.map(([session]) => session.sessionId)).toEqual(['allowed']);
-    expect(result.evidence.map(item => item.text)).toEqual(['Trace stopped', '[redacted] Follow-up context', 'Earlier context', 'Owner asks to record reproduction']);
+    expect(result.evidence.map(item => item.text)).toEqual(['Earlier context', 'Owner asks to record reproduction', 'Trace stopped', '[redacted] Follow-up context']);
     expect(result.evidence.find(item => item.text === 'Earlier context')?.context).toBe(true);
     expect(new Set(result.evidence.map(item => item.id)).size).toBe(result.evidence.length);
     expect(result.coverage.chatsSkipped).toEqual([{ chatId: 'oc_extra', name: 'Oncall support', reason: 'bot_not_in_chat' }]);

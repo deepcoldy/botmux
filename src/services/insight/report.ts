@@ -69,6 +69,8 @@ export interface BuildInsightTurnPromptOptions {
   activityWindow?: { from: number; to: number; contextTurns: number };
   /** Keep the most recent `limit` messages instead of the oldest page. */
   tail?: boolean;
+  /** Pick a bounded, signal-first subset: per-turn prompt/errors/tail events. */
+  turnAware?: boolean;
 }
 
 const DEFAULT_MAX_SPANS = 500;
@@ -1060,6 +1062,57 @@ function filterConversationMessages(
   });
 }
 
+const TURN_AWARE_TAIL_EVENTS = 12;
+const TURN_AWARE_ERROR_CAP = 10;
+
+/** Bounded, signal-first projection subset for long sessions: keep every
+ *  turn's prompt/agent narration and capped errors, plus each turn's latest
+ *  tool events. Buckets drain round-robin newest-turn-first so one noisy turn
+ *  cannot evict earlier turns' prompts and failures. */
+function selectTurnAwareMessages(all: InsightConversationMessage[], limit: number): InsightConversationMessage[] {
+  if (all.length <= limit) return all;
+  const byTurn = new Map<number, InsightConversationMessage[]>();
+  for (const message of all) {
+    const rows = byTurn.get(message.turnIndex) ?? [];
+    rows.push(message);
+    byTurn.set(message.turnIndex, rows);
+  }
+  const buckets = [...byTurn.entries()].sort((a, b) => b[0] - a[0]).map(([, rows]) => {
+    const seen = new Set<InsightConversationMessage>();
+    const ordered: InsightConversationMessage[] = [];
+    const push = (message: InsightConversationMessage) => {
+      if (seen.has(message)) return;
+      seen.add(message);
+      ordered.push(message);
+    };
+    for (const message of rows) if (!message.event) push(message);
+    const events = rows.filter(message => message.event);
+    const errors = events.filter(message => message.event?.status === 'error');
+    if (errors.length <= TURN_AWARE_ERROR_CAP) errors.forEach(push);
+    else {
+      const head = Math.ceil(TURN_AWARE_ERROR_CAP / 2);
+      errors.slice(0, head).forEach(push);
+      errors.slice(-(TURN_AWARE_ERROR_CAP - head)).forEach(push);
+    }
+    events.slice(-TURN_AWARE_TAIL_EVENTS).forEach(push);
+    return ordered;
+  });
+  const chosen = new Set<InsightConversationMessage>();
+  let maxDepth = 0;
+  for (const bucket of buckets) maxDepth = Math.max(maxDepth, bucket.length);
+  for (let depth = 0; depth < maxDepth && chosen.size < limit; depth++) {
+    for (const bucket of buckets) {
+      if (chosen.size >= limit) break;
+      const message = bucket[depth];
+      if (message) chosen.add(message);
+    }
+  }
+  if (chosen.size < limit) {
+    for (let i = all.length - 1; i >= 0 && chosen.size < limit; i--) chosen.add(all[i]!);
+  }
+  return all.filter(message => chosen.has(message));
+}
+
 function buildDetailTimelineFromParsed(parsed: InsightParseResult, slowThresholdMs: number): TurnTimelineTurn[] {
   const tags = tagsForVisibleSpans(parsed.spans, slowThresholdMs);
   const safeSpans = attachSpanDetails(parsed.spans.map((span, index) => toSafeSpan(span, parsed.firstEventMs, tags[index]))) ?? [];
@@ -1166,10 +1219,12 @@ export function buildSafeInsightConversation(
       .map(m => ({ ...m, turnAtMs: activity[m.turnIndex] })) : [];
   }
   const messages = opts.returnAll ? all.slice(offset)
+    : opts.turnAware ? selectTurnAwareMessages(all.slice(offset), limit)
     : opts.tail ? all.slice(Math.max(0, all.length - limit))
     : all.slice(offset, offset + limit);
   const nextOffset = offset + messages.length;
-  const hasMore = !opts.returnAll && (opts.tail ? messages.length < all.length : nextOffset < all.length);
+  const hasMore = !opts.returnAll && (opts.turnAware ? offset + messages.length < all.length
+    : opts.tail ? messages.length < all.length : nextOffset < all.length);
   return {
     sessionId: q.sessionId,
     cliId: q.cliId ?? 'unknown',
@@ -1177,7 +1232,7 @@ export function buildSafeInsightConversation(
     offset,
     limit: opts.returnAll ? messages.length : limit,
     total: all.length,
-    ...(hasMore && !opts.tail ? { nextOffset } : {}),
+    ...(hasMore && !opts.turnAware && !opts.tail ? { nextOffset } : {}),
     hasMore,
     messages,
     ...(resolved.parsed.partial ? { partial: true as const } : {}),

@@ -948,7 +948,7 @@ it('uses two analyzer calls and persists only evidence from bound and selected g
     const chatId = params.get('container_id')!;
     return { code: 0, data: { has_more: false, items: resource === 'chats'
       ? [{ chat_id: 'oc_unselected' }, { chat_id: 'oc_selected' }]
-      : [{ chat_id: chatId, message_id: 'om_chat_message', create_time: String(day + 5 * 60_000),
+      : [{ chat_id: chatId, message_id: `om_chat_${chatId}`, create_time: String(day + 5 * 60_000),
         msg_type: 'text', body: { content: JSON.stringify({ text: `Reproduction from ${chatId}` }) } }] } };
   };
   const analyze = vi.fn(async (_system: string, payload: string) => {

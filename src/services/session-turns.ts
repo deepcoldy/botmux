@@ -748,7 +748,7 @@ export function readRecentSessionTurnReplies(
   sessionId: string,
   from: number,
   to: number,
-  limit = 5,
+  limit = 10,
 ): SessionTurnReply[] {
   const bound = Math.min(Math.max(Math.floor(limit) || 0, 0), 20);
   if (bound <= 0 || !existsSync(databasePath(dataDir))) return [];

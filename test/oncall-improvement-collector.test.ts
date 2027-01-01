@@ -130,7 +130,7 @@ it('sends all active expansion groups to the model and only reads full evidence 
       message(chat, 'om_bot', 'First reply', { sender: { id: input.appId, sender_type: 'app' } }),
       message(chat, 'om_other', 'Different bot', { mentions: [{ id: 'ou_other_bot', id_type: 'open_id' }] }),
     ]);
-    return page([message(chat, 'om_main', `${chat} read ${count}`)]);
+    return page([message(chat, `om_main_${chat}`, `${chat} read ${count}`)]);
   };
   const select = vi.fn(async (payload: string) => {
     const directory = JSON.parse(payload).chats;
@@ -263,18 +263,19 @@ it('chunks long final session replies within bounds so full conclusions reach th
       status: 'ok', sessionId: session.sessionId, cliId: 'traex', offset: 0, limit: 200, total: 1, hasMore: false,
       messages: [{ id: 'turn-0', role: 'user', turnAtMs: from + 50, turnIndex: 0, text: 'question' }],
     }),
-    sessionReplies: () => Array.from({ length: 8 }, (_, index) => ({
+    sessionReplies: () => Array.from({ length: 12 }, (_, index) => ({
       messageId: `om_reply_${index}`, responseKind: 'final' as const,
       at: from + 100 + index, text: `Reply ${index}\n${longReply}`,
     })).concat([{ messageId: 'om_progress', responseKind: 'progress', at: from + 200, text: 'progress noise' }]),
   });
   const texts = evidence.filter(entry => entry.messageId?.startsWith('om_reply')).map(entry => entry.text);
-  // Only the latest 5 final replies are kept, each capped to 4 chunks of <= 1200 chars.
-  expect(texts).toHaveLength(20);
+  // Only the latest 10 final replies are kept, each capped to 4 chunks of <= 1200 chars.
+  expect(texts).toHaveLength(40);
   expect(texts.every(text => text.length <= 1200)).toBe(true);
-  expect(texts.join('\n')).toContain('Reply 7');
+  expect(texts.join('\n')).toContain('Reply 11');
   expect(texts.join('\n')).toContain('Line 20:');
   expect(texts.join('\n')).not.toContain('Reply 0');
+  expect(texts.join('\n')).not.toContain('Reply 1\n');
   expect(texts.join('\n')).not.toContain('progress noise');
   expect(coverage.sessionsRead).toBe(1);
 });
@@ -300,7 +301,7 @@ it('reads turn-store final replies even when the transcript projection is unavai
     }),
     sessionReplies: () => [{ messageId: 'om_final', responseKind: 'final' as const, at: from + 100, text: 'Conclusion after boundary' }],
   });
-  expect(beforeWindow.evidence.map(entry => entry.text)).toEqual(['older context', 'Conclusion after boundary']);
+  expect(beforeWindow.evidence.map(entry => entry.text)).toEqual(['Conclusion after boundary', 'older context']);
   expect(beforeWindow.coverage.sessionsRead).toBe(1);
 });
 
@@ -326,15 +327,19 @@ it('does not duplicate a group interactive final card and its persisted session 
 
 it('marks coverage truncated when a long conclusion exceeds the bounded chunk count', async () => {
   const sessions = [{ sessionId: 'sess-1', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
+  const longConclusion = `HEAD_MARKER ${'x'.repeat(6_000)} TAIL_CONCLUSION`;
   const { evidence, coverage } = await collectImprovementEvidence({
     ...input, sessions, read: async () => page([]),
     conversation: session => ({
       status: 'ok', sessionId: session.sessionId, cliId: 'traex', offset: 0, limit: 200, total: 1, hasMore: false,
       messages: [{ id: 'turn-0', role: 'user', turnAtMs: from + 50, turnIndex: 0, text: 'question' }],
     }),
-    sessionReplies: () => [{ messageId: 'om_long', responseKind: 'final' as const, at: from + 100, text: 'x'.repeat(6_000) }],
+    sessionReplies: () => [{ messageId: 'om_long', responseKind: 'final' as const, at: from + 100, text: longConclusion }],
   });
-  expect(evidence.filter(entry => entry.messageId === 'om_long')).toHaveLength(4);
+  const chunks = evidence.filter(entry => entry.messageId === 'om_long');
+  expect(chunks).toHaveLength(4);
+  expect(chunks[0]!.text).toContain('HEAD_MARKER');
+  expect(chunks.at(-1)!.text).toContain('TAIL_CONCLUSION');
   expect(coverage.truncated).toBe(true);
 });
 
@@ -384,7 +389,7 @@ it('retains evidence from each bound and selected chat even when private session
     if (resource === 'chats') return page([{ chat_id: 'oc_selected' }]);
     const chatId = params.get('container_id')!;
     if (chatId === 'oc_selected') selectedReads++;
-    return page([message(chatId, 'om_feedback', 'Group feedback'.padEnd(1200, 'g'))]);
+    return page([message(chatId, `om_feedback_${chatId}`, 'Group feedback'.padEnd(1200, 'g'))]);
   };
   const { evidence, coverage } = await collectImprovementEvidence({
     ...input, groups: ['oc_bound'], sessions, read, expansion: all, selectExpansionChats: async () => ['oc_selected'],
@@ -398,6 +403,66 @@ it('retains evidence from each bound and selected chat even when private session
   expect(evidence.filter(entry => entry.chatId).map(entry => entry.chatId)).toEqual(['oc_bound', 'oc_selected']);
   expect(selectedReads).toBe(2);
   expect(coverage.truncated).toBe(true);
+});
+
+it('keeps session final conclusions ahead of group history noise in the evidence budget', async () => {
+  const sessions = [{ sessionId: 'sess-priority', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
+  const read: ReadLark = async (_resource, params) => {
+    if (params.get('container_id') !== 'oc_bound') return page([]);
+    const start = Number(params.get('page_token') ?? '0');
+    return page(Array.from({ length: 50 }, (_, i) => message('oc_bound', `om_noise_${start * 50 + i}`, 'n'.repeat(1200))),
+      start < 4 ? String(start + 1) : undefined);
+  };
+  const { evidence, coverage } = await collectImprovementEvidence({
+    ...input, groups: ['oc_bound'], sessions, read,
+    conversation: session => ({
+      status: 'ok', sessionId: session.sessionId, cliId: 'traex', offset: 0, limit: 200, total: 0, hasMore: false, messages: [],
+    }),
+    sessionReplies: () => [{ messageId: 'om_final', responseKind: 'final' as const, at: from + 100,
+      text: `SESSION_FINAL_MARKER ${'c'.repeat(4_000)}` }],
+  });
+  expect(evidence.some(entry => entry.text.includes('SESSION_FINAL_MARKER'))).toBe(true);
+  expect(coverage.truncated).toBe(true);
+});
+
+it('keeps session final replies even when the transcript projection alone exhausts the evidence budget', async () => {
+  const sessions = [{ sessionId: 'sess-transcript', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
+  const { evidence, coverage } = await collectImprovementEvidence({
+    ...input, sessions, read: async () => page([]),
+    conversation: session => ({
+      status: 'ok', sessionId: session.sessionId, cliId: 'claude-code', offset: 0, limit: 200, total: 200, hasMore: false,
+      messages: Array.from({ length: 200 }, (_, i) => ({
+        id: `turn-${i}`, role: 'agent', turnAtMs: from + 50, turnIndex: i, text: 't'.repeat(1_200),
+      })),
+    }),
+    sessionReplies: () => [{ messageId: 'om_final', responseKind: 'final' as const, at: from + 900,
+      text: `FINAL_REPLY_MARKER ${'v'.repeat(1_180)}` }],
+  });
+  expect(evidence.some(entry => entry.text.includes('FINAL_REPLY_MARKER'))).toBe(true);
+  expect(evidence.some(entry => entry.text.startsWith('tttt'))).toBe(true);
+  expect(coverage.truncated).toBe(true);
+});
+
+it('promotes a session final reply to the group anchor slot when the group message shares its message id', async () => {
+  const card = { elements: [{ tag: 'markdown', content: 'Root cause: config mismatch' }] };
+  const read: ReadLark = async () => page([
+    { ...message('oc_bound', 'om_final', ''), msg_type: 'interactive', body: { content: JSON.stringify(card) } },
+  ]);
+  const sessions = [{
+    sessionId: 'sess-anchor', larkAppId: input.appId, chatType: 'group', chatId: 'oc_bound',
+    rootMessageId: 'om_root', ownerOpenId: input.owner, createdAt: new Date(from).toISOString(),
+  }] as Session[];
+  const { evidence } = await collectImprovementEvidence({
+    ...input, groups: ['oc_bound'], sessions, read,
+    conversation: () => ({
+      status: 'ok', sessionId: 'sess-anchor', cliId: 'traex', offset: 0, limit: 200, total: 0, hasMore: false, messages: [],
+    }),
+    sessionReplies: () => [{ messageId: 'om_final', responseKind: 'final' as const, at: from + 60, text: 'Root cause: config mismatch' }],
+  });
+  const copies = evidence.filter(entry => entry.messageId === 'om_final');
+  expect(copies).toHaveLength(1);
+  expect(copies[0]!.chatId).toBe('oc_bound');
+  expect(copies[0]!.source).toBe('oncall');
 });
 
 
