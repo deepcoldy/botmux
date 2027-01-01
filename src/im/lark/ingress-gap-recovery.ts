@@ -335,6 +335,8 @@ export function classifyIngressGapMessages(input: {
   /** 恢复期只读详情增强视图；目前用于让卡片正文里的控制命令与文本同口径。
    * 不得改写交回原入口的 event/message。 */
   messageForControlCommand?: (event: any) => any;
+  /** 群里没 @ 本 bot 的真人消息，可能触发 AI 分身时返回 true。同样只决定交不交回原入口。 */
+  mayTriggerSubstitute?: (event: any) => boolean;
 }): IngressGapVerdict[] {
   const repliedBy = new Map<string, string>();
   for (const event of input.events) {
@@ -360,7 +362,7 @@ export function classifyIngressGapMessages(input: {
     if (botSender && !botCandidate) return verdict('bot-sender');
     if ((message.message_type ?? message.msg_type) === 'system') return verdict('system');
     if (message.chat_type !== 'p2p' && !messageMentionsBot(message, input.larkAppId, input.botOpenId)
-        && !botCandidate && !input.mayContinueWithoutMention?.(message)) {
+        && !botCandidate && !input.mayContinueWithoutMention?.(message) && !input.mayTriggerSubstitute?.(event)) {
       return verdict('not-mentioned');
     }
     if (isControlCommand(input.messageForControlCommand?.(event) ?? message, input.isExecutedSlashCommand)) {

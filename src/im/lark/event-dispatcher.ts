@@ -164,6 +164,7 @@ import { isChatManager } from '../../services/chat-manager.js';
 import { resolveSubstituteAppMentions, substituteMentionIdentities } from './substitute-app-mentions.js';
 import { tryHandleSubstituteCommand } from './substitute-command.js';
 import { personalSubstituteInboundRoute, usesAllInternalGroups } from '../../core/personal-substitute-inbound-source.js';
+import { nativeReadPositionMs } from '../../services/personal-substitute-native-p2p-store.js';
 import { boundOwner, personalSubstituteUniqueOwnerTarget } from '../../core/personal-substitute-config.js';
 import {
   evaluatePersonalSubstituteGate,
@@ -6961,6 +6962,9 @@ export async function recoverIngressGapOnce(input: {
   listKnownP2pChats?: () => string[];
   /** Native personal-substitute containers are owned by their user-token pollers. */
   excludedChatIds?: () => ReadonlySet<string>;
+  /** 机主身份的原生轮询已经接单的消息：Bot 进群之前的提问也可能落在补收窗口里。
+   * 只是读过、没有接单的不算，其中可能有 @ 本 bot 的提问。 */
+  isAnsweredNatively?: (chatId: string, messageId: string) => boolean;
   /** 本次断线前几轮已经补完的会话容器，重试时跳过。 */
   doneChats?: Set<string>;
   pacer?: PrimaryRecoveryPacer;
@@ -7230,6 +7234,13 @@ export async function recoverIngressGapOnce(input: {
     }
     return false;
   };
+  // 给 AI 分身的提问 @ 的是机主而不是本 bot。和机主身份的轮询一样，只补答近期的。
+  const mayTriggerSubstitute = (event: any): boolean => {
+    const mode = resolveEffectiveSubstituteMode(larkAppId);
+    return mode?.personalSubstitute !== undefined && event?.sender?.sender_type === 'user'
+      && Number(event.message?.create_time) >= nativeReadPositionMs(0, Date.now())
+      && resolveSubstituteTrigger(larkAppId, event.message, mode, event.sender) !== undefined;
+  };
   const buffers = new Map<string, any[]>();
   const rawBotMessages = new Map<string, Map<string, any>>();
   const truncatedChats: string[] = [];
@@ -7273,6 +7284,11 @@ export async function recoverIngressGapOnce(input: {
     skipMessage: (message, chatId) => {
       if (message?.deleted === true) {
         note(chatId, { messageId: message.message_id, createTime: Number(message.create_time), decision: 'recalled' });
+        return true;
+      }
+      const nativeMessageId = String(message?.message_id ?? '');
+      if (nativeMessageId && input.isAnsweredNatively?.(chatId, nativeMessageId)) {
+        note(chatId, { messageId: nativeMessageId, createTime: Number(message.create_time), decision: 'deduped' });
         return true;
       }
       // Bot 行默认只留作回复关系/审计。dispatch 候选与“缺 mentions、需要
@@ -7330,6 +7346,7 @@ export async function recoverIngressGapOnce(input: {
         mayContinueWithoutMention,
         mayDispatchBotMessage,
         messageForControlCommand: recoveryMessageView,
+        mayTriggerSubstitute,
       });
       let classified = classify();
       // 历史接口的真人发送者没有 union_id，长连接事件有；按 union 授权的真人缺了它会被准入误拒。
@@ -7465,6 +7482,7 @@ function startIngressGapTracker(input: {
   sessionsReady: Promise<void>;
   listKnownP2pChats?: () => string[];
   excludedChatIds?: () => ReadonlySet<string>;
+  isAnsweredNatively?: (chatId: string, messageId: string) => boolean;
   isSessionOwner?: (anchor: string, larkAppId: string) => boolean;
   hasScheduleMessageTrigger?: EventHandlers['hasScheduleMessageTrigger'];
   resolveCrossChatFollowedThread?: EventHandlers['resolveCrossChatFollowedThread'];
@@ -7576,6 +7594,7 @@ function startIngressGapTracker(input: {
           signal: controller.signal,
           listKnownP2pChats: input.listKnownP2pChats,
           excludedChatIds: input.excludedChatIds,
+          isAnsweredNatively: input.isAnsweredNatively,
           doneChats,
           pacer,
           isSessionOwner: input.isSessionOwner,
@@ -8784,6 +8803,9 @@ export interface EventHandlers {
   listKnownP2pChats?: () => string[];
   /** 由 native user-token poller 拥有的会话，禁止 Bot 身份补收。 */
   excludedIngressGapChatIds?: () => ReadonlySet<string>;
+  /** Whether native personal-substitute polling took this message on, as opposed
+   * to having read it and left it alone. */
+  isAnsweredByNativeIntake?: (chatId: string, messageId: string) => boolean;
   handleCardAction: (data: any, larkAppId: string) => Promise<any>;
   /** 飞书机器人自定义菜单点击（application.bot.menu_v6，仅单聊菜单可用）。 */
   handleBotMenu?: (event: BotMenuClickEvent, larkAppId: string) => Promise<void>;
@@ -16195,6 +16217,7 @@ export function createLarkEventDispatcherRuntime(
         sessionsReady,
         listKnownP2pChats: handlers.listKnownP2pChats,
         excludedChatIds: handlers.excludedIngressGapChatIds,
+        isAnsweredNatively: handlers.isAnsweredByNativeIntake,
         isSessionOwner: (anchor, appId) => handlers.isSessionOwner?.(anchor, appId) ?? false,
         hasScheduleMessageTrigger: handlers.hasScheduleMessageTrigger,
         resolveCrossChatFollowedThread: handlers.resolveCrossChatFollowedThread,

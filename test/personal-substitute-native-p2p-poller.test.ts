@@ -40,6 +40,7 @@ import {
 import { registerBot } from '../src/bot-registry.js';
 import { nativeP2pAdmissionWrite } from '../src/core/personal-substitute-native-p2p-admission.js';
 import { notePersonalSubstituteOwnerMessage } from '../src/services/personal-substitute-state-store.js';
+import { buildNativeP2pQuoteHint } from '../src/im/lark/quote-hint.js';
 
 const NOW = Date.parse('2026-12-20T08:00:00.000Z');
 const BOT = {
@@ -3026,6 +3027,8 @@ describe('native DM thread discovery', () => {
   async function round(...args: Parameters<typeof optionsFor>) {
     const done = deferred<void>();
     const poller = new PersonalSubstituteNativeP2pPoller({
+      // These count the topic requests; the message a topic hangs under is extra.
+      quoteDetailReadLimit: 0,
       ...optionsFor(...args),
       sleep: (_, signal) => new Promise(resolve => {
         done.resolve();
@@ -3237,8 +3240,8 @@ describe('native DM thread discovery', () => {
     const get = async (path: string) => {
       const url = new URL(path);
       if (url.pathname.endsWith('/chats')) return ok([directChat]);
-      const id = url.searchParams.get('container_id')!;
-      if (id === 'oc_direct') return ok([]);
+      const id = url.searchParams.get('container_id');
+      if (!id || id === 'oc_direct') return ok([]);
       reads.push(id);
       return ok(id === row.thread_id ? [row, { ...row, message_id: 'om_second', thread_message_position: '1' }] : []);
     };
@@ -3616,5 +3619,355 @@ describe('native DM intake that keeps going', () => {
     await stopped;
     expect(run.unanswered).toEqual([]);
     expect(settled).toEqual([]);
+  });
+});
+
+describe('native DM topics on older messages', () => {
+  const MINUTE = 60_000;
+  const ids = ['cli_native', 'ou_owner'] as const;
+  const ok = (items: unknown[]) => ({ status: 200, json: { code: 0, data: { items, has_more: false } } });
+  type Row = ReturnType<typeof rawMessage> & Record<string, unknown>;
+
+  /** A small Lark: chats list their roots, topics list their replies, and the
+   * chat order follows the latest activity of either kind. */
+  function lark(chatIds: readonly string[], metadata: Record<string, unknown> = {}) {
+    const clock = { now: NOW };
+    const chats = new Map(chatIds.map(id => [id, { rows: [] as Row[], activeAtMs: 0 }]));
+    const topics = new Map<string, Row[]>();
+    const denied = new Set<string>();
+    const throttled = new Set<string>();
+    /** Questions a session took on. */
+    const admitted = new Set<string>();
+    const broken = new Set<string>();
+    /** How long a topic takes to load, and what happens meanwhile. */
+    const slow: { topicMs: number; meanwhile?: () => void } = { topicMs: 0 };
+    const read = new Set<string>();
+    const requests: string[] = [];
+    const delivered: ImUserBridgeInboundMessage[] = [];
+    const deliveredAt = new Map<string, number>();
+    // No two messages share a second, or reading the newest would also list the one before.
+    const touch = (chatId: string) => { chats.get(chatId)!.activeAtMs = clock.now; clock.now += 1_000; };
+    const say = (chatId: string, id: string, text: string) => {
+      chats.get(chatId)!.rows.push({ ...rawMessage(id, clock.now, text), chat_id: chatId });
+      touch(chatId);
+    };
+    const reply = (chatId: string, rootId: string, id: string, text: string, parentId = rootId) => {
+      const root = chats.get(chatId)!.rows.find(row => row.message_id === rootId)!;
+      const threadId = `omt_${rootId}`;
+      Object.assign(root, { thread_id: threadId, thread_message_position: '-1' });
+      const replies = topics.get(threadId) ?? [];
+      topics.set(threadId, [...replies, {
+        ...rawMessage(id, clock.now, text), chat_id: chatId, thread_id: threadId, root_id: rootId, parent_id: parentId,
+        thread_message_position: String(replies.length),
+      }]);
+      touch(chatId);
+    };
+    const get = async (path: string) => {
+      const url = new URL(path);
+      if (url.pathname.endsWith('/chats')) {
+        requests.push('chats');
+        return ok([...chats].sort(([, a], [, b]) => b.activeAtMs - a.activeAtMs)
+          .map(([chat_id]) => ({ ...directChat, chat_id, p2p_target_id: `ou_peer_${chat_id}`, ...metadata })));
+      }
+      const id = url.searchParams.get('container_id');
+      if (!id) {
+        const messageId = url.pathname.split('/').at(-1)!;
+        requests.push(messageId);
+        return ok([...chats.values()].flatMap(chat => chat.rows).filter(row => row.message_id === messageId));
+      }
+      const newestFirst = url.searchParams.get('sort_type') === 'ByCreateTimeDesc';
+      const request = newestFirst && id.startsWith('oc_') ? `newest:${id}` : id;
+      read.add(id);
+      requests.push(request);
+      if (denied.has(id) || denied.has(request)) return { status: 403, json: { code: 230027 } };
+      if (throttled.has(request)) return { status: 429, json: { code: 99991400 } };
+      if (broken.has(request)) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+      if (id.startsWith('omt_')) {
+        slow.meanwhile?.();
+        clock.now += slow.topicMs;
+      }
+      const since = Number(url.searchParams.get('start_time') ?? 0) * 1_000;
+      const rows = url.searchParams.get('container_id_type') === 'thread' ? topics.get(id) ?? []
+        : chats.get(id)!.rows.filter(row => Number(row.create_time) >= since);
+      return ok(newestFirst ? rows.toReversed().slice(0, 50) : rows.slice(0, 50));
+    };
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    const poller = () => new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, async message => {
+      delivered.push(message);
+      deliveredAt.set(message.openMessageId!, clock.now);
+    }, {
+      minIntervalMs: 1_000, maxIntervalMs: 15_000, now: () => clock.now,
+      hasPersistedAdmission: (_chatId: string, messageId: string) => admitted.has(messageId),
+      sleep: async (ms: number) => {
+        clock.now += ms;
+        await new Promise(resolve => setTimeout(resolve, 0));
+        return true;
+      },
+    }));
+    const pass = async (running: PersonalSubstituteNativeP2pPoller, ms: number) => {
+      const until = clock.now + ms;
+      running.start();
+      try { await eventually(() => expect(clock.now).toBeGreaterThan(until)); } finally { await running.stop(); }
+    };
+    const answered = () => delivered.map(message => message.openMessageId).filter(id => id!.startsWith('om_ask'));
+    /** Requests of each polling round, which starts by listing the chats. */
+    const rounds = () => requests.reduce<string[][]>((all, request) => {
+      if (request === 'chats') all.push([]);
+      else all.at(-1)?.push(request);
+      return all;
+    }, []);
+    return {
+      clock, denied, throttled, broken, admitted, slow, read, requests, rounds, delivered, deliveredAt, store, poller, pass, say, reply, answered,
+    };
+  }
+
+  /** One chat with that many topics on messages the chat read is long past. */
+  async function oldTopics(count: number) {
+    const world = lark(['oc_direct', 'oc_other']);
+    const poller = world.poller();
+    await world.pass(poller, MINUTE);
+    for (let index = 0; index < count; index += 1) {
+      world.say('oc_direct', `om_${index}`, 'old');
+      world.reply('oc_direct', `om_${index}`, `om_talk_${index}`, 'just talking');
+    }
+    world.clock.now += 45 * MINUTE;
+    world.say('oc_direct', 'om_newer', 'newer');
+    return { world, poller };
+  }
+
+  it('answers a question in a topic opened under an older message, once', async () => {
+    const world = lark(['oc_direct']);
+    const poller = world.poller();
+    await world.pass(poller, MINUTE);
+    world.say('oc_direct', 'om_root', 'old');
+    await world.pass(poller, MINUTE);
+    world.say('oc_direct', 'om_newer', 'newer');
+    await world.pass(poller, 5 * MINUTE);
+    world.reply('oc_direct', 'om_root', 'om_ask', '/ai question');
+    await world.pass(poller, 5 * MINUTE);
+    expect(world.answered()).toEqual(['om_ask']);
+    expect(world.delivered.at(-1)).toMatchObject({ rootMessageId: 'om_root', threadId: 'omt_om_root' });
+    world.reply('oc_direct', 'om_root', 'om_ask_again', '/ai follow up');
+    await world.pass(poller, 20 * MINUTE);
+    expect(world.answered()).toEqual(['om_ask', 'om_ask_again']);
+  });
+
+  it('finds it after a restart too, unless it is too old by then', async () => {
+    const world = lark(['oc_direct']);
+    await world.pass(world.poller(), MINUTE);
+    world.say('oc_direct', 'om_root', 'old');
+    world.say('oc_direct', 'om_other_root', 'old');
+    await world.pass(world.poller(), MINUTE);
+    world.say('oc_direct', 'om_newer', 'newer');
+    await world.pass(world.poller(), MINUTE);
+    world.reply('oc_direct', 'om_other_root', 'om_ask_expired', '/ai question');
+    world.clock.now += 40 * MINUTE;
+    world.reply('oc_direct', 'om_root', 'om_ask', '/ai question');
+    world.clock.now += 10 * MINUTE;
+    await world.pass(world.poller(), 15 * MINUTE);
+    expect(world.answered()).toEqual(['om_ask']);
+  });
+
+  it('finds it under a message that arrived while nothing was being read for hours', async () => {
+    const world = lark(['oc_direct']);
+    await world.pass(world.poller(), MINUTE);
+    world.say('oc_direct', 'om_root', 'sent overnight');
+    world.clock.now += 8 * 60 * MINUTE;
+    const poller = world.poller();
+    await world.pass(poller, MINUTE);
+    world.reply('oc_direct', 'om_root', 'om_ask', '/ai question');
+    await world.pass(poller, 5 * MINUTE);
+    expect(world.answered()).toEqual(['om_ask']);
+  });
+
+  it('passes the message the topic hangs under along with the first question only', async () => {
+    const world = lark(['oc_direct']);
+    const poller = world.poller();
+    await world.pass(poller, MINUTE);
+    world.say('oc_direct', 'om_root', 'orders are failing');
+    await world.pass(poller, MINUTE);
+    world.say('oc_direct', 'om_newer', 'newer');
+    await world.pass(poller, MINUTE);
+    world.reply('oc_direct', 'om_root', 'om_chatter', 'let me ask');
+    world.reply('oc_direct', 'om_root', 'om_ask', '/ai why');
+    await world.pass(poller, 5 * MINUTE);
+    world.admitted.add('om_ask');
+    world.reply('oc_direct', 'om_root', 'om_ask_again', '/ai and now');
+    await world.pass(poller, 5 * MINUTE);
+    expect(world.answered()).toEqual(['om_ask', 'om_ask_again']);
+    const [first, second] = world.delivered.filter(message => message.openMessageId!.startsWith('om_ask'));
+    expect(first).toMatchObject({
+      nativeQuotedMessageId: 'om_root', quotedMessage: { messageId: 'om_root', text: 'orders are failing' },
+    });
+    expect(second!.quotedMessage).toBeUndefined();
+    const at = { messageId: 'om_ask', rootId: first!.rootMessageId, parentId: first!.parentMessageId };
+    expect(buildNativeP2pQuoteHint(at, 'thread', 'om_root', 'oc_direct', first!.quotedMessage, first!.nativeQuotedMessageId))
+      .toContain('orders are failing');
+  });
+
+  it('ends the round when Lark throttles, instead of trying the next chat', async () => {
+    const world = lark(['oc_direct', 'oc_other']);
+    world.throttled.add('newest:oc_direct');
+    world.throttled.add('newest:oc_other');
+    await world.pass(world.poller(), 10 * MINUTE);
+    const looked = world.rounds().map(round => round.filter(request => request.startsWith('newest:')).length);
+    expect(Math.max(...looked)).toBe(1);
+  });
+
+  it('spreads many old topics over several rounds and reads none of them twice in one', async () => {
+    const { world, poller } = await oldTopics(30);
+    world.reply('oc_direct', 'om_29', 'om_ask', '/ai question');
+    world.requests.length = 0;
+    await world.pass(poller, 5 * MINUTE);
+    const topics = world.rounds().map(round => round.filter(request => request.startsWith('omt_')));
+    expect(new Set(topics.flat()).size).toBe(30);
+    expect(Math.max(...topics.map(round => round.length))).toBeLessThan(15);
+    for (const round of topics) expect(round).toEqual([...new Set(round)]);
+  });
+
+  it('does not hold up ordinary questions while old topics load slowly', async () => {
+    const { world, poller } = await oldTopics(30);
+    let askedAt = 0;
+    world.slow.topicMs = 20_000;
+    world.slow.meanwhile = () => {
+      if (askedAt) return;
+      askedAt = world.clock.now;
+      world.say('oc_direct', 'om_ask', '/ai question');
+    };
+    await world.pass(poller, 10 * MINUTE);
+    expect(world.deliveredAt.get('om_ask')! - askedAt).toBeLessThan(MINUTE);
+  });
+
+  it('does not repeat a failed search within the round', async () => {
+    const world = lark(['oc_direct', 'oc_other']);
+    world.broken.add('newest:oc_direct');
+    await world.pass(world.poller(), 10 * MINUTE);
+    const tries = world.rounds().map(round => round.filter(request => request === 'newest:oc_direct').length);
+    expect(Math.max(...tries)).toBe(1);
+  });
+
+  it('searches without pauses while it does not know why a chat became active', async () => {
+    const { world, poller } = await oldTopics(40);
+    await world.pass(poller, 20 * MINUTE);
+    world.say('oc_other', 'om_elsewhere', 'elsewhere');
+    await world.pass(poller, 5 * MINUTE);
+    world.reply('oc_direct', 'om_2', 'om_ask', '/ai question');
+    const askedAt = world.clock.now;
+    await world.pass(poller, 5 * MINUTE);
+    expect(world.deliveredAt.get('om_ask')! - askedAt).toBeLessThan(15_000);
+  });
+
+  it('keeps looking in other chats and topics when one of them cannot be read', async () => {
+    const world = lark(['oc_denied', 'oc_direct']);
+    const poller = world.poller();
+    await world.pass(poller, MINUTE);
+    for (const chatId of ['oc_denied', 'oc_direct']) {
+      for (const name of ['a', 'b', 'newer']) world.say(chatId, `om_${chatId}_${name}`, name);
+    }
+    await world.pass(poller, MINUTE);
+    world.denied.add('oc_denied');
+    // The newer of the two roots is looked at first.
+    world.denied.add('omt_om_oc_direct_b');
+    world.reply('oc_direct', 'om_oc_direct_b', 'om_ask_denied', '/ai question');
+    world.reply('oc_direct', 'om_oc_direct_a', 'om_ask', '/ai question');
+    await world.pass(poller, 5 * MINUTE);
+    expect(world.answered()).toEqual(['om_ask']);
+    world.denied.clear();
+    await world.pass(poller, 15 * MINUTE);
+    expect(world.answered()).toEqual(['om_ask', 'om_ask_denied']);
+  });
+
+  it('does not insist on a chat whose history cannot be listed', async () => {
+    const world = lark(['oc_direct']);
+    const poller = world.poller();
+    await world.pass(poller, MINUTE);
+    world.say('oc_direct', 'om_root', 'old');
+    await world.pass(poller, MINUTE);
+    world.say('oc_direct', 'om_newer', 'newer');
+    world.denied.add('newest:oc_direct');
+    world.requests.length = 0;
+    await world.pass(poller, 15 * MINUTE);
+    const refused = world.requests.filter(id => id === 'newest:oc_direct').length;
+    expect(refused).toBeGreaterThan(1);
+    expect(refused).toBeLessThan(40);
+    world.denied.clear();
+    world.reply('oc_direct', 'om_root', 'om_ask', '/ai question');
+    await world.pass(poller, 15 * MINUTE);
+    expect(world.answered()).toEqual(['om_ask']);
+  });
+
+  it('leaves replies from before the feature was enabled alone', async () => {
+    const world = lark(['oc_direct']);
+    world.say('oc_direct', 'om_root', 'old');
+    world.reply('oc_direct', 'om_root', 'om_ask_before', '/ai question');
+    world.clock.now += 5 * MINUTE;
+    await world.pass(world.poller(), 15 * MINUTE);
+    expect(world.read).toContain('omt_om_root');
+    expect(world.answered()).toEqual([]);
+    expect(world.store.trackedThreads(...ids)).toEqual([]);
+  });
+
+  it('never looks into topics of an external chat', async () => {
+    const world = lark(['oc_direct'], { external: true });
+    const poller = world.poller();
+    await world.pass(poller, MINUTE);
+    world.say('oc_direct', 'om_root', 'old');
+    world.say('oc_direct', 'om_newer', 'newer');
+    await world.pass(poller, MINUTE);
+    world.reply('oc_direct', 'om_root', 'om_ask', '/ai question');
+    await world.pass(poller, 15 * MINUTE);
+    expect(world.answered()).toEqual([]);
+    expect(world.read).toEqual(new Set(['oc_direct']));
+  });
+
+  it('does not keep coming back to a topic whose replies were all handled', async () => {
+    const world = lark(['oc_direct']);
+    const poller = world.poller();
+    await world.pass(poller, MINUTE);
+    world.say('oc_direct', 'om_root', 'old');
+    await world.pass(poller, MINUTE);
+    world.say('oc_direct', 'om_newer', 'newer');
+    await world.pass(poller, MINUTE);
+    world.reply('oc_direct', 'om_root', 'om_handled', '/ai question');
+    recordNativeP2pSettlement(ids[0], 'oc_direct', 'om_handled', dirname(world.store.filename));
+    await world.pass(poller, 15 * MINUTE);
+    expect(world.read).toContain('omt_om_root');
+    expect(world.store.trackedThreads(...ids)).toEqual([]);
+  });
+
+  it('does not let quiet old topics push out the ones in use', async () => {
+    const world = lark(['oc_direct', 'oc_other']);
+    const poller = world.poller();
+    await world.pass(poller, MINUTE);
+    for (const chatId of ['oc_direct', 'oc_other']) {
+      for (let index = 0; index < 45; index += 1) {
+        world.say(chatId, `om_${chatId}_${index}`, 'old');
+        world.reply(chatId, `om_${chatId}_${index}`, `om_talk_${chatId}_${index}`, 'just talking');
+      }
+    }
+    // All of that is history by the time it is read.
+    world.clock.now += 45 * MINUTE;
+    world.say('oc_direct', 'om_newer', 'newer');
+    world.reply('oc_direct', 'om_oc_direct_3', 'om_ask', '/ai question');
+    await world.pass(poller, 20 * MINUTE);
+    expect(world.answered()).toEqual(['om_ask']);
+    expect(world.store.trackedThreads(...ids).map(({ thread }) => thread.rootMessageId)).toContain('om_oc_direct_3');
+    expect(world.store.trackedThreads(...ids).length).toBeLessThan(10);
+  });
+
+  it('answers a reply to a particular message of the topic and passes that message along', async () => {
+    const world = lark(['oc_direct']);
+    const poller = world.poller();
+    await world.pass(poller, MINUTE);
+    world.say('oc_direct', 'om_root', 'root');
+    world.reply('oc_direct', 'om_root', 'om_detail', 'the detail in question');
+    await world.pass(poller, MINUTE);
+    world.reply('oc_direct', 'om_root', 'om_ask', '/ai what about this', 'om_detail');
+    await world.pass(poller, MINUTE);
+    expect(world.answered()).toEqual(['om_ask']);
+    expect(world.delivered.at(-1)).toMatchObject({
+      rootMessageId: 'om_root', parentMessageId: 'om_detail', threadId: 'omt_om_root',
+      quotedMessage: { messageId: 'om_detail' },
+    });
   });
 });

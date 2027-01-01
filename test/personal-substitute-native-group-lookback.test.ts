@@ -832,6 +832,22 @@ describe('topics opened on old top-level messages', () => {
     expect(lookback.takeDueChats(now, 10, chatId => chatId === 'oc_quiet')).toEqual(['oc_quiet']);
   });
 
+  it('looks again at the usual pace after the clock was set back', () => {
+    const lookback = new NativeGroupThreadLookback();
+    const look = (now: number) => {
+      lookback.observe(['oc_front'], () => START);
+      const due = lookback.takeDueChats(now, 1, () => true);
+      for (const chatId of due) {
+        lookback.noteListed(chatId, { now, watermarkMs: START, roots: [], polled: new Set(), backingOff: () => false });
+      }
+      return due.length;
+    };
+    look(START);
+    expect(look(START + SECOND)).toBe(1);
+    expect(look(START - 8 * HOUR)).toBe(1);
+    expect(look(START - 8 * HOUR + SECOND)).toBe(0);
+  });
+
   it('keeps an incomplete thread floor when its root leaves the newest page', () => {
     const { store } = setup({ baselineAtMs: 0 });
     store.registerDiscoveredChats({

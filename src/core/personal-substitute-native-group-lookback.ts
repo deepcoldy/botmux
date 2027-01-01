@@ -215,7 +215,9 @@ export class NativeGroupThreadLookback {
     // The round that first sees a chat only records where it stands.
     if (chat.firstSeenRound === this.round || chat.queue.length > 0 || chat.blockedUntilMs > now) return undefined;
     const rank = this.ranks.get(chatId);
-    const age = now - (chat.listedAtMs ?? Number.NEGATIVE_INFINITY);
+    // A clock that was set back must not postpone the next look by that much.
+    const age = chat.listedAtMs === undefined || chat.listedAtMs > now
+      ? Number.POSITIVE_INFINITY : now - chat.listedAtMs;
     if (chat.signal === Signal.Unexplained
         && age >= Math.min(MAX_SIGNAL_COOLDOWN_MS, SIGNAL_COOLDOWN_MS * 2 ** chat.fruitless)) return 0;
     if (chat.signal >= Signal.Likely && age >= LIKELY_INTERVAL_MS) return 1;

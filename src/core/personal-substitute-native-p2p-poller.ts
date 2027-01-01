@@ -16,6 +16,7 @@ import {
   parseNativeInboundMentions,
 } from './personal-substitute-native-mentions.js';
 import { isNativeTopicId } from './native-topic-id.js';
+import { NativeGroupThreadLookback } from './personal-substitute-native-group-lookback.js';
 import {
   boundedDelivery,
   CHAT_DELIVERY_GIVE_UP_MS,
@@ -56,6 +57,10 @@ const MAX_CHATS_PER_ITERATION = 20;
 const MAX_MESSAGE_PAGES_PER_CHAT = 2;
 const MESSAGE_PAGE_SIZE = 50;
 const MAX_THREADS_PER_ITERATION = 4;
+const MAX_LOOKBACKS_PER_ITERATION = 2;
+const MAX_LOOKBACK_PROBES_PER_ITERATION = 8;
+/** A slow provider must not turn the lookback into a delay for ordinary reads. */
+const LOOKBACK_TIME_LIMIT_MS = 10_000;
 const CHAT_PAGE_SIZE = 50;
 const REQUEST_MAX_ATTEMPTS = 3;
 const REQUEST_RETRY_BASE_MS = 200;
@@ -429,6 +434,7 @@ export class PersonalSubstituteNativeP2pPoller {
   private configKey?: string;
   private generation = 0;
   private active?: ActiveNativeP2pConfig;
+  private readonly lookback = new NativeGroupThreadLookback();
   private readonly credential = new CredentialBackoff();
   private reportedScopeProblem?: string;
   private readonly failingDeliveries: FailingDeliveries;
@@ -527,6 +533,7 @@ export class PersonalSubstituteNativeP2pPoller {
     this.deferredChatIds.clear();
     this.activeReadOwed = false;
     this.stableCursorChatId = undefined;
+    this.lookback.reset();
     this.supplementalFailureLogged = false;
     this.unverifiedThreadLogged = false;
     this.iterationController?.abort();
@@ -618,12 +625,13 @@ export class PersonalSubstituteNativeP2pPoller {
     params: URLSearchParams,
     signal: AbortSignal,
     batch?: { chat_ids: string[] },
+    maxAttempts = REQUEST_MAX_ATTEMPTS,
   ): Promise<Record<string, unknown>> {
     const bot = this.bot();
     const origin = larkHosts(normalizeBrand(bot.brand), bot.openApiBaseUrl).openApi;
     const detail = path.startsWith('/open-apis/im/v1/messages/');
     const isolated = detail || path.endsWith('/messages') || !!batch;
-    const attempts = detail ? 1 : REQUEST_MAX_ATTEMPTS;
+    const attempts = detail ? 1 : maxAttempts;
     let response: PostJsonResult | undefined;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       try {
@@ -760,9 +768,15 @@ export class PersonalSubstituteNativeP2pPoller {
     currentPage: ReadonlyMap<string, Record<string, unknown>>,
     budget: { remaining: number },
     signal: AbortSignal,
+    thread?: NativeP2pThread,
   ): Promise<ImUserBridgeQuotedMessageContext | undefined> {
     if (!nativeP2pQuoteCandidate(active, chat, converted, () =>
       isPersonalSubstituteOwnerMessage(this.options.larkAppId, chat.chatId, converted.messageId))) return undefined;
+    // The first question in a topic is usually about the message it hangs under,
+    // which the answering session has never seen and cannot read by itself.
+    if (thread && ![thread.rootMessageId, ...thread.settled].some(id => this.persistedAdmission(chat.chatId, id))) {
+      converted.message.nativeQuotedMessageId ??= thread.rootMessageId;
+    }
     const parentMessageId = converted.message.nativeQuotedMessageId;
     if (!parentMessageId) return undefined;
     const fromPage = currentPage.get(parentMessageId);
@@ -882,13 +896,14 @@ export class PersonalSubstituteNativeP2pPoller {
     };
   }
 
+  private persistedAdmission(chatId: string, messageId: string): boolean {
+    return (this.options.hasPersistedAdmission ?? ((chat, message) =>
+      hasNativeP2pAdmission(this.options.larkAppId, chat, message, dirname(this.store.filename))))(chatId, messageId);
+  }
+
   private persistedOutcome(chatId: string, messageId: string): boolean {
-    const dataDir = dirname(this.store.filename);
-    const admitted = (this.options.hasPersistedAdmission ?? ((chat, message) =>
-      hasNativeP2pAdmission(this.options.larkAppId, chat, message, dataDir)))(chatId, messageId);
-    if (admitted) return true;
-    return (this.options.hasPersistedSettlement ?? ((chat, message) =>
-      hasNativeP2pSettlement(this.options.larkAppId, chat, message, dataDir)))(chatId, messageId);
+    return this.persistedAdmission(chatId, messageId) || (this.options.hasPersistedSettlement ?? ((chat, message) =>
+      hasNativeP2pSettlement(this.options.larkAppId, chat, message, dirname(this.store.filename))))(chatId, messageId);
   }
 
   private recordSettlement(chatId: string, messageId: string): void {
@@ -1136,6 +1151,46 @@ export class PersonalSubstituteNativeP2pPoller {
     });
   }
 
+  /** The newest page of a chat or topic. Lark hides topic replies in chat
+   * listings and ignores thread time ranges. */
+  private async newestMessages(
+    auth: { token: string; credentialKey: string }, type: 'chat' | 'thread', id: string, signal: AbortSignal,
+    maxAttempts?: number,
+  ): Promise<unknown[]> {
+    const data = await this.request(auth, '/open-apis/im/v1/messages', new URLSearchParams({
+      container_id_type: type, container_id: id, sort_type: 'ByCreateTimeDesc',
+      page_size: String(MESSAGE_PAGE_SIZE), with_sender_name: 'true',
+    }), signal, undefined, maxAttempts);
+    if (!Array.isArray(data.items)) throw new NativeP2pChatFailure();
+    return data.items.slice(0, MESSAGE_PAGE_SIZE);
+  }
+
+  /** The replies of a topic that are recent enough to answer, oldest first. They
+   * are told apart by exact ids rather than the chat watermark, because
+   * timestamps within a topic can arrive out of order. */
+  private threadReplies(
+    active: ActiveNativeP2pConfig, chat: NativeP2pChat,
+    thread: Pick<NativeP2pThread, 'rootMessageId' | 'threadId' | 'pending'>,
+    baselineAtMs: number, items: readonly unknown[],
+  ): Array<{ converted: ConvertedMessage }> {
+    const rows = items.flatMap(value => {
+      const raw = record(value);
+      if (!raw || raw.deleted === true) return [];
+      if (raw.chat_id !== chat.chatId || raw.thread_id !== thread.threadId
+          || raw.root_id !== thread.rootMessageId || raw.message_id === thread.rootMessageId) {
+        this.noteUnverifiedThread();
+        return [];
+      }
+      const converted = this.inboundMessage(active, chat, raw);
+      if (!converted || (thread.pending !== converted.messageId
+          && converted.createdAtMs < nativeReadPositionMs(baselineAtMs, this.now()))) return [];
+      const position = Number(raw.thread_message_position ?? NaN);
+      return [{ converted, position: Number.isSafeInteger(position) && position >= 0 ? position : Number.MAX_SAFE_INTEGER }];
+    });
+    rows.sort((a, b) => a.position - b.position || a.converted.createdAtMs - b.converted.createdAtMs);
+    return rows;
+  }
+
   private async readThread(
     active: ActiveNativeP2pConfig, auth: { token: string; credentialKey: string },
     chat: NativeP2pChat, thread: NativeP2pThread, baselineAtMs: number, signal: AbortSignal,
@@ -1155,31 +1210,9 @@ export class PersonalSubstituteNativeP2pPoller {
       }
       thread.threadId = root.thread_id;
     }
-    // Lark hides topic replies in chat listings and ignores thread time ranges.
-    // Read just the newest page, order locally, and use exact ids rather than
-    // the chat watermark (timestamps within a thread can arrive out of order).
-    const data = await this.request(auth, '/open-apis/im/v1/messages', new URLSearchParams({
-      container_id_type: 'thread', container_id: thread.threadId, sort_type: 'ByCreateTimeDesc',
-      page_size: String(MESSAGE_PAGE_SIZE), with_sender_name: 'true',
-    }), signal);
-    if (!Array.isArray(data.items)) throw new NativeP2pChatFailure();
-    const currentPage = sameChatMessagePage(data.items, chat.chatId);
-    const rows = data.items.slice(0, MESSAGE_PAGE_SIZE).flatMap(value => {
-      const raw = record(value);
-      if (!raw || raw.deleted === true) return [];
-      if (raw.chat_id !== chat.chatId || raw.thread_id !== thread.threadId
-          || raw.root_id !== thread.rootMessageId || raw.message_id === thread.rootMessageId
-          || (raw.parent_id !== undefined && raw.parent_id !== thread.rootMessageId)) {
-        this.noteUnverifiedThread();
-        return [];
-      }
-      const converted = this.inboundMessage(active, chat, raw);
-      if (!converted || (thread.pending !== converted.messageId
-          && converted.createdAtMs < nativeReadPositionMs(baselineAtMs, this.now()))) return [];
-      const position = Number(raw.thread_message_position ?? NaN);
-      return [{ converted, position: Number.isSafeInteger(position) && position >= 0 ? position : Number.MAX_SAFE_INTEGER }];
-    });
-    rows.sort((a, b) => a.position - b.position || a.converted.createdAtMs - b.converted.createdAtMs);
+    const items = await this.newestMessages(auth, 'thread', thread.threadId, signal);
+    const currentPage = sameChatMessagePage(items, chat.chatId);
+    const rows = this.threadReplies(active, chat, thread, baselineAtMs, items);
     let activity = 0;
     for (const { converted } of rows) {
       if (signal.aborted) break;
@@ -1188,7 +1221,7 @@ export class PersonalSubstituteNativeP2pPoller {
       let quoteReadFailure: NativeP2pAuthStopped | NativeP2pRetryable | undefined;
       try {
         quotedMessage = await this.quotedMessageContext(
-          active, auth, chat, converted, currentPage, quoteDetailBudget, signal,
+          active, auth, chat, converted, currentPage, quoteDetailBudget, signal, thread,
         );
       } catch (error) {
         if (!nativeP2pQuoteReadFailure(error)) throw error;
@@ -1220,7 +1253,9 @@ export class PersonalSubstituteNativeP2pPoller {
           || (this.chatRetries.get(key)?.retryAt ?? 0) > this.now()) continue;
       remaining--;
       try {
-        activity += await this.readThread(active, auth, chat, thread, baselineAtMs, signal, quoteDetailBudget);
+        const read = await this.readThread(active, auth, chat, thread, baselineAtMs, signal, quoteDetailBudget);
+        if (read > 0) this.lookback.noteRead(thread.chatId);
+        activity += read;
         if (!signal.aborted) this.chatRetries.delete(key);
       } catch (error) {
         if (signal.aborted) throw error;
@@ -1239,14 +1274,99 @@ export class PersonalSubstituteNativeP2pPoller {
     return activity;
   }
 
-  private noteChatFailure(chatId: string): void {
-    const previous = this.chatRetries.get(chatId);
-    const count = (previous?.count ?? 0) + 1;
+  /** Find topics opened or continued on messages that the chat read has already
+   * passed. This only starts tracking them; the topic read of the next round
+   * delivers their replies, with its own claims and settlements. */
+  private async lookBackForThreads(
+    active: ActiveNativeP2pConfig, auth: { token: string; credentialKey: string },
+    signal: AbortSignal, blocked: ReadonlySet<string>,
+  ): Promise<number> {
+    const appId = this.options.larkAppId;
+    const ownerId = active.owner.openId;
+    const startedAtMs = this.now();
+    const outOfTime = () => signal.aborted || this.now() - startedAtMs >= LOOKBACK_TIME_LIMIT_MS;
+    const { baselineAtMs, chats, trackedThreadIds } = this.store.snapshot(appId, ownerId);
+    const readable = (chatId: string): { chat: NativeP2pChat; watermarkMs: number } | undefined => {
+      const known = blocked.has(chatId) ? undefined : chats.get(chatId);
+      if (!known?.chat.peerOpenId || known.chat.isExternal) return undefined;
+      // The chat read starts here too, so it never reports an older root that
+      // arrived while nothing was being read. Finding its topic is up to us.
+      return { chat: known.chat, watermarkMs: nativeReadPositionMs(known.watermarkMs, startedAtMs) };
+    };
+    /** A single chat or topic that cannot be read must not end the round. */
+    const local = (error: unknown): boolean => !signal.aborted && (error instanceof NativeP2pChatFailure
+      || nativeP2pChatConflict(error) || (error instanceof NativeP2pRetryable && error.kind !== 'rate_limited'));
+    this.lookback.retain(chatId => !!readable(chatId));
+    const due = this.lookback.takeDueChats(startedAtMs, MAX_LOOKBACKS_PER_ITERATION,
+      chatId => (this.chatRetries.get(chatId)?.retryAt ?? 0) <= startedAtMs, () => true);
+    for (const chatId of due) {
+      if (outOfTime()) break;
+      const known = readable(chatId);
+      if (!known) { this.lookback.forget(chatId); continue; }
+      try {
+        const items = await this.newestMessages(auth, 'chat', chatId, signal, 1);
+        this.lookback.noteListed(chatId, {
+          now: startedAtMs,
+          watermarkMs: known.watermarkMs,
+          roots: items.flatMap(value => {
+            const raw = record(value);
+            const createdAtMs = Number(raw?.create_time);
+            return raw && isThreadRoot(raw, chatId) && Number.isSafeInteger(createdAtMs)
+              ? [{ threadId: raw.thread_id, rootMessageId: raw.message_id, createdAtMs }] : [];
+          }),
+          polled: trackedThreadIds,
+          // A failed topic already waits for the next listing of its chat.
+          backingOff: () => false,
+        });
+      } catch (error) {
+        if (!local(error)) throw error;
+        this.lookback.noteListFailed(chatId, count => this.failureRetryAt(count));
+      }
+    }
+    let found = 0;
+    let probes = 0;
+    for (; probes < MAX_LOOKBACK_PROBES_PER_ITERATION && !outOfTime(); probes += 1) {
+      const probe = this.lookback.takeProbe(startedAtMs, () => true);
+      if (!probe) break;
+      const { chatId, threadId, rootMessageId } = probe;
+      const known = readable(chatId);
+      if (!known || !rootMessageId) { this.lookback.forget(chatId); continue; }
+      try {
+        const items = await this.newestMessages(auth, 'thread', threadId, signal, 1);
+        // Judge a reply exactly as the topic read will. Counting one it skips
+        // would start tracking the topic again and again for nothing.
+        const replies = this.threadReplies(active, known.chat, { rootMessageId, threadId },
+          baselineAtMs, items).map(({ converted }) => converted);
+        const lastActivityMs = Math.max(0, ...replies.map(reply => reply.createdAtMs));
+        const unseen = replies.some(reply => !this.persistedOutcome(chatId, reply.messageId))
+          && this.store.trackThread(appId, ownerId, active.epoch, {
+            chatId, rootMessageId, threadId, lastActivityMs,
+          }, startedAtMs);
+        if (unseen) found += 1;
+        this.lookback.noteProbed(probe, {
+          now: startedAtMs, watermarkMs: known.watermarkMs, newestAtMs: lastActivityMs, found: unseen,
+          // The topic read does not go beyond the newest page either.
+          coveredBaseline: true,
+        });
+      } catch (error) {
+        if (!local(error)) throw error;
+        this.lookback.noteProbeFailed(probe);
+      }
+    }
+    // Stay at the fast cadence while a chat's activity is unexplained.
+    return found || (probes > 0 && this.lookback.hasUrgentBacklog() ? 1 : 0);
+  }
+
+  private failureRetryAt(count: number): number {
     const exponential = Math.min(this.maxErrorBackoffMs,
       this.minIntervalMs * 2 ** Math.min(count - 1, 10));
     const jitter = 0.5 + Math.min(1, Math.max(0, this.random())) * 0.5;
-    const retryAt = this.now() + Math.max(1, Math.floor(exponential * jitter));
-    this.chatRetries.set(chatId, { count, retryAt });
+    return this.now() + Math.max(1, Math.floor(exponential * jitter));
+  }
+
+  private noteChatFailure(chatId: string): void {
+    const count = (this.chatRetries.get(chatId)?.count ?? 0) + 1;
+    this.chatRetries.set(chatId, { count, retryAt: this.failureRetryAt(count) });
     if (count === 1 || count % 10 === 0) {
       this.log.warn(`[personal-substitute-native-p2p:${this.options.larkAppId}] isolated chat failure count=${count}`);
     }
@@ -1338,6 +1458,9 @@ export class PersonalSubstituteNativeP2pPoller {
       if (this.roundVerdict !== 'ok') this.roundVerdict = (this.roundVerdict ?? problem) === problem ? problem : 'provider';
     };
     let transportFailed = false;
+    // Before any read of this round moves a chat's position.
+    const positions = this.store.snapshot(this.options.larkAppId, active.owner.openId).chats;
+    this.lookback.observe(activeWindow.map(chat => chat.chatId), chatId => positions.get(chatId)?.watermarkMs);
     for (const chat of selected) {
       if (signal.aborted) break;
       nextDeferred.delete(chat.chatId);
@@ -1353,8 +1476,10 @@ export class PersonalSubstituteNativeP2pPoller {
           }
           if (!chat.peerOpenId) throw new NativeP2pChatFailure();
         }
-        activity += await this.readChat(active, auth, chat, signal, quoteDetailBudget);
+        const read = await this.readChat(active, auth, chat, signal, quoteDetailBudget);
         this.roundVerdict = 'ok';
+        if (read > 0) this.lookback.noteRead(chat.chatId);
+        activity += read;
         if (!signal.aborted) this.chatRetries.delete(chat.chatId);
       } catch (error) {
         if (signal.aborted) throw error;
@@ -1383,6 +1508,7 @@ export class PersonalSubstituteNativeP2pPoller {
     // A separate budget follows the whole chat lane, even if discovery was
     // empty. Thread retries can never consume a reserved active-chat slot.
     if (!signal.aborted) activity += await this.readThreads(active, auth, signal, blocked, quoteDetailBudget);
+    if (!signal.aborted) activity += await this.lookBackForThreads(active, auth, signal, blocked);
     return activity;
   }
 

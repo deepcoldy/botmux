@@ -11,14 +11,14 @@ const stored = (chatId: string, status: 'active' | 'closed', patch: Record<strin
 const ingressGap = (rows: any[]) => [...nativeSubstituteIngressGapChatIds(APP, rows)].sort();
 
 describe('chats left out of the Bot outage backfill', () => {
-  it('returns a group to the backfill once its native sessions are closed', () => {
+  it('never leaves out a group, because native polling skips every group the Bot is in', () => {
     expect(ingressGap([
       stored('oc_open', 'active', { nativeGroupSubstitute: true }),
       stored('oc_open_turn', 'active', nativeTurn({ nativeGroup: true })),
+      stored('oc_bridge', 'active', { substitutePersonalBridge: true }),
       stored('oc_done', 'closed', { nativeGroupSubstitute: true }),
-      stored('oc_done_turn', 'closed', nativeTurn({ nativeGroup: true })),
       stored('oc_ordinary', 'active'),
-    ])).toEqual(['oc_open', 'oc_open_turn']);
+    ])).toEqual([]);
   });
 
   it('keeps leaving out private chats the Bot can never join, even when closed', () => {

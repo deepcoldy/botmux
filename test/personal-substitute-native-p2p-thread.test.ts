@@ -126,6 +126,8 @@ async function tick({ chatId = chat, peerId = peer, messages = chats, reply = se
     bot: () => ({ larkAppId: app, larkAppSecret: 'fixture', brand: 'feishu' }), now: () => now,
     checkScopes: () => ({ state: 'ready', grantedScopes: scopes, missingScopes: [] }),
     resolveToken: async () => ({ accessToken: 'fixture', scopes }),
+    // The daemon records each turn it takes on.
+    hasPersistedAdmission: (_chatId, messageId) => turns.some(turn => turn.messageId === messageId),
     get: async path => {
       const url = new URL(path);
       requests.push(url);
@@ -229,6 +231,18 @@ it('finds a manually opened thread independently of the chat watermark and rejec
   expect(reads[0].searchParams.get('sort_type')).toBe('ByCreateTimeDesc');
   for (const key of ['start_time', 'end_time']) expect(reads[0].searchParams.has(key)).toBe(false);
   expect(turns.every(t => t.anchor === 'om_root')).toBe(true);
+});
+
+it('answers a reply to a particular message of a topic in that same topic', async () => {
+  peer = 'ou_guest';
+  chats = [{ ...message('om_root', 'ordinary'), thread_id: 'omt_topic', thread_message_position: '-1' }];
+  children = [child('om_detail', 1, 'ordinary'), { ...child('om_question', 2), parent_id: 'om_detail' },
+    { ...child('om_itself', 3), parent_id: 'om_itself' }];
+  await tick();
+  expect(turns.map(t => [t.messageId, t.anchor])).toEqual([['om_question', 'om_root']]);
+  expect(fixture.post).toHaveBeenCalledOnce();
+  expect(fixture.post.mock.calls[0][0]).toContain('/messages/om_root/reply');
+  expect(fixture.post.mock.calls[0][1]).toMatchObject({ reply_in_thread: true });
 });
 
 it('keeps a verified colleague on the same read-only native topic across follow-ups', async () => {

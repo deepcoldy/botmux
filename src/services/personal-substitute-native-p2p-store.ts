@@ -528,6 +528,22 @@ export class PersonalSubstituteNativeP2pStore {
     });
   }
 
+  /** Where the owner's chats and topics stand, from a single read of the file. */
+  snapshot(appId: string, ownerId: string): {
+    /** Nothing before this position is ever answered for the owner. */
+    baselineAtMs: number;
+    chats: ReadonlyMap<string, { chat: NativeP2pChatMetadata; watermarkMs: number }>;
+    trackedThreadIds: ReadonlySet<string>;
+  } {
+    const owner = this.owner(this.read(), appId, ownerId);
+    return {
+      baselineAtMs: owner.baselineAtMs,
+      chats: new Map(Object.values(owner.chats).map(chat =>
+        [chat.chatId, { chat: this.metadata(chat), watermarkMs: chat.watermarkMs }])),
+      trackedThreadIds: new Set((owner.threads ?? []).flatMap(thread => thread.threadId ?? [])),
+    };
+  }
+
   /** Rotate after a read or an isolated failure. Never advance the chat
    * watermark from a thread. SQLite remains authoritative after eviction. */
   updateThread(appId: string, ownerId: string, epoch: number, thread: NativeP2pThread,
