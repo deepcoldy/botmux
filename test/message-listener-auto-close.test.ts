@@ -36,6 +36,14 @@ describe('message listener auto-close', () => {
     expect(canAutoCloseMessageListenerSession(session(), 'turn-1')).toBe(true);
   });
 
+  it('retains a completed listener while a zero-count Monitor hold is reported, then allows close after it clears', () => {
+    const ds = session();
+    ds.lastScreenCotHoldForBackground = true;
+    expect(canAutoCloseMessageListenerSession(ds, 'turn-1')).toBe(false);
+    ds.lastScreenCotHoldForBackground = false;
+    expect(canAutoCloseMessageListenerSession(ds, 'turn-1')).toBe(true);
+  });
+
   it.each(['failed', 'cancelled', 'ambiguous'] as const)('retains an opening turn that %s', status => {
     const ds = session();
     ds.currentTurnId = undefined;

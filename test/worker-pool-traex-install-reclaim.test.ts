@@ -252,6 +252,7 @@ describe('canSafelyReclaimWorkerForInstallChange', () => {
     ['agent attention', (ds: DaemonSession) => { ds.agentAttention = true; }],
     ['usage limit', (ds: DaemonSession) => { ds.usageLimit = true; }],
     ['background task', (ds: DaemonSession) => { ds.backgroundTaskCount = 1; }],
+    ['zero-count Monitor hold', (ds: DaemonSession) => { ds.lastScreenCotHoldForBackground = true; }],
     ['final delivery in flight', (ds: DaemonSession) => {
       ds.finalOutputDeliveriesInFlight = new Set([Promise.resolve()]);
     }],

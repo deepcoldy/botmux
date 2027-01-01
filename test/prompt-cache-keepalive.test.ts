@@ -131,6 +131,7 @@ describe('eligibility', () => {
     [{ initConfig: { cliId: 'claude-code', backendType: 'zmx' } }, 'remote_backend'],
     [{ lastScreenStatus: 'working' }, 'not_idle'],
     [{ backgroundTaskCount: 2 }, 'background_tasks'],
+    [{ lastScreenCotHoldForBackground: true }, 'background_tasks'],
     [{ session: { sessionId: 'abcdef12-0000-0000-0000-000000000000', ordinaryTurnRecovery: { status: 'backoff' } } }, 'recovery_wait'],
   ])('%j → %s', (overrides, reason) => {
     expect(promptCacheKeepaliveIneligibility(session(overrides))).toBe(reason);

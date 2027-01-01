@@ -142,6 +142,7 @@ import { clearWorkerCliInputBacklog, hasReportedCliInputBacklog, recordWorkerCli
 export { recordWorkerCliInputBacklog } from './cli-input-backlog.js';
 import { clearWorkerQueueState, composeSessionQueueState, recordWorkerQueueState } from './session-queue-state.js';
 import { sessionCloseBusyState, type SessionCloseBusyState } from './session-close-busy.js';
+import { hasBackgroundActivity } from './background-activity.js';
 import { hasQueuedCardCommand } from './card-command-queue-state.js';
 export { clearWorkerQueueState, recordWorkerQueueState } from './session-queue-state.js';
 import { sessionWaitingMatchesCardStatus } from './session-wait-state.js';
@@ -20364,9 +20365,10 @@ function failRequiredReplyCotHolds(ds: DaemonSession): void {
 
 /** Background tasks and their held CoT belong to the concrete CLI lifetime.
  *  Returns whether a dashboard count needs clearing. */
-function settleBackgroundStateOnCliLoss(ds: DaemonSession): boolean {
+export function settleBackgroundStateOnCliLoss(ds: DaemonSession): boolean {
   const hadBackgroundTaskCount = ds.backgroundTaskCount !== undefined;
   ds.backgroundTaskCount = undefined;
+  ds.lastScreenCotHoldForBackground = undefined;
   ds.backgroundOnly = undefined;
   ds.turnReactionsDeferredForBackground = undefined;
   ds.activeOneShotTimerCount = undefined;
@@ -20588,6 +20590,7 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   ds.latestSilentScheduledTurn = undefined;
   ds.lastPublishedActiveTurnSilentSchedule = false;
   ds.backgroundTaskCount = undefined;
+  ds.lastScreenCotHoldForBackground = undefined;
   ds.backgroundOnly = undefined;
   ds.turnReactionsDeferredForBackground = undefined;
   ds.activeOneShotTimerCount = undefined;
@@ -21084,7 +21087,9 @@ function canSafelyReplaceIdleWorker(ds: DaemonSession, suspendOperationId?: stri
   if (ds.cascadeInFlight || (ds.cascadeDeferred?.length ?? 0) > 0) return false;
   if (ds.tuiPromptCardId || (ds.tuiPromptOptions?.length ?? 0) > 0 || ds.tuiPromptProcessing) return false;
   if (ds.agentAttention || ds.usageLimit) return false;
-  if ((ds.backgroundTaskCount ?? 0) > 0) return false;
+  // Background tasks die with the CLI. The zero-count cotHold channel covers a
+  // bounded Monitor / suppressed monitor wake (see hasBackgroundActivity).
+  if (hasBackgroundActivity(ds)) return false;
   if ((ds.finalOutputDeliveriesInFlight?.size ?? 0) > 0) return false;
   if (ds.remoteCloseState !== undefined || ds.remoteShutdownState !== undefined) return false;
   if (hasPendingOrdinaryImInput(ds)) return false;
@@ -50220,6 +50225,7 @@ function setupWorkerHandlers(
       ds.latestSilentScheduledTurn = undefined;
       ds.lastPublishedActiveTurnSilentSchedule = false;
       ds.backgroundTaskCount = undefined;
+      ds.lastScreenCotHoldForBackground = undefined;
       ds.backgroundOnly = undefined;
       ds.turnReactionsDeferredForBackground = undefined;
       ds.activeOneShotTimerCount = undefined;
@@ -51604,9 +51610,7 @@ function settleIdleFrameTurnReactions(
   // Live background work / CoT hold owns the batch. The edge snapshot and the
   // per-frame deferred settle already handle its release; do not let an
   // identified continuation (which skips snapshot creation) DONE the ack.
-  if (ds.backgroundTaskCount
-    || ds.cotHeldForBackground
-    || ds.lastScreenCotHoldForBackground) {
+  if (hasBackgroundActivity(ds) || ds.cotHeldForBackground) {
     return;
   }
   if (opts.isEdge && !opts.hadDeferred && !opts.protectedMessageIds) {
@@ -51698,7 +51702,7 @@ export function reconcileDeferredBackgroundReactionsOnAdmission(ds: DaemonSessio
     ds.turnReactionsDeferredForBackground = undefined;
     return;
   }
-  if (ds.backgroundTaskCount || ds.cotHeldForBackground || ds.lastScreenCotHoldForBackground
+  if (hasBackgroundActivity(ds) || ds.cotHeldForBackground
     || ds.lastScreenStatus !== 'idle') return;
   settleDeferredBackgroundReactions(ds, undefined, deferred.workerGeneration);
 }

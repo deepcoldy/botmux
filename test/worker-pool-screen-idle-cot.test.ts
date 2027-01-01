@@ -107,7 +107,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({
   LoggerLevel: { info: 2 },
 }));
 
-import { __testOnly_setSuspendBackingVerifier, __testOnly_setupWorkerHandlers, initWorkerPool, suspendWorker } from '../src/core/worker-pool.js';
+import { __testOnly_setSuspendBackingVerifier, __testOnly_setupWorkerHandlers, initWorkerPool, settleBackgroundStateOnCliLoss, suspendWorker } from '../src/core/worker-pool.js';
 import { handleCotThinkingUpdate } from '../src/im/lark/cot-message.js';
 import type { DaemonSession } from '../src/core/types.js';
 
@@ -523,5 +523,66 @@ describe('screen_update working -> idle CoT finalization (real adapter registry)
     expect(finalizeCotMessageMock).not.toHaveBeenCalled();
     expect(ds.cotForced).toBe(true);
     expect(ds.lastThinkingUpdate).toBeDefined();
+  });
+});
+
+describe('cotHoldForBackground mirror lifecycle', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  function emitFrame(worker: EventEmitter, extra: Record<string, unknown>): void {
+    worker.emit('message', {
+      type: 'screen_update',
+      content: 'ready',
+      status: 'idle',
+      turnId: 'om_turn',
+      dispatchAttempt: 1,
+      ...extra,
+    });
+  }
+
+  it('mirrors the hold flag on a frame and clears it on the next frame without it', () => {
+    const { ds, worker } = setup({ cliId: 'claude-code' });
+    emitFrame(worker, { cotHoldForBackground: true });
+    expect(ds.lastScreenCotHoldForBackground).toBe(true);
+    // Worker sends the releasing idle frame once the bounded Monitor/wake ends.
+    emitFrame(worker, {});
+    expect(ds.lastScreenCotHoldForBackground).toBe(false);
+  });
+
+  it('resets the hold flag when the worker is suspended', () => {
+    const { ds, worker } = setup({ cliId: 'claude-code' });
+    emitFrame(worker, { cotHoldForBackground: true });
+    expect(ds.lastScreenCotHoldForBackground).toBe(true);
+    ds.initConfig = { backendType: 'tmux' } as DaemonSession['initConfig'];
+    __testOnly_setSuspendBackingVerifier(() => true);
+    try {
+      expect(suspendWorker(ds)).toBe(true);
+    } finally {
+      __testOnly_setSuspendBackingVerifier();
+    }
+    expect(ds.lastScreenCotHoldForBackground).toBeUndefined();
+  });
+
+  it('clears the hold flag with the background projection on CLI loss', () => {
+    const ds = {
+      backgroundTaskCount: 2,
+      lastScreenCotHoldForBackground: true,
+      backgroundOnly: true,
+    } as unknown as DaemonSession;
+    expect(settleBackgroundStateOnCliLoss(ds)).toBe(true);
+    expect(ds.backgroundTaskCount).toBeUndefined();
+    expect(ds.lastScreenCotHoldForBackground).toBeUndefined();
+    expect(ds.backgroundOnly).toBeUndefined();
+  });
+
+  it('resets the hold flag in the worker process exit handler', () => {
+    const { ds, worker } = setup({ cliId: 'claude-code' });
+    emitFrame(worker, { cotHoldForBackground: true });
+    expect(ds.lastScreenCotHoldForBackground).toBe(true);
+    worker.emit('exit', 0, null);
+    expect(ds.lastScreenCotHoldForBackground).toBeUndefined();
+    expect(ds.backgroundTaskCount).toBeUndefined();
   });
 });
