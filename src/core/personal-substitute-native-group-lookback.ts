@@ -12,6 +12,8 @@
  * keep their old order behind them. So everything down to the lowest chat that
  * rose was certainly active, and the next few may have been without showing it. */
 
+import { NATIVE_CATCH_UP_MS } from './personal-substitute-native-catch-up.js';
+
 const SIGNAL_COOLDOWN_MS = 10_000;
 const MAX_SIGNAL_COOLDOWN_MS = 5 * 60_000;
 const LIKELY_INTERVAL_MS = 30_000;
@@ -57,6 +59,10 @@ interface TrackedThread {
   unfinished?: { pageToken: string; visitedPageTokens: readonly string[]; watermarkMs: number };
   /** Not probed since the chat was last signaled. */
   owed: boolean;
+  /** First listing after the root left the newest page while still owed. An
+   * unprobed reply must not be dropped immediately, but nor may it accumulate
+   * forever when every new chat signal marks the same old roots owed again. */
+  missingSinceMs?: number;
   failures: number;
 }
 
@@ -236,6 +242,30 @@ export class NativeGroupThreadLookback {
     return taken.map(entry => entry.chatId);
   }
 
+  private retainUnlisted(thread: TrackedThread, now: number): boolean {
+    if (thread.owed) thread.missingSinceMs ??= now;
+    const owedWithinCatchUp = thread.owed
+      && now - (thread.missingSinceMs ?? now) <= NATIVE_CATCH_UP_MS;
+    return thread.failures <= MAX_PROBE_RETRIES && (!!thread.unfinished || owedWithinCatchUp);
+  }
+
+  /** A non-empty queue suppresses another listing, so expiry cannot live only
+   * in noteListed. Prune still-owed topics before probes too, after any due
+   * listing has had the chance to clear the missing marker for a root that
+   * reappeared. Found/no-found handoffs keep their floor for the existing
+   * next-listing path and are never expired here. */
+  private pruneExpired(chat: TrackedChat, now: number): void {
+    let changed = false;
+    for (const [threadId, thread] of [...chat.threads]) {
+      if (thread.missingSinceMs === undefined || !thread.owed
+          || this.retainUnlisted(thread, now)) continue;
+      chat.threads.delete(threadId);
+      chat.queue = chat.queue.filter(id => id !== threadId);
+      changed = true;
+    }
+    if (changed) this.settle(chat);
+  }
+
   /** Queue the listed topics that are worth a probe. */
   noteListed(chatId: string, input: {
     now: number;
@@ -264,6 +294,7 @@ export class NativeGroupThreadLookback {
         chat.threads.set(root.threadId, thread);
       }
       thread.rootMessageId ??= root.rootMessageId;
+      delete thread.missingSinceMs;
       if (input.polled.has(root.threadId)) {
         delete thread.unfinished;
         thread.probedAtMs = input.now;
@@ -273,15 +304,16 @@ export class NativeGroupThreadLookback {
         (thread.probedAtMs === undefined ? fresh : known).push(root.threadId);
       }
     }
-    // A root leaving the newest page cannot prove that an unfinished probe is
-    // safe to abandon. Keep its baseline and resume it unless ordinary polling
-    // has taken ownership. Every other topic goes with its root: being owed is
-    // no reason to stay, because each signal marks all topics of the chat.
+    // A root leaving the newest page cannot prove that an unfinished or newly
+    // owed probe is safe to abandon. Keep its baseline for one catch-up window;
+    // repeated chat signals must not renew that lease forever. A continuation
+    // remains pinned independently, and the existing retry ceiling still drops
+    // a topic that has conclusively exhausted its failures. Ordinary polling
+    // takes ownership in every case.
     const carried: string[] = [];
     for (const [threadId, thread] of [...chat.threads]) {
       if (listed.has(threadId)) continue;
-      const unfinished = thread.failures > 0 ? thread.failures <= MAX_PROBE_RETRIES : !!thread.unfinished;
-      if (!unfinished || input.polled.has(threadId)) chat.threads.delete(threadId);
+      if (!this.retainUnlisted(thread, input.now) || input.polled.has(threadId)) chat.threads.delete(threadId);
       else if (!input.backingOff(threadId)) carried.push(threadId);
     }
     // The most recently used topic is the likeliest to continue; after it come
@@ -322,6 +354,7 @@ export class NativeGroupThreadLookback {
    * so one with many topics, or one that keeps rising, cannot hold up the others.
    * Routine checks are long and may wait, but not until their questions expire. */
   takeProbe(now: number, ready: (chatId: string) => boolean): NativeGroupLookbackProbe | undefined {
+    for (const chat of this.chats.values()) this.pruneExpired(chat, now);
     this.refill(now);
     const waiting = [...this.chats].filter(([chatId, chat]) =>
       chat.queue.length > 0 && ready(chatId));

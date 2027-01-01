@@ -22,6 +22,7 @@ import { acquireChatDeletionGuardSync, getChatDeletionGuardSync, type ChatDeleti
 import { disbandChat, probeChatGone, probeChatRetained, proveLocalBotOnlyChat, type LocalBotOnlyChatProof } from '../services/groups-store.js';
 import { clearPendingDismiss, getPendingDismiss, mergePendingDismiss, type PendingDismissRecord } from '../services/pending-dismiss-store.js';
 import { coordinationModeIsPrimary } from '../services/durable-coordination-runtime.js';
+import { isNativeGroupSubstituteSession } from './personal-substitute-native-ownership.js';
 import { withFileLock } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
 
@@ -878,18 +879,31 @@ export async function closeSessionsInGoneChat(args: {
   }
   // A substitute session of a group without the Bot reads and answers as the
   // owner. User-token polling may have opened it just now, for the same removal.
-  const outlivesBot = (session: Session): boolean =>
-    args.reason === 'bot_removed' && session.nativeGroupSubstitute === true;
+  const outlivesBot = (session: Session, pending?: DaemonSession['pendingSubstituteTrigger']): boolean =>
+    args.reason === 'bot_removed' && isNativeGroupSubstituteSession(session, pending);
   try {
     await withDismissChatLock(config.session.dataDir, args.chatId, async () =>
       withBotTurnMutation(args.larkAppId, async () => {
       const own = new Set<string>();
-      for (const s of listSessionsStrict()) {
+      const stored = listSessionsStrict();
+      // Collect native identity before selecting anything to close. A live
+      // opening may carry the only evidence for its already-stored row.
+      const preserved = new Set<string>();
+      for (const s of stored) {
         if (s.chatId === args.chatId && s.status === 'active' && (s.larkAppId ?? args.larkAppId) === args.larkAppId
-            && !outlivesBot(s)) own.add(s.sessionId);
+            && outlivesBot(s)) preserved.add(s.sessionId);
       }
       for (const ds of args.activeSessions.values()) {
-        if (ds.larkAppId === args.larkAppId && ds.chatId === args.chatId && !outlivesBot(ds.session)) own.add(ds.session.sessionId);
+        if (ds.larkAppId === args.larkAppId && ds.chatId === args.chatId
+            && outlivesBot(ds.session, ds.pendingSubstituteTrigger)) preserved.add(ds.session.sessionId);
+      }
+      for (const s of stored) {
+        if (s.chatId === args.chatId && s.status === 'active' && (s.larkAppId ?? args.larkAppId) === args.larkAppId
+            && !preserved.has(s.sessionId)) own.add(s.sessionId);
+      }
+      for (const ds of args.activeSessions.values()) {
+        if (ds.larkAppId === args.larkAppId && ds.chatId === args.chatId
+            && !preserved.has(ds.session.sessionId)) own.add(ds.session.sessionId);
       }
       for (const id of own) {
         try {

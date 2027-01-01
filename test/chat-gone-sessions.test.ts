@@ -96,6 +96,26 @@ describe('closeSessionsInGoneChat', () => {
     expect(closedIds()).toEqual(closed);
   });
 
+  it.each([
+    { reason: 'bot_removed' as const, closed: ['s-ordinary'] },
+    { reason: 'disbanded' as const, closed: ['s-opening', 's-ordinary', 's-stored-turn'] },
+  ])('recognizes native-group stored turns and live openings during $reason cleanup', async ({ reason, closed }) => {
+    const storedTurn = row('s-stored-turn', {
+      replyTargets: { om_turn: { substituteOwnerPolicy: { personal: true, personalBridge: {
+        source: { nativeGroup: true, chatType: 'group', chatId: GONE },
+      } } } },
+    } as Partial<Session>);
+    const opening = row('s-opening');
+    h.rows = [row('s-ordinary'), storedTurn, opening];
+    const liveOpening = {
+      ...live(opening),
+      pendingSubstituteTrigger: { personalEvidence: { bridge: { nativeGroup: true } } },
+    } as unknown as DaemonSession;
+    active.set('k1', liveOpening);
+    await closeSessionsInGoneChat({ larkAppId: APP, chatId: GONE, reason, activeSessions: active });
+    expect(closedIds()).toEqual(closed);
+  });
+
   it('drops the session-group registration of the gone chat', async () => {
     h.rows = [row('s1')];
     h.entry = { ownerOpenId: 'ou_owner', lastSessionId: 's1', createdAt: 1, lastActiveAt: 1 };

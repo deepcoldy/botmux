@@ -1111,8 +1111,10 @@ export class PersonalSubstituteNativeGroupPoller {
       cursor = this.store.threadCursor(this.options.larkAppId, active.owner.openId, chat.chatId, threadId);
       if (!cursor) throw new Error('native_group_thread_not_initialized');
       // The reply a lookback found can be many pages away from the topic's root.
+      // A durable continuation carries the same urgency across a restart, when
+      // the in-memory awaited marker and its original lookback root may be gone.
       const key = `${chat.chatId}:${threadId}`;
-      if (next && this.awaitedThreads.has(key)) activity += 1;
+      if (next && (container.interrupted || this.awaitedThreads.has(key))) activity += 1;
       if (!next) { this.awaitedThreads.delete(key); break; }
       visited.add(next);
       pageToken = next;

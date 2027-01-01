@@ -573,6 +573,40 @@ describe('topics opened on old top-level messages', () => {
     expect(handled[0]!.at - askedAt).toBeLessThanOrEqual(5 * MINUTE);
   }, 30_000);
 
+  it('restores fast draining from a durable topic continuation when its root can no longer help', async () => {
+    const { clock, lark, store, handled, start, ids } = setup({ baselineAtMs: START - HOUR });
+    lark.addChat('oc_continuation_restart');
+    const root = passedRoot(lark, 'oc_continuation_restart', 'continuation_restart');
+    for (let reply = 0; reply < 7_000; reply += 1) {
+      lark.post('oc_continuation_restart', `om_continuation_old_${reply}`, 'gone', {
+        root, at: START - 3 * HOUR + reply, recalled: true,
+      });
+    }
+    lark.post('oc_continuation_restart', 'om_continuation_fresh', '/bot question', { root, at: START - 5 * MINUTE });
+    // Once the root is outside the newest page, a restarted poller has neither
+    // its old awaitedThreads marker nor a lookback root that can restore it.
+    for (let index = 0; index < 60; index += 1) {
+      lark.post('oc_continuation_restart', `om_continuation_over_${index}`, 'chatter', { at: START - 4 * MINUTE + index });
+    }
+    store.registerDiscoveredChats({
+      larkAppId: APP, ownerOpenId: OWNER.openId, discoveredAtMs: START - HOUR,
+      chats: [{ chatId: 'oc_continuation_restart', chatMode: 'group', isExternal: false }],
+    });
+    store.registerDiscoveredThreads({
+      larkAppId: APP, ownerOpenId: OWNER.openId, chatId: 'oc_continuation_restart',
+      threads: [{ threadId: 'omt_continuation_restart', rootMessageId: root,
+        baselineAtMs: START - HOUR, activeAtMs: START - HOUR }],
+    });
+    store.commitThreadPage({
+      larkAppId: APP, ownerOpenId: OWNER.openId, chatId: 'oc_continuation_restart', threadId: 'omt_continuation_restart',
+      nextPageToken: '50', startTimeSec: Math.floor((START - HOUR) / SECOND), polledAtMs: START - HOUR,
+    });
+    start();
+    await clock.run(20 * MINUTE);
+    expect(ids()).toEqual(['om_continuation_fresh']);
+    expect(handled[0]!.at - START).toBeLessThanOrEqual(5 * MINUTE);
+  }, 30_000);
+
   it('hands over in the middle of a topic when the Bot joins the group', async () => {
     const { clock, lark, hooks, start, ids } = setup({ baselineAtMs: START - 5 * HOUR });
     lark.addChat('oc_joined');
@@ -814,7 +848,7 @@ describe('topics opened on old top-level messages', () => {
       polled: new Set(), backingOff: () => false,
     });
     const probe = lookback.takeProbe(0, () => true)!;
-    lookback.noteProbeContinuation(probe, 'next-page', ['next-page']);
+    lookback.noteProbeContinuation(probe, 'next-page', ['next-page'], 100);
     lookback.noteProbed(probe, { now: 0, watermarkMs: 100, newestAtMs: 0, found: false, coveredBaseline: false });
     store.settleMessage(APP, OWNER.openId, 'oc_disappearing', 'om_top_200', 200, { holdTopicBaseline: true });
     lookback.noteListed('oc_disappearing', {
@@ -824,7 +858,75 @@ describe('topics opened on old top-level messages', () => {
     store.advanceTopicBaselines(APP, OWNER.openId, progress);
     expect(progress).toEqual([]);
     expect(store.cursor(APP, OWNER.openId, 'oc_disappearing')!.topicBaselineMs).toBe(0);
-    expect(lookback.takeProbe(1, () => true)).toMatchObject({ threadId: 'omt_old', pageToken: 'next-page' });
+    const resumed = lookback.takeProbe(1, () => true)!;
+    expect(resumed).toMatchObject({ threadId: 'omt_old', pageToken: 'next-page' });
+    lookback.noteProbeContinuation(resumed, 'third-page', ['next-page', 'third-page'], 200);
+    lookback.noteProbed(resumed, { now: 2, watermarkMs: 200, newestAtMs: 0, found: false, coveredBaseline: true });
+    store.advanceTopicBaselines(APP, OWNER.openId, lookback.takeProgress());
+    expect(store.cursor(APP, OWNER.openId, 'oc_disappearing')!.topicBaselineMs).toBe(100);
+  });
+
+  it('keeps a newly owed topic whose root leaves before its probe, for a bounded catch-up window', () => {
+    const lookback = new NativeGroupThreadLookback();
+    lookback.observe(['oc_question', 'oc_other'], () => 0);
+    lookback.observe(['oc_question', 'oc_other'], () => 0);
+    lookback.noteListed('oc_question', {
+      now: 0, watermarkMs: 0,
+      roots: [{ threadId: 'omt_old', rootMessageId: 'om_old', createdAtMs: 0 }],
+      polled: new Set(), backingOff: () => false,
+    });
+    const initial = lookback.takeProbe(0, () => true)!;
+    lookback.noteProbed(initial, { now: 0, watermarkMs: 0, newestAtMs: 0, found: false, coveredBaseline: true });
+    lookback.observe(['oc_other', 'oc_question'], () => 0);
+    const missingAt = 30_000;
+    lookback.noteListed('oc_question', {
+      now: missingAt, watermarkMs: missingAt, roots: [], polled: new Set(), backingOff: () => false,
+    });
+    expect(lookback.takeProbe(missingAt, () => true)).toMatchObject({ threadId: 'omt_old', baselineAtMs: 0 });
+    expect(lookback.takeProgress()).toEqual([]);
+
+    // The probe never concluded. Retention must nevertheless expire rather than
+    // recreating the unbounded backlog that the root-page pruning was meant to fix.
+    // Expiry must run even while a non-empty queue prevents another listing.
+    expect(lookback.takeProbe(missingAt + 24 * HOUR, () => true)).toBeUndefined();
+    expect(lookback.takeProgress()).toHaveLength(1);
+  });
+
+  it('keeps a found handoff baseline until the ordinary reader owns the topic', () => {
+    const { store } = setup({ baselineAtMs: 0 });
+    store.registerDiscoveredChats({
+      larkAppId: APP, ownerOpenId: OWNER.openId, discoveredAtMs: 0,
+      chats: [{ chatId: 'oc_found_handoff', chatMode: 'group', isExternal: false }],
+    });
+    store.settleMessage(APP, OWNER.openId, 'oc_found_handoff', 'om_top_1', 1, { holdTopicBaseline: true });
+    const root = { threadId: 'omt_old', rootMessageId: 'om_old', createdAtMs: 0 };
+    const lookback = new NativeGroupThreadLookback();
+    lookback.observe(['oc_found_handoff'], () => store.cursor(APP, OWNER.openId, 'oc_found_handoff')?.topicBaselineMs);
+    lookback.observe(['oc_found_handoff'], () => store.cursor(APP, OWNER.openId, 'oc_found_handoff')?.topicBaselineMs);
+    lookback.noteListed('oc_found_handoff', {
+      now: 1, watermarkMs: 1, roots: [root], polled: new Set(), backingOff: () => false,
+    });
+    const probe = lookback.takeProbe(1, () => true)!;
+    store.settleMessage(APP, OWNER.openId, 'oc_found_handoff', 'om_top_2', 2, { holdTopicBaseline: true });
+    lookback.noteListed('oc_found_handoff', {
+      now: 2, watermarkMs: 2, roots: [], polled: new Set(), backingOff: () => false,
+    });
+    lookback.noteProbed(probe, { now: 2, watermarkMs: 2, newestAtMs: 2, found: true, coveredBaseline: true });
+
+    // The ordinary ascending reader has not delivered the found reply yet. A
+    // scheduler-only prune must not advance the durable floor past that reply.
+    lookback.takeProbe(2, () => true);
+    store.advanceTopicBaselines(APP, OWNER.openId, lookback.takeProgress());
+
+    // Recreate the scheduler after the dormant cursor TTL, with the root visible
+    // again. Recovery still needs the original floor, not the post-find chat watermark.
+    const restarted = new NativeGroupThreadLookback();
+    restarted.observe(['oc_found_handoff'], () => store.cursor(APP, OWNER.openId, 'oc_found_handoff')?.topicBaselineMs);
+    restarted.observe(['oc_found_handoff'], () => store.cursor(APP, OWNER.openId, 'oc_found_handoff')?.topicBaselineMs);
+    restarted.noteListed('oc_found_handoff', {
+      now: 16 * MINUTE, watermarkMs: 16 * MINUTE, roots: [root], polled: new Set(), backingOff: () => false,
+    });
+    expect(restarted.takeProbe(16 * MINUTE, () => true)?.baselineAtMs).toBe(0);
   });
 
   it('stops chasing a topic that never loads', async () => {
@@ -993,7 +1095,7 @@ describe('topics opened on old top-level messages', () => {
     expect(lark.count('probe')).toBe(probes);
   });
 
-  it('spends nothing on topics whose root is no longer among the newest messages', async () => {
+  it('stops probing rolled-off topics after their bounded catch-up retention expires', async () => {
     const { clock, lark, start } = setup({ baselineAtMs: START - 7 * HOUR });
     addQuietGroups(lark, 2, 50);
     start();
@@ -1004,6 +1106,10 @@ describe('topics opened on old top-level messages', () => {
       lark.post(`oc_${turn % 2}`, `om_newer_${turn}`, 'chatter');
       await clock.run(20 * SECOND);
     }
+    // Newly owed rolled-off topics get a bounded chance to finish their first
+    // probe. Once that lease expires, even a still-nonempty queue cannot keep
+    // producing requests without another listing.
+    await clock.run(40 * MINUTE);
     const from = lark.requests.length;
     await clock.run(20 * MINUTE);
     expect(lark.requests.slice(from).filter(request => request.kind === 'probe')).toEqual([]);

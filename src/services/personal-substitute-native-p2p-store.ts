@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isNativeTopicId } from '../core/native-topic-id.js';
+import { NATIVE_CATCH_UP_MS } from '../core/personal-substitute-native-catch-up.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import {
@@ -18,10 +19,6 @@ const MAX_THREADS_PER_CHAT = 16;
 const MAX_TRACKED_THREADS_PER_OWNER = 64;
 const THREAD_TTL_MS = 7 * 24 * 60 * 60_000;
 const MAX_THREAD_SETTLED_IDS = 100;
-/** Oldest question a user-token poller still answers. It covers a restart or a
- * short outage plus the time a busy account needs to find a topic reply, but a
- * chat that comes (back) under polling never gets its history answered. */
-const NATIVE_CATCH_UP_MS = 30 * 60_000;
 
 /** Where reading resumes: everything older is handled, or history by now. */
 export function nativeReadPositionMs(watermarkMs: number, now: number): number {
