@@ -26,7 +26,8 @@ export class AskArgsError extends Error {
       | 'template_invalid'
       | 'body_invalid'
       | 'layout_invalid'
-      | 'timeout_default_invalid',
+      | 'timeout_default_invalid'
+      | 'into_invalid',
     message: string,
   ) {
     super(message);
@@ -152,6 +153,20 @@ export function parseAskMention(raw: string | undefined): string | undefined {
     );
   }
   return openId;
+}
+
+/** Parse `--into <om_xxx>` → a Feishu message_id (`om_` prefix) for the target topic root
+ *  in the current group. Cross-chat ownership is enforced by the daemon. */
+export function parseAskInto(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const value = raw.trim();
+  if (!/^om_[A-Za-z0-9_-]{1,128}$/.test(value)) {
+    throw new AskArgsError(
+      'into_invalid',
+      `--into 需要本群话题根消息的 message_id（om_ 开头），收到 "${raw}"`,
+    );
+  }
+  return value;
 }
 
 /** Resolve the `(sub, rest)` pair for `botmux ask`'s top-level dispatch.

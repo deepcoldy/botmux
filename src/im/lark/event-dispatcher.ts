@@ -13816,18 +13816,22 @@ export function createLarkEventDispatcherRuntime(
           || (soloGroupMentionBypass && ownsSession && isAllowed && !!stats && stats.userCount <= 1 && stats.botCount <= 1);
         // 问题卡作答：只在别的条款都不放行、且没 @ 本 bot 时才看（@ 了的走原 @ 路径），放行的消息打 askTextReplyOnly，
         // daemon 只拿它结算问题卡。点名了别人（mentionsOther）照常让路。
-        const pendingAskTextReply = !mentionPolicyRelax
-          && !explicitlyMentionedThisBot
-          && isAllowed
+        const topicAskTextEligible = isAllowed
           && data.sender?.sender_type === 'user'
           && !mentionsOther
           && pendingAskTakesTopicTextReply({ larkAppId, chatId, message, text: strippedRoutingText });
+        const pendingAskTextReply = !mentionPolicyRelax
+          && !explicitlyMentionedThisBot
+          && topicAskTextEligible;
+        let foldedForPendingAsk = false;
         // chat/shared 的会话挂在 chatId，root 只通过 replyThreadAlias 关联。默认 always 的常规
         // alias 折叠不会为这条不 @ 回复运行；只给精确待答 ask 补同一折叠，并仍要求 alias 的
         // chat-scope 会话 active。mentionPolicyRelax 已在折叠前结算：这里新增的 replyRootId
         // 是 ask-only 路由结果，不能反过来变成普通输入放行或话题租约认领。
-        if (pendingAskTextReply && !ownsSession && routing.scope === 'thread' && message.root_id) {
-          const alias = handlers.resolveReplyThreadAlias?.(message.root_id, chatId, larkAppId) ?? null;
+        if (topicAskTextEligible && !ownsSession && routing.scope === 'thread' && message.root_id) {
+          const alias = pendingAskTextReply
+            ? (handlers.resolveReplyThreadAlias?.(message.root_id, chatId, larkAppId) ?? null)
+            : null;
           const aliasAnchor = alias ? (alias.anchor ?? alias.chatId) : undefined;
           if (alias && aliasAnchor
               && ownsTopic(aliasAnchor)
@@ -13836,13 +13840,47 @@ export function createLarkEventDispatcherRuntime(
             routing.anchor = aliasAnchor;
             replyRootId = message.root_id;
             ownsSession = true;
+            foldedForPendingAsk = true;
             logger.info(
               `[ask-reply:${larkAppId}] 别名话题待答问题卡折叠到 chat-scope `
               + `root=${message.root_id.substring(0, 12)} chat=${alias.chatId.substring(0, 12)}`,
             );
+          } else {
+            // 显式 `--into` 将确认卡发到同群未建立本地会话/alias 的话题时，无论群聊 @ 策略是
+            // always/never/ambient 还是用户在话题里 @ 了本 bot，均按精确待答卡的所属活跃会话
+            // 折叠到 handleThreadReply 并标记 askTextReplyOnly（卡不收下即丢弃，不误建新会话、
+            // 不灌成普通输入、不抢占话题租约）。
+            const topicAsks = listPendingAsksByAnchor({
+              larkAppId,
+              chatId,
+              anchor: message.root_id,
+              messageRootId: message.root_id,
+            });
+            const ownedAsk = topicAsks.find(ask => {
+              const ownerAnchor = ask.rootMessageId ?? chatId;
+              return handlers.isSessionOwner?.(ownerAnchor, larkAppId) ?? false;
+            });
+            if (ownedAsk) {
+              if (ownedAsk.rootMessageId === null) {
+                if (await getChatMode(larkAppId, chatId, { forceRefresh: true }) === 'group'
+                    && (handlers.isSessionOwner?.(chatId, larkAppId) ?? false)) {
+                  routing.scope = 'chat';
+                  routing.anchor = chatId;
+                  replyRootId = message.root_id;
+                  ownsSession = true;
+                  foldedForPendingAsk = true;
+                }
+              } else {
+                routing.scope = 'thread';
+                routing.anchor = ownedAsk.rootMessageId;
+                replyRootId = message.root_id;
+                ownsSession = true;
+                foldedForPendingAsk = true;
+              }
+            }
           }
         }
-        askTextReplyOnly = pendingAskTextReply && ownsSession;
+        askTextReplyOnly = (pendingAskTextReply && ownsSession) || foldedForPendingAsk;
         const relax = mentionPolicyRelax || askTextReplyOnly;
         if (askTextReplyOnly) {
           logger.info(
@@ -13853,7 +13891,7 @@ export function createLarkEventDispatcherRuntime(
         }
         // 话题租约认领只看原有放行条件：问题卡作答放行（askTextReplyOnly）在卡不收时会被
         // daemon 丢弃，若也参与认领，会把别的 bot 按租约本该接的消息抢走后丢掉。
-        if (mentionPolicyRelax && topicLeaseMessageClaimEligible && message.root_id) {
+        if (mentionPolicyRelax && !foldedForPendingAsk && topicLeaseMessageClaimEligible && message.root_id) {
           // Re-check root participation late as well: a peer grant/revoke may
           // race the earlier handoff, but every potential responder must either
           // join the same claim or preserve the no-lease legacy behavior.
