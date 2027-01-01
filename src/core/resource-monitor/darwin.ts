@@ -1,6 +1,7 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { cpus, freemem, loadavg, totalmem } from 'node:os';
+import { PROCESS_TABLE_MAX_BUFFER } from '../../utils/exec-limits.js';
 import type { ProcfsSample, ProcessResourceSample } from './types.js';
 
 /**
@@ -380,4 +381,87 @@ export function sampleDarwin(nowMs: number, deps: DarwinSampleDeps = {}): Procfs
     mem: { ...mem, ...swap },
     processes,
   };
+}
+
+/** One process as the overload card's Top list needs it. */
+export interface DarwinProcessRow {
+  pid: number;
+  ppid: number;
+  uid: number;
+  rssBytes: number;
+  /** ps's decaying average, percent of one core. */
+  cpuPct: number;
+  /** Linux letter: macOS prints uninterruptible wait as `U`, reported as `D`. */
+  state: string;
+  lstart: string;
+  /** Full executable path; `comm` is the last column because it may hold spaces. */
+  executable: string;
+}
+
+const PS_TOP_COLUMNS = 'pid=,ppid=,uid=,rss=,%cpu=,state=,lstart=,comm=';
+const PS_TOP_RE =
+  /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+(?:[.,]\d+)?)\s+([A-Za-z])\S*\s+(\S+\s+\S+\s+\d{1,2}\s+\S+\s+\d{4})\s+(\S.*?)\s*$/;
+
+/**
+ * The executable from a `comm` cell. macOS fills it from argv[0], which programs
+ * that set a title replace with arbitrary text (`npm exec … --token=…`), so only an
+ * app bundle path may keep its spaces; anything else ends at the first one.
+ */
+function executableFromComm(comm: string): string {
+  return /^\/.*\.app\//.test(comm) ? comm.split(/\s+-/)[0] : comm.split(/\s/)[0];
+}
+
+export function parsePsTopTable(raw: string): DarwinProcessRow[] {
+  const rows: DarwinProcessRow[] = [];
+  for (const line of raw.split('\n')) {
+    const m = PS_TOP_RE.exec(line);
+    if (!m) continue;
+    const lstart = m[7].replace(/\s+/g, ' ');
+    if (!PS_LSTART_RE.test(lstart)) continue;
+    rows.push({
+      pid: Number(m[1]),
+      ppid: Number(m[2]),
+      uid: Number(m[3]),
+      rssBytes: Number(m[4]) * 1024,
+      cpuPct: Number(m[5].replace(',', '.')),
+      state: m[6] === 'U' ? 'D' : m[6],
+      lstart,
+      executable: executableFromComm(m[8]),
+    });
+  }
+  return rows;
+}
+
+/**
+ * The whole process table from a single `ps`, off the event loop. Unlike
+ * {@link sampleDarwin} it skips `top`/`vm_stat`: the alert only needs a ranking,
+ * and a host that is already overloaded must not pay for five tools. Rejects when
+ * ps is unavailable or slower than `timeoutMs`.
+ */
+export function readDarwinProcessTable(timeoutMs: number): Promise<DarwinProcessRow[]> {
+  const ps = firstExisting(PS_BINS);
+  if (!ps) return Promise.reject(new Error('ps unavailable'));
+  return new Promise((resolve, reject) => {
+    execFile(ps, ['-Ao', PS_TOP_COLUMNS], {
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      maxBuffer: PROCESS_TABLE_MAX_BUFFER,
+      // Same pinned env as readProcessStartIdentity, so `lstart` values compare.
+      env: { PATH: '/usr/bin:/bin', LANG: 'C' },
+    }, (err, stdout) => (err ? reject(err) : resolve(parsePsTopTable(stdout))));
+  });
+}
+
+/** One process's command line; undefined when it is gone or ps failed. */
+export function readDarwinCommandLine(pid: number, timeoutMs: number): Promise<string | undefined> {
+  const ps = firstExisting(PS_BINS);
+  if (!ps) return Promise.resolve(undefined);
+  return new Promise(resolve => {
+    execFile(ps, ['-ww', '-o', 'command=', '-p', String(pid)], {
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      maxBuffer: PROCESS_TABLE_MAX_BUFFER,
+      env: { PATH: '/usr/bin:/bin', LANG: 'C' },
+    }, (err, stdout) => resolve(err ? undefined : stdout.trim() || undefined));
+  });
 }

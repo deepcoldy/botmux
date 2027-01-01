@@ -50,6 +50,21 @@ describe('daemon discovery', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('lists a stuck daemon only when asked, and never one whose process is gone', () => {
+    const write = (larkAppId: string, pid: number, ageMs: number) => writeFileSync(
+      join(dir, 'dashboard-daemons', `${larkAppId}.json`),
+      JSON.stringify({ larkAppId, ipcPort: 7000, pid, lastHeartbeat: Date.now() - ageMs }),
+    );
+    write('cli_fresh', process.pid, 0);
+    write('cli_stuck', process.pid, 5 * 60_000);
+    write('cli_dead', 2 ** 30, 5 * 60_000);
+    write('cli_leftover', process.pid, 24 * 60 * 60_000);
+
+    const ids = (opts?: Parameters<typeof listOnlineDaemons>[1]) => listOnlineDaemons(dir, opts).map(d => d.larkAppId).sort();
+    expect(ids()).toEqual(['cli_fresh']);
+    expect(ids({ includeUnresponsive: true })).toEqual(['cli_fresh', 'cli_stuck']);
+  });
+
   it('keeps friendly bot labels from daemon descriptors', () => {
     const bootInstanceId = 'A'.repeat(43);
     writeFileSync(join(dir, 'dashboard-daemons', 'cli_agent.json'), JSON.stringify({

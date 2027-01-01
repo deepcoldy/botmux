@@ -4,6 +4,7 @@ import {
   parseLoadavg,
   parseMeminfo,
   parseProcessStat,
+  parseProcessStatDetail,
   parseSmapsRollupPss,
   parseSystemCpuTimes,
   sampleProcfs,
@@ -105,6 +106,15 @@ describe('resource procfs parsers', () => {
     const stat = '1234 (node (worker)) S 12 0 0 0 0 0 0 0 0 0 100 50 0 0 20 0 1 0 12345 999 42';
 
     expect(parseProcessStat(stat)).toEqual({ pid: 1234, ppid: 12, cpuTicks: 150, startTicks: 12345, rssPages: 42 });
+  });
+
+  it('tells kernel threads and wait states apart from the same stat line', () => {
+    const stat = (comm: string, state: string, flags: number) =>
+      `7 (${comm}) ${state} 2 0 0 0 -1 ${flags} 0 0 0 0 1 2 0 0 20 0 1 0 99 0 0`;
+    expect(parseProcessStatDetail(stat('kswapd0', 'S', 0x0020_8040))).toEqual({ comm: 'kswapd0', state: 'S', kernelThread: true });
+    expect(parseProcessStatDetail(stat('tmux: server (1)', 'D', 0x0040_0100)))
+      .toEqual({ comm: 'tmux: server (1)', state: 'D', kernelThread: false });
+    expect(parseProcessStatDetail('garbage')).toBeNull();
   });
 
   it('parses Pss from smaps_rollup as bytes, and returns null when absent', () => {

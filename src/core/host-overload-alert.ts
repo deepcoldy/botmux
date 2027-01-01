@@ -22,6 +22,9 @@
  *    healthy) produces no action.
  *  - A minimum re-alert interval guards against a long episode that dips just
  *    under the exit line and back repeatedly within a short window.
+ *  - Load average is NOT CPU usage: on Linux it also counts tasks in
+ *    uninterruptible (D) wait. The copy therefore never calls it "CPU", and shows
+ *    the measured host CPU%, load1 and memory PSI next to it.
  */
 
 import {
@@ -251,8 +254,20 @@ export interface MemoryPsi {
 const MEMORY_PSI_ENTER = { someAvg60: 5, fullAvg60: 1 };
 const MEMORY_PSI_EXIT = { someAvg60: 2.5, fullAvg60: 0.5 };
 
+/**
+ * Extreme reclaim stall, judged by PSI `full` alone. A host can thrash with
+ * plenty of "available" memory on paper (observed: 67% used, full avg60 68%), so
+ * this trips the memory dimension without the used-fraction gate. Same shape as
+ * every other dimension: two consecutive samples to enter, a much lower bar to leave.
+ */
+export const MEMORY_STALL_ENTER_FULL_AVG60 = 20;
+export const MEMORY_STALL_EXIT_FULL_AVG60 = 5;
+
 /** A single sampled reading of host pressure. */
 export interface HostReading {
+  /** 1-minute load average (os.loadavg()[0]). Display only: next to load15 it
+   *  shows whether the host is getting worse or already recovering. */
+  load1?: number;
   /** 15-minute load average (os.loadavg()[2]). */
   load15: number;
   /** Total physical memory in bytes (os.totalmem()). */
@@ -270,8 +285,9 @@ export interface HostReading {
    */
   swapTotalBytes?: number;
   swapUsedBytes?: number;
-  /** Optional host-wide CPU utilization (0..100). Only consumers that opt
-   *  into the CPU dimension (host-pressure reclaim) supply it. */
+  /** Optional host-wide CPU utilization (0..100). It trips a dimension only for
+   *  callers that set `enterCpuPct` (host-pressure reclaim); the alert path
+   *  supplies it for display. */
   cpuPct?: number;
 }
 
@@ -294,6 +310,14 @@ export interface OverloadState {
   pendingEnterMemFrac?: number;
   /** A single missed read after valid PSI should not flip to usage-only alerting. */
   hadMemoryPsi?: boolean;
+  /** The preceding sample was at/over {@link MEMORY_STALL_ENTER_FULL_AVG60} but
+   *  not confirmed yet. Tracked in both states, so a stall that builds up during
+   *  a load episode is confirmed too. */
+  memoryStallPending?: boolean;
+  /** An extreme stall was confirmed in this episode. Recovery then waits for
+   *  `full` to fall to {@link MEMORY_STALL_EXIT_FULL_AVG60}, whatever the used
+   *  fraction says; otherwise a 67%-used host would "recover" on the next tick. */
+  memoryStallActive?: boolean;
   /**
    * Whether the current overloaded episode's entered edge actually produced an
    * alert action. A rate-suppressed re-entry starts silent; while it persists
@@ -329,6 +353,9 @@ export interface OverloadAlertAction {
     swapUsedFrac: number | undefined;
     memoryPsi?: MemoryPsi;
     cpuPct?: number;
+    load1?: number;
+    /** The memory dimension is (also) up because of an extreme reclaim stall. */
+    memoryStall?: boolean;
   };
 }
 
@@ -346,6 +373,15 @@ export interface OverloadEvaluation {
 
 function finiteNumberOr(v: unknown, fallback: number): number {
   return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function optionalNonNegative(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
+}
+
+function optionalPercent(v: unknown): number | undefined {
+  const n = optionalNonNegative(v);
+  return n === undefined ? undefined : Math.min(100, n);
 }
 
 function validMemoryPsi(psi: unknown): MemoryPsi | undefined {
@@ -385,6 +421,10 @@ function memUsedFrac(reading: HostReading): number {
 function psiPressureHigh(psi: MemoryPsi | undefined): boolean {
   return psi !== undefined
     && (psi.someAvg60 >= MEMORY_PSI_ENTER.someAvg60 || psi.fullAvg60 >= MEMORY_PSI_ENTER.fullAvg60);
+}
+
+function extremeMemoryStall(psi: MemoryPsi | undefined): boolean {
+  return psi !== undefined && psi.fullAvg60 >= MEMORY_STALL_ENTER_FULL_AVG60;
 }
 
 function swapUsedFrac(reading: HostReading): number | undefined {
@@ -510,7 +550,12 @@ interface RecoveryFlags {
  * dimensions to clear (with a lower exit bar than the enter bar) is the
  * hysteresis that prevents flapping.
  */
-function recoveryFlags(reading: HostReading, t: OverloadThresholds, psi: MemoryPsi | undefined): RecoveryFlags {
+function recoveryFlags(
+  reading: HostReading,
+  t: OverloadThresholds,
+  psi: MemoryPsi | undefined,
+  stallActive: boolean,
+): RecoveryFlags {
   // A dimension whose reading is present but non-finite is UNKNOWN, not cleared:
   // one corrupt sample must not emit a false recovery edge (which would reset
   // the reclaim strikes / arm the cooldown and suppress the next real episode).
@@ -521,7 +566,8 @@ function recoveryFlags(reading: HostReading, t: OverloadThresholds, psi: MemoryP
   const stallsCleared = psi !== undefined
     && psi.someAvg60 <= MEMORY_PSI_EXIT.someAvg60
     && psi.fullAvg60 <= MEMORY_PSI_EXIT.fullAvg60;
-  const memOk = (memReadingValid(reading) && memUsedFrac(reading) <= t.exitMemUsedFrac) || stallsCleared;
+  const memOk = !stallActive
+    && ((memReadingValid(reading) && memUsedFrac(reading) <= t.exitMemUsedFrac) || stallsCleared);
   const swap = swapUsedFrac(reading);
   const swapPresent = reading.swapTotalBytes !== undefined || reading.swapUsedBytes !== undefined;
   const swapOk = t.enterSwapUsedFrac <= 0
@@ -535,11 +581,18 @@ function recoveryFlags(reading: HostReading, t: OverloadThresholds, psi: MemoryP
   return { loadOk, memOk, swapOk, cpuOk, allOk: loadOk && memOk && swapOk && cpuOk };
 }
 
-function metricsFor(reading: HostReading, t: OverloadThresholds, psi: MemoryPsi | undefined): OverloadAlertAction['metrics'] {
+function metricsFor(
+  reading: HostReading,
+  t: OverloadThresholds,
+  psi: MemoryPsi | undefined,
+  memoryStall = false,
+): OverloadAlertAction['metrics'] {
   const load15 = Number.isFinite(reading.load15) && reading.load15 >= 0 ? reading.load15 : 0;
   const loadPerCpu = t.cpuCount > 0 ? load15 / t.cpuCount : 0;
-  const cpuPct = reading.cpuPct !== undefined && Number.isFinite(reading.cpuPct) ? reading.cpuPct : undefined;
+  const load1 = optionalNonNegative(reading.load1);
+  const cpuPct = optionalPercent(reading.cpuPct);
   return {
+    ...(load1 !== undefined ? { load1 } : {}),
     load15,
     loadPerCpu: Number.isFinite(loadPerCpu) ? loadPerCpu : 0,
     cpuCount: t.cpuCount,
@@ -547,6 +600,7 @@ function metricsFor(reading: HostReading, t: OverloadThresholds, psi: MemoryPsi 
     swapUsedFrac: swapUsedFrac(reading),
     ...(psi !== undefined ? { memoryPsi: psi } : {}),
     ...(cpuPct !== undefined ? { cpuPct } : {}),
+    ...(memoryStall ? { memoryStall: true } : {}),
   };
 }
 
@@ -587,6 +641,8 @@ export function evaluateOverload(
   const elapsed = hasValidNow ? safeNow - prevLast : Number.NaN;
   const clockMovedBack = hasValidNow && prevLast > 0 && elapsed < 0;
 
+  const stallHigh = extremeMemoryStall(psi);
+
   if (!prev.overloaded) {
     const memoryHigh = memUsedFrac(reading) >= normT.enterMemUsedFrac;
     const pressureHigh = memoryHigh && psi !== undefined && psiPressureHigh(psi);
@@ -596,9 +652,10 @@ export function evaluateOverload(
     // samples can't be stitched across a threshold change.
     const pendingMatchesThreshold = prev.memoryPressurePending === true
       && prev.pendingEnterMemFrac === normT.enterMemUsedFrac;
+    const stallConfirmed = stallHigh && prev.memoryStallPending === true;
     const memoryOverloaded = psi === undefined
       ? memoryHigh && !prev.hadMemoryPsi
-      : pressureHigh && pendingMatchesThreshold;
+      : (pressureHigh && pendingMatchesThreshold) || stallConfirmed;
     const reasons = enterReasons(reading, normT, memoryOverloaded);
     if (reasons.length === 0) {
       const hadMemoryPsi = psi !== undefined;
@@ -607,6 +664,7 @@ export function evaluateOverload(
       const nextLast = clockMovedBack ? 0 : prevLast;
       if (pending === !!prev.memoryPressurePending
         && pendingFrac === prev.pendingEnterMemFrac
+        && stallHigh === !!prev.memoryStallPending
         && hadMemoryPsi === !!prev.hadMemoryPsi
         && nextLast === prev.lastEnteredAlertAt) {
         return { nextState: prev };
@@ -617,6 +675,7 @@ export function evaluateOverload(
           lastEnteredAlertAt: nextLast,
           memoryPressurePending: pending,
           pendingEnterMemFrac: pendingFrac,
+          memoryStallPending: stallHigh,
           hadMemoryPsi,
         },
       };
@@ -639,16 +698,26 @@ export function evaluateOverload(
       // reading must not reset it, otherwise the very next gap is wrongly
       // treated as "never had PSI" and falls back to usage-only alerting.
       hadMemoryPsi: psi !== undefined,
+      // Another dimension may have tripped on the stall's first sample: keep it
+      // pending so the next one confirms it inside the episode.
+      ...(stallConfirmed ? { memoryStallActive: true } : stallHigh ? { memoryStallPending: true } : {}),
     };
     if (suppressed) return { nextState };
     return {
       nextState,
-      action: { kind: 'entered', reasons, reading, metrics: metricsFor(reading, normT, psi) },
+      action: { kind: 'entered', reasons, reading, metrics: metricsFor(reading, normT, psi, stallConfirmed) },
     };
   }
 
   // Currently overloaded: stay until every dimension clears its exit bar.
-  const flags = recoveryFlags(reading, normT, psi);
+  // A confirmed stall holds through one missing PSI sample (the same latch the
+  // usage path uses); a sustained gap releases it, so an unreadable PSI file can
+  // never pin the episode open.
+  const stallActive = prev.memoryStallActive === true
+    ? (psi !== undefined ? psi.fullAvg60 > MEMORY_STALL_EXIT_FULL_AVG60 : prev.hadMemoryPsi === true)
+    : stallHigh && prev.memoryStallPending === true;
+  const stallPending = stallHigh && !stallActive;
+  const flags = recoveryFlags(reading, normT, psi, stallActive);
   if (!flags.allOk) {
     const windowDue = prev.enterAnnounced === false
       && prevLast > 0
@@ -668,9 +737,9 @@ export function evaluateOverload(
     let memoryEligible = false;
     if (memBlocking) {
       if (psi !== undefined) {
-        memoryEligible = savedReasons.includes('memory');
+        memoryEligible = savedReasons.includes('memory') || stallActive;
       } else {
-        memoryEligible = !prev.hadMemoryPsi;
+        memoryEligible = !prev.hadMemoryPsi || stallActive;
       }
     }
     if (memoryEligible) activeReasons.push('memory');
@@ -689,10 +758,12 @@ export function evaluateOverload(
         enterAnnounced: true,
         lastEnteredAlertAt: hasValidNow ? safeNow : prevLast,
         hadMemoryPsi: hadPsi,
+        memoryStallActive: stallActive,
+        memoryStallPending: stallPending,
       };
       return {
         nextState,
-        action: { kind: 'entered', reasons: activeReasons, reading, metrics: metricsFor(reading, normT, psi) },
+        action: { kind: 'entered', reasons: activeReasons, reading, metrics: metricsFor(reading, normT, psi, stallActive) },
       };
     }
 
@@ -707,6 +778,7 @@ export function evaluateOverload(
       && psi !== undefined
       && memBlocking
       && !savedReasons.includes('memory')
+      && !stallActive
       && flags.loadOk && flags.swapOk && flags.cpuOk
       && memoryHigh && psiPressureHigh(psi)) {
       return {
@@ -715,6 +787,7 @@ export function evaluateOverload(
           lastEnteredAlertAt: clockMovedBack ? 0 : prevLast,
           memoryPressurePending: true,
           pendingEnterMemFrac: normT.enterMemUsedFrac,
+          memoryStallPending: stallPending,
           hadMemoryPsi: true,
         },
       };
@@ -723,10 +796,21 @@ export function evaluateOverload(
     // Advance the PSI-gap latch so a sustained missing sample falls back on the
     // next tick while a single gap stays deferred.
     const nextLast = prev.enterAnnounced === false ? prevLast : (clockMovedBack ? 0 : prevLast);
-    if (hadPsi === !!prev.hadMemoryPsi && nextLast === prev.lastEnteredAlertAt) {
+    if (hadPsi === !!prev.hadMemoryPsi
+      && nextLast === prev.lastEnteredAlertAt
+      && stallActive === !!prev.memoryStallActive
+      && stallPending === !!prev.memoryStallPending) {
       return { nextState: prev };
     }
-    return { nextState: { ...prev, lastEnteredAlertAt: nextLast, hadMemoryPsi: hadPsi } };
+    return {
+      nextState: {
+        ...prev,
+        lastEnteredAlertAt: nextLast,
+        hadMemoryPsi: hadPsi,
+        memoryStallActive: stallActive,
+        memoryStallPending: stallPending,
+      },
+    };
   }
   const recoveredLast = clockMovedBack ? 0 : prevLast;
   // An enter that was rate-suppressed never notified the owner; pairing the
@@ -738,6 +822,7 @@ export function evaluateOverload(
         overloaded: false,
         lastEnteredAlertAt: recoveredLast,
         ...(psi ? { hadMemoryPsi: true } : {}),
+        ...(stallPending ? { memoryStallPending: true } : {}),
       },
     };
   }
@@ -747,6 +832,7 @@ export function evaluateOverload(
       overloaded: false,
       lastEnteredAlertAt: recoveredLast,
       ...(psi ? { hadMemoryPsi: true } : {}),
+      ...(stallPending ? { memoryStallPending: true } : {}),
     },
     action: {
       kind: 'recovered',
@@ -759,15 +845,29 @@ export function evaluateOverload(
   };
 }
 
+/**
+ * Whether the alert card still has to learn about a confirmed memory stall. The
+ * stall needs two samples, so a load alert can go out one tick earlier; the caller
+ * then updates that card instead of sending a second DM. Compares states rather
+ * than edges: the confirming tick may fall while the card is still being sent.
+ */
+export function cardLacksMemoryStall(state: OverloadState, card: OverloadCardState): boolean {
+  return state.overloaded && state.memoryStallActive === true && card.memStall !== true;
+}
+
 const REASON_LABEL: Record<OverloadReason, string> = Object.freeze(
   Object.assign(Object.create(null), {
-    load: 'CPU 负载',
+    // Not "CPU": Linux load also counts tasks blocked on IO / memory reclaim.
+    load: '系统负载（含 IO/内存等待）',
     memory: '内存',
     swap: 'Swap',
     cpu: '整机 CPU',
   }),
 );
 
+/** `message.patch` and a token update without recipients only work on shared cards,
+ *  and both the daemon and slow clicks update the alert after it was sent. */
+const CARD_CONFIG = { wide_screen_mode: true, update_multi: true };
 const MAX_CARD_BROWSERS = 12;
 /**
  * Representative receive id for the request-size ruler: same `oc_` + 32 hex
@@ -783,6 +883,16 @@ const MAX_NONCE_LEN = 64;
 const MAX_BROWSER_LABEL_LEN = 40;
 const MAX_HOST_LABEL_LEN = 80;
 const MAX_DETAIL_LEN = 500;
+/** Top-process rows on the card, and the bounds of each row's text. */
+export const MAX_CARD_PROCESSES = 3;
+const MAX_PROCESS_NAME_LEN = 24;
+const MAX_PROCESS_OWNER_LEN = 90;
+const MAX_PROCESS_LOCK_LEN = 20;
+const MAX_RESULT_TARGET_LEN = 40;
+/** Results kept on the card, and how many of them are shown. */
+const MAX_CARD_RESULTS = 12;
+const MAX_SHOWN_RESULTS = 3;
+const PROCESS_START_TOKEN = /^[0-9A-Za-z][0-9A-Za-z: ]{0,63}$/;
 
 function stripControlChars(input: string): string {
   return input
@@ -839,9 +949,11 @@ function normalizeReasons(raw: unknown): OverloadReason[] {
   return out;
 }
 
-function formatReasonLabels(raw: unknown): string {
+function formatReasonLabels(raw: unknown, memoryStall = false): string {
   const reasons = normalizeReasons(raw);
-  return reasons.map(r => REASON_LABEL[r]).join(' + ') || '资源';
+  return reasons
+    .map(r => (r === 'memory' && memoryStall ? '内存（回收卡顿）' : REASON_LABEL[r]))
+    .join(' + ') || '资源';
 }
 
 /** Build the Feishu text body for an alert action. Kept here so it's testable. */
@@ -852,11 +964,13 @@ export function formatOverloadAlert(action: OverloadAlertAction, hostLabel?: str
   if (action.kind === 'recovered') {
     return `✅ 机器负载已恢复${host}\n${metrics}\n（botmux 会话可以正常冷启动了）`;
   }
-  const why = formatReasonLabels(action.reasons);
+  const why = formatReasonLabels(action.reasons, action.metrics?.memoryStall === true);
+  const hint = pressureHint(viewOfMetrics(action.metrics));
   return (
     `⚠️ 机器过载告警${host}\n` +
     `触发维度：${why}\n` +
     `${metrics}\n` +
+    (hint ? `${hint}\n` : '') +
     `此时 botmux 会话冷启动可能超时假死。建议：\`botmux delete stopped\` 清僵尸、挂起闲置会话、或调低各 bot 的 maxLiveWorkers。`
   );
 }
@@ -869,29 +983,106 @@ export const OVERLOAD_ACTION_SUSPEND_IDLE = 'overload_suspend_idle';
 /** Restart a specific browser (bundleId carried on the button value). One action
  *  literal for all browsers; the per-browser one-shot claim keys on bundleId. */
 export const OVERLOAD_ACTION_RESTART_BROWSER = 'overload_restart_browser';
+/** End one top-CPU/memory process (pid + startToken on the button value). The
+ *  per-process one-shot claim keys on both. */
+export const OVERLOAD_ACTION_KILL_PROCESS = 'overload_kill_process';
+/** Re-sample metrics, counts and top processes on the same card. Read-only, so
+ *  it is repeatable while the card's nonce lives. */
+export const OVERLOAD_ACTION_REFRESH = 'overload_refresh';
 /** Fail-safe action on a disabled (already-run) button — clients that don't
  *  suppress disabled callbacks just get a harmless toast, no side effect. */
 export const OVERLOAD_ACTION_NOOP = 'overload_noop';
 
-function formatMemoryPsi(psi?: MemoryPsi): string {
-  const valid = validMemoryPsi(psi);
-  if (!valid) return '';
-  return ` · 内存 PSI avg60 some ${valid.someAvg60.toFixed(2)}% / full ${valid.fullAvg60.toFixed(2)}%`;
+/** The numbers every renderer shows, already sanitized. */
+interface MetricsView {
+  load1?: number;
+  load15: number;
+  cpuCount: number;
+  loadPerCpu: number;
+  cpuPct?: number;
+  mem: number;
+  swap?: number;
+  psi?: MemoryPsi;
 }
 
-/** One-line metrics summary reused by both the text and card renderers. */
+function metricsView(raw: {
+  load1?: unknown; load15?: unknown; cpuCount?: unknown; loadPerCpu?: unknown;
+  cpuPct?: unknown; mem?: unknown; swap?: unknown; psi?: unknown;
+}): MetricsView {
+  const load15 = finiteNumberOr(raw.load15, 0);
+  const cpuCount = Math.max(0, finiteNumberOr(raw.cpuCount, 0));
+  const derivedPerCpu = cpuCount > 0 ? load15 / cpuCount : 0;
+  return {
+    load1: optionalNonNegative(raw.load1),
+    load15,
+    cpuCount,
+    loadPerCpu: finiteNumberOr(raw.loadPerCpu, Number.isFinite(derivedPerCpu) ? derivedPerCpu : 0),
+    cpuPct: optionalPercent(raw.cpuPct),
+    mem: Math.max(0, Math.min(1, finiteNumberOr(raw.mem, 0))),
+    swap: typeof raw.swap === 'number' && Number.isFinite(raw.swap)
+      ? Math.max(0, Math.min(1, raw.swap))
+      : undefined,
+    psi: validMemoryPsi(raw.psi),
+  };
+}
+
+function viewOfMetrics(m: OverloadAlertAction['metrics']): MetricsView {
+  return metricsView({
+    load1: m?.load1, load15: m?.load15, cpuCount: m?.cpuCount, loadPerCpu: m?.loadPerCpu,
+    cpuPct: m?.cpuPct, mem: m?.memUsedFrac, swap: m?.swapUsedFrac, psi: m?.memoryPsi,
+  });
+}
+
+function viewOfState(st: OverloadCardState): MetricsView {
+  return metricsView({
+    load1: st.load1, load15: st.load15, cpuCount: st.cpu,
+    cpuPct: st.cpuPct, mem: st.mem, swap: st.swap, psi: st.memoryPsi,
+  });
+}
+
+/** load1 reacts within a minute while load15 lags, so their ratio says which way
+ *  the host is heading. Empty when load1 is unknown or the host is idle. */
+function loadTrend(v: MetricsView): string {
+  if (v.load1 === undefined || v.load15 <= 0) return '';
+  const ratio = v.load1 / v.load15;
+  if (ratio >= 1.1) return ' · ↑ 仍在升高';
+  if (ratio <= 0.9) return ' · ↓ 正在回落';
+  return ' · → 基本持平';
+}
+
+/** One dimension per line, shared by the text and card renderers. */
+function metricsLines(v: MetricsView): string {
+  const load1 = v.load1 === undefined ? '' : `load1 ${v.load1.toFixed(1)} / `;
+  const lines = [
+    `系统负载 ${load1}load15 ${v.load15.toFixed(1)}（${v.cpuCount} 核，每核 ${v.loadPerCpu.toFixed(2)}）${loadTrend(v)}`,
+    [
+      ...(v.cpuPct === undefined ? [] : [`整机 CPU ${v.cpuPct.toFixed(0)}%`]),
+      `内存已用 ${(v.mem * 100).toFixed(0)}%`,
+      ...(v.swap === undefined ? [] : [`Swap ${(v.swap * 100).toFixed(0)}%`]),
+    ].join(' · '),
+  ];
+  if (v.psi) {
+    lines.push(`内存回收卡顿(PSI) avg60 some ${v.psi.someAvg60.toFixed(2)}% / full ${v.psi.fullAvg60.toFixed(2)}%`);
+  }
+  return lines.join('\n');
+}
+
+/** What the host is actually stuck on, when the numbers say so clearly. */
+function pressureHint(v: MetricsView): string {
+  if (extremeMemoryStall(v.psi) && v.psi) {
+    return `瓶颈：内存。最近 60 秒有 ${v.psi.fullAvg60.toFixed(0)}% 的时间所有任务都在等内存回收`;
+  }
+  // load1, like the CPU figure, describes now. load15 stays high long after a
+  // storm, when a low CPU% means "recovered", not "waiting on IO".
+  const queued = v.cpuCount > 0 && (v.load1 ?? v.load15) / v.cpuCount >= 1;
+  if (!queued || v.cpuPct === undefined) return '';
+  if (v.cpuPct >= 85) return '瓶颈：CPU。整机 CPU 接近跑满，任务在排队等 CPU';
+  if (v.cpuPct < 60) return '瓶颈：IO/内存等待。CPU 没有跑满，负载主要来自等待中（D 态）的任务';
+  return '';
+}
+
 function metricsLine(m: OverloadAlertAction['metrics']): string {
-  const load15 = finiteNumberOr(m?.load15, 0);
-  const cpuCount = Math.max(0, finiteNumberOr(m?.cpuCount, 0));
-  const loadPerCpu = finiteNumberOr(m?.loadPerCpu, cpuCount > 0 ? load15 / cpuCount : 0);
-  const memFrac = Math.max(0, Math.min(1, finiteNumberOr(m?.memUsedFrac, 0)));
-  const swapFrac = typeof m?.swapUsedFrac === 'number' && Number.isFinite(m.swapUsedFrac)
-    ? Math.max(0, Math.min(1, m.swapUsedFrac))
-    : undefined;
-  const load = `load15 ${load15.toFixed(1)} / ${cpuCount} 核 = 每核 ${loadPerCpu.toFixed(2)}`;
-  const mem = `内存已用 ${(memFrac * 100).toFixed(0)}%`;
-  const swap = swapFrac === undefined ? '' : ` · Swap ${(swapFrac * 100).toFixed(0)}%`;
-  return `${load} · ${mem}${swap}${formatMemoryPsi(m?.memoryPsi)}`;
+  return metricsLines(viewOfMetrics(m));
 }
 
 /**
@@ -903,15 +1094,25 @@ function metricsLine(m: OverloadAlertAction['metrics']): string {
 export interface OverloadCardState {
   nonce: string;
   /** metrics for the summary line (kept compact). */
+  load1?: number;
   load15: number;
+  /** host-wide CPU utilization 0..100, when it could be sampled. */
+  cpuPct?: number;
+  /** logical CPU count (not a percentage). */
   cpu: number;
   mem: number; // used fraction 0..1
   memoryPsi?: MemoryPsi;
   swap?: number; // used fraction 0..1, optional
   reasons: OverloadReason[];
+  /** The memory reason comes from an extreme reclaim stall. */
+  memStall?: boolean;
   /** machine-wide candidate counts (refreshed on every rebuild). */
   stopped: number;
   idle: number;
+  /** Daemons that did not answer the count, out of how many were asked. Absent ⇒
+   *  complete. `totalDaemons: 0` ⇒ nobody was asked, so the counts are unknown. */
+  failedDaemons?: number;
+  totalDaemons?: number;
   /** result of each action once run; -1 = not run yet. */
   cleanedN: number;
   suspendedN: number;
@@ -923,6 +1124,57 @@ export interface OverloadCardState {
   /** Sessions automatically parked by the host-pressure backstop during this
    *  episode. Rendered as one extra line on the same edge card; never a new DM. */
   autoSuspendedN?: number;
+  /** Heaviest processes at capture time, already named and attributed. */
+  topProcs?: OverloadCardProcess[];
+  /** The last process sample failed or timed out: `topProcs` is older or missing,
+   *  which is not the same as "nothing is using the host". */
+  procSampleFailed?: boolean;
+  /** ms timestamp of the last in-place refresh; absent on the original card. */
+  refreshedAt?: number;
+  /** Outcomes of the clicks on this card, oldest first. Part of the state because
+   *  any later rebuild (another click, a daemon patch) would otherwise erase them. */
+  results?: OverloadCardResult[];
+}
+
+export interface OverloadCardResult {
+  /** What was acted on; a retry replaces the earlier result. */
+  key: string;
+  status: 'pending' | 'ok' | 'failed';
+  target: string;
+  detail: string;
+  /** The process no longer exists, so no older sample may bring its row back. */
+  gone?: boolean;
+}
+
+export const overloadProcessKey = (p: { pid: number; startToken: string }): string => `process:${p.pid}:${p.startToken}`;
+
+/** Machine-wide降压 candidates. Counts cover only the daemons that answered. */
+export interface OverloadSessionCounts {
+  stopped: number;
+  idle: number;
+  failedDaemons?: number;
+  totalDaemons?: number;
+}
+
+/**
+ * One heavy process on the card. Holds only display-safe text: `name` comes from
+ * the executable or a fixed tool list, never from the raw command line.
+ */
+export interface OverloadCardProcess {
+  pid: number;
+  /** Birth identity at capture. A click must match it exactly, which is what
+   *  keeps a recycled pid from being killed. */
+  startToken: string;
+  name: string;
+  /** Percent of one logical core (100 = one full core). */
+  cpuPct?: number;
+  memMB: number;
+  /** Process state letter; only `D` (uninterruptible wait) is rendered. */
+  state?: string;
+  /** `<bot> · <session title>` when attribution is certain. */
+  owner?: string;
+  /** Why it may not be ended. Set ⇒ shown without a button. */
+  lock?: string;
 }
 
 /** A per-browser restart button descriptor carried on the card. */
@@ -932,27 +1184,52 @@ export interface OverloadCardBrowser {
   memMB: number;
 }
 
-/** Build the machine-wide summary/metrics line from card state. */
-function stateMetricsLine(st: OverloadCardState): string {
-  const load15 = finiteNumberOr(st.load15, 0);
-  const cpu = Math.max(0, finiteNumberOr(st.cpu, 0));
-  const loadPerCpu = cpu > 0 ? load15 / cpu : 0;
-  const mem = Math.max(0, Math.min(1, finiteNumberOr(st.mem, 0)));
-  const swap = typeof st.swap === 'number' && Number.isFinite(st.swap)
-    ? Math.max(0, Math.min(1, st.swap))
-    : undefined;
-  const load = `load15 ${load15.toFixed(1)} / ${cpu} 核 = 每核 ${(Number.isFinite(loadPerCpu) ? loadPerCpu : 0).toFixed(2)}`;
-  const memText = `内存已用 ${(mem * 100).toFixed(0)}%`;
-  const swapText = swap === undefined ? '' : ` · Swap ${(swap * 100).toFixed(0)}%`;
-  return `${load} · ${memText}${swapText}${formatMemoryPsi(st.memoryPsi)}`;
+/** Validate one process row. A row whose identity is not exact is dropped: a
+ *  repaired pid/startToken would point the kill button somewhere else. */
+function normalizeCardProcess(raw: unknown): OverloadCardProcess | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const p = raw as Partial<OverloadCardProcess>;
+  if (!Number.isSafeInteger(p.pid) || (p.pid as number) <= 1) return undefined;
+  if (typeof p.startToken !== 'string' || !PROCESS_START_TOKEN.test(p.startToken)) return undefined;
+  const cpuPct = optionalNonNegative(p.cpuPct);
+  const state = typeof p.state === 'string' && /^[A-Za-z]$/.test(p.state) ? p.state : undefined;
+  const owner = sanitizePlainText(p.owner, MAX_PROCESS_OWNER_LEN);
+  const lock = sanitizePlainText(p.lock, MAX_PROCESS_LOCK_LEN);
+  return {
+    pid: p.pid as number,
+    startToken: p.startToken,
+    name: sanitizePlainText(p.name, MAX_PROCESS_NAME_LEN) || '未知进程',
+    ...(cpuPct === undefined ? {} : { cpuPct: Math.round(cpuPct) }),
+    memMB: Math.round(optionalNonNegative(p.memMB) ?? 0),
+    ...(state ? { state } : {}),
+    ...(owner ? { owner } : {}),
+    ...(lock ? { lock } : {}),
+  };
 }
 
+function normalizeResults(raw: unknown): OverloadCardResult[] {
+  return (Array.isArray(raw) ? raw as Array<Partial<OverloadCardResult>> : []).flatMap((r) => {
+    if (!r || typeof r !== 'object' || typeof r.key !== 'string') return [];
+    return [{
+      key: r.key,
+      status: r.status === 'ok' || r.status === 'pending' ? r.status : 'failed' as const,
+      target: sanitizePlainText(r.target, MAX_RESULT_TARGET_LEN),
+      detail: sanitizePlainText(r.detail, MAX_DETAIL_LEN),
+      ...(r.gone === true ? { gone: true } : {}),
+    }];
+  }).slice(-MAX_CARD_RESULTS);
+}
+
+/** The buttons carry the state without `results`: the daemon that sent the card
+ *  keeps those, and copying them into every button would eat the byte budget. */
 function normalizeCardStateForSerialization(st: OverloadCardState): {
   state: OverloadCardState;
   serializedState: string;
 } {
   const raw = (st && typeof st === 'object' ? st : {}) as Partial<OverloadCardState>;
+  const load1 = optionalNonNegative(raw.load1);
   const load15 = finiteNumberOr(raw.load15, 0);
+  const cpuPct = optionalPercent(raw.cpuPct);
   const cpu = Math.max(0, finiteNumberOr(raw.cpu, 0));
   const mem = Math.max(0, Math.min(1, finiteNumberOr(raw.mem, 0)));
   const memoryPsi = validMemoryPsi(raw.memoryPsi);
@@ -975,6 +1252,20 @@ function normalizeCardStateForSerialization(st: OverloadCardState): {
   const autoSuspendedN = typeof raw.autoSuspendedN === 'number' && Number.isFinite(raw.autoSuspendedN) && raw.autoSuspendedN > 0
     ? Math.trunc(raw.autoSuspendedN)
     : undefined;
+  const failedDaemons = optionalNonNegative(raw.failedDaemons);
+  const totalDaemons = optionalNonNegative(raw.totalDaemons);
+  const refreshedAt = optionalNonNegative(raw.refreshedAt);
+  const results = normalizeResults(raw.results);
+
+  const topProcs: OverloadCardProcess[] = [];
+  const seenPids = new Set<number>();
+  for (const item of Array.isArray(raw.topProcs) ? raw.topProcs : []) {
+    if (topProcs.length >= MAX_CARD_PROCESSES) break;
+    const proc = normalizeCardProcess(item);
+    if (!proc || seenPids.has(proc.pid)) continue;
+    seenPids.add(proc.pid);
+    topProcs.push(proc);
+  }
 
   const browsers: OverloadCardBrowser[] = [];
   const seenBundleIds = new Set<string>();
@@ -1005,18 +1296,26 @@ function normalizeCardStateForSerialization(st: OverloadCardState): {
     const restartedBrowsers = [...rawRestarted].filter(id => allowed.has(id));
     return {
       nonce: sanitizePlainText(raw.nonce, MAX_NONCE_LEN),
+      ...(load1 === undefined ? {} : { load1 }),
       load15,
+      ...(cpuPct === undefined ? {} : { cpuPct }),
       cpu,
       mem,
       ...(memoryPsi === undefined ? {} : { memoryPsi }),
       ...(swap === undefined ? {} : { swap }),
       reasons,
+      ...(raw.memStall === true ? { memStall: true } : {}),
       stopped,
       idle,
+      ...(failedDaemons === undefined ? {} : { failedDaemons: Math.trunc(failedDaemons) }),
+      ...(totalDaemons === undefined ? {} : { totalDaemons: Math.trunc(totalDaemons) }),
       cleanedN,
       suspendedN,
       ...(list.length ? { browsers: list, restartedBrowsers } : {}),
       ...(autoSuspendedN !== undefined ? { autoSuspendedN } : {}),
+      ...(topProcs.length ? { topProcs } : {}),
+      ...(raw.procSampleFailed === true ? { procSampleFailed: true } : {}),
+      ...(refreshedAt === undefined ? {} : { refreshedAt }),
     };
   };
 
@@ -1024,34 +1323,115 @@ function normalizeCardStateForSerialization(st: OverloadCardState): {
   // trailing rows once the repeated per-button state actually exceeds Feishu's
   // limit (a character-count budget misses multibyte expansion and the copies).
   const bounded = buildBounded(browsers);
-  return { state: bounded, serializedState: JSON.stringify(bounded) };
+  return {
+    state: { ...bounded, ...(results.length ? { results } : {}) },
+    serializedState: JSON.stringify(bounded),
+  };
 }
 
-/** Seed initial card state from an `entered` action + counts + nonce. */
+/** Seed initial card state from an `entered` action + counts + nonce. `topProcs`
+ *  is null when the sample failed. */
 export function initialOverloadCardState(
   action: OverloadAlertAction,
-  counts: { stopped: number; idle: number },
+  counts: OverloadSessionCounts,
   nonce: string,
   browsers: OverloadCardBrowser[] = [],
+  topProcs: OverloadCardProcess[] | null = [],
 ): OverloadCardState {
   const psi = validMemoryPsi(action.metrics.memoryPsi);
+  const load1 = optionalNonNegative(action.metrics.load1);
+  const cpuPct = optionalPercent(action.metrics.cpuPct);
   const swap = typeof action.metrics.swapUsedFrac === 'number' && Number.isFinite(action.metrics.swapUsedFrac)
     ? action.metrics.swapUsedFrac
     : undefined;
   return {
     nonce: sanitizePlainText(nonce, MAX_NONCE_LEN),
+    ...(load1 === undefined ? {} : { load1 }),
     load15: finiteNumberOr(action.metrics.load15, 0),
+    ...(cpuPct === undefined ? {} : { cpuPct }),
     cpu: Math.max(0, finiteNumberOr(action.metrics.cpuCount, 0)),
     mem: Math.max(0, Math.min(1, finiteNumberOr(action.metrics.memUsedFrac, 0))),
     ...(psi === undefined ? {} : { memoryPsi: psi }),
     ...(swap === undefined ? {} : { swap }),
     reasons: normalizeReasons(action.reasons),
-    stopped: Math.max(0, Math.trunc(finiteNumberOr(counts.stopped, 0))),
-    idle: Math.max(0, Math.trunc(finiteNumberOr(counts.idle, 0))),
+    ...(action.metrics.memoryStall ? { memStall: true } : {}),
+    ...countsPatch(counts),
     cleanedN: -1,
     suspendedN: -1,
     ...(browsers.length ? { browsers, restartedBrowsers: [] } : {}),
+    ...(topProcs?.length ? { topProcs } : {}),
+    ...(topProcs === null ? { procSampleFailed: true } : {}),
   };
+}
+
+function countsPatch(counts: OverloadSessionCounts): Pick<OverloadCardState, 'stopped' | 'idle' | 'failedDaemons' | 'totalDaemons'> {
+  return {
+    stopped: Math.max(0, Math.trunc(finiteNumberOr(counts.stopped, 0))),
+    idle: Math.max(0, Math.trunc(finiteNumberOr(counts.idle, 0))),
+    failedDaemons: optionalNonNegative(counts.failedDaemons),
+    totalDaemons: optionalNonNegative(counts.totalDaemons),
+  };
+}
+
+/** Put a fresh machine-wide count on an existing card. */
+export function withOverloadCounts(st: OverloadCardState, counts: OverloadSessionCounts): OverloadCardState {
+  return { ...st, ...countsPatch(counts) };
+}
+
+/** Add a memory stall confirmed after the card went out to its trigger dimensions. */
+export function withMemoryStall(st: OverloadCardState, memoryPsi: MemoryPsi | undefined): OverloadCardState {
+  return {
+    ...st,
+    reasons: normalizeReasons([...normalizeReasons(st.reasons), 'memory']),
+    memStall: true,
+    ...(memoryPsi ? { memoryPsi } : {}),
+  };
+}
+
+function withoutGoneProcesses(st: OverloadCardState): OverloadCardState {
+  const gone = new Set(st.results?.filter(r => r.gone).map(r => r.key));
+  if (!gone.size || !st.topProcs) return st;
+  return { ...st, topProcs: st.topProcs.filter(p => !gone.has(overloadProcessKey(p))) };
+}
+
+/** Record what a click did (or is still doing). */
+export function withOverloadResult(st: OverloadCardState, result: OverloadCardResult): OverloadCardState {
+  const others = (st.results ?? []).filter(r => r.key !== result.key);
+  return withoutGoneProcesses({ ...st, results: [...others, result].slice(-MAX_CARD_RESULTS) });
+}
+
+/**
+ * Put a fresh sample on an existing card, keeping its nonce, results and trigger
+ * dimensions (those describe why the alert fired, not the current reading).
+ * Ignores a sample older than what the card shows, and keeps the previous process
+ * list (marked as such) when this one failed.
+ */
+export function withOverloadRefresh(
+  st: OverloadCardState,
+  fresh: { reading?: HostReading; topProcs: OverloadCardProcess[] | null; at: number },
+): OverloadCardState {
+  if (st.refreshedAt !== undefined && fresh.at < st.refreshedAt) return st;
+  const next = withoutGoneProcesses({
+    ...st,
+    topProcs: fresh.topProcs ?? st.topProcs,
+    procSampleFailed: fresh.topProcs === null,
+    ...(fresh.reading || fresh.topProcs ? { refreshedAt: fresh.at } : {}),
+  });
+  if (!fresh.reading) return next;
+  const { reading } = fresh;
+  return {
+    ...next,
+    load1: optionalNonNegative(reading.load1),
+    load15: finiteNumberOr(reading.load15, st.load15),
+    cpuPct: optionalPercent(reading.cpuPct),
+    mem: memReadingValid(reading) ? memUsedFrac(reading) : st.mem,
+    memoryPsi: validMemoryPsi(reading.memoryPsi),
+    swap: swapUsedFrac(reading),
+  };
+}
+
+function formatMemMB(memMB: number): string {
+  return memMB >= 1024 ? `${(memMB / 1024).toFixed(1)} GB` : `${Math.round(memMB)} MB`;
 }
 
 /** Card button label for a browser restart, e.g. `♻️ 重启 Arc · 6.2 GB`. Inlined
@@ -1059,12 +1439,86 @@ export function initialOverloadCardState(
  *  stays free of node:child_process and trivially unit-testable. Pure. */
 function browserButtonLabel(label: string, memMB: number): string {
   if (!Number.isFinite(memMB) || memMB <= 0) return `♻️ 重启 ${label}`;
-  const mem = memMB >= 1024 ? `${(memMB / 1024).toFixed(1)} GB` : `${Math.round(memMB)} MB`;
-  return `♻️ 重启 ${label} · ${mem}`;
+  return `♻️ 重启 ${label} · ${formatMemMB(memMB)}`;
+}
+
+function processUsage(p: OverloadCardProcess): string {
+  return [
+    ...(p.cpuPct === undefined ? [] : [`CPU ${p.cpuPct}%`]),
+    `内存 ${formatMemMB(p.memMB)}`,
+    ...(p.state === 'D' ? ['等 IO/内存（D 态）'] : []),
+  ].join(' · ');
+}
+
+function processLine(p: OverloadCardProcess, index: number): string {
+  const name = sanitizeLarkMdInline(p.name, MAX_PROCESS_NAME_LEN);
+  const lock = p.lock ? ` · 🔒 ${sanitizeLarkMdInline(p.lock, MAX_PROCESS_LOCK_LEN)}` : '';
+  const owner = p.owner ? `\n　 归属：${sanitizeLarkMdInline(p.owner, MAX_PROCESS_OWNER_LEN)}` : '';
+  return `${index + 1}. **${name}**（PID ${p.pid}） · ${processUsage(p)}${lock}${owner}`;
+}
+
+/** The dialog repeats everything the owner needs to recognise the target: the
+ *  button label alone is easy to mis-tap on a phone. */
+function killButton(p: OverloadCardProcess, serializedState: string): unknown {
+  return {
+    tag: 'button', type: 'danger',
+    text: { tag: 'plain_text', content: `🛑 结束 ${p.name} (PID ${p.pid})` },
+    confirm: {
+      title: { tag: 'plain_text', content: `结束进程 ${p.name}（PID ${p.pid}）？` },
+      text: {
+        tag: 'plain_text',
+        content: `${processUsage(p)}\n${p.owner ? `归属：${p.owner}` : '归属：未识别到 Bot/会话'}\n`
+          + '将发送 SIGTERM 请它退出（不会强杀），未保存的工作会丢失。',
+      },
+    },
+    value: { action: OVERLOAD_ACTION_KILL_PROCESS, pid: p.pid, startToken: p.startToken, st: serializedState },
+  };
+}
+
+/** How trustworthy the降压 counts are. Only `complete` may present a 0 as "none". */
+function countCoverage(st: OverloadCardState): 'complete' | 'partial' | 'none' {
+  if (st.totalDaemons === undefined) return (st.failedDaemons ?? 0) > 0 ? 'partial' : 'complete';
+  if (st.totalDaemons === 0 || (st.failedDaemons ?? 0) >= st.totalDaemons) return 'none';
+  return (st.failedDaemons ?? 0) > 0 ? 'partial' : 'complete';
+}
+
+function countLine(st: OverloadCardState): string {
+  const coverage = countCoverage(st);
+  if (coverage === 'complete') {
+    return `当前可降压：**僵尸会话 ${st.stopped} 个** · **闲置会话 ${st.idle} 个**`;
+  }
+  if (coverage === 'none') {
+    return st.totalDaemons === 0
+      ? '当前可降压：**僵尸/闲置会话数量未知**（没有发现在线的 Bot）'
+      : `当前可降压：**僵尸/闲置会话数量未知**\n全部 Bot 统计超时（${st.failedDaemons}/${st.totalDaemons}）`;
+  }
+  const atLeast = (n: number) => (n > 0 ? `至少 ${n} 个` : '数量未知');
+  const scope = st.totalDaemons === undefined ? `${st.failedDaemons}` : `${st.failedDaemons}/${st.totalDaemons}`;
+  return `当前可降压：**僵尸会话 ${atLeast(st.stopped)}** · **闲置会话 ${atLeast(st.idle)}**`
+    + `\n部分 Bot 统计超时（${scope}）`;
+}
+
+/** Button suffix for a candidate count, or undefined when the count is a proven
+ *  0 and the button would do nothing. */
+function countSuffix(n: number, coverage: ReturnType<typeof countCoverage>): string | undefined {
+  if (coverage === 'complete') return n > 0 ? `(${n})` : undefined;
+  return n > 0 ? `(至少 ${n})` : '(数量未知)';
+}
+
+const RESULT_ICON: Record<OverloadCardResult['status'], string> = { pending: '⏳', ok: '✅', failed: '⚠️' };
+
+function resultLine(r: OverloadCardResult): string {
+  const target = sanitizeLarkMdInline(r.target, MAX_RESULT_TARGET_LEN) || '操作';
+  return `${RESULT_ICON[r.status]} **${target}**：${sanitizeLarkMdInline(r.detail, MAX_DETAIL_LEN)}`;
+}
+
+function formatClock(at: number): string {
+  const d = new Date(at);
+  return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':');
 }
 
 interface OverloadCardObject {
-  config: { wide_screen_mode: boolean };
+  config: typeof CARD_CONFIG;
   header: { template: string; title: { tag: 'plain_text'; content: string } };
   elements: unknown[];
 }
@@ -1075,23 +1529,41 @@ function assembleOverloadAlertCard(
   safeHost: string,
 ): OverloadCardObject {
   const host = safeHost ? `（${safeHost}）` : '';
-  const why = formatReasonLabels(bounded.reasons);
+  const why = formatReasonLabels(bounded.reasons, bounded.memStall === true);
+  const view = viewOfState(bounded);
+  const coverage = countCoverage(bounded);
 
-  const cleanBtn = bounded.cleanedN >= 0
-    ? { tag: 'button', type: 'default', disabled: true,
-        text: { tag: 'plain_text', content: `✓ 已清理 ${bounded.cleanedN} 个僵尸` },
-        value: { action: OVERLOAD_ACTION_NOOP } }
-    : { tag: 'button', type: 'primary',
-        text: { tag: 'plain_text', content: `🧹 清僵尸会话 (${bounded.stopped})` },
-        value: { action: OVERLOAD_ACTION_CLEAN_STOPPED, st: serializedState } };
+  // A button whose count is a proven 0 does nothing, so it is left out. A count
+  // that is merely unknown keeps its button: the sweep itself can still work.
+  const sessionBtns: unknown[] = [];
+  const stoppedSuffix = countSuffix(bounded.stopped, coverage);
+  if (bounded.cleanedN >= 0) {
+    sessionBtns.push({ tag: 'button', type: 'default', disabled: true,
+      text: { tag: 'plain_text', content: `✓ 已清理 ${bounded.cleanedN} 个僵尸` },
+      value: { action: OVERLOAD_ACTION_NOOP } });
+  } else if (stoppedSuffix) {
+    sessionBtns.push({ tag: 'button', type: 'primary',
+      text: { tag: 'plain_text', content: `🧹 清僵尸会话 ${stoppedSuffix}` },
+      value: { action: OVERLOAD_ACTION_CLEAN_STOPPED, st: serializedState } });
+  }
+  const idleSuffix = countSuffix(bounded.idle, coverage);
+  if (bounded.suspendedN >= 0) {
+    sessionBtns.push({ tag: 'button', type: 'default', disabled: true,
+      text: { tag: 'plain_text', content: `✓ 已挂起 ${bounded.suspendedN} 个闲置` },
+      value: { action: OVERLOAD_ACTION_NOOP } });
+  } else if (idleSuffix) {
+    sessionBtns.push({ tag: 'button', type: 'default',
+      text: { tag: 'plain_text', content: `💤 挂起闲置会话 ${idleSuffix}` },
+      value: { action: OVERLOAD_ACTION_SUSPEND_IDLE, st: serializedState } });
+  }
+  const refreshBtn = { tag: 'button', type: 'default',
+    text: { tag: 'plain_text', content: '🔄 刷新' },
+    value: { action: OVERLOAD_ACTION_REFRESH, st: serializedState } };
 
-  const suspendBtn = bounded.suspendedN >= 0
-    ? { tag: 'button', type: 'default', disabled: true,
-        text: { tag: 'plain_text', content: `✓ 已挂起 ${bounded.suspendedN} 个闲置` },
-        value: { action: OVERLOAD_ACTION_NOOP } }
-    : { tag: 'button', type: 'default',
-        text: { tag: 'plain_text', content: `💤 挂起闲置会话 (${bounded.idle})` },
-        value: { action: OVERLOAD_ACTION_SUSPEND_IDLE, st: serializedState } };
+  const topProcs = bounded.topProcs ?? [];
+  const results = bounded.results ?? [];
+  const pending = new Set(results.filter(r => r.status === 'pending').map(r => r.key));
+  const killBtns = topProcs.filter(p => !p.lock && !pending.has(overloadProcessKey(p))).map(p => killButton(p, serializedState));
 
   // Per-browser restart buttons: one per browser that's running + holding memory
   // on this host. Each carries its own bundleId so the one-shot claim keys on it
@@ -1116,23 +1588,45 @@ function assembleOverloadAlertCard(
     });
   const memList = memEntries.length ? `内存占用：${memEntries.join(' · ')}` : '';
 
-  const actionRows: unknown[] = [{ tag: 'action', actions: [cleanBtn, suspendBtn] }];
+  const actionRows: unknown[] = [{ tag: 'action', actions: [...sessionBtns, refreshBtn] }];
   // Repo convention: <= 4 buttons per `action` row. With 5+ custom browser
   // targets we'd otherwise cram them all into one row; chunk into rows of 4.
   for (let i = 0; i < browserBtns.length; i += 4) {
     actionRows.push({ tag: 'action', actions: browserBtns.slice(i, i + 4) });
   }
 
-  const noteLines = [
-    '清僵尸=关闭进程已退出的僵尸会话；挂起闲置=挂起空闲可恢复会话（下条消息冷恢复）。',
-  ];
+  const noteLines: string[] = [];
+  if (sessionBtns.length) {
+    noteLines.push('清僵尸=关闭进程已退出的僵尸会话；挂起闲置=挂起空闲可恢复会话（下条消息冷恢复）。');
+  }
+  if (topProcs.length) noteLines.push('进程 CPU 以单核 100% 计；结束进程=发送 SIGTERM，不会强杀。');
+  if (topProcs.some(p => p.lock)) noteLines.push('🔒=受保护，不能从卡片结束。');
   if (browsers.length) noteLines.push('重启浏览器=优雅退出并重开该浏览器（会恢复标签页），用于释放浏览器占用的大块内存。');
-  noteLines.push('仅管理员可操作，每个按钮可点一次。');
+  noteLines.push('仅管理员可操作，除刷新外每个按钮可点一次。');
 
-  const elements: unknown[] = [
-    { tag: 'div', text: { tag: 'lark_md', content: `**触发维度：**${why}\n${stateMetricsLine(bounded)}` } },
-    { tag: 'div', text: { tag: 'lark_md', content: `当前可降压：**僵尸会话 ${bounded.stopped} 个** · **闲置会话 ${bounded.idle} 个**` } },
-  ];
+  const hint = pressureHint(view);
+  const summary = [
+    `**触发维度：**${why}`,
+    metricsLines(view),
+    ...(hint ? [`**${hint}**`] : []),
+    ...(bounded.refreshedAt === undefined ? [] : [`数据刷新于 ${formatClock(bounded.refreshedAt)}`]),
+  ].join('\n');
+  const elements: unknown[] = [{ tag: 'div', text: { tag: 'lark_md', content: summary } }];
+  const stale = bounded.procSampleFailed === true;
+  const hasProcessSection = topProcs.length > 0 || stale;
+  if (hasProcessSection) {
+    const content = topProcs.length
+      ? `**高负载进程 Top ${topProcs.length}**${stale ? '（本次采样失败，以下是上一次的结果）' : ''}\n${topProcs.map(processLine).join('\n')}`
+      : '**高负载进程**：采样失败或超时，可点「刷新」重试';
+    elements.push({ tag: 'div', text: { tag: 'lark_md', content } });
+    if (killBtns.length) elements.push({ tag: 'action', actions: killBtns });
+  }
+  if (results.length) {
+    elements.push({ tag: 'div', text: { tag: 'lark_md', content: results.slice(-MAX_SHOWN_RESULTS).map(resultLine).join('\n') } });
+  }
+  const ruled = hasProcessSection || results.length > 0;
+  if (ruled) elements.push({ tag: 'hr' });
+  elements.push({ tag: 'div', text: { tag: 'lark_md', content: countLine(bounded) } });
   if (bounded.autoSuspendedN !== undefined && bounded.autoSuspendedN > 0) {
     elements.push({
       tag: 'div',
@@ -1140,56 +1634,43 @@ function assembleOverloadAlertCard(
     });
   }
   if (memList) elements.push({ tag: 'div', text: { tag: 'lark_md', content: memList } });
-  elements.push({ tag: 'hr' });
+  if (!ruled) elements.push({ tag: 'hr' });
   elements.push(...actionRows);
   elements.push({ tag: 'note', elements: [{ tag: 'lark_md', content: noteLines.join('') }] });
 
   return {
-    config: { wide_screen_mode: true },
+    config: CARD_CONFIG,
     header: { template: 'red', title: { tag: 'plain_text', content: `⚠️ 机器过载告警${host}` } },
     elements,
   };
 }
 
 /**
- * Normalize card state and assemble the card, dropping trailing browser rows
- * until the FULL serialized payload fits the Feishu byte budget. The same
- * `st` is copied into every live button, so a single-state character cap is
- * not enough; re-normalizing the reduced state also keeps `restartedBrowsers`
- * consistent with the rows that remain. `noteContent` (already escaped) is
- * appended for the browser-failure card so its extra note is counted too.
+ * Normalize card state and assemble the card, dropping trailing browser rows, then
+ * all but the newest result, then process rows, until the FULL serialized payload
+ * fits the Feishu byte budget. The same `st` is copied into every live button, so a
+ * single-state character cap is not enough; re-normalizing the reduced state also
+ * keeps `restartedBrowsers` consistent with the rows that remain.
  */
-function buildOverloadAlertCardObject(
-  st: OverloadCardState,
-  hostLabel?: string,
-  noteContent?: string,
-): OverloadCardObject {
+function buildOverloadAlertCardObject(st: OverloadCardState, hostLabel?: string): OverloadCardObject {
   const safeHost = sanitizePlainText(hostLabel, MAX_HOST_LABEL_LEN);
   let { state: bounded, serializedState } = normalizeCardStateForSerialization(st);
 
-  const assemble = (): OverloadCardObject => {
-    const card = assembleOverloadAlertCard(bounded, serializedState, safeHost);
-    if (noteContent) {
-      card.elements.push({ tag: 'note', elements: [{ tag: 'lark_md', content: noteContent }] });
-    }
-    return card;
-  };
-
-  let card = assemble();
+  let card = assembleOverloadAlertCard(bounded, serializedState, safeHost);
   let requestBytes = turnReplyCardRequestBytes(JSON.stringify(card), BUDGET_PROBE_RECEIVE_ID);
-  while (
-    requestBytes > TURN_REPLY_CARD_MAX_BYTES
-    && (bounded.browsers?.length ?? 0) > 0
-  ) {
-    const browsers = bounded.browsers!;
-    const reduced: OverloadCardState = {
-      ...bounded,
-      browsers: browsers.slice(0, browsers.length - 1),
-    };
+  while (requestBytes > TURN_REPLY_CARD_MAX_BYTES) {
+    const reduced: OverloadCardState | undefined = bounded.browsers?.length
+      ? { ...bounded, browsers: bounded.browsers.slice(0, -1) }
+      : (bounded.results?.length ?? 0) > 1
+        ? { ...bounded, results: bounded.results!.slice(-1) }
+        : bounded.topProcs?.length
+          ? { ...bounded, topProcs: bounded.topProcs.slice(0, -1) }
+          : undefined;
+    if (!reduced) break;
     const renormalized = normalizeCardStateForSerialization(reduced);
     bounded = renormalized.state;
     serializedState = renormalized.serializedState;
-    card = assemble();
+    card = assembleOverloadAlertCard(bounded, serializedState, safeHost);
     requestBytes = turnReplyCardRequestBytes(JSON.stringify(card), BUDGET_PROBE_RECEIVE_ID);
   }
   return card;
@@ -1198,12 +1679,14 @@ function buildOverloadAlertCardObject(
 /**
  * Build the interactive Feishu overload card from card state (returns a JSON
  * string). This one builder renders BOTH the initial alert and every post-click
- * rebuild: it always shows two buttons so clicking one never removes the other.
+ * rebuild, so clicking one button never removes the others.
  *
  *  - Not-yet-run button → live callback, label shows the candidate count
  *    (「🧹 清僵尸会话 (N)」). Carries the full `st` so the handler can rebuild.
  *  - Already-run button → disabled + a `✓ 已清理 X 个` label (with a `noop`
  *    fail-safe action for clients that don't suppress disabled callbacks).
+ *  - A proven zero count → no button. A count some daemons did not answer is
+ *    labelled as unknown / "at least N" instead of 0, and keeps its button.
  *
  * Each button also carries its own nonce claim (one-shot per action), so the
  * owner can click both buttons on one card, but neither twice.
@@ -1217,7 +1700,7 @@ export function buildOverloadRecoveredCard(action: OverloadAlertAction, hostLabe
   const safeHost = sanitizePlainText(hostLabel, MAX_HOST_LABEL_LEN);
   const host = safeHost ? `（${safeHost}）` : '';
   return JSON.stringify({
-    config: { wide_screen_mode: true },
+    config: CARD_CONFIG,
     header: { template: 'green', title: { tag: 'plain_text', content: `✅ 机器负载已恢复${host}` } },
     elements: [
       { tag: 'div', text: { tag: 'lark_md', content: metricsLine(action.metrics) } },
@@ -1230,24 +1713,8 @@ export function buildOverloadRecoveredCard(action: OverloadAlertAction, hostLabe
 export function buildOverloadExpiredCard(detail = ''): string {
   const safeDetail = sanitizeLarkMdInline(detail, MAX_DETAIL_LEN);
   return JSON.stringify({
-    config: { wide_screen_mode: true },
+    config: CARD_CONFIG,
     header: { template: 'grey', title: { tag: 'plain_text', content: '⏳ 操作已失效' } },
     elements: [{ tag: 'div', text: { tag: 'lark_md', content: safeDetail || '这张告警卡已过期（daemon 重启或超时）。等待下一次告警即可。' } }],
   });
-}
-
-/**
- * Failure card for a browser-restart click that could not complete (quit failed,
- * refused to quit within the window, or quit-but-relaunch-failed). Rendered as a
- * FULL patchable alert card (not a toast): the browser-restart handler can run up
- * to ~12s, past the 2.5s card-ACK window, after which a toast-only result is
- * dropped by the dispatcher — so the failure must ride a card the dispatcher can
- * patch in. Carries the rebuilt alert `st` so every still-live button (including
- * this browser's, whose claim was released for retry) stays clickable.
- */
-export function buildOverloadBrowserFailureCard(st: OverloadCardState, label: string, detail: string, hostLabel?: string): string {
-  const safeLabel = sanitizeLarkMdInline(label, MAX_BROWSER_LABEL_LEN) || '浏览器';
-  const safeDetail = sanitizeLarkMdInline(detail, MAX_DETAIL_LEN) || '重启失败';
-  const noteContent = `⚠️ **${safeLabel}**：${safeDetail}`;
-  return JSON.stringify(buildOverloadAlertCardObject(st, hostLabel, noteContent));
 }

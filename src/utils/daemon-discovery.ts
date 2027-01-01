@@ -15,6 +15,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolveBotmuxDataDir } from '../core/data-dir.js';
 import { DAEMON_HEARTBEAT_STALE_MS } from './daemon-heartbeat.js';
+import { pidNotProvablyGone } from './process-alive.js';
 import { parseLarkConnectionHealth, type LarkConnectionHealth } from '../im/lark/transport/connection-health.js';
 import { parseLarkMonthlyQuotaHealth, type LarkMonthlyQuotaHealth } from '../im/lark/monthly-quota-health.js';
 
@@ -89,11 +90,25 @@ export function resolveDaemonIpcPort(
   return parseDaemonIpcPort(discovered) ?? parseDaemonIpcPort(injected);
 }
 
+/** Past this a stale descriptor is a leftover whose pid may have been recycled. */
+const UNRESPONSIVE_MAX_AGE_MS = 30 * 60_000;
+
+function isUnresponsive(d: Partial<OnlineDaemonInfo>, ageMs: number): boolean {
+  return ageMs <= UNRESPONSIVE_MAX_AGE_MS
+    && Number.isSafeInteger(d.pid) && (d.pid as number) > 1 && pidNotProvablyGone(d.pid as number);
+}
+
 /** List every daemon whose descriptor file is fresh (heartbeat within STALE_MS). */
 /** `strict`: an unlistable registry dir throws instead of reading as "nobody
  *  online" — for callers that must not mistake an unreadable registry for an
- *  empty one. Malformed individual descriptors are skipped either way. */
-export function listOnlineDaemons(dataDir?: string, opts: { strict?: boolean } = {}): OnlineDaemonInfo[] {
+ *  empty one. Malformed individual descriptors are skipped either way.
+ *  `includeUnresponsive`: also list daemons whose heartbeat went stale while
+ *  their process still exists — on an overloaded host that is a stuck daemon,
+ *  not an offline one. */
+export function listOnlineDaemons(
+  dataDir?: string,
+  opts: { strict?: boolean; includeUnresponsive?: boolean } = {},
+): OnlineDaemonInfo[] {
   const dir = registryDir(dataDir);
   // No existsSync pre-check: it also answers false on EACCES, which strict
   // mode must surface. A registry that was never created (ENOENT) is empty.
@@ -110,7 +125,8 @@ export function listOnlineDaemons(dataDir?: string, opts: { strict?: boolean } =
       const raw = readFileSync(join(dir, f), 'utf-8');
       const d = JSON.parse(raw) as Partial<OnlineDaemonInfo>;
       if (typeof d.ipcPort !== 'number' || typeof d.larkAppId !== 'string') continue;
-      if (now - (d.lastHeartbeat ?? 0) > DAEMON_HEARTBEAT_STALE_MS) continue;
+      const ageMs = now - (d.lastHeartbeat ?? 0);
+      if (ageMs > DAEMON_HEARTBEAT_STALE_MS && !(opts.includeUnresponsive && isUnresponsive(d, ageMs))) continue;
       const larkConnection = parseLarkConnectionHealth(d.larkConnection);
       const larkMonthlyQuota = parseLarkMonthlyQuotaHealth(d.larkMonthlyQuota);
       out.push({

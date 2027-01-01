@@ -67,7 +67,45 @@ describe('host-overload card actions across bot-scoped daemons', () => {
         : { ok: true, stopped: 3, idle: 5 });
     });
 
-    await expect(countHostOverload()).resolves.toEqual({ stopped: 5, idle: 9 });
+    await expect(countHostOverload()).resolves.toEqual({ stopped: 5, idle: 9, failedDaemons: 0, totalDaemons: 2 });
+  });
+
+  it.each([
+    ['rejects', () => Promise.reject(new DOMException('timed out', 'TimeoutError'))],
+    ['answers 500', () => Promise.resolve(errorResponse(500))],
+    ['answers without numbers', () => Promise.resolve(response({ ok: true }))],
+    ['answers non-JSON', () => Promise.resolve(new Response('busy'))],
+  ])('reports a daemon that %s as uncounted, not as zero sessions', async (_name, answer) => {
+    fetchDaemonIpcMock.mockImplementation((port: number) => (
+      port === 7101 ? Promise.resolve(response({ ok: true, stopped: 2, idle: 4 })) : answer()));
+    await expect(countHostOverload()).resolves.toEqual({ stopped: 2, idle: 4, failedDaemons: 1, totalDaemons: 2 });
+  });
+
+  it('does not report a sweep as done while a stuck daemon was never asked', async () => {
+    const stuck = { larkAppId: 'cli_stuck', ipcPort: 7103 };
+    listOnlineDaemonsMock.mockImplementation((_dir: unknown, opts?: { includeUnresponsive?: boolean }) => (
+      opts?.includeUnresponsive ? [...daemons, stuck] : daemons));
+    fetchDaemonIpcMock.mockImplementation(async (port: number, path: string) => {
+      if (port === stuck.ipcPort) throw new Error('timeout');
+      return response(path.endsWith('/sweep') ? { ok: true, affected: 1 } : { ok: true, stopped: 0, idle: 0 });
+    });
+    registerOverloadNonce('nonce-stuck');
+    const st = { nonce: 'nonce-stuck', load15: 1, cpu: 1, mem: 0, reasons: [], stopped: 2, idle: 0, cleanedN: -1, suspendedN: -1 };
+    const card = await handleCardAction(
+      { operator: { open_id: 'ou_owner' }, action: { value: { action: OVERLOAD_ACTION_CLEAN_STOPPED, st: JSON.stringify(st) } } } as any,
+      { activeSessions: new Map(), sessionReply: vi.fn(), lastRepoScan: new Map() } as any,
+      'cli_alert',
+    ) as any;
+    const actions = card.elements.flatMap((e: any) => e.actions ?? []).map((b: any) => b.value.action);
+    expect(actions).toContain(OVERLOAD_ACTION_CLEAN_STOPPED);
+  });
+
+  it('gives up on a daemon that never answers', async () => {
+    fetchDaemonIpcMock.mockImplementation((port: number, _path: string, init: RequestInit) => (
+      port === 7101
+        ? Promise.resolve(response({ ok: true, stopped: 1, idle: 0 }))
+        : new Promise((_resolve, reject) => { init.signal!.addEventListener('abort', () => reject(init.signal!.reason)); })));
+    await expect(countHostOverload()).resolves.toMatchObject({ stopped: 1, failedDaemons: 1, totalDaemons: 2 });
   });
 
   it('cleans every daemon and reports the summed affected count', async () => {

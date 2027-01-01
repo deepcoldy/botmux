@@ -3306,7 +3306,7 @@ export const zh = {
   'settings.hostOverloadAlertEnterLoad': '负载进入阈值（load15 / 核数）',
   'settings.hostOverloadAlertEnterLoadHelp': '当 15 分钟平均负载 > 逻辑核数 × 此值时判定为过载。默认 1.5。恢复线固定为内置默认（核数 × 1.0）；若你把进入线设得比它还低，恢复线会自动压到进入线的 95%，以保证「低于进入线才算恢复」不抖动。',
   'settings.hostOverloadAlertEnterMem': '内存进入阈值（%）',
-  'settings.hostOverloadAlertEnterMemHelp': '默认 92%。Linux 按 MemAvailable 计算用量，能读取 PSI 时需用量和压力连续两次达标才告警。默认用量恢复线为 85%，若不低于进入阈值则调整为进入阈值的 95%。',
+  'settings.hostOverloadAlertEnterMemHelp': '默认 92%。Linux 按 MemAvailable 计算用量，能读取 PSI 时需用量和压力连续两次达标才告警；另外，内存回收卡顿（PSI full avg60）连续两次达到 20% 时，用量未达标也会告警，降到 5% 以下才算恢复。默认用量恢复线为 85%，若不低于进入阈值则调整为进入阈值的 95%。',
   'settings.noVisibleOutputHint': '“无可见输出”防重发提示',
   'settings.noVisibleOutputHintHelp': '实验性，默认关闭。在 botmux 路由提示里加一段纠偏：告诉模型 botmux send 成功即已送达、本轮无可见文本地结束是正常的、看到「无可见输出请继续」是底层 CLI（Claude Code ≥2.1.212）的误判不要重发。主要用于 Claude Code 驱动非 Claude 后端模型时（易把 thinking-only nudge 误读为发送失败而重复回复）；对纯 Claude 场景无害但通常无需开启。开关翻动下一个会话即生效，无需重启。',
   'settings.crossPrincipalInterruption': '跨身份打断隔离（XPI）',
