@@ -740,3 +740,35 @@ export function readSessionTurns(dataDir: string, sessionId: string, since: numb
     turns,
   } as const;
 }
+
+/** Latest persisted final replies for a session inside a time window.
+ *  Bounded to the most recent `limit` replies so callers cannot pull unbounded history. */
+export function readRecentSessionTurnReplies(
+  dataDir: string,
+  sessionId: string,
+  from: number,
+  to: number,
+  limit = 5,
+): SessionTurnReply[] {
+  const bound = Math.min(Math.max(Math.floor(limit) || 0, 0), 20);
+  if (bound <= 0 || !existsSync(databasePath(dataDir))) return [];
+  return accessTurns(dataDir, false, db => {
+    const rows = db.prepare(`
+      SELECT payload FROM events
+      WHERE session_id = ? AND event_key LIKE 'reply:final:%' AND at >= ? AND at <= ?
+        AND CASE WHEN json_valid(payload) THEN
+          json_type(payload, '$.reply.text') = 'text'
+          AND trim(COALESCE(json_extract(payload, '$.reply.text'), '')) <> ''
+        ELSE 0 END
+      ORDER BY at DESC, seq DESC LIMIT ?
+    `).all(sessionId, from, to, bound) as { payload: string }[];
+    const replies: SessionTurnReply[] = [];
+    for (const row of rows.reverse()) {
+      try {
+        const event = JSON.parse(row.payload) as TurnEvent;
+        if ('reply' in event && event.reply && typeof event.reply.text === 'string') replies.push(event.reply);
+      } catch { /* malformed rows never hide healthy replies */ }
+    }
+    return replies;
+  });
+}

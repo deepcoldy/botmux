@@ -628,7 +628,7 @@ describe('Oncall self-improvement dual-track wiki inbox routing', () => {
       expect(proposal.state).toBe('pending');
       expect(listInboxFiles()).toHaveLength(0);
 
-      // Feishu approval card surfaces wikiNotes preview, Dashboard disclaimer, and rollback note (no blind approve button on wiki-only).
+      // Feishu approval card surfaces wikiNotes preview, Dashboard disclaimer, rollback note, and an explicit wiki-apply button.
       const cardBefore = JSON.parse(buildOncallImprovementCard(store.readProposal(proposal.id)!, true, 'https://dashboard.example.test/#/review'));
       const cardMarkdown = cardBefore.elements
         .filter((el: { tag: string }) => el.tag === 'markdown')
@@ -639,8 +639,9 @@ describe('Oncall self-improvement dual-track wiki inbox routing', () => {
       expect(JSON.stringify(cardBefore)).toContain('0 change(s) and 1 wiki inbox note(s)');
       expect(JSON.stringify(cardBefore)).toContain('summary previews only');
       expect(JSON.stringify(cardBefore)).toContain('not deleted automatically on rollback');
-      const cardActions = cardBefore.elements.flatMap((el: { actions?: Array<{ value?: { decision?: string } }> }) => el.actions ?? []);
-      expect(cardActions.some((action: { value?: { decision?: string } }) => action.value?.decision === 'approve')).toBe(false);
+      const cardActions = cardBefore.elements.flatMap((el: { actions?: Array<{ value?: { decision?: string; includeWikiNotes?: boolean } }> }) => el.actions ?? []);
+      const wikiApprove = cardActions.find((action: { value?: { decision?: string; includeWikiNotes?: boolean } }) => action.value?.decision === 'approve');
+      expect(wikiApprove?.value).toMatchObject({ includeWikiNotes: true, proposalId: proposal.id, nonce: store.readProposal(proposal.id)!.nonce });
       expect(cardActions.some((action: { value?: { decision?: string } }) => action.value?.decision === 'reject')).toBe(true);
 
       // Legacy clients omitting `includeWikiNotes` cannot blindly approve a wiki-only proposal.
@@ -838,10 +839,12 @@ describe('Oncall self-improvement dual-track wiki inbox routing', () => {
     // Feishu card for mixed proposal clearly labels edits-only approve and explains preview/rollback in zh and en.
     const mixedCardZh = buildOncallImprovementCard(seed({ id: 'p-card-mixed', state: 'pending', edits: [roleEdit], wikiNotes: [validNote] }), false);
     expect(mixedCardZh).toContain('仅应用改动');
+    expect(mixedCardZh).toContain('应用改动和 Wiki 笔记');
     expect(mixedCardZh).toContain('仅显示摘要预览');
     expect(mixedCardZh).toContain('不会随回滚自动删除');
     const mixedCardEn = buildOncallImprovementCard(store.readProposal('p-card-mixed')!, true);
     expect(mixedCardEn).toContain('Approve edits only');
+    expect(mixedCardEn).toContain('Approve edits + wiki notes');
     expect(droppedEditsSummary([{ targetId: 'wiki-note', reason: 'duplicate_fact' }], false)).toContain('重复');
     expect(droppedEditsSummary([{ targetId: 'wiki-note', reason: 'duplicate_fact' }], true)).toContain('duplicated');
 

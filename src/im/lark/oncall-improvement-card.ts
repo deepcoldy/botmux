@@ -96,18 +96,24 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
           ? (english ? 'Role/skill changes rolled back (Wiki inbox/ notes were retained)' : '角色/技能改动已回滚（Wiki inbox/ 笔记不会自动删除）')
           : (english ? 'Changes rolled back' : '改动已回滚'))
     : (english ? 'Proposal closed. Review the Dashboard.' : '提案已关闭，请在 Dashboard 查看。');
-  const pendingDecisions: ReadonlyArray<'approve' | 'reject'> = wikiOnly ? ['reject'] : ['approve', 'reject'];
   const approveText = noteCount > 0
     ? (english ? 'Approve edits only' : '仅应用改动')
     : (english ? 'Approve all' : '应用全部');
-  const buttons = state === 'pending' ? [{
-    tag: 'action',
-    actions: pendingDecisions.map(decision => ({
-      tag: 'button', type: decision === 'approve' ? 'primary' : 'default',
-      text: { tag: 'plain_text', content: decision === 'approve' ? approveText : (english ? 'Reject' : '忽略') },
-      value: { action: ONCALL_IMPROVEMENT_ACTION, decision, proposalId: proposal.id, version: proposal.version, nonce: proposal.nonce },
-    })),
-  }] : [];
+  const decisionButton = (type: 'primary' | 'default', content: string,
+    decision: 'approve' | 'reject', includeWikiNotes?: true) => ({
+    tag: 'button', type,
+    text: { tag: 'plain_text', content },
+    value: { action: ONCALL_IMPROVEMENT_ACTION, decision, ...(includeWikiNotes ? { includeWikiNotes: true } : {}),
+      proposalId: proposal.id, version: proposal.version, nonce: proposal.nonce },
+  });
+  const decisionButtons = state === 'pending' ? [
+    ...(wikiOnly
+      ? [decisionButton('primary', english ? 'Apply wiki notes' : '应用 Wiki 笔记', 'approve', true)]
+      : [decisionButton('primary', approveText, 'approve'),
+        ...(noteCount > 0 ? [decisionButton('default', english ? 'Approve edits + wiki notes' : '应用改动和 Wiki 笔记', 'approve', true)] : [])]),
+    decisionButton('default', english ? 'Reject' : '忽略', 'reject'),
+  ] : [];
+  const buttons = decisionButtons.length ? [{ tag: 'action', actions: decisionButtons }] : [];
   return JSON.stringify({
     config: { wide_screen_mode: true },
     header: { template: 'blue', title: { tag: 'plain_text', content: english ? 'Oncall improvement proposal' : 'Oncall 自我改进提案' } },
@@ -121,13 +127,13 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
         ? [{ tag: 'div', text: { tag: 'plain_text', content: droppedEditsSummary(proposal.dropped, english)! } }] : []),
       { tag: 'div', text: { tag: 'plain_text', content: noteCount > 0
         ? (english
-            ? `${proposal.edits.length} change(s) and ${noteCount} wiki inbox note(s). This card shows summary previews only; review the full Markdown and confirm Wiki notes in Dashboard (Bot Defaults). Wiki inbox/ notes are not deleted automatically on rollback.`
-            : `共 ${proposal.edits.length} 项改动、${noteCount} 条 Wiki 收件箱笔记。飞书卡片仅显示摘要预览，完整 Markdown 需在 Dashboard（Bot 配置页）查看并确认。Wiki inbox/ 笔记不会随回滚自动删除。`)
+            ? `${proposal.edits.length} change(s) and ${noteCount} wiki inbox note(s). This card shows summary previews only; view the full Markdown in Dashboard (Bot Defaults). Wiki inbox/ notes are not deleted automatically on rollback.`
+            : `共 ${proposal.edits.length} 项改动、${noteCount} 条 Wiki 收件箱笔记。飞书卡片仅显示摘要预览，完整 Markdown 可在 Dashboard（Bot 配置页）查看。Wiki inbox/ 笔记不会随回滚自动删除。`)
         : (english
             ? `${proposal.edits.length} change(s). Full diff and rollback in Bot Defaults.`
             : `共 ${proposal.edits.length} 项改动。可在 Bot 配置页查看完整差异并回滚。`) } },
       ...(dashboardUrl ? [{ tag: 'action', actions: [{
-        tag: 'button', type: wikiOnly && state === 'pending' ? 'primary' : 'default', url: dashboardUrl,
+        tag: 'button', type: 'default', url: dashboardUrl,
         text: { tag: 'plain_text', content: noteCount > 0
           ? (english ? 'View full Markdown & diff' : '查看完整 Markdown 与差异')
           : (english ? 'View full diff' : '查看完整差异') },

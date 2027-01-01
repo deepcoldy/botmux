@@ -9,6 +9,7 @@ import {
   projectLarkTurnInbound,
   readSessionTurns,
   readSessionTurn,
+  readRecentSessionTurnReplies,
   reconcileClosedSessionTurns,
   recordSessionTurnInput,
   recordSessionTurnReplies,
@@ -483,5 +484,24 @@ describe('structured session turns', () => {
       { messageId: 'om_after_close', responseKind: 'auxiliary', at: 2001, text: 'late' },
     ]);
     expect(fenced).toEqual({ staged: false, recorded: 0, duplicates: 0, recordedTextChars: 0 });
+  });
+
+  it('returns recent final replies with text without letting attachment-only finals consume the limit', () => {
+    stage('turn-recent');
+    recordSessionTurnInput({ dataDir, sessionId, turnId: 'turn-recent', input: 'investigate', cliId: 'claude-code', at: 1000 });
+    recordSessionTurnReplies(dataDir, sessionId, 'turn-recent', [
+      { messageId: 'om_main', responseKind: 'final', at: 2000, text: 'Root cause: config mismatch' },
+      { messageId: 'om_attach_1', responseKind: 'final', at: 3000 },
+      { messageId: 'om_attach_2', responseKind: 'final', at: 4000 },
+      { messageId: 'om_attach_3', responseKind: 'final', at: 5000 },
+      { messageId: 'om_attach_4', responseKind: 'final', at: 6000 },
+      { messageId: 'om_attach_5', responseKind: 'final', at: 7000 },
+    ]);
+    const recent = readRecentSessionTurnReplies(dataDir, sessionId, 1500, 7500);
+    expect(recent).toEqual([
+      { messageId: 'om_main', responseKind: 'final', at: 2000, text: 'Root cause: config mismatch' },
+    ]);
+    expect(readRecentSessionTurnReplies(dataDir, sessionId, 2500, 7500)).toEqual([]);
+    expect(readRecentSessionTurnReplies(dataDir, sessionId, 0, 10_000, 0)).toEqual([]);
   });
 });

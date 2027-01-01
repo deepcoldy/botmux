@@ -232,6 +232,112 @@ it('uses the serialized analyzer input budget for evidence instead of a byte or 
   expect(coverage.truncated).toBe(true);
 });
 
+it('extracts text from interactive card messages in group scans', async () => {
+  const card = {
+    header: { template: 'blue', title: { tag: 'plain_text', content: 'Oncall conclusion' } },
+    elements: [
+      { tag: 'markdown', content: 'Root cause: config mismatch' },
+      { tag: 'div', text: { tag: 'plain_text', content: 'Fix: align the target type' } },
+      { tag: 'action', actions: [{ tag: 'button', text: { tag: 'plain_text', content: 'Open' }, url: 'https://example.test' }] },
+    ],
+  };
+  const read: ReadLark = async () => page([
+    { ...message('oc_bound', 'om_card', ''), msg_type: 'interactive', body: { content: JSON.stringify(card) } },
+  ]);
+  const { evidence } = await collectImprovementEvidence({ ...input, groups: ['oc_bound'], read });
+  expect(evidence).toHaveLength(1);
+  expect(evidence[0]!.text).toContain('Oncall conclusion');
+  expect(evidence[0]!.text).toContain('Root cause: config mismatch');
+  expect(evidence[0]!.text).toContain('Fix: align the target type');
+  expect(evidence[0]!.text).not.toContain('Open');
+});
+
+it('chunks long final session replies within bounds so full conclusions reach the analyzer', async () => {
+  const longReply = Array.from({ length: 20 }, (_, index) =>
+    `Line ${index + 1}: ` + 'conclusion detail '.repeat(12)).join('\n');
+  expect(longReply.length).toBeGreaterThan(3_600);
+  const sessions = [{ sessionId: 'sess-1', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
+  const { evidence, coverage } = await collectImprovementEvidence({
+    ...input, sessions, read: async () => page([]),
+    conversation: session => ({
+      status: 'ok', sessionId: session.sessionId, cliId: 'traex', offset: 0, limit: 200, total: 1, hasMore: false,
+      messages: [{ id: 'turn-0', role: 'user', turnAtMs: from + 50, turnIndex: 0, text: 'question' }],
+    }),
+    sessionReplies: () => Array.from({ length: 8 }, (_, index) => ({
+      messageId: `om_reply_${index}`, responseKind: 'final' as const,
+      at: from + 100 + index, text: `Reply ${index}\n${longReply}`,
+    })).concat([{ messageId: 'om_progress', responseKind: 'progress', at: from + 200, text: 'progress noise' }]),
+  });
+  const texts = evidence.filter(entry => entry.messageId?.startsWith('om_reply')).map(entry => entry.text);
+  // Only the latest 5 final replies are kept, each capped to 4 chunks of <= 1200 chars.
+  expect(texts).toHaveLength(20);
+  expect(texts.every(text => text.length <= 1200)).toBe(true);
+  expect(texts.join('\n')).toContain('Reply 7');
+  expect(texts.join('\n')).toContain('Line 20:');
+  expect(texts.join('\n')).not.toContain('Reply 0');
+  expect(texts.join('\n')).not.toContain('progress noise');
+  expect(coverage.sessionsRead).toBe(1);
+});
+
+it('reads turn-store final replies even when the transcript projection is unavailable or outside the window', async () => {
+  const sessions = [{ sessionId: 'sess-1', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
+  const unavailable = await collectImprovementEvidence({
+    ...input, sessions, read: async () => page([]),
+    conversation: session => ({
+      status: 'unavailable', sessionId: session.sessionId, cliId: 'traex', offset: 0, limit: 200, total: 0, hasMore: false, messages: [],
+    }),
+    sessionReplies: () => [{ messageId: 'om_final', responseKind: 'final' as const, at: from + 100, text: 'Conclusion after boundary' }],
+  });
+  expect(unavailable.evidence.map(entry => entry.text)).toEqual(['Conclusion after boundary']);
+  expect(unavailable.coverage.sessionsRead).toBe(1);
+  expect(unavailable.coverage.sessionsSkipped).toBe(0);
+
+  const beforeWindow = await collectImprovementEvidence({
+    ...input, sessions, read: async () => page([]),
+    conversation: session => ({
+      status: 'ok', sessionId: session.sessionId, cliId: 'traex', offset: 0, limit: 200, total: 1, hasMore: false,
+      messages: [{ id: 'turn-0', role: 'user', turnAtMs: from - 100, turnIndex: 0, text: 'older context' }],
+    }),
+    sessionReplies: () => [{ messageId: 'om_final', responseKind: 'final' as const, at: from + 100, text: 'Conclusion after boundary' }],
+  });
+  expect(beforeWindow.evidence.map(entry => entry.text)).toEqual(['older context', 'Conclusion after boundary']);
+  expect(beforeWindow.coverage.sessionsRead).toBe(1);
+});
+
+it('does not duplicate a group interactive final card and its persisted session reply', async () => {
+  const card = { elements: [{ tag: 'markdown', content: 'Root cause: config mismatch' }] };
+  const read: ReadLark = async () => page([
+    { ...message('oc_bound', 'om_final', ''), msg_type: 'interactive', body: { content: JSON.stringify(card) } },
+  ]);
+  const sessions = [{
+    sessionId: 'sess-1', larkAppId: input.appId, chatType: 'group', chatId: 'oc_bound',
+    rootMessageId: 'om_root', ownerOpenId: input.owner, createdAt: new Date(from).toISOString(),
+  }] as Session[];
+  const { evidence } = await collectImprovementEvidence({
+    ...input, groups: ['oc_bound'], sessions, read,
+    conversation: session => ({
+      status: 'ok', sessionId: session.sessionId, cliId: 'traex', offset: 0, limit: 200, total: 1, hasMore: false,
+      messages: [{ id: 'turn-0', role: 'user', turnAtMs: from + 50, turnIndex: 0, text: 'question' }],
+    }),
+    sessionReplies: () => [{ messageId: 'om_final', responseKind: 'final' as const, at: from + 60, text: 'Root cause: config mismatch' }],
+  });
+  expect(evidence.filter(entry => entry.messageId === 'om_final')).toHaveLength(1);
+});
+
+it('marks coverage truncated when a long conclusion exceeds the bounded chunk count', async () => {
+  const sessions = [{ sessionId: 'sess-1', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
+  const { evidence, coverage } = await collectImprovementEvidence({
+    ...input, sessions, read: async () => page([]),
+    conversation: session => ({
+      status: 'ok', sessionId: session.sessionId, cliId: 'traex', offset: 0, limit: 200, total: 1, hasMore: false,
+      messages: [{ id: 'turn-0', role: 'user', turnAtMs: from + 50, turnIndex: 0, text: 'question' }],
+    }),
+    sessionReplies: () => [{ messageId: 'om_long', responseKind: 'final' as const, at: from + 100, text: 'x'.repeat(6_000) }],
+  });
+  expect(evidence.filter(entry => entry.messageId === 'om_long')).toHaveLength(4);
+  expect(coverage.truncated).toBe(true);
+});
+
 it('keeps the bound groups when the optional expansion selector cannot produce a result', async () => {
   const read: ReadLark = async (resource, params) => resource === 'chats'
     ? page([{ chat_id: 'oc_candidate' }])
