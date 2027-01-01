@@ -30,7 +30,7 @@ import { config } from '../../config.js';
 import { createCliAdapterSync } from '../../adapters/cli/registry.js';
 import { resolveSandboxMode } from '../../adapters/cli/sandbox-mode.js';
 import { prepareWorkflowClaudeTrust } from '../../core/claude-folder-trust.js';
-import { spawnWorker } from '../../core/self-spawn.js';
+import { preloadImportSpecifier, spawnWorker } from '../../core/self-spawn.js';
 import {
   expandWorkflowWorkingDir,
   sendWorkerControlMessage,
@@ -1201,6 +1201,10 @@ export const spawnWorkerFactory: WorkerProcessFactory = {
       distDir: opts.workerPath,
       cwd: opts.cwd,
       env: opts.env,
+      // Keep the same explicit birth/IPC marker as ordinary session workers.
+      // Besides catching early IPC, its argv lets the overload process guard
+      // distinguish this worker from unrelated test runners' worker.js files.
+      execArgv: [...process.execArgv, '--import', preloadImportSpecifier(join(opts.workerPath, 'worker-ipc-preload.js'))],
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     return {

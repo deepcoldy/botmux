@@ -100,6 +100,16 @@ describe('process names shown on the card', () => {
     expect(processDisplayName({ comm: 'MainThread', executable: '/usr/bin/node', argv: undefined })).toBe('node');
   });
 
+  it('does not trust a rewritten comm that differs from the executable', () => {
+    const secretTitle = 'deploy token abc123';
+    expect(processDisplayName({ comm: secretTitle, executable: '/usr/bin/node', argv: ['node', 'server.js'] })).toBe('node');
+    expect(processDisplayName({ comm: secretTitle, executable: '/opt/acme/server', argv: ['server'] })).toBe('server');
+    expect(processDisplayName({ comm: secretTitle, argv: undefined })).toBe('未知进程');
+    // A fixed tool name and a comm that agrees with the executable remain useful.
+    expect(processDisplayName({ comm: 'vitest', executable: '/usr/bin/node', argv: undefined })).toBe('vitest');
+    expect(processDisplayName({ comm: 'customd', executable: '/opt/customd', argv: ['customd'] })).toBe('customd');
+  });
+
   it('never copies command-line text', () => {
     const secret = 'sk-live-0123456789abcdef';
     for (const argv of [

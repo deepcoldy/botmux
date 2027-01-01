@@ -155,6 +155,12 @@ export function processDisplayName(p: Pick<ProcessFacts, 'comm' | 'executable' |
   const base = (comm && !RUNTIME_THREAD_NAME.test(comm) ? comm : executable) || 'node';
   // Node's process.title reaches comm too: `node (vitest 3)`, `node --flag …`.
   const [runtime, ...titleWords] = base.split(/[ ()]+/).filter(Boolean);
-  if (!INTERPRETERS.test(runtime?.toLowerCase() ?? '')) return base;
+  if (!INTERPRETERS.test(runtime?.toLowerCase() ?? '')) {
+    // Linux comm is process-controlled too (prctl/process.title); it is safe only
+    // when it agrees with the executable or names an allowlisted tool. Otherwise
+    // a rewritten title could copy argv secrets onto the card despite the scrub.
+    const namedTool = knownTool(runtime?.toLowerCase() ?? '') ?? titleWords.map(knownTool).find(Boolean);
+    return namedTool ?? (base && base === executable ? base : executable || '未知进程');
+  }
   return titleWords.map(knownTool).find(Boolean) ?? (p.argv && toolFromArgv(p.argv)) ?? runtime;
 }
