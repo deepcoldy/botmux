@@ -14,7 +14,9 @@ import {
   TASK_PROGRESS_STREAM_ELEMENT_ID,
   TASK_PROGRESS_TURN_ELEMENT_ID,
 } from '../src/im/lark/task-progress-elements.js';
-import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
+import { NEXT_STEP_ELEMENT_ID } from '../src/im/lark/next-step-card.js';
+import { TURN_RECAP_ELEMENT_ID } from '../src/im/lark/turn-recap-card.js';
+import { buildTurnReplyCard, keepPublishedTaskProgress } from '../src/im/lark/turn-reply-card.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
 import { containsLarkAtTag } from '../src/services/send-policy.js';
 import type { SessionTaskProgressSnapshot } from '../src/services/session-task-progress.js';
@@ -1655,5 +1657,87 @@ describe('task progress URL sanitization and inline Markdown / <at> hardening', 
       tag: 'collapsible_panel',
       expanded: false,
     });
+  });
+});
+
+describe('unified reply card chrome order with task progress', () => {
+  it('keeps the task plan ahead of recap/next step and the activity panel last', () => {
+    const card = JSON.parse(buildTurnReplyCard(makeTurnRecord({
+      phase: 'completed',
+      tools: [{ id: 't1', name: 'Bash', subject: 'ls', completed: true }],
+      activity: [{ kind: 'tool', id: 't1' }],
+      nextStep: { text: 'CI 绿了就合', payload: '[1,"cli_app","CI 绿了就合"]', sig: 'sig_x' },
+      recap: { markdown: '## 本轮回顾\n- 完成' },
+    }), {
+      showProcess: true, showToolResults: false, canStop: false,
+      taskProgress: sampleSettledProgress(), locale: 'zh',
+    }));
+    const ids = card.body.elements.map((element: any) => element.element_id ?? element.tag);
+    const plan = ids.findIndex((id: string) => typeof id === 'string'
+      && id.startsWith(TASK_PROGRESS_TURN_ELEMENT_ID));
+    const recap = ids.indexOf(TURN_RECAP_ELEMENT_ID);
+    const next = ids.indexOf(NEXT_STEP_ELEMENT_ID);
+    const process = ids.indexOf('botmux_turn_process');
+    expect(plan).toBeGreaterThanOrEqual(0);
+    expect(plan).toBeLessThan(recap);
+    expect(recap).toBeLessThan(next);
+    expect(next).toBeLessThan(process);
+  });
+});
+
+describe('keepPublishedTaskProgress with the recap/next-step reorder', () => {
+  const renderOpts = { showProcess: true, showToolResults: false, canStop: false, locale: 'zh' as const };
+  const planElement = { tag: 'markdown', element_id: TASK_PROGRESS_TURN_ELEMENT_ID, content: '✓ 任务进度（2/2）' };
+  const processElement = { tag: 'collapsible_panel', element_id: 'botmux_turn_process', expanded: false, elements: [] };
+  const nextElement = { tag: 'column_set', element_id: NEXT_STEP_ELEMENT_ID, columns: [] };
+  const footerElement = { tag: 'markdown', element_id: 'botmux_reply_footer', content: 'botmux' };
+  const statusElement = { tag: 'markdown', element_id: 'botmux_turn_status', content: 'status' };
+
+  const published = (elements: Record<string, unknown>[]) =>
+    JSON.stringify({ schema: '2.0', body: { elements } });
+
+  const chromeRecord = () => makeTurnRecord({
+    phase: 'completed',
+    tools: [{ id: 't1', name: 'Bash', subject: 'ls', completed: true }],
+    activity: [{ kind: 'tool', id: 't1' }],
+    nextStep: { text: 'CI 绿了就合', payload: '[1,"cli_app","CI 绿了就合"]', sig: 'sig_x' },
+    recap: { markdown: '## 本轮回顾\n- 完成' },
+  });
+
+  const orderOf = (cardJson: string) =>
+    JSON.parse(cardJson).body.elements.map((element: any) => element.element_id ?? element.tag) as string[];
+
+  it('inserts the carried plan before recap/next added after a chrome-less old snapshot', () => {
+    const built = buildTurnReplyCard(chromeRecord(), renderOpts);
+    const old = published([statusElement, planElement, processElement, footerElement]);
+    const restored = keepPublishedTaskProgress(built, old);
+    const ids = orderOf(restored);
+    const plan = ids.indexOf(TASK_PROGRESS_TURN_ELEMENT_ID);
+    expect(plan).toBeLessThan(ids.indexOf(TURN_RECAP_ELEMENT_ID));
+    expect(ids.indexOf(TURN_RECAP_ELEMENT_ID)).toBeLessThan(ids.indexOf(NEXT_STEP_ELEMENT_ID));
+    expect(ids.indexOf(NEXT_STEP_ELEMENT_ID)).toBeLessThan(ids.indexOf('botmux_turn_process'));
+    expect(JSON.parse(restored).body.elements[plan]).toEqual(planElement);
+  });
+
+  it('inserts the carried plan before a recap added above an existing next-step row', () => {
+    const built = buildTurnReplyCard(chromeRecord(), renderOpts);
+    const old = published([statusElement, planElement, processElement, nextElement, footerElement]);
+    const ids = orderOf(keepPublishedTaskProgress(built, old));
+    const plan = ids.indexOf(TASK_PROGRESS_TURN_ELEMENT_ID);
+    expect(plan).toBeLessThan(ids.indexOf(TURN_RECAP_ELEMENT_ID));
+    expect(ids.indexOf(TURN_RECAP_ELEMENT_ID)).toBeLessThan(ids.indexOf(NEXT_STEP_ELEMENT_ID));
+    expect(ids.indexOf(NEXT_STEP_ELEMENT_ID)).toBeLessThan(ids.indexOf('botmux_turn_process'));
+  });
+
+  it('keeps the old follower anchor when the re-render has no recap/next row', () => {
+    const built = buildTurnReplyCard(makeTurnRecord({
+      phase: 'completed',
+      tools: [{ id: 't1', name: 'Bash', subject: 'ls', completed: true }],
+      activity: [{ kind: 'tool', id: 't1' }],
+    }), renderOpts);
+    const old = published([statusElement, planElement, processElement, footerElement]);
+    const ids = orderOf(keepPublishedTaskProgress(built, old));
+    expect(ids.indexOf(TASK_PROGRESS_TURN_ELEMENT_ID))
+      .toBeLessThan(ids.indexOf('botmux_turn_process'));
   });
 });
