@@ -3505,7 +3505,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
     const ds = makeDs();
     ds.session.ownerOpenId = 'ou_requester';
-    ds.feedbackPolicy = normalizeFeedbackPolicy({ enabled: true, buttonPlacement: 'footer' });
+    ds.feedbackPolicy = normalizeFeedbackPolicy({ enabled: true, buttonPlacement: 'footer', buttonVariant: 'plain' });
     mkdirSync(join(config.session.dataDir, 'botmux-feedback.sqlite'));
     const { __testOnly_deliverFinalOutput } = await import('../src/core/worker-pool.js') as any;
 
@@ -3515,6 +3515,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const card = JSON.parse(String(sessionReply.mock.calls[0][1]));
     const feedback = card.body.elements.find((element: any) => element.element_id === 'botmux_feedback');
     expect(feedback).toBeDefined();
+    expect(feedback.columns[0].elements[0].tag).toBe('button');
     expect(feedback.columns[0].elements[0].size).toBeUndefined();
   });
 

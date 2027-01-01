@@ -10,7 +10,7 @@ import { feedbackSupabaseSchemaSql } from '../src/services/feedback-supabase-sch
 import { ensurePostgresFeedbackSchema } from '../src/services/feedback-postgres-schema.js';
 import { normalizeFeedbackPolicy } from '../src/services/feedback-policy.js';
 import { FEEDBACK_TABLES } from '../src/services/feedback-tables.js';
-import { FEEDBACK_FOOTER_PLACEMENT_CAPABILITY } from '../src/services/feedback-storage-types.js';
+import { FEEDBACK_FOOTER_PLACEMENT_CAPABILITY, FEEDBACK_STORAGE_CAPABILITIES } from '../src/services/feedback-storage-types.js';
 import { openSupabaseFeedbackStorage } from '../src/services/feedback-supabase-store.js';
 import { gateFeedbackFooterPlacement } from '../src/services/feedback-footer-placement.js';
 import { buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
@@ -449,7 +449,7 @@ describe.skipIf(!available)('Supabase SQL RPC on disposable PostgreSQL', () => {
         END IF;
         IF p_operation IN ('createDelivery','recordTurnDelivery') THEN
           input:=args->0;
-          IF input ? 'policy' THEN input:=jsonb_set(input,'{policy}',(input->'policy') - 'buttonPlacement',true); END IF;
+          IF input ? 'policy' THEN input:=jsonb_set(input,'{policy}',(input->'policy') - 'buttonPlacement' - 'buttonVariant',true); END IF;
           IF jsonb_typeof(input#>'{baseCard,body,elements}')='array' AND NOT EXISTS(
             SELECT 1 FROM jsonb_array_elements(input#>'{baseCard,body,elements}') WHERE value->>'element_id'='botmux_feedback'
           ) THEN input:=jsonb_set(input,'{baseCard}','null'::jsonb,true); END IF;
@@ -484,7 +484,10 @@ describe.skipIf(!available)('Supabase SQL RPC on disposable PostgreSQL', () => {
     try {
       legacy = await open();
       expect(legacy.capabilities).toEqual([]);
-      const footer = normalizeFeedbackPolicy({ enabled: true, buttonPlacement: 'footer' });
+      const footer = normalizeFeedbackPolicy({ enabled: true, buttonPlacement: 'footer', buttonVariant: 'plain', visibleSemantics: ['positive', 'negative'], buttons: [
+        { key: 'good', label: '好', semantic: 'positive', icon: 'thumbsup_outlined', color: 'green' },
+        { key: 'bad', label: '不好', semantic: 'negative' },
+      ] });
       const cardFor = (policy: typeof footer) => JSON.parse(buildCanonicalFinalReplyCard({ markdown: 'answer', feedback: { policy }, brand: 'botmux' }));
 
       const brokenResponse = await legacy.store.createResponse({ interactionId: 'legacy-nested', content: 'answer' });
@@ -509,7 +512,7 @@ describe.skipIf(!available)('Supabase SQL RPC on disposable PostgreSQL', () => {
       legacy = undefined;
       await pool.query(feedbackSupabaseSchemaSql(schema, instanceId));
       upgradedStore = await open();
-      expect(upgradedStore.capabilities).toContain(FEEDBACK_FOOTER_PLACEMENT_CAPABILITY);
+      expect(upgradedStore.capabilities).toEqual(FEEDBACK_STORAGE_CAPABILITIES);
       expect((await call('migration_status')).capabilities).toContain(FEEDBACK_FOOTER_PLACEMENT_CAPABILITY);
       const currentGate = await gateFeedbackFooterPlacement({
         dataDir: 'unused', policy: footer, hasFooterPlacement: async () => upgradedStore!.capabilities.includes(FEEDBACK_FOOTER_PLACEMENT_CAPABILITY),
@@ -519,7 +522,7 @@ describe.skipIf(!available)('Supabase SQL RPC on disposable PostgreSQL', () => {
       const upgraded = await upgradedStore.store.createDelivery({
         responseId: upgradedResponse.responseId, platform: 'lark', platformAppId: 'app', platformMessageId: 'om_upgraded_nested', policy: currentGate.policy, baseCard: cardFor(currentGate.policy!),
       });
-      expect(upgraded.policy?.buttonPlacement).toBe('footer');
+      expect(upgraded.policy).toEqual(footer);
       const chrome = upgraded.baseCard?.body.elements.find((element: any) => element.element_id === 'botmux_reply_actions');
       expect(containsFeedbackElement(chrome)).toBe(true);
       expect(JSON.stringify(upgraded.baseCard)).not.toContain('answer');
@@ -529,6 +532,29 @@ describe.skipIf(!available)('Supabase SQL RPC on disposable PostgreSQL', () => {
       await rm(dataDir, { recursive: true, force: true });
       if (previousKey === undefined) delete process.env.BOTMUX_TEST_SUPABASE_KEY;
       else process.env.BOTMUX_TEST_SUPABASE_KEY = previousKey;
+    }
+  });
+
+  it('checks button icon and color the same way as the local normalizer', async () => {
+    const { call } = await fixture();
+    const response = await call('createResponse', [{ interactionId: 'looks', content: 'answer' }]);
+    const policyWith = (buttonVariant: string, look: Record<string, unknown>) => ({
+      enabled: true, buttonVariant, visibleSemantics: ['positive', 'negative'], buttons: [
+        { key: 'good', label: '好', semantic: 'positive', ...look }, { key: 'bad', label: '不好', semantic: 'negative' },
+      ],
+    });
+    let n = 0;
+    const store = (policy: unknown) => call('createDelivery', [{
+      responseId: response.responseId, platform: 'lark', platformAppId: 'app', platformMessageId: `om_look_${n++}`, policy,
+    }]);
+    for (const color of ['lime', 'sunflower-350', 'grey-00', 'grey-650', 'grey-1000']) {
+      const policy = policyWith('plain', { icon: 'thumbsup_outlined', color });
+      expect((await store(policy)).policy).toEqual(normalizeFeedbackPolicy(policy));
+    }
+    for (const look of [{ color: '#00ff00' }, { color: 'green-5' }, { color: 'Green' }, { color: true }, { color: null }, { icon: 'thumbsup' }, { icon: 7 }]) {
+      await expect(store(policyWith('plain', look))).rejects.toThrow('feedback_policy_invalid');
+      expect(() => normalizeFeedbackPolicy(policyWith('plain', look))).toThrow();
+      expect((await store(policyWith('button', look))).policy).toEqual(normalizeFeedbackPolicy(policyWith('button', look)));
     }
   });
 

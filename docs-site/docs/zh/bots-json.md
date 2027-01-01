@@ -700,6 +700,8 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 }
 ```
 
+想让按钮少占地方，可以加 `"buttonPlacement": "footer"`（和签名同一行）和 `"buttonVariant": "plain"`（无边框），再给每个按钮配 `icon`（飞书图标标识，如 `thumbsup_outlined`）和 `color`（如 `green`）。这样按钮只显示图标，手机上也和签名排在一行，选中的那个会带 ✓。
+
 可以在 Dashboard「Bot 配置 → 消息卡片 → 最终回答反馈」里可视化编辑，或用 `/botconfig set feedback '<json>'`。反馈数据默认存在本机的 `botmux-feedback.sqlite`，Dashboard「反馈分析」页可以查看；想换成 PostgreSQL 或迁移数据，见[反馈数据存储与迁移](/feedback-storage)。实现细节见 [`docs/feedback-capability-current-implementation.md`](https://github.com/deepcoldy/botmux/blob/master/docs/feedback-capability-current-implementation.md)。
 
 ## 回复投递与 Prompt 注入

@@ -35,7 +35,7 @@
 | 只评价 canonical final output | 已实现 | daemon `final_output` 正常 Lark 交付路径挂反馈；主动发送只有显式 `--response-kind final` 才挂反馈，未声明和显式 progress 都按非 final 发送 |
 | 排除特殊 sink | 已实现 | doc-comment、VC receiver、HTTP wait/async、managed receiver、自定义卡、语音/视频等路径不创建普通 Lark 反馈 delivery |
 | 三态统一语义 | 已实现 | 固定 `positive / progress / negative`；默认 key/文案为 `conclusive_usable/结论可用`、`effective_progress/有效推进`、`incorrect/结论有误` |
-| 呈现层可配置 | 已实现 | 可配按钮 key、文案、style、顺序、可见语义、负向原因、说明框、是否必填、长度、`allowReselect`、`buttonAlign` 及 `buttonPlacement` |
+| 呈现层可配置 | 已实现 | 可配按钮 key、文案、style、顺序、可见语义、负向原因、说明框、是否必填、长度、`allowReselect`、`buttonAlign`、`buttonPlacement` 及 `buttonVariant` |
 | 团队 / bot / 群配置 | Core/API 已实现，Dashboard 基础 UI | local hosted team、bot、bot-scoped chat 三层；显式 `enabled:false` 可关闭继承；Dashboard 以 JSON textarea 编辑 team/bot policy，群下拉可保存覆盖并预览有效策略；尚不支持加载/删除既有 chat layer 的完整 CRUD |
 | 策略快照 | 已实现 | 每条 delivery 保存发送时 effective policy；配置热更新在 daemon worker 路径于下一次 session fork/restart 生效，主动 send 按发送时当前配置生成快照 |
 | 强回答↔执行↔消息关联 | 已实现 | schema v7 保存 bot/session/turn/native session/platform message/chat/topic/attempt/hash/ref/CLI/model/Skill/workflow/task/status/usage 等；delivery ID 包含 native session，terminal reconcile 使用 bot/session/turn/attempt |
@@ -82,6 +82,7 @@ Core 只接受三种语义：
 - `allowReselect` 默认 `false`；只有显式设置 `true` 才允许改选。
 - `buttonAlign` 可选，取值 `left` / `right`，控制按钮行的水平位置；不设置等同于 `left`，此时卡片 JSON 与未引入该字段时完全一致。非 `left` 时，评价按钮行和负向原因按钮行带 `horizontal_align`，「已选择」状态行带 `text_align`，说明表单不变。team / bot / chat 三层均可设置，后面的层覆盖前面的（chat 设为 `left` 可覆盖 bot 的 `right`）；归一化后的 policy 仅在非 `left` 时才带该键，发送时的快照随之保存，旧快照没有该键，按 `left` 渲染。bot 层经 Dashboard 或 `/botconfig` 保存时，显式写的 `left` 会保留在 bots.json 里，用来覆盖 team 层的 `right`。非法取值会报错。
 - `buttonPlacement` 可选，取值 `standalone` / `footer`，控制反馈按钮在飞书最终回复卡上的垂直摆放；不设置等同于 `standalone`（独立占一行插在页脚分割线上方），此时卡片 JSON 与未引入该字段时完全一致。设为 `footer` 时，评价按钮使用 `size: "small"` 并作为嵌套 `column_set`（`element_id: "botmux_feedback"`）并入页脚签名行 `botmux_reply_actions` 的右侧列，外层 `column_set` 使用 `flex_mode: "stretch"`（PC 宽屏与页脚同行左右排布，手机窄屏自动折为两行避免挤压页脚）；点击反馈后原地更新页脚行内的按钮状态，并将「已选择」状态行、负向原因与说明表单渲染在页脚行下方；若卡片无页脚则自动回退到独立行。team / bot / chat 三层均可设置并按同规则覆盖（bot 层显式 `standalone` 会保留以覆盖 team 层 `footer`），归一化后的 policy 仅在 `footer` 时才带该键，旧快照按 `standalone` 渲染。非法取值会报错。Supabase 旧 RPC 未在 `migration_status` 中声明 `feedback_footer_placement_v1`、或能力检查失败时，最终卡会在发送前降级为 `standalone` 并记录升级警告；重新执行最新 `supabase-schema` SQL 后须重启常驻进程以刷新能力缓存。
+- `buttonVariant` 可选，取值 `button` / `plain`，控制飞书回复卡上反馈按钮的样子；不设置等同于 `button`（带边框按钮），此时卡片 JSON 与未引入该字段时完全一致。设为 `plain` 时每个按钮是无边框的小格子：配了 `icon` 就只显示图标（文案作悬停提示），没配就显示文案。点过之后，选中的那个保留颜色并加 `✓`，其余变灰，不再另起一行写「已选择」；负向原因改用小号按钮，说明框不变。点击后从飞书回读的卡片会丢掉签名的小字号和灰色，重绘时补回（只补带 botmux 签名标记的页脚）。与 `buttonPlacement: "footer"` 合用时，签名行改用 `flex_mode: "none"`，手机窄屏上也和签名同在一行，所以文案宜短。三层覆盖、快照和旧快照规则同上（bot 层显式 `button` 会保留以覆盖 team 层 `plain`）。Supabase 旧 RPC 未声明 `feedback_button_variant_v1`、或能力检查失败时，发送前改用带边框按钮并记录升级警告。
 - 说明框默认开启、非必填，默认最大 1000 字。
 - 负向原因默认可为空，由业务配置。
 - 新配置立即影响后续新卡，旧卡继续使用发送时快照（`reviewers` 名单同样随 delivery 快照冻结）。
@@ -92,6 +93,26 @@ Core 只接受三种语义：
 
 - 可见语义为 1–3 个；每个可见语义至少有一个按钮。
 - 按钮 2–4 个，key 唯一，只允许 `[a-z0-9_-]+`。
+- 按钮可选 `icon` 和 `color`，只在 `buttonVariant: "plain"` 时使用和校验（其他样式下写错也只是不生效）。`icon` 是飞书图标库的标识，须以 `_outlined` / `_filled` / `_colorful` 结尾；`color` 取飞书颜色枚举，如 `green`、`grey-500`。两者都只校验格式，名字是否存在由飞书决定。例：
+
+  ```json
+  {
+    "enabled": true, "audience": "everyone", "buttonPlacement": "footer", "buttonVariant": "plain",
+    "visibleSemantics": ["positive", "negative"],
+    "buttons": [
+      { "key": "good", "label": "好", "semantic": "positive", "icon": "thumbsup_outlined", "color": "green" },
+      { "key": "bad", "label": "不好", "semantic": "negative", "icon": "thumbdown_outlined", "color": "red" }
+    ],
+    "negativeFollowup": {
+      "reasons": [
+        { "key": "wrong", "label": "结论不对" }, { "key": "unclear", "label": "没说清" }, { "key": "too_long", "label": "太长了" }
+      ],
+      "comment": { "enabled": false }
+    },
+    "allowReselect": true
+  }
+  ```
+
 - 负向原因最多 6 个。
 - 说明最大长度 1–2000。
 - `audience` 仅接受 `requester` / `reviewers` / `everyone`。`reviewers` 名单每项必须是 `ou_`（app 内 open_id）、`on_`（跨 app union_id）或完整邮箱，最多 50 项且不重复。邮箱在发送时用当前 bot 凭证解析为 `ou_` 后才写入策略快照。联系人 API 明确判定该邮箱不存在或不可见（definitive miss）时丢弃该项，全部丢弃时保留空名单和反馈按钮，但点击鉴权仍 fail closed；联系人 API 限流 / 5xx / 网络故障（transient）不收敛成空名单：仍在当前配置中的条目沿用 dataDir 下 `feedback-reviewers-cache-<appId>.json` 里上次健康解析的 `ou_`（与 owner allowedUsers 同一条不变量，definitive 失败或已移出配置的条目不复活），冷缓存且全部不可恢复时本次不发反馈控件，避免真人配置正确却被误拒。跨 app 场景应优先使用 `on_`（`ou_` 是 app-scoped、不可跨 app 复制）。

@@ -1216,6 +1216,29 @@ describe('bot-config store', () => {
     expect(store.coerceConfigValue(spec, '{"enabled":true,"buttonPlacement":"inline"}')).toEqual({ ok: false, reason: 'invalid_json' });
   });
 
+  it('keeps an explicit buttonVariant button on the bot layer so it can override a plain team policy', async () => {
+    const { store } = await loaded();
+    const spec = store.findConfigField('feedback')!;
+    const team = { enabled: true, buttonVariant: 'plain' } as const;
+    const stored = (raw: string) => {
+      const result = store.coerceConfigValue(spec, raw);
+      expect(result.ok).toBe(true);
+      return (result as { ok: true; value: unknown }).value as FeedbackPolicyLayer;
+    };
+
+    const explicitButton = stored('{"enabled":true,"buttonVariant":"button"}');
+    expect(explicitButton.buttonVariant).toBe('button');
+    expect('buttonVariant' in resolveEffectiveFeedbackPolicy({ team, bot: explicitButton })!).toBe(false);
+    const unset = stored('{"enabled":true}');
+    expect('buttonVariant' in unset).toBe(false);
+    expect(resolveEffectiveFeedbackPolicy({ team, bot: unset })?.buttonVariant).toBe('plain');
+
+    const withIcons = stored('{"enabled":true,"buttonVariant":"plain","visibleSemantics":["positive","negative"],"buttons":[{"key":"good","label":"好","semantic":"positive","icon":"thumbsup_outlined","color":"green"},{"key":"bad","label":"不好","semantic":"negative"}]}');
+    expect(withIcons.buttonVariant).toBe('plain');
+    expect(withIcons.buttons?.[0]).toMatchObject({ icon: 'thumbsup_outlined', color: 'green' });
+    expect(store.coerceConfigValue(spec, '{"enabled":true,"buttonVariant":"flat"}')).toEqual({ ok: false, reason: 'invalid_json' });
+  });
+
   it('persists presentation rules through the config store and reloads the same policy', async () => {
     const { registry, store } = await loaded({ feedback: { enabled: true } });
     const spec = store.findConfigField('feedbackPresentation')!;

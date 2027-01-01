@@ -54,6 +54,8 @@ export function composeFinalCardSections(
   let inlineFooterMerged = false;
   if (sections.feedback && sections.feedbackPlacement === 'footer' && inlineFooterTargetIndex >= 0) {
     const targetFooterIndex = inlineFooterTargetIndex;
+    // Bordered buttons may wrap under the signature on a phone; plain ones fit beside it.
+    const flexMode = sections.feedback.flex_mode === 'none' ? 'none' : 'stretch';
     const footerRow = elements[targetFooterIndex] as Record<string, unknown>;
     const feedbackColumn = {
       tag: 'column',
@@ -62,13 +64,13 @@ export function composeFinalCardSections(
       elements: [sections.feedback],
     };
     if (footerRow.element_id === REPLY_CARD_ACTIONS_ELEMENT_ID && Array.isArray(footerRow.columns)) {
-      footerRow.flex_mode = 'stretch';
+      footerRow.flex_mode = flexMode;
       footerRow.columns.push(feedbackColumn);
     } else {
       elements[targetFooterIndex] = {
         tag: 'column_set',
         element_id: REPLY_CARD_ACTIONS_ELEMENT_ID,
-        flex_mode: 'stretch',
+        flex_mode: flexMode,
         horizontal_spacing: 'small',
         columns: [
           {

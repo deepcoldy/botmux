@@ -3,9 +3,10 @@ import { normalizeCardActionData } from './card-action-data.js';
 import { resolveCardOperatorUnionId } from './card-operator-identity.js';
 import type { FeedbackPolicy } from '../../services/feedback-policy.js';
 import type { CompatibleFeedbackStore } from '../../services/feedback-storage-types.js';
+import { buildCompactActionCell } from './compact-action.js';
 import { buildOncallGroupColumn } from './oncall-group.js';
 import { REPLY_CARD_ACTIONS_ELEMENT_ID } from './reply-card-actions.js';
-import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
+import { REPLY_CARD_FOOTER_ELEMENT_ID, restoreReplyFooterStyle } from './reply-card-footer-signature.js';
 import { logger } from '../../utils/logger.js';
 
 export interface FeedbackCardState { feedbackId?: string; result?: string; reasonKey?: string; comment?: string }
@@ -30,8 +31,31 @@ function alignProps(policy: FeedbackPolicy, key: 'horizontal_align' | 'text_alig
   return policy.buttonAlign ? { [key]: policy.buttonAlign } : {};
 }
 
+/** Borderless variant: the icon alone when one is set, else the label. After a
+ * click the chosen option keeps its color with a ✓ and the others turn grey. */
+function plainFeedbackElement(policy: FeedbackPolicy, state: FeedbackCardState, locked: boolean): Record<string, unknown> {
+  return {
+    tag: 'column_set', element_id: 'botmux_feedback', horizontal_spacing: '0px', ...alignProps(policy, 'horizontal_align'),
+    // In the footer row the cells stay on the signature's line; on their own row long labels may wrap.
+    flex_mode: policy.buttonPlacement === 'footer' ? 'none' : 'flow',
+    columns: policy.buttons.map((option, index) => {
+      const chosen = state.result === option.key;
+      const color = state.result && !chosen ? 'grey' : option.color;
+      return {
+        tag: 'column', width: 'auto', vertical_align: 'center', elements: [buildCompactActionCell({
+          id: `fb_${index}`, icon: option.icon, tip: option.label,
+          label: option.icon ? (chosen ? '✓' : undefined) : chosen ? `✓ ${option.label}` : option.label,
+          iconColor: color, labelColor: color,
+          value: locked ? undefined : versionedValue(state, { action: 'feedback_submit', result: option.key }),
+        })],
+      };
+    }),
+  };
+}
+
 export function buildFeedbackElement(policy: FeedbackPolicy, state: FeedbackCardState = {}): Record<string, unknown> {
   const locked = !!state.result && !policy.allowReselect;
+  if (policy.buttonVariant === 'plain') return plainFeedbackElement(policy, state, locked);
   const inlineInFooter = policy.buttonPlacement === 'footer';
   return {
     tag: 'column_set', element_id: 'botmux_feedback', flex_mode: 'flow', horizontal_spacing: 'small', ...alignProps(policy, 'horizontal_align'),
@@ -105,14 +129,16 @@ function feedbackStateElements(policy: FeedbackPolicy, state: FeedbackCardState)
   if (!state.result) return [buildFeedbackElement(policy)];
   const selected = policy.buttons.find(option => option.key === state.result);
   const elements: Record<string, unknown>[] = [buildFeedbackElement(policy, state)];
-  elements.push({ tag: 'markdown', element_id: 'botmux_feedback_status', ...alignProps(policy, 'text_align'), content: `已选择：**${selected?.label ?? state.result}**` });
+  const plain = policy.buttonVariant === 'plain';
+  // A plain choice already reads from its ✓, so the status line would only repeat it.
+  if (!plain || !selected) elements.push({ tag: 'markdown', element_id: 'botmux_feedback_status', ...alignProps(policy, 'text_align'), content: `已选择：**${selected?.label ?? state.result}**` });
   if (!selected || selected.semantic !== 'negative') {
     return elements;
   }
   if (policy.negativeFollowup.reasons.length > 0) {
     elements.push({
       tag: 'column_set', element_id: 'botmux_feedback_reasons', flex_mode: 'flow', horizontal_spacing: 'small', ...alignProps(policy, 'horizontal_align'),
-      columns: policy.negativeFollowup.reasons.map(reason => ({ tag: 'column', width: 'auto', elements: [button(state.reasonKey === reason.key ? `✓ ${reason.label}` : reason.label, state.reasonKey === reason.key ? 'primary' : 'default', versionedValue(state, { action: 'feedback_reason', reason_key: reason.key }))] })),
+      columns: policy.negativeFollowup.reasons.map(reason => ({ tag: 'column', width: 'auto', elements: [button(state.reasonKey === reason.key ? `✓ ${reason.label}` : reason.label, state.reasonKey === reason.key ? 'primary' : 'default', versionedValue(state, { action: 'feedback_reason', reason_key: reason.key }), false, plain ? 'small' : undefined)] })),
     });
   }
   if (policy.negativeFollowup.comment.enabled) {
@@ -345,6 +371,12 @@ export function renderFeedbackCard(baseCard: Record<string, any>, policy: Feedba
   const card = structuredClone(baseCard);
   normalizeReadbackTables(card);
   const elements: Record<string, unknown>[] = card.body?.elements ?? [];
+  if (policy.buttonVariant === 'plain') {
+    for (const element of elements as any[]) {
+      restoreReplyFooterStyle(element);
+      if (Array.isArray(element?.columns)) for (const column of element.columns) column?.elements?.forEach?.(restoreReplyFooterStyle);
+    }
+  }
   const feedbackIndex = elements.findIndex((element: any) => element.element_id === 'botmux_feedback');
   if (feedbackIndex >= 0) {
     let end = feedbackIndex + 1;
