@@ -642,7 +642,13 @@ export function admitPersonalSubstituteInboundMessage(input: {
       // under its relaxed group policy. The native poller persists its own
       // settlement immediately, while generic bridge groups hit the same gate
       // and cannot turn this release into execution.
+      // A plugin copy always needs the mention. With requireMention off, native
+      // polling may still admit the same message, so that rejection must not
+      // consume it for whichever copy arrives second.
       if ((input.nativeGroup && gate.reason === 'prefix_required')
+          || (message.chatType === 'group' && !input.nativeGroup && gate.reason === 'mention_required'
+          && mode.personalSubstitute.requireMention === false
+          && personalSubstituteNativeGroupActive(mode.personalSubstitute))
           || (input.nativeP2p && gate.reason === 'prefix_required'
           && mode.personalSubstitute.transport === 'platform' && !mode.personalSubstitute.allowExternal
           && personalSubstituteInboundRoute(mode.personalSubstitute, message.chatType) === 'plugin'

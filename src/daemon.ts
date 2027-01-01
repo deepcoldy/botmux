@@ -1761,6 +1761,10 @@ import {
   type PersonalSubstituteNativeGroupThreadHint,
 } from './core/personal-substitute-native-group-poller.js';
 import { PersonalSubstituteNativeGroupMembership } from './core/personal-substitute-native-group-membership.js';
+import {
+  nativeGroupManagedChatIds,
+  nativeSubstituteIngressGapChatIds,
+} from './core/personal-substitute-native-ownership.js';
 import { isPersonalSubstituteOwnerMessage } from './services/personal-substitute-state-store.js';
 import { isSubstituteEnabledForChat } from './services/substitute-chat-toggle-store.js';
 import { resolveSubstituteChatTrust } from './services/substitute-chat-trust.js';
@@ -5760,42 +5764,6 @@ function nativeGroupActiveThreadHints(
   }
   return [...hints.values()].sort((left, right) => right.activeAtMs - left.activeAtMs)
     .slice(0, NATIVE_GROUP_THREAD_HINTS_MAX);
-}
-
-function nativeSubstituteIngressGapChatIds(larkAppId: string): ReadonlySet<string> {
-  const native = new Set<string>();
-  for (const session of sessionStore.listSessionsStrict()) {
-    if (session.larkAppId !== larkAppId || !session.chatId.startsWith('oc_')) continue;
-    const sources = Object.values(session.replyTargets ?? {})
-      .map(entry => entry.substituteOwnerPolicy?.personalBridge?.source);
-    if (session.chatType === 'p2p'
-        && (session.substitutePersonalBridge === true || sources.some(source => source?.nativeP2p === true))) {
-      native.add(session.chatId);
-    } else if (session.chatType === 'group'
-        && (session.nativeGroupSubstitute === true || sources.some(source => source?.nativeGroup === true))) {
-      native.add(session.chatId);
-    }
-  }
-  return native;
-}
-
-function nativeGroupManagedChatIds(larkAppId: string, live: Iterable<DaemonSession>): ReadonlySet<string> {
-  const managed = new Set<string>();
-  const native = new Set<string>();
-  for (const ds of live) {
-    if (ds.larkAppId !== larkAppId || ds.chatType === 'p2p') continue;
-    const pendingNative = ds.pendingSubstituteTrigger?.personalEvidence?.bridge?.nativeGroup === true;
-    if (ds.session.nativeGroupSubstitute || pendingNative) native.add(ds.chatId);
-    else managed.add(ds.chatId);
-  }
-  for (const session of sessionStore.listSessionsStrict()) {
-    if ((session.larkAppId && session.larkAppId !== larkAppId) || session.chatType === 'p2p') continue;
-    const hasNativeTurn = Object.values(session.replyTargets ?? {}).some(entry =>
-      entry.substituteOwnerPolicy?.personalBridge?.source?.nativeGroup === true);
-    if (session.nativeGroupSubstitute || hasNativeTurn || native.has(session.chatId)) native.add(session.chatId);
-    else managed.add(session.chatId);
-  }
-  return managed;
 }
 
 function observeAdmittedSubstituteTurn(ds: DaemonSession, turnId: string): void {
@@ -49025,7 +48993,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       listKnownP2pChats: () => [...new Set(sessionStore.listSessionsStrict()
         .filter(s => s.larkAppId === cfg.larkAppId && s.chatType === 'p2p' && s.chatId?.startsWith('oc_'))
         .map(s => s.chatId))],
-      excludedIngressGapChatIds: () => nativeSubstituteIngressGapChatIds(cfg.larkAppId),
+      excludedIngressGapChatIds: () => nativeSubstituteIngressGapChatIds(cfg.larkAppId, sessionStore.listSessionsStrict()),
       ...(externalAuthorizationCoordinator ? {
         authorizeExternalActor: (data: any, ctx: RoutingContext) =>
           externalAuthorizationCoordinator!.gate(data, ctx.runtimeRoutingAnchor ?? ctx.anchor),
@@ -49128,7 +49096,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         larkAppId: cfg.larkAppId,
         readMode: () => resolveEffectiveSubstituteMode(cfg.larkAppId),
         membership: nativeGroupMembership,
-        managedChatIds: () => nativeGroupManagedChatIds(cfg.larkAppId, activeSessions.values()),
+        managedChatIds: () => nativeGroupManagedChatIds(
+          cfg.larkAppId, activeSessions.values(), sessionStore.listSessionsStrict(),
+        ),
         activeThreadHints: () => nativeGroupActiveThreadHints(cfg.larkAppId, activeSessions.values()),
         deliver: deliverPersonalSubstituteInbound,
       });

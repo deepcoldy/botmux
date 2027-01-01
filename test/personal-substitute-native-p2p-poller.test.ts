@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { deferred } from './helpers/feedback-deferred.js';
 import {
   PersonalSubstituteNativeP2pPoller,
@@ -29,8 +30,10 @@ import {
   archiveNativeP2pEvictedChats,
   hasNativeP2pAdmission,
   hasNativeP2pSettlement,
+  readNativeP2pChatTopicBaselines,
   readNativeP2pChatWatermarks,
   recordNativeP2pSettlement,
+  sessionStoreSqliteDir,
   init as initSessionStore,
   updateSession,
 } from '../src/services/session-store.js';
@@ -2176,19 +2179,80 @@ describe('native P2P shared admission', () => {
     expect(hasNativeP2pAdmission('cli_native', 'oc_direct', 'om_settled', dataDir)).toBe(false);
   });
 
-  it('scopes archived chat watermarks to the exact owner and epoch', () => {
+  it('scopes archived chat cursors to the exact owner and epoch', () => {
     const dataDir = directory();
     archiveNativeP2pEvictedChats('cli_native', 'ou_owner', 3, 0, dataDir, [{
-      chatId: 'oc_archived', watermarkMs: NOW + 99,
+      chatId: 'oc_archived', watermarkMs: NOW + 99, topicBaselineMs: NOW + 17,
       settled: [{ id: 'om_archived' }],
     }]);
     expect(readNativeP2pChatWatermarks('cli_native', 'ou_owner', 3, 0, ['oc_archived'], dataDir)
       .get('oc_archived')).toBe(NOW + 99);
+    expect(readNativeP2pChatTopicBaselines('cli_native', 'ou_owner', 3, 0, ['oc_archived'], dataDir)
+      .get('oc_archived')).toBe(NOW + 17);
+    expect(readNativeP2pChatTopicBaselines('cli_native', 'ou_owner', 4, 0, ['oc_archived'], dataDir)).toEqual(new Map());
+    expect(readNativeP2pChatTopicBaselines('cli_native', 'ou_owner', 3, 1, ['oc_archived'], dataDir)).toEqual(new Map());
+    expect(readNativeP2pChatTopicBaselines('cli_native', 'ou_other', 3, 0, ['oc_archived'], dataDir)).toEqual(new Map());
     expect(readNativeP2pChatWatermarks('cli_native', 'ou_owner', 4, 0, ['oc_archived'], dataDir)).toEqual(new Map());
     expect(readNativeP2pChatWatermarks('cli_native', 'ou_owner', 3, 1, ['oc_archived'], dataDir)).toEqual(new Map());
     expect(readNativeP2pChatWatermarks('cli_native', 'ou_other', 3, 0, ['oc_archived'], dataDir)).toEqual(new Map());
     expect(hasNativeP2pSettlement('cli_native', 'oc_archived', 'om_archived', dataDir)).toBe(true);
     expect(hasNativeP2pAdmission('cli_native', 'oc_archived', 'om_archived', dataDir)).toBe(false);
+  });
+
+  it('retries a half-written topic archive before rediscovery and drops it on reset', () => {
+    const dataDir = directory();
+    const store = new PersonalSubstituteNativeP2pStore(dataDir, 'group');
+    store.ensureOwner('cli_native', 'ou_owner', 0, NOW);
+    store.registerDiscoveredChats({
+      larkAppId: 'cli_native', ownerOpenId: 'ou_owner', discoveredAtMs: NOW,
+      chats: [{ chatId: 'oc_target', chatMode: 'group', isExternal: false }],
+    });
+    store.settleMessage('cli_native', 'ou_owner', 'oc_target', 'om_top', NOW + 100, { holdTopicBaseline: true });
+    archiveNativeP2pEvictedChats('cli_native', 'ou_owner', 0, 0, dataDir, [{
+      chatId: 'oc_schema', watermarkMs: NOW, settled: [],
+    }]);
+    const dbPath = join(sessionStoreSqliteDir('cli_native', dataDir), 'sessions.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec(`CREATE TRIGGER fail_topic_baseline BEFORE INSERT ON native_p2p_chat_topic_baselines
+      BEGIN SELECT RAISE(FAIL, 'injected topic baseline failure'); END;`);
+    db.close();
+    const capacity = Array.from({ length: 200 }, (_, index) => ({
+      chatId: `oc_capacity_${index}`, chatMode: 'group' as const, isExternal: false,
+    }));
+    const registerCapacity = () => store.registerDiscoveredChats({
+      larkAppId: 'cli_native', ownerOpenId: 'ou_owner', discoveredAtMs: NOW + 200, chats: capacity,
+    });
+    expect(registerCapacity).toThrow('injected topic baseline failure');
+    expect(store.cursor('cli_native', 'ou_owner', 'oc_target')).toMatchObject({
+      watermarkMs: NOW + 100, topicBaselineMs: NOW,
+    });
+    expect(readNativeP2pChatWatermarks('cli_native', 'ou_owner', 0, 0, ['oc_target'], dataDir)
+      .get('oc_target')).toBe(NOW + 100);
+    expect(readNativeP2pChatTopicBaselines('cli_native', 'ou_owner', 0, 0, ['oc_target'], dataDir)
+      .has('oc_target')).toBe(false);
+    const repair = new DatabaseSync(dbPath);
+    repair.exec('DROP TRIGGER fail_topic_baseline');
+    repair.close();
+    registerCapacity();
+    expect(store.cursor('cli_native', 'ou_owner', 'oc_target')).toBeUndefined();
+    store.registerDiscoveredChats({
+      larkAppId: 'cli_native', ownerOpenId: 'ou_owner', discoveredAtMs: NOW + 300,
+      chats: [{ chatId: 'oc_target', chatMode: 'group', isExternal: false }],
+    });
+    expect(store.cursor('cli_native', 'ou_owner', 'oc_target')).toMatchObject({
+      watermarkMs: NOW + 100, topicBaselineMs: NOW,
+    });
+    expect(new PersonalSubstituteNativeP2pStore(dataDir, 'group').cursor('cli_native', 'ou_owner', 'oc_target'))
+      .toMatchObject({ watermarkMs: NOW + 100, topicBaselineMs: NOW });
+    store.resetBot('cli_native');
+    store.ensureOwner('cli_native', 'ou_owner', 0, NOW + 1_000);
+    store.registerDiscoveredChats({
+      larkAppId: 'cli_native', ownerOpenId: 'ou_owner', discoveredAtMs: NOW + 1_000,
+      chats: [{ chatId: 'oc_target', chatMode: 'group', isExternal: false }],
+    });
+    expect(store.cursor('cli_native', 'ou_owner', 'oc_target')).toMatchObject({
+      watermarkMs: NOW + 1_000, topicBaselineMs: NOW + 1_000,
+    });
   });
 
   it('keeps the generic plugin bridge out of DMs owned by native P2P', async () => {
