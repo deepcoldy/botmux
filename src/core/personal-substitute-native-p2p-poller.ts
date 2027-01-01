@@ -16,6 +16,14 @@ import {
   parseNativeInboundMentions,
 } from './personal-substitute-native-mentions.js';
 import { isNativeTopicId } from './native-topic-id.js';
+import {
+  boundedDelivery,
+  CHAT_DELIVERY_GIVE_UP_MS,
+  CredentialBackoff,
+  FailingDeliveries,
+  type PersonalSubstituteIntakeState,
+  type PersonalSubstituteUnansweredQuestion,
+} from './personal-substitute-intake-health.js';
 import { isPersonalSubstituteOwnerMessage, isPersonalSubstituteOwnerOutboundEcho } from '../services/personal-substitute-state-store.js';
 import { nativePageIsBehind, nativeReadPositionMs, PersonalSubstituteNativeP2pStore, type NativeP2pChatMetadata, type NativeP2pThread } from '../services/personal-substitute-native-p2p-store.js';
 import {
@@ -54,7 +62,10 @@ const REQUEST_RETRY_BASE_MS = 200;
 const RESPONSE_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_QUOTED_MESSAGE_TEXT_CODE_POINTS = 8_000;
 const DEFAULT_QUOTE_DETAIL_READ_LIMIT = 4;
-const AUTH_ERROR_CODES = new Set([401, 403, 99991672, 99991677, 99991679, 230027]);
+/** These refuse the credential itself. */
+const AUTH_ERROR_CODES = new Set([401, 99991672, 99991677, 99991679]);
+/** These refuse one resource: when a chat's messages are requested, that chat. */
+const DENIED_ERROR_CODES = new Set([403, 230027]);
 const RATE_LIMIT_ERROR_CODES = new Set([99991400]);
 const TRANSIENT_NETWORK_CODES = new Set([
   'EAI_AGAIN', 'ECONNABORTED', 'ECONNREFUSED', 'ECONNRESET', 'EHOSTDOWN', 'EHOSTUNREACH',
@@ -132,6 +143,12 @@ export interface PersonalSubstituteNativeP2pPollerOptions {
   hasPersistedSettlement?(chatId: string, messageId: string): boolean;
   recordPersistedSettlement?(chatId: string, messageId: string): void;
   store?: PersonalSubstituteNativeP2pStore;
+  /** How reading is going, after every round that could tell. */
+  onIntakeState?(state: PersonalSubstituteIntakeState): void;
+  /** A question was skipped because handling it kept failing. */
+  onUnanswered?(question: PersonalSubstituteUnansweredQuestion): void;
+  /** How long one delivery may take before it counts as failed. */
+  deliveryTimeoutMs?: number;
   checkScopes?: typeof checkUserTokenScopes;
   resolveToken?: typeof resolveUserTokenWithScopes;
   get?: typeof getJson;
@@ -151,6 +168,9 @@ export interface PersonalSubstituteNativeP2pPollerOptions {
 
 class NativeP2pAuthStopped extends Error {}
 class NativeP2pChatFailure extends Error {}
+/** The chat was read; handling one of its messages failed. */
+class NativeP2pDeliveryFailure extends NativeP2pChatFailure {}
+class NativeP2pChatDenied extends NativeP2pChatFailure {}
 class NativeP2pRetryable extends Error {
   constructor(readonly kind: 'rate_limited' | 'provider' | 'network' | 'invalid_response') {
     super(`native_p2p_${kind}`);
@@ -409,7 +429,11 @@ export class PersonalSubstituteNativeP2pPoller {
   private configKey?: string;
   private generation = 0;
   private active?: ActiveNativeP2pConfig;
-  private blockedCredentialKey?: string;
+  private readonly credential = new CredentialBackoff();
+  private reportedScopeProblem?: string;
+  private readonly failingDeliveries: FailingDeliveries;
+  /** Whether this round could read messages; unset while it has not tried. */
+  private roundVerdict?: 'ok' | 'credential' | 'provider';
   private previousActiveRanks = new Map<string, number>();
   private deferredChatIds = new Set<string>();
   private stableCursorChatId?: string;
@@ -424,6 +448,10 @@ export class PersonalSubstituteNativeP2pPoller {
   constructor(private readonly options: PersonalSubstituteNativeP2pPollerOptions) {
     this.store = options.store ?? new PersonalSubstituteNativeP2pStore(config.session.dataDir);
     this.log = options.log ?? logger;
+    this.failingDeliveries = new FailingDeliveries(CHAT_DELIVERY_GIVE_UP_MS, question => {
+      this.log.warn(`[personal-substitute-native-p2p:${options.larkAppId}] skipped message=${question.messageId} after repeated delivery failures error=${question.reason}`);
+      options.onUnanswered?.(question);
+    });
     this.delay = options.sleep ?? abortableDelay;
     this.now = options.now ?? (() => Date.now());
     this.random = options.random ?? (() => Math.random());
@@ -551,15 +579,16 @@ export class PersonalSubstituteNativeP2pPoller {
     const requiredScopes = this.requiredScopes(active);
     const checked = this.scopeStatus(bot, active);
     const key = credentialKey(checked);
-    if (this.blockedCredentialKey && this.blockedCredentialKey !== key) this.blockedCredentialKey = undefined;
     if (checked.state !== 'ready') {
-      if (this.blockedCredentialKey !== key) {
+      this.options.onIntakeState?.({ state: 'stalled', problem: 'authorization' });
+      if (this.reportedScopeProblem !== key) {
         this.log.warn(`[personal-substitute-native-p2p:${this.options.larkAppId}] authorization required state=${checked.state} missing=${checked.missingScopes.join(',')}`);
       }
-      this.blockedCredentialKey = key;
+      this.reportedScopeProblem = key;
       return undefined;
     }
-    if (this.blockedCredentialKey === key) return undefined;
+    this.reportedScopeProblem = undefined;
+    if (this.credential.blocks(key, this.now())) return undefined;
     let snapshot;
     try {
       snapshot = await (this.options.resolveToken ?? resolveUserTokenWithScopes)(
@@ -574,7 +603,9 @@ export class PersonalSubstituteNativeP2pPoller {
     const granted = snapshot?.scopes ?? [];
     if (!snapshot?.accessToken || !requiredScopes.every(scope =>
       granted.some(candidate => larkScopeSatisfies(scope, candidate)))) {
-      this.blockedCredentialKey = key;
+      // A renewal that failed on the network also ends up here, so try again.
+      this.credential.refuse(key, this.now());
+      this.options.onIntakeState?.({ state: 'stalled', problem: 'credential' });
       this.log.warn(`[personal-substitute-native-p2p:${this.options.larkAppId}] resolved token is unavailable or narrower than the required grant`);
       return undefined;
     }
@@ -591,7 +622,7 @@ export class PersonalSubstituteNativeP2pPoller {
     const bot = this.bot();
     const origin = larkHosts(normalizeBrand(bot.brand), bot.openApiBaseUrl).openApi;
     const detail = path.startsWith('/open-apis/im/v1/messages/');
-    const isolated = detail || params.get('container_id_type') === 'thread' || !!batch;
+    const isolated = detail || path.endsWith('/messages') || !!batch;
     const attempts = detail ? 1 : REQUEST_MAX_ATTEMPTS;
     let response: PostJsonResult | undefined;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -624,17 +655,20 @@ export class PersonalSubstituteNativeP2pPoller {
     const body = record(response.json);
     const providerCode = typeof body?.code === 'number' ? body.code : Number(body?.code);
     // Explicit credential failures outrank every resource-local classification,
-    // including when Feishu wraps them in an HTTP 200/403/5xx response. An
-    // isolated HTTP 403 with a non-credential code remains resource-local.
-    if (response.status === 401 || AUTH_ERROR_CODES.has(providerCode)
-        || (response.status === 403 && !isolated)) {
-      this.blockedCredentialKey = auth.credentialKey;
+    // including when Feishu wraps them in an HTTP 200/403/5xx response. Being
+    // denied one chat, topic or message says nothing about the others.
+    const denied = response.status === 403 || DENIED_ERROR_CODES.has(providerCode);
+    if (response.status === 401 || AUTH_ERROR_CODES.has(providerCode) || (denied && !isolated)) {
+      this.credential.refuse(auth.credentialKey, this.now());
       throw new NativeP2pAuthStopped();
     }
     if (response.status === 429 || RATE_LIMIT_ERROR_CODES.has(providerCode)) {
       throw new NativeP2pRetryable('rate_limited');
     }
-    if (isolated && response.status === 403) throw new NativeP2pChatFailure();
+    // An unresolved topic root is given up on a chat failure. Being denied may
+    // be temporary, so keep it for another try.
+    if (detail && DENIED_ERROR_CODES.has(providerCode)) throw new NativeP2pRetryable('provider');
+    if (denied) throw new NativeP2pChatDenied();
     if (detail && response.status >= 500) throw new NativeP2pRetryable('provider');
     if (response.status >= 500) {
       if (path.endsWith('/messages')) throw new NativeP2pChatFailure();
@@ -650,6 +684,7 @@ export class PersonalSubstituteNativeP2pPoller {
       }
       throw new NativeP2pRetryable('invalid_response');
     }
+    if (path.endsWith('/messages')) this.credential.accept();
     return record(body.data)!;
   }
 
@@ -881,7 +916,8 @@ export class PersonalSubstituteNativeP2pPoller {
         const route = !thread
           || (!converted.ownerOutboundEcho && !isPersonalSubstituteOwnerMessage(appId, chatId, messageId));
         if (route) {
-          await this.options.deliver(converted.message, {
+          // Stopping waits for this, so that a late success is still recorded.
+          await boundedDelivery(() => this.options.deliver(converted.message, {
             nativeP2p: true,
             self: {
               openId: owner.openId,
@@ -891,11 +927,17 @@ export class PersonalSubstituteNativeP2pPoller {
             },
             ownerOutboundEcho: converted.ownerOutboundEcho,
             ...(converted.message.hasAttachments ? { unsupported: true as const } : {}),
-          });
+          }), undefined, this.options.deliveryTimeoutMs);
+          this.options.onIntakeState?.({ state: 'working' });
         }
-      } catch {
+      } catch (error) {
         // A durable FIFO/opening write owns even a turn whose cleanup failed.
-        if (!this.persistedOutcome(chatId, messageId)) throw new NativeP2pChatFailure();
+        if (!this.persistedOutcome(chatId, messageId)) {
+          if (signal.aborted || !this.failingDeliveries.giveUp({
+            messageId, ...(converted.message.chatName ? { chatName: converted.message.chatName } : {}),
+            reason: error instanceof Error ? error.message : String(error),
+          }, this.now())) throw new NativeP2pDeliveryFailure();
+        }
       }
       // Always commit the exact durable outcome before advancing a JSON cursor.
       this.recordSettlement(chatId, messageId);
@@ -1285,6 +1327,16 @@ export class PersonalSubstituteNativeP2pPoller {
     let queriedPeers = false;
     let activity = 0;
     const quoteDetailBudget = { remaining: this.quoteDetailReadLimit };
+    if (activeWindow.length === 0) {
+      this.credential.accept();
+      this.roundVerdict = 'ok';
+    }
+    // One chat that refuses is its own problem; all of them mean nobody is heard.
+    // With every chat backing off a round says nothing either way.
+    const unreadable = (problem: 'credential' | 'provider') => {
+      if (this.roundVerdict !== 'ok') this.roundVerdict = (this.roundVerdict ?? problem) === problem ? problem : 'provider';
+    };
+    let transportFailed = false;
     for (const chat of selected) {
       if (signal.aborted) break;
       nextDeferred.delete(chat.chatId);
@@ -1301,6 +1353,7 @@ export class PersonalSubstituteNativeP2pPoller {
           if (!chat.peerOpenId) throw new NativeP2pChatFailure();
         }
         activity += await this.readChat(active, auth, chat, signal, quoteDetailBudget);
+        this.roundVerdict = 'ok';
         if (!signal.aborted) this.chatRetries.delete(chat.chatId);
       } catch (error) {
         if (signal.aborted) throw error;
@@ -1311,7 +1364,17 @@ export class PersonalSubstituteNativeP2pPoller {
           // A deterministic id conflict is isolated to this chat. Uncertain
           // SQLite busy/corruption errors still abort the whole round fail-closed.
           this.noteChatFailure(chat.chatId);
+          if (error instanceof NativeP2pDeliveryFailure) this.roundVerdict = 'ok';
+          else unreadable(error instanceof NativeP2pChatDenied ? 'credential' : 'provider');
           continue;
+        }
+        if (error instanceof NativeP2pRetryable && error.kind !== 'rate_limited') {
+          // The chats were listed a moment ago, so one failing request is this
+          // chat's own trouble. A second one ends the round: the connection may
+          // be down, and every further chat would have to time out as well.
+          this.noteChatFailure(chat.chatId);
+          unreadable('provider');
+          if (!transportFailed) { transportFailed = true; continue; }
         }
         throw error;
       }
@@ -1329,6 +1392,7 @@ export class PersonalSubstituteNativeP2pPoller {
       this.reconcile();
       const active = this.active;
       if (!active) {
+        if (this.configKey === '') this.options.onIntakeState?.({ state: 'off' });
         await this.delay(this.minIntervalMs, stopSignal);
         continue;
       }
@@ -1337,9 +1401,13 @@ export class PersonalSubstituteNativeP2pPoller {
       this.iterationController = iteration;
       const onStop = () => iteration.abort();
       stopSignal.addEventListener('abort', onStop, { once: true });
+      this.options.onIntakeState?.({ state: 'working' });
+      this.roundVerdict = undefined;
       try {
         const activity = await this.iteration(active, iteration.signal);
         if (iteration.signal.aborted || stopSignal.aborted || generation !== this.generation) continue;
+        if (this.roundVerdict) this.options.onIntakeState?.(this.roundVerdict === 'ok'
+          ? { state: 'ok' } : { state: 'stalled', problem: this.roundVerdict });
         this.roundFailures = 0;
         idleIntervalMs = activity > 0
           ? this.minIntervalMs
@@ -1348,9 +1416,14 @@ export class PersonalSubstituteNativeP2pPoller {
       } catch (error) {
         if (iteration.signal.aborted || stopSignal.aborted || generation !== this.generation) continue;
         if (error instanceof NativeP2pAuthStopped) {
-          this.log.warn(`[personal-substitute-native-p2p:${this.options.larkAppId}] provider revoked or rejected authorization; polling is stopped until reauthorization`);
+          this.options.onIntakeState?.({ state: 'stalled', problem: 'credential' });
+          this.log.warn(`[personal-substitute-native-p2p:${this.options.larkAppId}] provider revoked or rejected authorization; polling pauses before it tries again`);
           continue;
         }
+        // Some chats may have been read before the round broke off. A rate limit
+        // is different: it cuts every round short, and always at the far end.
+        const readable = error instanceof NativeP2pRetryable && error.kind !== 'rate_limited' && this.roundVerdict === 'ok';
+        this.options.onIntakeState?.(readable ? { state: 'ok' } : { state: 'stalled', problem: 'provider' });
         const failures = ++this.roundFailures;
         const exponential = Math.min(this.maxErrorBackoffMs,
           this.minIntervalMs * 2 ** Math.min(failures - 1, 10));

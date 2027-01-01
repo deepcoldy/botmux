@@ -1757,6 +1757,11 @@ import {
 } from './core/personal-substitute-inbound.js';
 import { PersonalSubstituteNativeP2pPoller } from './core/personal-substitute-native-p2p-poller.js';
 import {
+  PersonalSubstituteIntakeWatch,
+  PersonalSubstituteUnansweredAlerts,
+  type PersonalSubstituteUnansweredQuestion,
+} from './core/personal-substitute-intake-health.js';
+import {
   PersonalSubstituteNativeGroupPoller,
   type PersonalSubstituteNativeGroupThreadHint,
 } from './core/personal-substitute-native-group-poller.js';
@@ -12094,6 +12099,7 @@ const cardClickTurns = createCardClickTurnBinder({
 setCardClickTurnPoster((larkAppId, body) => cardClickTurns.post(larkAppId, body));
 
 let externalAuthorizationCoordinator: ExternalAuthorizationCoordinator | undefined;
+let personalSubstituteUnansweredAlerts: PersonalSubstituteUnansweredAlerts | undefined;
 let localExternalAuthorizationStore: SqliteDurableCoordinationStore | undefined;
 
 const cardDeps: CardHandlerDeps = {
@@ -46897,6 +46903,20 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   };
   const memoryAdmissionOwnerAlerts = new WorkerAdmissionOwnerAlerts(ownerAlertDependencies);
   const workerOwnerDiagnostics = new WorkerOwnerDiagnostics(ownerAlertDependencies);
+  const personalSubstituteNotices = {
+    larkAppId: cfg.larkAppId,
+    dataDir: config.session.dataDir,
+    locale: () => localeForBot(cfg.larkAppId),
+    notify: async (content: string, key: string) => {
+      const owner = ownerAlertDependencies.ownerForApp(cfg.larkAppId);
+      if (!owner) throw new Error('no_bot_owner');
+      await sendUserMessage(cfg.larkAppId, owner, content, 'text', key, { timeoutMs: 10_000 });
+    },
+    onError: ownerAlertDependencies.onError,
+  };
+  personalSubstituteUnansweredAlerts = new PersonalSubstituteUnansweredAlerts({
+    ...personalSubstituteNotices, botName: () => getBot(cfg.larkAppId).botName ?? cfg.larkAppId,
+  });
   const externalAuthorizer = externalActorAuthorizerFor(cfg.larkAppId, cfg.externalActorAuthorization);
   externalAuthorizationCoordinator?.close();
   externalAuthorizationCoordinator = undefined;
@@ -49073,8 +49093,18 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       handleThreadReply: (data, ctx) => botEventHandlers.handleThreadReply(data, ctx),
       handleNewTopic: (data, ctx) => botEventHandlers.handleNewTopic(data, ctx),
     });
+    const personalSubstituteIntakeWatch = new PersonalSubstituteIntakeWatch(personalSubstituteNotices);
+    stopInternalTaskConsumers.push(() => personalSubstituteIntakeWatch.stop());
+    startEventDispatchers.push(() => {
+      personalSubstituteIntakeWatch.start();
+      personalSubstituteUnansweredAlerts?.start();
+    });
+    const onUnanswered = (question: PersonalSubstituteUnansweredQuestion) =>
+      personalSubstituteUnansweredAlerts?.report(question);
     const personalSubstituteInboundPoller = new PersonalSubstituteInboundPoller({
       larkAppId: cfg.larkAppId,
+      onIntakeState: state => personalSubstituteIntakeWatch.note('plugin', state),
+      onUnanswered,
       readConfig: () => readGlobalConfig().personalSubstitute,
       enabledPluginIds: () => resolveEffectivePluginIds(getBot(cfg.larkAppId).config, readGlobalConfig()),
       deliver: deliverPersonalSubstituteInbound,
@@ -49086,6 +49116,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         larkAppId: cfg.larkAppId,
         readMode: () => resolveEffectiveSubstituteMode(cfg.larkAppId),
         deliver: deliverPersonalSubstituteInbound,
+        onIntakeState: state => personalSubstituteIntakeWatch.note('p2p', state),
+        onUnanswered,
       });
       stopInternalTaskConsumers.push(() => { void nativeP2pPoller.stop(); });
       startEventDispatchers.push(() => nativeP2pPoller.start());
@@ -49095,6 +49127,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         membership: nativeGroupMembership,
         activeThreadHints: () => nativeGroupActiveThreadHints(cfg.larkAppId, activeSessions.values()),
         deliver: deliverPersonalSubstituteInbound,
+        onIntakeState: state => personalSubstituteIntakeWatch.note('group', state),
+        onUnanswered,
       });
       stopInternalTaskConsumers.push(() => { void nativeGroupPoller.stop(); });
       startEventDispatchers.push(() => nativeGroupPoller.start());
@@ -52334,6 +52368,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
 
     memoryAdmissionOwnerAlerts.dispose();
     workerOwnerDiagnostics.dispose();
+    personalSubstituteUnansweredAlerts?.dispose();
     scheduler.stopScheduler();
 
     // Settle live CoT thinking bubbles as「因重启中断」BEFORE tearing anything
