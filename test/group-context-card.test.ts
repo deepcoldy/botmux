@@ -88,9 +88,44 @@ describe('group-context card projection', () => {
     expect(projectGroupContextCard(stamped)).toEqual({ kind: 'runtime' });
   });
 
+  it.each(['completed', 'cancelled', 'failed'] as const)(
+    'adds no blank row under a %s turn card whose only row is its status line', phase => {
+      const raw = buildTurnReplyCard(record({ phase, usage: undefined, progress: [], tools: [], activity: [], externalFinal: true }), presentation);
+      const rows = JSON.parse(raw).body.elements;
+      expect(rows.map((e: any) => e.element_id)).toEqual(['botmux_turn_status']);
+      expect(rows[0].content).toMatch(/^\S+ \*\*[^*]+\*\*\u2063{12}$/);
+      expect(markGroupContextCardPurpose(raw, 'runtime')).toBe(raw);
+      expect(projectGroupContextCard(raw)).toEqual({ kind: 'runtime' });
+      expect(projectGroupContextCard(simplified(raw))).toEqual({ kind: 'runtime' });
+    });
+
+  it('adds no blank row under a status line followed only by non-Markdown rows', () => {
+    const status = '✅ **已完成 · 77.6s**';
+    const rows = [
+      { tag: 'markdown', element_id: 'botmux_turn_status', content: status },
+      { tag: 'hr', element_id: 'botmux_turn_plan_hr' },
+      { tag: 'markdown', element_id: 'botmux_turn_plan', content: '3/3' },
+      { tag: 'collapsible_panel', element_id: 'botmux_turn_process', elements: [{ tag: 'markdown', content: 'PROCESS' }] },
+    ];
+    const stamped = markGroupContextCardPurpose({ schema: '2.0', body: { elements: rows } }, 'runtime');
+    expect(stamped.body.elements.map((e: any) => e.element_id)).toEqual(rows.map(e => e.element_id));
+    expect(stamped.body.elements[0].content).toBe(`${status}${'\u2063'.repeat(12)}`);
+    expect(projectGroupContextCard(JSON.stringify(stamped))).toEqual({ kind: 'runtime' });
+  });
+
+  it('moves the marker off the status row once another runtime row exists', () => {
+    const status = { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中**' };
+    const stamped = JSON.parse(markGroupContextCardPurpose(JSON.stringify({ schema: '2.0', body: { elements: [status] } }), 'runtime'));
+    expect(stamped.body.elements).toHaveLength(1);
+    stamped.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_usage', content: 'USAGE' });
+    const marker = '\u2063'.repeat(12);
+    expect(markGroupContextCardPurpose(stamped, 'runtime').body.elements.map((e: any) => e.content))
+      .toEqual([status.content, `USAGE${marker}`]);
+  });
+
   it('keeps the marker-only footer for cards with no usable carrier at all', () => {
     const stamped = JSON.parse(markGroupContextCardPurpose(JSON.stringify({ schema: '2.0', body: { elements: [
-      { tag: 'markdown', element_id: 'botmux_turn_status', content: '✅ **已完成**' },
+      { tag: 'div', text: { tag: 'plain_text', content: 'Unsupported shape' } },
     ] } }), 'runtime'));
     expect(stamped.body.elements.at(-1).element_id).toBe('botmux_reply_footer');
   });
