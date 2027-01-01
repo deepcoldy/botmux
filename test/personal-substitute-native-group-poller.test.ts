@@ -1849,3 +1849,222 @@ describe('native group active thread polling', () => {
       .map(item => item.thread.threadId)).toEqual(['omt_3']);
   });
 });
+
+describe('native group intake that keeps going', () => {
+  const MINUTE = 60_000;
+  const groupChat = (chatId: string) => ({ chat_id: chatId, name: chatId, chat_mode: 'group', external: false });
+  const ok = (items: unknown[]) => ({ status: 200, json: { code: 0, data: { items, has_more: false } } });
+
+  /** A poller whose waits advance a shared clock instead of taking real time. */
+  function watched(
+    get: (url: URL, now: number) => { status: number; json: unknown },
+    deliver: (message: ImUserBridgeInboundMessage, now: number) => Promise<void>,
+    patch: Record<string, unknown> = {},
+  ) {
+    const clock = { now: NOW };
+    const reports: string[] = [];
+    const states: string[] = [];
+    const unanswered: string[] = [];
+    const poller = new PersonalSubstituteNativeGroupPoller(optionsFor(
+      new PersonalSubstituteNativeP2pStore(directory(), 'group'),
+      async url => get(new URL(url), clock.now),
+      async message => deliver(message, clock.now),
+      {
+        minIntervalMs: 5_000, maxIntervalMs: 15_000, now: () => clock.now,
+        sleep: async (ms: number) => {
+          clock.now += ms;
+          await new Promise(resolve => setTimeout(resolve, 0));
+          return true;
+        },
+        onIntakeState: (state: { state: string; problem?: string }) => {
+          const label = state.problem ?? state.state;
+          reports.push(label);
+          if (label !== 'working' && states.at(-1) !== label) states.push(label);
+        },
+        onUnanswered: (question: { messageId: string }) => { unanswered.push(question.messageId); },
+        ...patch,
+      },
+    ));
+    return { clock, reports, states, unanswered, poller };
+  }
+
+  it('reads again after the credential could not be renewed for a while', async () => {
+    const delivered: string[] = [];
+    let renewals = 0;
+    const run = watched((url, now) => url.pathname.endsWith('/chats') ? ok([groupChat('oc_group')])
+      : ok(now - NOW > MINUTE ? [rawMessage('om_question', '@Owner /ai hi', 'oc_group', { createdAtMs: NOW + MINUTE })] : []),
+      async message => { delivered.push(message.openMessageId!); }, {
+        resolveToken: async () => ++renewals <= 3 ? undefined : { accessToken: 'fixture-user-token', scopes: GROUP_SCOPES },
+      });
+    run.poller.start();
+    try {
+      await eventually(() => expect(delivered).toEqual(['om_question']));
+      expect(run.states.slice(0, 2)).toEqual(['credential', 'ok']);
+    } finally { await run.poller.stop(); }
+  });
+
+  it.each([{ status: 401, code: 99991677 }, { status: 403, code: 230027 }])(
+    'pauses on HTTP $status and code $code for the chat list, then recovers by itself', async ({ status, code }) => {
+      const delivered: string[] = [];
+      const listed: number[] = [];
+      const run = watched((url, now) => {
+        if (!url.pathname.endsWith('/chats')) return ok([rawMessage('om_question', '@Owner /ai hi')]);
+        listed.push(now - NOW);
+        return now - NOW < 20 * MINUTE ? { status, json: { code } } : ok([groupChat('oc_group')]);
+      }, async message => { delivered.push(message.openMessageId!); });
+      run.poller.start();
+      try {
+        await eventually(() => expect(delivered).toEqual(['om_question']));
+        expect(run.states.slice(0, 2)).toEqual(['credential', 'ok']);
+        // It backs off: nowhere near one request per round.
+        expect(listed.filter(at => at < 20 * MINUTE).length).toBeLessThan(15);
+      } finally { await run.poller.stop(); }
+    });
+
+  it.each([{ status: 200, code: 403 }, { status: 200, code: 230027 }, { status: 403, code: 230027 }])(
+    'keeps answering other groups when one refuses reading with HTTP $status and code $code', async ({ status, code }) => {
+      const delivered: string[] = [];
+      const run = watched((url, now) => {
+        if (url.pathname.endsWith('/chats')) return ok([groupChat('oc_denied'), groupChat('oc_group'), groupChat('oc_denied_too')]);
+        if (url.searchParams.get('container_id') !== 'oc_group') return { status, json: { code } };
+        return ok([
+          rawMessage('om_first', '@Owner /ai hi'),
+          ...(now - NOW > MINUTE ? [rawMessage('om_later', '@Owner /ai again', 'oc_group', { createdAtMs: NOW + MINUTE })] : []),
+        ]);
+      }, async message => { delivered.push(message.openMessageId!); });
+      run.poller.start();
+      try {
+        await eventually(() => expect(delivered).toEqual(['om_first', 'om_later']));
+        expect(run.states).toEqual(['ok']);
+      } finally { await run.poller.stop(); }
+    });
+
+  it('does not slow down for good because the credential is refused now and then', async () => {
+    let lists = 0;
+    const run = watched(url => {
+      if (!url.pathname.endsWith('/chats')) return ok([]);
+      lists += 1;
+      return lists % 3 === 0 ? { status: 401, json: { code: 99991677 } } : ok([groupChat('oc_group')]);
+    }, async () => {});
+    run.poller.start();
+    try {
+      await eventually(() => expect(run.clock.now - NOW).toBeGreaterThan(60 * MINUTE));
+      // The pauses after a refusal would otherwise add up to five minutes each.
+      expect(lists).toBeGreaterThan(100);
+    } finally { await run.poller.stop(); }
+  });
+
+  it('reports that no group can be read', async () => {
+    const run = watched(url => url.pathname.endsWith('/chats')
+      ? ok([groupChat('oc_a'), groupChat('oc_b')]) : { status: 403, json: { code: 230027 } }, async () => {});
+    run.poller.start();
+    try { await eventually(() => expect(run.states).toEqual(['credential'])); } finally { await run.poller.stop(); }
+  });
+
+  it('asks less and less often when the chats are listed but reading them is not authorized', async () => {
+    const reads: number[] = [];
+    const run = watched((url, now) => {
+      if (url.pathname.endsWith('/chats')) return ok([groupChat('oc_group')]);
+      reads.push(now - NOW);
+      return { status: 400, json: { code: 99991679 } };
+    }, async () => {});
+    run.poller.start();
+    try {
+      await eventually(() => expect(run.clock.now - NOW).toBeGreaterThan(60 * MINUTE));
+      expect(run.states).toEqual(['credential']);
+      expect(reads.length).toBeLessThan(30);
+    } finally { await run.poller.stop(); }
+  });
+
+  it('reports a rate limit that always cuts the topics off', async () => {
+    const reply = rawMessage('om_question', '@Owner /ai hi', 'oc_group', { thread: 'omt_topic', root: 'om_root', parent: 'om_root' });
+    const run = watched(url => url.pathname.endsWith('/chats') ? ok([groupChat('oc_group')])
+      : url.searchParams.get('container_id_type') === 'thread' ? { status: 429, json: { code: 99991400 } } : ok([reply]), async () => {});
+    run.poller.start();
+    try {
+      await eventually(() => expect(run.clock.now - NOW).toBeGreaterThan(20 * MINUTE));
+      expect(run.states).toEqual(['provider']);
+    } finally { await run.poller.stop(); }
+  });
+
+  it('reports that nothing is read because answers could not be sent', async () => {
+    const run = watched(() => ok([]), async () => {}, {
+      probeCapabilities: async () => ({ ...platformReady(), userAuthorizedSendAsUser: false }),
+    });
+    run.poller.start();
+    try { await eventually(() => expect(run.states).toEqual(['delivery_unavailable'])); } finally { await run.poller.stop(); }
+  });
+
+  it('shows that it is still at it with every handled message, even within one long round', async () => {
+    const run = watched(url => url.pathname.endsWith('/chats') ? ok([groupChat('oc_group')])
+      : ok([1, 2, 3].map(index => rawMessage(`om_${index}`, '@Owner /ai hi', 'oc_group', { createdAtMs: NOW + index }))), async () => {});
+    run.poller.start();
+    try {
+      await eventually(() => expect(run.reports).toContain('ok'));
+      expect(run.reports.slice(0, run.reports.indexOf('ok'))).toEqual(['working', 'working', 'working', 'working']);
+    } finally { await run.poller.stop(); }
+  });
+
+  it('skips a question that can never be handled, tells the owner, and answers the next one', async () => {
+    const delivered: Array<{ id: string; at: number }> = [];
+    const settled = new Set<string>();
+    const run = watched((url, now) => url.pathname.endsWith('/chats') ? ok([groupChat('oc_group')]) : ok([
+      rawMessage('om_bad', '@Owner /ai first'), rawMessage('om_next', '@Owner /ai second', 'oc_group', { createdAtMs: NOW + 2 }),
+    ]), async (message, now) => {
+      if (message.openMessageId === 'om_bad') throw new Error('fixture_cannot_handle');
+      delivered.push({ id: message.openMessageId!, at: now - NOW });
+    }, {
+      hasPersistedSettlement: (_chat: string, id: string) => settled.has(id),
+      recordPersistedSettlement: (_chat: string, id: string) => { settled.add(id); },
+    });
+    run.poller.start();
+    try {
+      await eventually(() => expect(delivered).toHaveLength(1));
+      expect(delivered[0].id).toBe('om_next');
+      // The decision outlives the cursor, which can be evicted.
+      expect(settled).toEqual(new Set(['om_bad', 'om_next']));
+      // Long enough for a passing failure, and well before the question is too old.
+      expect(delivered[0].at).toBeGreaterThanOrEqual(5 * MINUTE);
+      expect(delivered[0].at).toBeLessThan(10 * MINUTE);
+      const end = run.clock.now + 30 * MINUTE;
+      await eventually(() => expect(run.clock.now).toBeGreaterThan(end));
+      expect(run.unanswered).toEqual(['om_bad']);
+      expect(delivered).toHaveLength(1);
+      expect(run.states).toEqual(['ok']);
+    } finally { await run.poller.stop(); }
+  });
+
+  it('does not give up on a question because the poller was stopped', async () => {
+    let hanging = false;
+    const settled: string[] = [];
+    const run = watched(url => url.pathname.endsWith('/chats') ? ok([groupChat('oc_group')]) : ok([rawMessage('om_question', '@Owner /ai hi')]),
+      async (_message, now) => {
+        if (now - NOW < 5 * MINUTE) throw new Error('fixture_busy');
+        hanging = true;
+        return new Promise<void>(() => {});
+      }, {
+        // Few attempts, so that the one that is interrupted comes after the limit.
+        minIntervalMs: MINUTE, maxIntervalMs: MINUTE, maxErrorBackoffMs: 10 * MINUTE, random: () => 1,
+        recordPersistedSettlement: (_chat: string, message: string) => { settled.push(message); },
+      });
+    run.poller.start();
+    await eventually(() => expect(hanging).toBe(true));
+    await run.poller.stop();
+    expect(run.unanswered).toEqual([]);
+    expect(settled).toEqual([]);
+  });
+
+  it('answers a question whose handling fails only for a few minutes', async () => {
+    const delivered: string[] = [];
+    const run = watched(url => url.pathname.endsWith('/chats') ? ok([groupChat('oc_group')]) : ok([rawMessage('om_question', '@Owner /ai hi')]),
+      async (message, now) => {
+        if (now - NOW < 4 * MINUTE) throw new Error('fixture_busy');
+        delivered.push(message.openMessageId!);
+      });
+    run.poller.start();
+    try {
+      await eventually(() => expect(delivered).toEqual(['om_question']));
+      expect(run.unanswered).toEqual([]);
+    } finally { await run.poller.stop(); }
+  });
+});

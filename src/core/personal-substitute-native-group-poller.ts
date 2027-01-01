@@ -50,6 +50,14 @@ import type {
   ImUserBridgeInboundMessage,
 } from './plugins/im-user-bridge/protocol.js';
 import { isNativeTopicId } from './native-topic-id.js';
+import {
+  boundedDelivery,
+  CHAT_DELIVERY_GIVE_UP_MS,
+  CredentialBackoff,
+  FailingDeliveries,
+  type PersonalSubstituteIntakeState,
+  type PersonalSubstituteUnansweredQuestion,
+} from './personal-substitute-intake-health.js';
 
 const DEFAULT_MIN_INTERVAL_MS = 1_000;
 const DEFAULT_MAX_INTERVAL_MS = 15_000;
@@ -79,7 +87,10 @@ const NATIVE_GROUP_READ_SCOPES = PRIVATE_BOT_GROUP_READ_AND_REACT_OAUTH_SCOPES;
 const REQUEST_MAX_ATTEMPTS = 3;
 const REQUEST_RETRY_BASE_MS = 200;
 const RESPONSE_MAX_BYTES = 2 * 1024 * 1024;
-const AUTH_ERROR_CODES = new Set([401, 403, 99991672, 99991677, 99991679, 230027]);
+/** These refuse the credential itself. */
+const AUTH_ERROR_CODES = new Set([401, 99991672, 99991677, 99991679]);
+/** These refuse one resource: when a chat's messages are requested, that chat. */
+const DENIED_ERROR_CODES = new Set([403, 230027]);
 const RATE_LIMIT_ERROR_CODES = new Set([99991400]);
 const TRANSIENT_NETWORK_CODES = new Set([
   'EAI_AGAIN', 'ECONNABORTED', 'ECONNREFUSED', 'ECONNRESET', 'EHOSTDOWN', 'EHOSTUNREACH',
@@ -138,6 +149,12 @@ export interface PersonalSubstituteNativeGroupPollerOptions {
   /** Live/recent native Sessions keep old topics discoverable after the chat
    * leaves the provider's active-first page. Root-only hints are resolved by readChat. */
   activeThreadHints?(): readonly PersonalSubstituteNativeGroupThreadHint[];
+  /** How reading is going, after every round that could tell. */
+  onIntakeState?(state: PersonalSubstituteIntakeState): void;
+  /** A question was skipped because handling it kept failing. */
+  onUnanswered?(question: PersonalSubstituteUnansweredQuestion): void;
+  /** How long one delivery may take before it counts as failed. */
+  deliveryTimeoutMs?: number;
   checkScopes?: typeof checkUserTokenScopes;
   resolveToken?: typeof resolveUserTokenWithScopes;
   probeCapabilities?: typeof probeLarkCapabilities;
@@ -158,6 +175,9 @@ export interface PersonalSubstituteNativeGroupPollerOptions {
 
 class NativeGroupAuthStopped extends Error {}
 class NativeGroupChatFailure extends Error {}
+/** The chat was read; handling one of its messages failed. */
+class NativeGroupDeliveryFailure extends NativeGroupChatFailure {}
+class NativeGroupChatDenied extends NativeGroupChatFailure {}
 class NativeGroupChatExcluded extends Error {}
 class NativeGroupRetryable extends Error {
   constructor(readonly kind: 'rate_limited' | 'provider' | 'network' | 'invalid_response') {
@@ -177,16 +197,6 @@ function abortableDelay(ms: number, signal: AbortSignal): Promise<boolean> {
     const cleanup = () => signal.removeEventListener('abort', onAbort);
     signal.addEventListener('abort', onAbort, { once: true });
   });
-}
-
-function abortableNativeGroupDelivery<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(new Error('native_group_iteration_aborted'));
-  let onAbort!: () => void;
-  const aborted = new Promise<never>((_resolve, reject) => {
-    onAbort = () => reject(new Error('native_group_iteration_aborted'));
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-  return Promise.race([work(), aborted]).finally(() => signal.removeEventListener('abort', onAbort));
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -347,7 +357,11 @@ export class PersonalSubstituteNativeGroupPoller {
   private configKey?: string | null;
   private generation = 0;
   private active?: ActiveNativeGroupConfig;
-  private blockedCredentialKey?: string;
+  private readonly credential = new CredentialBackoff();
+  private reportedScopeProblem?: string;
+  private readonly failingDeliveries: FailingDeliveries;
+  /** Whether this round could read messages; unset while it has not tried. */
+  private roundVerdict?: 'ok' | 'credential' | 'provider';
   private deliveryReadiness?: { ownerKey: string; checkedAtMs: number; ready: boolean };
   private previousActiveRanks = new Map<string, number>();
   private deferredChatIds = new Set<string>();
@@ -364,6 +378,10 @@ export class PersonalSubstituteNativeGroupPoller {
       larkAppId: options.larkAppId,
     });
     this.log = options.log ?? logger;
+    this.failingDeliveries = new FailingDeliveries(CHAT_DELIVERY_GIVE_UP_MS, question => {
+      this.log.warn(`[personal-substitute-native-group:${options.larkAppId}] skipped message=${question.messageId} after repeated delivery failures error=${question.reason}`);
+      options.onUnanswered?.(question);
+    });
     this.delay = options.sleep ?? abortableDelay;
     this.now = options.now ?? (() => Date.now());
     this.random = options.random ?? (() => Math.random());
@@ -476,15 +494,16 @@ export class PersonalSubstituteNativeGroupPoller {
     const requiredScopes = this.requiredScopes(active);
     const checked = this.scopeStatus(bot, active);
     const key = credentialKey(checked);
-    if (this.blockedCredentialKey && this.blockedCredentialKey !== key) this.blockedCredentialKey = undefined;
     if (checked.state !== 'ready') {
-      if (this.blockedCredentialKey !== key) {
+      this.options.onIntakeState?.({ state: 'stalled', problem: 'authorization' });
+      if (this.reportedScopeProblem !== key) {
         this.log.warn(`[personal-substitute-native-group:${this.options.larkAppId}] authorization required state=${checked.state} missing=${checked.missingScopes.join(',')}`);
       }
-      this.blockedCredentialKey = key;
+      this.reportedScopeProblem = key;
       return undefined;
     }
-    if (this.blockedCredentialKey === key) return undefined;
+    this.reportedScopeProblem = undefined;
+    if (this.credential.blocks(key, this.now())) return undefined;
     let snapshot;
     try {
       snapshot = await (this.options.resolveToken ?? resolveUserTokenWithScopes)(
@@ -499,7 +518,9 @@ export class PersonalSubstituteNativeGroupPoller {
     const granted = snapshot?.scopes ?? [];
     if (!snapshot?.accessToken || !requiredScopes.every(scope =>
       granted.some(candidate => larkScopeSatisfies(scope, candidate)))) {
-      this.blockedCredentialKey = key;
+      // A renewal that failed on the network also ends up here, so try again.
+      this.credential.refuse(key, this.now());
+      this.options.onIntakeState?.({ state: 'stalled', problem: 'credential' });
       this.log.warn(`[personal-substitute-native-group:${this.options.larkAppId}] resolved token is unavailable or narrower than the required grant`);
       return undefined;
     }
@@ -542,25 +563,29 @@ export class PersonalSubstituteNativeGroupPoller {
     if (signal.aborted) throw new Error('native_group_iteration_aborted');
     const body = record(response.json);
     const providerCode = typeof body?.code === 'number' ? body.code : Number(body?.code);
-    if (response.status === 401 || response.status === 403 || AUTH_ERROR_CODES.has(providerCode)) {
-      this.blockedCredentialKey = auth.credentialKey;
+    const denied = response.status === 403 || DENIED_ERROR_CODES.has(providerCode);
+    const messages = path.endsWith('/messages');
+    if (response.status === 401 || AUTH_ERROR_CODES.has(providerCode) || (denied && !messages)) {
+      this.credential.refuse(auth.credentialKey, this.now());
       throw new NativeGroupAuthStopped();
     }
+    if (denied) throw new NativeGroupChatDenied();
     if (response.status === 429 || RATE_LIMIT_ERROR_CODES.has(providerCode)) {
       throw new NativeGroupRetryable('rate_limited');
     }
     if (response.status >= 500) {
-      if (path.endsWith('/messages')) throw new NativeGroupChatFailure();
+      if (messages) throw new NativeGroupChatFailure();
       throw new NativeGroupRetryable('provider');
     }
     if (response.status < 200 || response.status >= 300 || body?.code !== 0 || !record(body.data)) {
       const pageToken = params.get('page_token');
       if (pageToken) throw new NativeGroupInvalidContinuation(pageToken);
-      if (path.endsWith('/messages') && response.status >= 400 && response.status < 500) {
+      if (messages && response.status >= 400 && response.status < 500) {
         throw new NativeGroupChatFailure();
       }
       throw new NativeGroupRetryable('invalid_response');
     }
+    if (messages) this.credential.accept();
     return record(body.data)!;
   }
 
@@ -826,6 +851,51 @@ export class PersonalSubstituteNativeGroupPoller {
     });
   }
 
+  /** Hand a claimed message to admission and record its conclusive outcome. That
+   * comes before healing the JSON cursor: a crash between the two writes leaves
+   * pending proof and replays only the SQLite settlement check, never the
+   * business handler. */
+  private async deliverClaimed(
+    active: ActiveNativeGroupConfig,
+    chat: NativeGroupChat,
+    converted: NonNullable<ReturnType<PersonalSubstituteNativeGroupPoller['inboundMessage']>>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const { messageId, message } = converted;
+    try {
+      // Owner user messages reach the echo/presence/pause admission gate.
+      // Plain owner speech stays observation-only; an explicit configured
+      // prefix (with the target mention) is allowed to execute, matching
+      // the WS group and native P2P legs. Bot messages are still settled
+      // locally with zero daemon/LLM work.
+      if (message.sender.senderType === 'user') {
+        await boundedDelivery(() => this.options.deliver(message, {
+          nativeGroup: true,
+          self: {
+            openId: active.owner.openId,
+            ...(active.owner.userId ? { userId: active.owner.userId } : {}),
+            ...(active.owner.unionId ? { unionId: active.owner.unionId } : {}),
+            ...(active.owner.name ? { name: active.owner.name } : {}),
+          },
+          ownerOutboundEcho: converted.ownerOutboundEcho,
+          ...(message.hasAttachments ? { unsupported: true as const } : {}),
+        }), signal, this.options.deliveryTimeoutMs);
+        this.options.onIntakeState?.({ state: 'working' });
+      }
+    } catch (error) {
+      // A post-admission cleanup failure is not a pre-ingress rejection.
+      // The durable FIFO/opening write owns the turn; only heal the cursor.
+      if (!this.persistedOutcome(chat.chatId, messageId)) {
+        if (signal.aborted || !this.failingDeliveries.giveUp({
+          messageId, eventId: message.eventId,
+          ...(chat.chatName ? { chatName: chat.chatName } : {}),
+          reason: error instanceof Error ? error.message : String(error),
+        }, this.now())) throw new NativeGroupDeliveryFailure();
+      }
+    }
+    this.recordSettlement(chat.chatId, messageId);
+  }
+
   private async readChat(
     active: ActiveNativeGroupConfig,
     auth: { token: string; credentialKey: string },
@@ -910,36 +980,7 @@ export class PersonalSubstituteNativeGroupPoller {
           this.store.claimMessage(
             this.options.larkAppId, active.owner.openId, chat.chatId, converted.messageId,
           );
-          try {
-            // Owner user messages reach the echo/presence/pause admission gate.
-            // Plain owner speech stays observation-only; an explicit configured
-            // prefix (with the target mention) is allowed to execute, matching
-            // the WS group and native P2P legs. Bot messages are still settled
-            // locally with zero daemon/LLM work.
-            if (converted.message.sender.senderType === 'user') {
-              await abortableNativeGroupDelivery(() => this.options.deliver(converted.message, {
-                nativeGroup: true,
-                self: {
-                  openId: active.owner.openId,
-                  ...(active.owner.userId ? { userId: active.owner.userId } : {}),
-                  ...(active.owner.unionId ? { unionId: active.owner.unionId } : {}),
-                  ...(active.owner.name ? { name: active.owner.name } : {}),
-                },
-                ownerOutboundEcho: converted.ownerOutboundEcho,
-                ...(converted.message.hasAttachments ? { unsupported: true as const } : {}),
-              }), signal);
-            }
-          } catch {
-            // A post-admission cleanup failure is not a pre-ingress rejection.
-            // The durable FIFO/opening write owns the turn; only heal the cursor.
-            if (!this.persistedOutcome(chat.chatId, converted.messageId)) {
-              throw new NativeGroupChatFailure();
-            }
-          }
-          // Persist the conclusive outcome before healing the JSON cursor. A
-          // crash between these writes leaves pending proof and replays only the
-          // SQLite settlement check, never the business handler.
-          this.recordSettlement(chat.chatId, converted.messageId);
+          await this.deliverClaimed(active, chat, converted, signal);
           this.store.settleMessage(
             this.options.larkAppId, active.owner.openId, chat.chatId,
             converted.messageId, converted.createdAtMs, { holdTopicBaseline: true },
@@ -1059,26 +1100,7 @@ export class PersonalSubstituteNativeGroupPoller {
           this.store.claimThreadMessage(
             this.options.larkAppId, active.owner.openId, chat.chatId, threadId, converted.messageId,
           );
-          try {
-            if (converted.message.sender.senderType === 'user') {
-              await abortableNativeGroupDelivery(() => this.options.deliver(converted.message, {
-                nativeGroup: true,
-                self: {
-                  openId: active.owner.openId,
-                  ...(active.owner.userId ? { userId: active.owner.userId } : {}),
-                  ...(active.owner.unionId ? { unionId: active.owner.unionId } : {}),
-                  ...(active.owner.name ? { name: active.owner.name } : {}),
-                },
-                ownerOutboundEcho: converted.ownerOutboundEcho,
-                ...(converted.message.hasAttachments ? { unsupported: true as const } : {}),
-              }), signal);
-            }
-          } catch {
-            if (!this.persistedOutcome(chat.chatId, converted.messageId)) {
-              throw new NativeGroupChatFailure();
-            }
-          }
-          this.recordSettlement(chat.chatId, converted.messageId);
+          await this.deliverClaimed(active, chat, converted, signal);
           this.store.settleThreadMessage(
             this.options.larkAppId, active.owner.openId, chat.chatId, threadId,
             converted.messageId, converted.createdAtMs,
@@ -1409,7 +1431,9 @@ export class PersonalSubstituteNativeGroupPoller {
       ready = ownerSendReady(probe);
     } catch (error) {
       if (signal.aborted) throw error;
-      this.log.warn(`[personal-substitute-native-group:${this.options.larkAppId}] centralized owner delivery is unavailable; polling paused`);
+    }
+    if (!ready && cached?.ready !== false) {
+      this.log.warn(`[personal-substitute-native-group:${this.options.larkAppId}] sending as the owner is not ready; polling paused`);
     }
     this.deliveryReadiness = { ownerKey, checkedAtMs: this.now(), ready };
     return ready;
@@ -1419,7 +1443,12 @@ export class PersonalSubstituteNativeGroupPoller {
     const roundStartedAtMs = this.now();
     const auth = await this.authorize(active, signal);
     if (!auth || signal.aborted) return 0;
-    if (!await this.centralDeliveryReady(active, signal) || signal.aborted) return 0;
+    const canDeliver = await this.centralDeliveryReady(active, signal);
+    if (signal.aborted) return 0;
+    if (!canDeliver) {
+      this.options.onIntakeState?.({ state: 'stalled', problem: 'delivery_unavailable' });
+      return 0;
+    }
     // Authorization precedes first baseline creation: enabling while still
     // unauthorized must not make the later first authorized round replay a gap.
     this.store.ensureOwner(this.options.larkAppId, active.owner.openId, active.epoch, this.now());
@@ -1511,10 +1540,20 @@ export class PersonalSubstituteNativeGroupPoller {
     this.lookback.observe(activeWindow.map(chat => chat.chatId), chatId =>
       this.store.cursor(this.options.larkAppId, active.owner.openId, chatId)?.topicBaselineMs);
     let activity = rankChanged ? 1 : 0;
+    if (activeWindow.length === 0) {
+      this.credential.accept();
+      this.roundVerdict = 'ok';
+    }
+    // One chat that refuses is its own problem; all of them mean nobody is heard.
+    // With every chat backing off a round says nothing either way.
+    const unreadable = (problem: 'credential' | 'provider') => {
+      if (this.roundVerdict !== 'ok') this.roundVerdict = (this.roundVerdict ?? problem) === problem ? problem : 'provider';
+    };
     for (const chat of selected) {
       if (signal.aborted) break;
       try {
         const read = await this.readChat(active, auth, chat, threadHints, signal);
+        this.roundVerdict = 'ok';
         if (read > 0) this.lookback.noteRead(chat.chatId);
         activity += read;
         this.chatRetries.delete(chat.chatId);
@@ -1524,6 +1563,8 @@ export class PersonalSubstituteNativeGroupPoller {
           // A deterministic id conflict is isolated to this chat. Uncertain
           // SQLite busy/corruption errors still abort the whole round fail-closed.
           this.noteChatFailure(chat.chatId);
+          if (error instanceof NativeGroupDeliveryFailure) this.roundVerdict = 'ok';
+          else unreadable(error instanceof NativeGroupChatDenied ? 'credential' : 'provider');
           continue;
         }
         throw error;
@@ -1542,6 +1583,7 @@ export class PersonalSubstituteNativeGroupPoller {
       this.reconcile();
       const active = this.active;
       if (!active) {
+        if (this.configKey === '') this.options.onIntakeState?.({ state: 'off' });
         await this.delay(this.minIntervalMs, stopSignal);
         continue;
       }
@@ -1550,9 +1592,13 @@ export class PersonalSubstituteNativeGroupPoller {
       this.iterationController = iteration;
       const onStop = () => iteration.abort();
       stopSignal.addEventListener('abort', onStop, { once: true });
+      this.options.onIntakeState?.({ state: 'working' });
+      this.roundVerdict = undefined;
       try {
         const activity = await this.iteration(active, iteration.signal);
         if (iteration.signal.aborted || stopSignal.aborted || generation !== this.generation) continue;
+        if (this.roundVerdict) this.options.onIntakeState?.(this.roundVerdict === 'ok'
+          ? { state: 'ok' } : { state: 'stalled', problem: this.roundVerdict });
         failures = 0;
         idleIntervalMs = activity > 0
           ? this.minIntervalMs
@@ -1561,9 +1607,11 @@ export class PersonalSubstituteNativeGroupPoller {
       } catch (error) {
         if (iteration.signal.aborted || stopSignal.aborted || generation !== this.generation) continue;
         if (error instanceof NativeGroupAuthStopped) {
-          this.log.warn(`[personal-substitute-native-group:${this.options.larkAppId}] provider revoked or rejected authorization; polling is stopped until reauthorization`);
+          this.options.onIntakeState?.({ state: 'stalled', problem: 'credential' });
+          this.log.warn(`[personal-substitute-native-group:${this.options.larkAppId}] provider revoked or rejected authorization; polling pauses before it tries again`);
           continue;
         }
+        this.options.onIntakeState?.({ state: 'stalled', problem: 'provider' });
         failures += 1;
         const exponential = Math.min(this.maxErrorBackoffMs,
           this.minIntervalMs * 2 ** Math.min(failures - 1, 10));
