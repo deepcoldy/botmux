@@ -64,6 +64,34 @@ describe('substitute host session reads', () => {
     expect(result.text).toContain('frozen session/chat boundary');
   });
 
+  it('preserves partial-read gap metadata from host history while still stripping private dashboard rows', async () => {
+    const d = deps(vi.fn(async () => completed({
+      sessionId: 'session-current',
+      chatId: 'oc_current',
+      incomplete: true,
+      partialReadHint: 'older page failed; retry later',
+      retrieval: {
+        olderMessagesMayBeMissing: true,
+        partialRead: { failedPage: 2, pagesFetched: 1, retainedCount: 1, reason: '503', retryable: true },
+      },
+      messages: [
+        { source: 'feishu', messageId: 'om_recent', content: 'recent reply' },
+        { source: 'dashboard', visibility: 'private', content: 'PRIVATE_NOTE' },
+      ],
+      total: 2,
+    })));
+    const result = await executeSubstituteSessionReadTool({ tool: HOST_HISTORY_TOOL, arguments: { limit: 80 }, context, deps: d });
+    expect(result.isError).not.toBe(true);
+    const value = JSON.parse(result.text);
+    expect(value.incomplete).toBe(true);
+    expect(value.total).toBe(1);
+    expect(value.messages).toEqual([{ source: 'feishu', messageId: 'om_recent', content: 'recent reply' }]);
+    expect(value.retrieval.partialRead).toMatchObject({ failedPage: 2, retryable: true });
+    expect(value.retrieval.olderMessagesMayBeMissing).toBe(true);
+    expect(value.partialReadHint).toContain('retry');
+    expect(result.text).not.toContain('PRIVATE_NOTE');
+  });
+
   it('requires one to four valid quoted ids and defaults to no attachment download', async () => {
     const d = deps(vi.fn(async () => completed({ messageId: 'om_same', chatId: 'oc_current', content: 'ok', resources: [] })));
     const result = await executeSubstituteSessionReadTool({ tool: HOST_QUOTED_TOOL, arguments: { messageIds: 'om_same' }, context, deps: d });

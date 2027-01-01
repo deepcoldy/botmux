@@ -108,6 +108,7 @@ export function hostResultDeliveryId(input: {
   pluginId: string;
   identity: GatewayTrustedTurnIdentity;
   originalDeliveryId: string;
+  blindProgram?: boolean;
 }): string {
   if (!input.sessionId || !hasTrustedResultPrincipal(input.identity)
     || typeof input.originalDeliveryId !== 'string'
@@ -115,11 +116,11 @@ export function hostResultDeliveryId(input: {
     throw new Error('invalid_protected_result_delivery_scope');
   }
   const scope = [
-    'botmux-result-egress-v1', input.identity.caller!.requestLarkAppId,
+    input.blindProgram ? 'botmux-blind-program-egress-v1' : 'botmux-result-egress-v1', input.identity.caller!.requestLarkAppId,
     input.sessionId, input.pluginId, input.identity.caller!.requestUserUnionId,
     input.originalDeliveryId.trim(),
   ];
-  return `host_${createHmac('sha256', resultDeliveryKey(input.dataDir)).update(JSON.stringify(scope)).digest('hex')}`;
+  return `host_${input.blindProgram ? 'program_' : ''}${createHmac('sha256', resultDeliveryKey(input.dataDir)).update(JSON.stringify(scope)).digest('hex')}`;
 }
 
 /** The provider is host-owned: this validates its admitted execution identity,

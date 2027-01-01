@@ -190,6 +190,29 @@ describe('shared new topic persistence', () => {
     expect(composeRowFromClosed({ ...restored, status: 'closed' }, { includeTokenUsage: false })).toMatchObject(expected);
   });
 
+  it('persists silent recheck pending and terminal state across store reloads', () => {
+    init('silent-recheck-state');
+    const sourceTurnId = 'om_recheck_source';
+    const continuation = `bmx-silent-recheck:${sourceTurnId}`;
+    const session = createSession('oc_recheck', sourceTurnId, 'recheck', 'group', 'thread');
+    session.silentRecheckTurns = {
+      [continuation]: { sourceTurnId, state: 'pending', at: 100 },
+    };
+    updateSession(session);
+
+    init('silent-recheck-state');
+    expect(getSession(session.sessionId)?.silentRecheckTurns?.[continuation])
+      .toMatchObject({ sourceTurnId, state: 'pending', at: 100 });
+
+    session.silentRecheckTurns = {
+      [continuation]: { sourceTurnId, state: 'silent', at: 200 },
+    };
+    updateSession(session);
+    init('silent-recheck-state');
+    expect(getSession(session.sessionId)?.silentRecheckTurns?.[continuation])
+      .toMatchObject({ sourceTurnId, state: 'silent', at: 200 });
+  });
+
   it('keeps creation attribution across stale writes, bot config changes and restart, and excludes copied sessions', async () => {
     const { resolveEntryAgent } = await import('../src/core/resolve-entry-agent.js');
     init('entry-stats-bot');
@@ -1117,6 +1140,58 @@ describe('principal lane durable store', () => {
         readOnlyExtensions: [],
       },
     });
+  });
+
+  it('keeps a raw historical tiered source readonly through shadow create, reuse and hydration', async () => {
+    const source = sourceSession('root-shadow-historical-tiered', 'on_source', 'ou_source');
+    source.sandbox = false;
+    Object.assign(source, { guestToolPolicy: 'tiered' });
+    source.readOnlySessionLane = 'unrestricted';
+    delete source.substituteReadOnly;
+    delete source.substituteTranscriptDelivery;
+    updateSession(source);
+    expect(ensurePrincipalLaneSource({
+      sourceSessionId: source.sessionId,
+      caller: { senderType: 'user', kind: 'union', unionId: 'on_source' },
+      now,
+    }).status).toBe('ready');
+    const identity = { larkAppId: appId, unionId: 'on_member', openId: 'ou_member' };
+    const materialization = worktreeMaterialization({
+      sourceSessionId: source.sessionId, principalKey: 'user:union:on_member', suffix: 'historical-tiered',
+    });
+    const created = ensureShadowPrincipalLane({
+      sourceSessionId: source.sessionId, identity, worktree: materialization, now: '2026-09-19T08:03:30.000Z',
+    });
+    if (created.status !== 'ready') throw new Error(`historical tiered creation failed: ${JSON.stringify(created)}`);
+    expect(created).toMatchObject({
+      status: 'ready', created: true,
+      session: {
+        readOnlySessionLane: 'read-only',
+        substituteReadOnly: { schemaVersion: 1, external: false, trust: 'internal' },
+        substituteTranscriptDelivery: true,
+      },
+    });
+
+    // Rehydrate the real SQLite rows before both reuse and ingress hydration.
+    init(appId);
+    const reused = ensureShadowPrincipalLane({
+      sourceSessionId: source.sessionId, identity,
+      worktree: { ...materialization, baseRef: materialization.branch }, now: '2026-09-19T08:03:45.000Z',
+    });
+    if (reused.status !== 'ready') throw new Error(`historical tiered reuse failed: ${JSON.stringify(reused)}`);
+    expect(reused).toMatchObject({
+      status: 'ready', created: false,
+      session: { sessionId: created.session.sessionId, readOnlySessionLane: 'read-only' },
+    });
+    await expect(hydratePrincipalLaneForIngress(source.sessionId, created.lane.laneId)).resolves
+      .toMatchObject({
+        status: 'ready',
+        session: {
+          sessionId: created.session.sessionId,
+          readOnlySessionLane: 'read-only',
+          substituteReadOnly: { schemaVersion: 1, external: false, trust: 'internal' },
+        },
+      });
   });
 
   it('keeps a union+open owner shadow unrestricted through create, reuse and hydration', async () => {

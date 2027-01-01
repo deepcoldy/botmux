@@ -6999,6 +6999,27 @@ dialog.onboarding-dialog::backdrop {
   font-size: 12px;
 }
 
+/* 成员权限面板是网格子项。长 open_id 和机器人名称不能把整列撑出抽屉。 */
+#g-drawer .g-member-access,
+#g-drawer .g-member-access [data-action="bot-switch"] {
+  min-width: 0;
+}
+
+#g-drawer [data-member-row] .checkbox-row-main {
+  flex-wrap: wrap;
+}
+
+#g-drawer [data-member-row] .checkbox-row-main :is(strong, small) {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+#g-drawer [data-member-row] > button {
+  flex: none;
+  white-space: nowrap;
+}
+
 /* 概览矩阵 */
 #g-drawer .g-matrix-wrap {
   overflow: auto;
@@ -7250,6 +7271,22 @@ dialog.onboarding-dialog::backdrop {
   }
   #g-drawer .g-manage-body {
     padding: 12px 14px 16px;
+  }
+  /* 首列留给勾选圆点，成员信息占满余宽，操作按钮并排放到下一行。 */
+  #g-drawer [data-member-row] {
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr);
+    justify-items: start;
+    width: 100%;
+    margin-block: 6px;
+    padding-block: 8px;
+    border-radius: var(--radius-lg);
+  }
+  #g-drawer [data-member-row] .checkbox-row-main {
+    grid-column: 2 / -1;
+  }
+  #g-drawer [data-member-row] > button:first-of-type {
+    grid-column: 2;
   }
   #g-drawer .g-bots-panel:not([hidden]) {
     grid-template-columns: minmax(0, 1fr);
@@ -19448,12 +19485,21 @@ form.dashboard-toolbar > input[type="text"]:focus {
 
 .personal-substitute-policy-grid,
 .personal-substitute-two-column,
-.personal-substitute-toggle-grid {
+.personal-substitute-group-columns {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
   min-width: 0;
   align-items: start;
+}
+
+.settings-personal-substitute > .personal-substitute-policy-grid,
+.personal-substitute-group-columns {
+  align-items: stretch;
+}
+
+.personal-substitute-column {
+  min-width: 0;
 }
 
 .personal-substitute-two-column .settings-field-row > .settings-help {
@@ -19470,8 +19516,10 @@ form.dashboard-toolbar > input[type="text"]:focus {
   background: color-mix(in srgb, var(--surface-muted, var(--surface)) 58%, transparent);
 }
 
-.personal-substitute-group-scopes,
-.personal-substitute-group-safety,
+.personal-substitute-group-target,
+.personal-substitute-group-core,
+.personal-substitute-group-identities,
+.personal-substitute-group-reply,
 .personal-substitute-advanced-launcher {
   grid-column: 1 / -1;
 }
@@ -19485,14 +19533,6 @@ form.dashboard-toolbar > input[type="text"]:focus {
 
 .personal-substitute-group > .settings-help {
   margin: 0 0 10px;
-}
-
-.personal-substitute-toggle-grid {
-  margin-bottom: 14px;
-}
-
-.personal-substitute-toggle-grid .toggle-row {
-  min-width: 0;
 }
 
 .personal-substitute-field {
@@ -19513,6 +19553,18 @@ form.dashboard-toolbar > input[type="text"]:focus {
 .personal-substitute-field textarea {
   resize: vertical;
   line-height: 1.55;
+}
+
+.personal-substitute-hours-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+  align-items: end;
+  gap: 10px;
+  min-width: 0;
+}
+
+.personal-substitute-hours-row > button {
+  margin-bottom: 10px;
 }
 
 .personal-substitute-bot-meta {
@@ -19690,6 +19742,27 @@ form.dashboard-toolbar > input[type="text"]:focus {
   border-top: 1px solid var(--border-soft);
 }
 
+.personal-substitute-reaction-panel {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.personal-substitute-reaction-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+
+.personal-substitute-reaction-docs {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 .personal-substitute-native-p2p-status {
   padding: 12px;
   border: 1px solid var(--border-soft);
@@ -19735,12 +19808,12 @@ form.dashboard-toolbar > input[type="text"]:focus {
 
 .personal-substitute-platform-status {
   display: grid;
-  gap: 10px;
+  gap: 7px;
   min-width: 0;
   max-width: 100%;
   box-sizing: border-box;
-  margin: 10px 0;
-  padding: 12px;
+  margin: 8px 0;
+  padding: 10px;
   border: 1px solid var(--border-soft);
   border-radius: var(--radius-md, 10px);
   background: var(--surface);
@@ -19757,20 +19830,28 @@ form.dashboard-toolbar > input[type="text"]:focus {
 
 .personal-substitute-platform-probe {
   display: grid;
-  gap: 8px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
   min-width: 0;
   max-width: 100%;
 }
 
 .personal-substitute-platform-probe > div {
   display: grid;
-  gap: 7px;
+  align-content: start;
+  gap: 5px;
   min-width: 0;
   max-width: 100%;
   box-sizing: border-box;
-  padding: 9px 10px;
+  padding: 7px 8px;
   border-radius: 8px;
   background: var(--surface-muted, var(--surface));
+}
+
+.personal-substitute-platform-probe > [data-probe="failure"],
+.personal-substitute-platform-probe > .personal-substitute-platform-fallback,
+.personal-substitute-platform-probe > .personal-substitute-platform-scope-error {
+  grid-column: 1 / -1;
 }
 
 .personal-substitute-platform-probe-header {
@@ -19778,7 +19859,7 @@ form.dashboard-toolbar > input[type="text"]:focus {
   flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 6px 12px;
+  gap: 4px 8px;
   min-width: 0;
   max-width: 100%;
 }
@@ -20047,7 +20128,6 @@ form.dashboard-toolbar > input[type="text"]:focus {
   max-width: calc(100vw - 32px);
   height: calc(100vh - 32px);
   height: calc(100dvh - 32px);
-  max-height: 900px;
   overflow: hidden;
 }
 
@@ -20167,15 +20247,11 @@ form.dashboard-toolbar > input[type="text"]:focus {
 @media (max-width: 760px) {
   .personal-substitute-policy-grid,
   .personal-substitute-two-column,
-  .personal-substitute-toggle-grid,
+  .personal-substitute-group-columns,
+  .personal-substitute-hours-row,
+  .personal-substitute-platform-probe,
   .personal-substitute-transport-options {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .personal-substitute-group-target,
-  .personal-substitute-group-scopes,
-  .personal-substitute-group-safety {
-    grid-column: auto;
   }
 
   .personal-substitute-target-row {
@@ -25551,6 +25627,175 @@ dialog select[multiple]:hover:not(:disabled):not(:where([data-plugin-dashboard-r
 .bot-defaults-page .bd-reaction-docs { overflow-wrap: anywhere; }
 .bot-defaults-page .bd-reaction-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .bot-defaults-page .bd-reaction-footer p { flex: 1 1 220px; margin: 0; }
+
+.reaction-emoji-field {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  align-content: start;
+}
+
+.reaction-emoji-field > label {
+  font-size: var(--fs-12, 12px);
+  font-weight: var(--fw-m, 500);
+  color: var(--fg);
+}
+
+.reaction-emoji-field .bd-reaction-field-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.reaction-emoji-field .bd-reaction-field-actions input {
+  flex: 1 1 130px;
+  width: 0;
+  min-width: 100px;
+}
+
+.reaction-emoji-meaning {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--border-soft);
+  background: var(--surface-subtle, var(--surface));
+  color: var(--fg);
+  font-size: var(--fs-11, 11px);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.reaction-emoji-meaning.is-known {
+  border-color: var(--accent-border, var(--border));
+  background: var(--accent-soft, var(--surface-subtle));
+}
+
+.reaction-emoji-meaning.is-disabled {
+  color: var(--muted);
+}
+
+.reaction-emoji-case-warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--warning, #c07a12);
+  background: var(--warning-soft, rgba(192, 122, 18, 0.08));
+  color: var(--fg);
+  font-size: var(--fs-11, 11px);
+  line-height: 1.4;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.reaction-emoji-quick-row,
+.reaction-emoji-more-grid,
+.reaction-emoji-utility-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.reaction-emoji-more-grid {
+  padding: 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface-subtle, var(--surface));
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.reaction-emoji-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 3px 8px;
+  min-height: 24px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full, 999px);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: var(--fs-11, 11px);
+  line-height: 1.3;
+  cursor: pointer;
+  transition: border-color var(--t-fast, 140ms ease), background-color var(--t-fast, 140ms ease);
+}
+
+.reaction-emoji-chip:hover:not(:disabled) {
+  border-color: var(--accent, #4f56e8);
+  background: var(--surface-hover, var(--surface-subtle));
+}
+
+.reaction-emoji-chip.is-selected {
+  border-color: var(--accent, #4f56e8);
+  background: var(--accent-soft, rgba(79, 86, 232, 0.1));
+  color: var(--accent-strong, var(--accent));
+}
+
+.reaction-emoji-chip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.reaction-emoji-chip-code {
+  font-family: var(--font-mono, monospace);
+  font-size: 10.5px;
+  background: transparent;
+  padding: 0;
+}
+
+.reaction-emoji-chip-label {
+  color: var(--muted);
+}
+
+.reaction-emoji-chip.is-selected .reaction-emoji-chip-label {
+  color: inherit;
+}
+
+.reaction-emoji-more-toggle,
+.reaction-emoji-inline-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  min-height: 24px;
+  border: 1px dashed var(--border-strong, var(--border));
+  border-radius: var(--radius-full, 999px);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--fs-11, 11px);
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.reaction-emoji-inline-btn {
+  border-style: solid;
+  color: var(--fg);
+  background: var(--surface);
+}
+
+.reaction-emoji-more-toggle:hover:not(:disabled),
+.reaction-emoji-inline-btn:hover:not(:disabled) {
+  border-color: var(--accent, #4f56e8);
+  color: var(--accent-strong, var(--accent));
+}
+
+.reaction-emoji-help {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--fs-11, 11px);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
 
 .bot-defaults-page .bd-card-mode-note {
   margin: 0 0 0 48px;

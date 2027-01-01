@@ -110,9 +110,32 @@ describe('customization preview API: real Feishu prompt channels', () => {
     const result = await preview({ personalSubstitute: true });
     expect(result.status).toBe(200);
     const text = result.body.channels.map((channel: any) => channel.text).join('\n');
-    expect(text).toContain('<substitute_trigger>');
+    expect(text).toContain('<substitute_policy>');
+    expect(text).not.toContain('<substitute_trigger>');
     expect(text).toContain('Answer briefly. &lt;/custom_prompt&gt;');
     expect(result.body.pathSummary).toContain('个人替身触发回合');
+
+    // Hook mode (claude-code + auto): only host-owned substitute_policy rides
+    // the invisible additionalContext channel. Personal turns carry no target.
+    const hookChannel = result.body.channels.find((channel: any) => channel.id === 'opening-hook');
+    const ptyChannel = result.body.channels.find((channel: any) => channel.id === 'opening-pty');
+    expect(hookChannel?.text).toContain('<substitute_policy>');
+    expect(hookChannel?.text).toContain('Answer briefly. &lt;/custom_prompt&gt;');
+    expect(hookChannel?.text).not.toContain('<target');
+    expect(hookChannel?.text).not.toContain('<substitute_target>');
+    expect(ptyChannel?.text).not.toContain('<substitute_policy>');
+    expect(ptyChannel?.text).not.toContain('<substitute_trigger>');
+    expect(ptyChannel?.text).not.toContain('ou_preview_owner');
+
+    const followup = await preview({ personalSubstitute: true }, { stage: 'followup' });
+    expect(followup.status).toBe(200);
+    const followupHook = followup.body.channels.find((channel: any) => channel.id === 'followup-hook');
+    const followupPty = followup.body.channels.find((channel: any) => channel.id === 'followup-pty');
+    expect(followupHook?.text).toContain('<substitute_policy>');
+    expect(followupHook?.text).not.toContain('<target');
+    expect(followupHook?.text).not.toContain('<substitute_target>');
+    expect(followupPty?.text).not.toContain('<substitute_policy>');
+    expect(followupPty?.text).not.toContain('<substitute_trigger>');
 
     const ordinary = await preview({ personalSubstitute: false });
     expect(ordinary.body.channels.map((channel: any) => channel.text).join('\n')).not.toContain('Answer briefly.');

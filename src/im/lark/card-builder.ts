@@ -18,7 +18,7 @@ import {
   antigravityConversationTitle,
   type AntigravitySharedConversationSummary,
 } from '../../services/antigravity-shared-server.js';
-import type { DisplayMode, StreamStatus } from '../../types.js';
+import type { DisplayMode, PersonalSubstituteOwnerDmCardContext, StreamStatus } from '../../types.js';
 import type { CliUsageLimitState } from '../../utils/cli-usage-limit.js';
 import { countHerdrTabGroups, herdrTabGroupKey, joinLiveTitle } from '../../utils/live-title.js';
 import type { TurnRetryOffer } from '../../services/turn-failure-notice.js';
@@ -47,6 +47,7 @@ import {
   MAX_GRANT_QUOTA,
 } from '../../services/grant-policy.js';
 import { modelPinText } from '../../core/model-pin.js';
+import { isPersonalOwnerDmSsoTerminalUrl } from '../../core/owner-dm-terminal-url.js';
 import { BACKGROUND_WAIT_TEMPLATE, RECOVERY_WAIT_TEMPLATE, SCHEDULED_TIMER_WAIT_TEMPLATE, STREAM_STATUS_TEMPLATE_MAP } from './stream-status-palette.js';
 import type { StreamingCardButtonId } from './streaming-card-buttons.js';
 import { limitModelOptions } from '../../core/model-value-pattern.js';
@@ -1241,6 +1242,12 @@ export interface WorkingElapsedCardLabel {
   todos?: RemoteRunnerTurnTodos;
 }
 
+export interface OwnerDeliveryCardLabel {
+  ownerDelivery: { status: 'delivered' | 'failed'; reason?: string };
+  idleLabel?: IdleCardLabel;
+  todos?: RemoteRunnerTurnTodos;
+}
+
 /** Idle card label with an optional Remote Runner plan/TODO snapshot. */
 export interface IdleTodosCardLabel {
   idleLabel?: IdleCardLabel;
@@ -1260,6 +1267,7 @@ export type StreamCardLabel =
   | RecoveryWaitCardLabel
   | StartupStageCardLabel
   | WorkingElapsedCardLabel
+  | OwnerDeliveryCardLabel
   | { deliveries: readonly DeliveryCardRow[] }
   | WaitingCardLabel;
 
@@ -1401,7 +1409,17 @@ function streamingCloseBusyState(
 
 /** 冻结卡（FrozenCard）回读 idle 标签：新字段 `idleLabel` 优先；旧盘只有
  *  `silentIdle: true` 时按 'silent' 处理。结构化参数，避免 card-builder 反向依赖 core。 */
-export function frozenIdleLabel(fc: { idleLabel?: IdleCardLabel; silentIdle?: boolean }): IdleCardLabel | undefined {
+export function frozenIdleLabel(fc: {
+  idleLabel?: IdleCardLabel;
+  silentIdle?: boolean;
+  ownerDelivery?: { status: 'delivered' | 'failed'; reason?: string };
+}): StreamCardLabel | undefined {
+  if (fc.ownerDelivery) {
+    return {
+      ownerDelivery: fc.ownerDelivery,
+      ...(fc.idleLabel ? { idleLabel: fc.idleLabel } : {}),
+    };
+  }
   return fc.idleLabel ?? (fc.silentIdle ? 'silent' : undefined);
 }
 
@@ -1455,6 +1473,12 @@ function streamStatusLabel(status: StreamStatus, usageLimit: CliUsageLimitState 
     // from a hung session; say "handled, judged no reply needed" instead.
     // 'completed': transcript 模式下最终回复卡已投递，卡头改「已完成」。
     case 'idle': {
+      if (idleLabel && typeof idleLabel === 'object' && 'ownerDelivery' in idleLabel) {
+        const delivery = idleLabel.ownerDelivery;
+        return delivery.status === 'delivered'
+          ? t('card.status.idle_owner_delivered', undefined, locale)
+          : t('card.status.idle_owner_delivery_failed', { reason: delivery.reason ?? 'unknown' }, locale);
+      }
       const label = normalizeIdleLabel(idleLabel);
       return t(
         label === 'failed' ? 'card.status.idle_failed'
@@ -1672,7 +1696,11 @@ function pushStreamBody(
 export const STREAMING_CARD_PATCH_VERSION = '1';
 
 export function buildStreamingCard(
-  session: string | { sessionId: string; historyUrl?: string },
+  session: string | {
+    sessionId: string;
+    historyUrl?: string;
+    personalSubstituteOwnerDm?: PersonalSubstituteOwnerDmCardContext;
+  },
   rootId: string,
   terminalUrl: string,
   title: string,
@@ -1724,6 +1752,7 @@ export function buildStreamingCard(
   closeBusyOverride?: SessionCloseBusyState,
 ): string {
   const { sessionId, historyUrl } = typeof session === 'string' ? { sessionId: session, historyUrl: undefined } : session;
+  const ownerDm = typeof session === 'string' ? undefined : session.personalSubstituteOwnerDm;
   const effectiveCliId = cliId ?? 'claude-code';
   const cliName = runtimeDisplayName?.trim() || getCliDisplayName(effectiveCliId);
   const actionBase = {
@@ -1732,6 +1761,7 @@ export function buildStreamingCard(
     cli_id: effectiveCliId,
     stream_card_version: STREAMING_CARD_PATCH_VERSION,
     ...(cardNonce ? { card_nonce: cardNonce } : {}),
+    ...(ownerDm ? { personal_substitute_owner_dm: '1' } : {}),
   };
   const displayStatus = status === 'limited' && usageLimit?.retryReady ? 'retry_ready' : status;
   const quietApp = effectiveCliId === 'codex-app' && status === 'stalled' && !startupFailureReason;
@@ -1743,10 +1773,26 @@ export function buildStreamingCard(
 
   const elements: any[] = [];
 
+  if (ownerDm) {
+    const fallbackPeer = t('card.substitute_owner.unknown_peer', undefined, locale);
+    const source = ownerDm.chatType === 'p2p'
+      ? t('card.substitute_owner.source_p2p', { name: ownerDm.senderName ?? fallbackPeer }, locale)
+      : t('card.substitute_owner.source_group', {
+          chat: ownerDm.chatName ?? t('card.substitute_owner.unknown_chat', undefined, locale),
+          sender: ownerDm.senderName ?? fallbackPeer,
+        }, locale);
+    const question = ownerDm.questionSummary ?? t('card.substitute_owner.no_question_summary', undefined, locale);
+    elements.push(
+      { tag: 'div', text: { tag: 'plain_text', content: source } },
+      { tag: 'div', text: { tag: 'plain_text', content: t('card.substitute_owner.question', { question }, locale) } },
+      { tag: 'hr' },
+    );
+  }
+
   if (startupFailureReason) elements.push({ tag: 'markdown', content: startupFailureReason });
 
   // ── Output body (shared with the private snapshot card) ──────────────────
-  const effortControl = !adoptMode && usage?.reasoningControl;
+  const effortControl = !ownerDm && !adoptMode && usage?.reasoningControl;
   const hideRuntime = !!(effortControl && effortControl.inline && effortControl.choices.length);
   pushStreamBody(elements, { hideRuntime, cliId, status, usageLimit, displayMode, imageKey, cliName, locale, usage, screenshotUnavailable, activity: silentIdle, footerPreferences });
 
@@ -1767,9 +1813,16 @@ export function buildStreamingCard(
   //    dozen full-width buttons stacked into one long vertical strip.
   const primaryActions: any[] = [];
   const hidden = new Set(hiddenButtons);
+  const ownerDmDirectSso = !!ownerDm && isPersonalOwnerDmSsoTerminalUrl(terminalUrl);
 
   if (terminalUrl && !hidden.has('terminal')) {
-    primaryActions.push(urlButton(t('card.btn.terminal', undefined, locale), 'primary', terminalMultiUrl(terminalUrl)));
+    // Only a structurally valid token-free SSO link may bypass the owner-DM
+    // callback boundary. This keeps bearer URLs safe even if a future caller
+    // bypasses ownerDmCardTerminalUrlFor; production non-SSO cards hide the
+    // entry entirely because that helper returns an empty terminalUrl.
+    primaryActions.push(ownerDm && !ownerDmDirectSso
+      ? callbackButton(t('card.btn.terminal', undefined, locale), 'primary', { action: 'get_write_link', ...actionBase })
+      : urlButton(t('card.btn.terminal', undefined, locale), 'primary', terminalMultiUrl(terminalUrl)));
   }
   if (effectiveCliId === 'codex-app' && !adoptMode && cardNonce && usage?.executionDetails) {
     const { token, count } = usage.executionDetails;
@@ -1806,7 +1859,7 @@ export function buildStreamingCard(
   // Bot-configured command buttons (bots.json streamingCardCommandButtons). The
   // value names the button by position + fingerprint only; the handler reads the
   // command itself from live config, so a card can never carry what gets typed.
-  if (!adoptMode && !isRemoteCliId(cliId)) {
+  if (!ownerDm && !adoptMode && !isRemoteCliId(cliId)) {
     usage?.commandButtons?.forEach((button, index) => {
       primaryActions.push(callbackButton(button.label, 'default', {
         action: 'run_card_command', command_index: String(index), command_digest: button.digest, ...actionBase,
@@ -1836,7 +1889,21 @@ export function buildStreamingCard(
   // 手机上主区行数减少（中文工作中常见 4 行 → 2 行），桌面宽卡排法不变。不用 bisected：
   // 等分半宽列放不下「查看执行明细（N 条工具记录）」「重启 <CLI>」等标签，会被截断。
   // 首位终端按钮刻意用精简文案「🖥️ 终端 / 🖥️ Terminal」，避免它成为最宽的那个标签。
-  if (foldedLayout && primaryActions.length > 0) elements.push({ tag: 'action', layout: 'flow', actions: primaryActions });
+  // Owner-DM cards expose only controls that preserve owner routing end to end.
+  // Compact/restart/model/custom-command paths are intentionally not offered.
+  const ownerDmAllowedActions = new Set([
+    'get_write_link', 'stop_turn', 'close', 'toggle_display', 'export_text',
+    'refresh_screenshot', 'toggle_keys_panel', 'pin_more_actions',
+  ]);
+  // URL buttons carry no callback `value.action`; they must pass the owner-DM
+  // allowlist (the direct terminal link is the primary safe entry).
+  const ownerDmActionAllowed = (button: any): boolean =>
+    (!button?.value?.action && (!!button?.multi_url || !!button?.url))
+    || ownerDmAllowedActions.has(button?.value?.action);
+  const visiblePrimaryActions = ownerDm
+    ? primaryActions.filter(ownerDmActionAllowed)
+    : primaryActions;
+  if (foldedLayout && visiblePrimaryActions.length > 0) elements.push({ tag: 'action', layout: 'flow', actions: visiblePrimaryActions });
   // The Advisor note (latest `/advisor` result, shown while no picker choice
   // is saved) sits right under the button row. Plain text: in the non-bare
   // case it carries the CLI's own words.
@@ -1902,7 +1969,10 @@ export function buildStreamingCard(
   }
   const localBtn = cliId ? localCliButton(effectiveCliId, actionBase, locale, localCliReady, runtimeDisplayName) : undefined;
   if (localBtn) morePanelButtons.push(localBtn);
-  if (terminalUrl && !hidden.has('writeLink')) {
+  if (terminalUrl && !hidden.has('writeLink') && (!ownerDm || ownerDmDirectSso)) {
+    // The explicit owner-DM link request is useful only when the callback can
+    // issue SSO. Non-SSO owner cards hide it rather than exposing a control
+    // that deterministically replies "terminal not ready".
     morePanelButtons.push(callbackButton(
       t('card.btn.get_write_link', undefined, locale),
       'default',
@@ -1944,7 +2014,7 @@ export function buildStreamingCard(
   }
   // 「在本群关闭/开启替身模式」：per-bot + per-chat 运行态开关（不是会话设置）。
   // 按钮值携带明确的目标 desired，处理侧按目标写入而不是翻转，旧卡重复点击幂等。
-  if (!hidden.has('substitute') && substituteControl) {
+  if (!ownerDm && !hidden.has('substitute') && substituteControl) {
     morePanelButtons.push(callbackButton(
       t(substituteControl.enabled ? 'card.btn.substitute_off' : 'card.btn.substitute_on', undefined, locale),
       'default',
@@ -1952,8 +2022,11 @@ export function buildStreamingCard(
     ));
   }
   const hasEffortControl = !!effortControl && !effortControl.inline && effortControl.choices.length > 0;
-  const advisorControl = !adoptMode && !isRemoteCliId(cliId) ? usage?.advisorControl : undefined;
+  const advisorControl = !ownerDm && !adoptMode && !isRemoteCliId(cliId) ? usage?.advisorControl : undefined;
   const pinNotice = modelPinText(usage?.modelPin);
+  const visibleMorePanelButtons = ownerDm
+    ? morePanelButtons.filter(ownerDmActionAllowed)
+    : morePanelButtons;
   let foldedMorePanelElements: any[] | undefined;
   if (!foldedLayout) {
     // Classic (non-folded) layout keeps the historical flat ordering without
@@ -1972,15 +2045,15 @@ export function buildStreamingCard(
       const index = order.indexOf(button.value?.action ?? 'terminal');
       return index === -1 ? order.length : index;
     };
-    const actions = [...primaryActions, ...morePanelButtons].sort((a, b) => rank(a) - rank(b));
+    const actions = [...visiblePrimaryActions, ...visibleMorePanelButtons].sort((a, b) => rank(a) - rank(b));
     if (actions.length > 0) elements.push({ tag: 'action', actions });
     if (advisorNote) elements.push(advisorNote);
-  } else if (morePanelButtons.length > 0 || hasEffortControl || !!advisorControl || !!pinNotice) {
+  } else if (visibleMorePanelButtons.length > 0 || hasEffortControl || !!advisorControl || !!pinNotice) {
     // Two weighted columns keep labels on one line even on a phone-sized card;
     // an odd last button simply occupies the first column of the final row.
     const panelRows: any[] = [];
-    for (let i = 0; i < morePanelButtons.length; i += 2) {
-      const pair = morePanelButtons.slice(i, i + 2);
+    for (let i = 0; i < visibleMorePanelButtons.length; i += 2) {
+      const pair = visibleMorePanelButtons.slice(i, i + 2);
       panelRows.push({
         tag: 'column_set',
         flex_mode: 'none',
@@ -2140,7 +2213,7 @@ export function buildStreamingCard(
   // Rendered as a URL button (same shape as the read-only terminal button),
   // not a markdown link: the token URL is long and wrapped into an ugly raw
   // URL blob in the card. The group-visible warning stays as a note below.
-  if (writableTerminalUrl) {
+  if (!ownerDm && writableTerminalUrl) {
     elements.push({
       tag: 'action',
       actions: [urlButton(
@@ -2164,6 +2237,10 @@ export function buildStreamingCard(
   //    事实源，新增远端 CLI 自动跟随）。weighted columns pin the keys into a
   //    fixed grid: the old `action` rows stacked every key full-width on narrow
   //    cards, which is what made the card a long vertical strip.
+  // Owner-DM cards keep this grid outside the generic action allowlist: it is
+  // the content of the allowlisted toggle_keys_panel, and every key carries the
+  // personal_substitute_owner_dm marker; the handler's global owner gate
+  // re-proves operator/nonce before term_action.
   const mkKey = (label: string, key: string) => ({
     ...callbackButton(label, 'default', { action: 'term_action', ...actionBase, key }),
     ...(foldedLayout ? { width: 'fill' as const } : {}),
@@ -2226,7 +2303,9 @@ export function buildStreamingCard(
   if (pinNotice && usage?.modelPin) {
     const target = foldedMorePanelElements ?? elements;
     target.push({ tag: 'div', text: { tag: 'plain_text', content: pinNotice } });
-    if (!adoptMode) {
+    if (!adoptMode && !ownerDm) {
+      // Model pinning is a model control outside the owner-DM allowlist; the
+      // owner card keeps the informational pin notice but not the unpin action.
       const unpin = callbackButton('解除话题固定', 'default', {
         action: 'session_model_unpin', ...actionBase, expected_pin_set_at: usage.modelPin.setAt,
       });

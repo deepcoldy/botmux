@@ -67,6 +67,30 @@ async function resume(id: string) {
 }
 
 describe('manual resume of a persisted usage limit', () => {
+  it('preserves a conflicted owner-DM card after a real resume without touching its identity', async () => {
+    const id = closedWithLimit(1_000);
+    const row = sessionStore.getSession(id)!;
+    row.ownerDmStreamCard = {
+      messageId: 'om_closed', turnId: 'om_owner_turn', ownerOpenId: 'ou_owner', nonce: 'proof_nonce',
+    };
+    sessionStore.updateSession(row);
+
+    const result = await resumeSession(id, active);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const post = vi.fn(async () => 'om_must_not_post');
+    await expect(reconcileResumedStreamingCard(result.ds, 'om_closed', post))
+      .resolves.toEqual({ status: 'preserved' });
+
+    expect(post).not.toHaveBeenCalled();
+    expect(deleteMessage).not.toHaveBeenCalled();
+    expect(updateMessage).not.toHaveBeenCalled();
+    expect(sessionStore.getSessionFresh(id)).toMatchObject({
+      status: 'active', streamCardId: 'om_closed', streamCardNonce: 'old_nonce',
+      ownerDmStreamCard: { messageId: 'om_closed', nonce: 'proof_nonce' },
+    });
+  });
+
   it('keeps the prior card durable across a quota deadline inside a failed POST', async () => {
     const id = closedWithLimit(1_000);
     const ds = await resume(id);

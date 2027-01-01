@@ -358,13 +358,19 @@ botmux board guide                                               # 打印管家�
 
 参考：[飞书开放平台：在飞书内打开网页（web_url/open）](https://open.feishu.cn/document/common-capabilities/applink-protocol/supported-protocol/open-the-web-view-in-feishu-to-access-the-specified-url?lang=zh-CN)
 
-## 11. 定时巡检（2026-11-03 追加）
+## 11. 定时巡检（2026-11-03 追加；2026-12-31 默认模板修订）
 
-按频率叫醒管家，扫 owner 名下没完成的事，把要拍板的写进看板。方案讨论见 [issue #2731](https://github.com/deepcoldy/botmux/issues/2731)。
+按频率叫醒管家，核对 owner 指定范围内未结案的事，把需要跟进或拍板的写进看板。方案讨论见 [issue #2731](https://github.com/deepcoldy/botmux/issues/2731)。
 
-**触发**：复用定时任务，不加调度器、不加 `steward` 字段、不加表。巡检就是建在管家群的一条普通定时任务（`--silent`，没有新情况不发消息），prompt 固定一句「【决策看板 · 巡检】按 botmux board guide 里「定时巡检」一节执行」。owner 在管家群里说要巡检，管家按 guide 用 `botmux schedule add` 建；改频率、暂停、删除走 `botmux schedule` 和 Dashboard 定时任务页。巡检回合和批次落在同一个管家群 chat 级会话，赶上管家在跑就按现有机制排队。
+**2026-12-31 产品拍板：选 B，直接替换默认模板。** 默认定时巡检不再是「扫描 owner 名下固定 GitHub 账号的开放 PR + 最近 7 天固定窗口」，而是「通用 `botmux steward snapshot` + owner 自定义规则」。旧模板不作为第二套默认并存，也不要求非研发用户再额外关闭 GitHub 扫描；很多 owner 跟进的是文档、调研、数据分析、运营反馈、多 Agent 项目或个人多任务，这些产品场景本来就没有默认扫 GitHub PR 的需求。
 
-**规则（预置 guide「定时巡检」一节）**，来自手配回扫时踩过的四个坑：
+- **底层通用事实**：`botmux steward snapshot --json` 是产品原生、只读、0-Token 的任务完成度快照，汇总未结案事项、待执行决定、复查/停滞状态、步骤进度及关联群和 Bot 会话。默认完全不访问 GitHub；只有 owner 的规则明确需要 PR 状态、命令显式传 `--include-pr`，且事项自身挂了 `pr=owner/repo#N` 时才做只读 PR 查询。
+- **上层完全可定制**：owner 说「帮我定时盯着 / 巡检 XXX」时，管家先确认或沿用其规则——看哪些任务/群、什么条件推进或通知、何时静默、频率和允许的回写/外部动作——不套固定 PR 模板。每次先运行一次快照，再只按该条规则处理增量；无增量保持静默。不同主题和频率可建多条独立规则，均可查看、修改、暂停、恢复和删除。
+- **直接替换的含义**：中英文 `botmux board guide` 的默认「定时巡检」一节和双语文档同步改为上述两层模型；不新增兼容开关、不保留旧默认扫描路径。已有 owner 自定义提示词仍按既有 append / replace 规则生效。
+
+**触发**：复用定时任务，不加调度器、不加 `steward` 字段、不加表。巡检就是建在管家群的一条普通定时任务（`--silent`，没有新情况不发消息），prompt 包含 owner 已确认的规则，并明确要求先运行 `botmux steward snapshot --json`。owner 在管家群里说要巡检，管家按 guide 用 `botmux schedule add` 建；改频率、暂停、删除走 `botmux schedule` 和 Dashboard 定时任务页。巡检回合和批次落在同一个管家群 chat 级会话，赶上管家在跑就按现有机制排队。
+
+**原始规则背景（2026-11-03；默认 PR 扫描和最近 7 天窗口已由上方修订替换）**，来自手配回扫时踩过的四个坑：
 
 | 坑 | 规则 |
 |---|---|
@@ -373,11 +379,11 @@ botmux board guide                                               # 打印管家�
 | 同一件事报了两次 | `--key` 与原文来源一一对应、格式固定（`thread:omt_…`、`msg:om_…`、`session:<id>`、`pr:owner/repo#N`、`issue:owner/repo#N`）；只报增量，报过的项记一句历史，已在待拍板、报过、没变化的不再提醒，没报出去的下一轮补报 |
 | 很久以前的旧事被翻出来 | 只看最近 7 天有动静的；更早的、看板上没有的不翻 |
 
-**代码护栏（唯一的行为改动）**：`board add` 命中已有 key、而那一项已结束（done / closed）时拒绝（`item_ended`，409），不改它。原来同 key 的 add 等于 set，巡检误判一次就能把关掉的旧事改回待拍板，靠 prompt 拦不住。重开要显式 `board set`。
+**仍然保留的代码护栏**：`board add` 命中已有 key、而那一项已结束（done / closed）时拒绝（`item_ended`，409），不改它。原来同 key 的 add 等于 set，巡检误判一次就能把关掉的旧事改回待拍板，靠 prompt 拦不住。重开要显式 `board set`。自定义巡检同样不能绕过这个护栏。
 
 **巡检上报命令（复审修正）**：巡检回合是 `--silent` 定时任务在管家群的 chat 级回合，daemon 不发 banner、不播种这一回合的 reply-target，CLI 侧没有「触发消息发送者」，`botmux send --mention-back` 会被 @ 决策门禁拒绝（exit 2）。所以 guide 里巡检的汇总上报固定写 `botmux send --attention=decision --no-mention "…"`：消息照常发到管家群，`--attention=decision` 把会话举进 dashboard「需要你」列；确实要飞书里 @ owner 时显式写 `--mention <owner 的 open_id>`。「要 owner 拍板」一节保留 `--mention-back`，那一节发生在真人回合，有触发消息发送者。
 
-botmux 本身仍不调 GitHub API，PR 由管家用仓库自己的工具（如 gh）查。
+GitHub 访问边界也随默认模板明确：通用快照默认零 GitHub 调用，非 PR 任务不进入 PR 发现流程；`--include-pr` 是 owner 自定义规则下的显式、按关联只读查询。独立开启的 `closeHints` 后台提示仍沿用其既有 PR 状态查询语义，不受这次默认定时巡检模板替换影响。
 
 ## 12. 飞书卡片拍板（2026-11-06 追加）
 

@@ -48,6 +48,7 @@ import {
 export { TRAEX_SPINNER_LABELS, traexCapacityQueueVisible } from './traex-footer.js';
 import { probeTraexHookTrustSupport, TRAEX_HOOK_TRUST_FLAG, TRAEX_HOOK_TRUST_MIN_VERSION, TRAEX_PROGRAM_STATUS_MIN_VERSION } from './traex-version.js';
 import { codexCwdTrustOverrideArgs } from './codex-family-trust.js';
+import { codexFamilyGuestGuardArgs } from './codex-family-guest-guard.js';
 
 /**
  * TRAE CLI (a.k.a. traex / traecli) adapter.
@@ -382,17 +383,18 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
 
     launchNotice: () => launchNotice,
 
-    buildArgs({ sessionId, resume, resumeSessionId, forkSession, workingDir, model, reasoningEffort, modelBackendVariant, disableCliBypass, bypassHookTrust, hideRateLimitModelNudge, remoteWsUrl, remoteThreadId, shellSubprocessEnv, nativeSubagentRuntimeHookCommand }) {
+    buildArgs({ sessionId, resume, resumeSessionId, forkSession, workingDir, model, reasoningEffort, modelBackendVariant, disableCliBypass, bypassHookTrust, hideRateLimitModelNudge, remoteWsUrl, remoteThreadId, shellSubprocessEnv, nativeSubagentRuntimeHookCommand, guestGuard }) {
       launchNotice = undefined;
       // TraeX shares Codex's low-quota picker and notice setting. Disable it
       // per process so a message-submit Enter cannot confirm a model switch.
       const modelNudgeArgs = hideRateLimitModelNudge
         ? ['-c', 'notice.hide_rate_limit_model_nudge=true']
         : [];
-      let hookTrustFlag = !disableCliBypass && !!bypassHookTrust;
+      let hookTrustFlag = guestGuard === true || (!disableCliBypass && !!bypassHookTrust);
       if (hookTrustFlag) {
         const support = probeTraexHookTrustSupport(resolvedBin(), { cwd: workingDir });
         if (support.status === 'unsupported') {
+          if (guestGuard) throw new Error(`TRAE CLI ${support.version} cannot run the guest guard; upgrade to ${TRAEX_HOOK_TRUST_MIN_VERSION} or later`);
           hookTrustFlag = false;
           launchNotice = {
             kind: 'flag_needs_newer_cli',
@@ -407,6 +409,7 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       // instead of a drop-prone paste. TRAE CLI shares codex's --remote/resume
       // shape, so this is identical to the codex adapter's branch.
       if (remoteWsUrl && remoteThreadId) {
+        if (guestGuard) throw new Error('A guarded guest session cannot use a shared app-server');
         // -c check_for_update_on_startup=false: RPC pane has no terminal input path,
         // so an interactive update dialog would freeze the resume. TraeX shares
         // codex's config schema; disable at the process level, never user-global.
@@ -434,8 +437,8 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
           // `bypassHookTrust` toggle as codex (default ON, operator can disable —
           // it trusts ALL hook sources, not only botmux's), still ANDed with the
           // existing bypass decision: restricted bots must not gain hook trust.
-          ...(hookTrustFlag ? [TRAEX_HOOK_TRUST_FLAG] : []),
         ] : []),
+        ...(hookTrustFlag ? [TRAEX_HOOK_TRUST_FLAG] : []),
         '--no-alt-screen',
         // Never write ~/.trae/traecli.toml. TRAE's next-prompt suggestion is
         // ghost text; once ANSI is stripped BotMux can hold the real message
@@ -454,7 +457,9 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
       if (model && model.trim()) baseArgs.push('--model', model.trim());
       if (reasoningEffort) baseArgs.push('-c', `model_reasoning_effort=${JSON.stringify(reasoningEffort)}`);
       if (modelBackendVariant) baseArgs.push('-c', `model_backend_variant=${JSON.stringify(modelBackendVariant)}`);
-      if (nativeSubagentRuntimeHookCommand) {
+      if (guestGuard) {
+        baseArgs.push(...codexFamilyGuestGuardArgs(nativeSubagentRuntimeHookCommand && traexNativeSubagentHookGroup(nativeSubagentRuntimeHookCommand)));
+      } else if (nativeSubagentRuntimeHookCommand) {
         baseArgs.push('-c', traexNativeSubagentHookConfig(nativeSubagentRuntimeHookCommand));
       }
       // Match Codex's launch boundary: fresh starts (including a missing-resume
@@ -845,7 +850,7 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
     // the user asked for. Future rewrites cannot weaken the live UUID+baseline
     // receipt proof.
     buildSessionRenameCommand: (title) => `/rename ${title.replaceAll('@', '＠')}`,
-    sessionRenameSurface: ({ viewport }, command) => traexSessionRenameSurface(viewport, command),
+    sessionRenameSurface: ({ viewport, cursor, cells }, command) => traexSessionRenameSurface(viewport, command, { cursor, cells }),
     watchSessionRename: (command, { getCliSessionId, fromByte }) => watchNativeSessionIndex(
       join(traeHome(), 'cli', 'session_index.jsonl'), command.replace(/^\/rename /, ''), getCliSessionId, fromByte,
     ),
@@ -919,5 +924,9 @@ async function dismissTraexModelPicker(pty: PtyHandle): Promise<string | undefin
 /** Render one process-layer hook entry. Trae merges this launch layer with
  * global/project hooks; this does not read or mutate either config source. */
 export function traexNativeSubagentHookConfig(command: string): string {
-  return `hooks.PreToolUse=[{matcher="spawn_agent",hooks=[{type="command",command=${JSON.stringify(command)}}]}]`;
+  return `hooks.PreToolUse=[${traexNativeSubagentHookGroup(command)}]`;
+}
+
+function traexNativeSubagentHookGroup(command: string): string {
+  return `{matcher="spawn_agent",hooks=[{type="command",command=${JSON.stringify(command)}}]}`;
 }

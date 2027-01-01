@@ -623,6 +623,7 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 | `settledReplyCardRecallDelayMs` | `recall` 要整张撤回的卡（AI 判断无需回复、或答复已作为独立消息发出）单独的延迟，单位毫秒，默认 `10000`（10 秒），范围同上。这类卡留在话题里最容易让人困惑，所以默认比上一项短得多；到点时如果卡里已经有了答复（答复晚到），不会提前收起，改按上一项的延迟处理。撤回走飞书公开的撤回消息接口，会话里会留一行「撤回了一条消息」 |
 | `disableStreamingCard` | `true` 时不发实时终端状态卡。Web 终端照常运行，最终答复照常发送 |
 | `silentTurnReceipt` | 默认开启：显式 @ 本 bot 的轮次以 `BOTMUX_NOTHING_TO_SEND` 静默收尾时，聊天里会收到一条「已处理完毕」自动回执，帮发送者区分「判定静默」和「bot 无响应」。设 `false` 后不再发该回执（同轮重放也不发）；必答缺失的警告回执不受影响、照常发出。适用于 bot 互 @ 且判静默频繁的车队，这类回执会堆积成噪音。可在 Dashboard「Bot 配置 → 任务卡片」关闭，或用 `/botconfig set silentTurnReceipt off` |
+| `silentTurnRecheck` | 默认关闭。设 `true` 后，真人直接发给本 bot 的一轮（@ 或私聊；话题里没 @ 的话不算）以 `BOTMUX_NOTHING_TO_SEND` 静默收尾、期间又没用 `botmux send` 发过任何东西时，自动再起一轮，让模型重看那条消息：要回就现在回。每条消息只补一次，第二次仍判不用回就照常静默（回执也只在这时发）。已有新消息排着、被叫停、机器人发来的、替主人代答的、群监听收到的、必须回答的（漏答另有警告），以及定时 / 触发器 / HTTP 的轮次都不补。每次多花一轮用量，日志里搜 `[silent-recheck]`，补的那一轮的 turnId 以 `bmx-silent-recheck:` 开头。也可用 `/botconfig set silentTurnRecheck on` |
 | `hiddenStreamingCardButtons` | 隐藏实时卡上的按钮，可选 `output`、`terminal`、`writeLink`、`compact`、`stop`、`close`。例如 `["terminal", "writeLink", "close"]`。也可用 `/botconfig set hiddenStreamingCardButtons terminal,close` |
 | `streamingCardCommandButtons` | 仅 Claude Code 会话：实时卡上加最多 4 个命令按钮，每个点一下就在会话里输入一条固定的斜杠命令，例如 `[{"label": "📊 上下文", "command": "/context"}]`。`label` 最多 24 字，`command` 必须是单行斜杠命令。会话正忙时点击会排队，空闲后再发；排队期间换了对话、按钮配置变化或点击人失去操作权限时不发，并在会话里说明。默认不配置，卡片不变。见[实时流式卡片](/cards#命令按钮) |
 | `claudeEffortApplyNow` | 仅 Claude Code：实时卡上改思考强度后，空闲会话原地重载（`--resume`，对话保留），新强度马上生效。默认关闭，此时只保存到本会话，下次启动时生效 |
@@ -664,7 +665,9 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | `replyFooterModel` | 开 | 最终答复页脚和飞书动态单卡处理中摘要行的模型名、思考强度和后端规格 |
 | `replyFooterUsage` | 开 | 页脚里的用量，只在 `usageDisplay: "footer"` 时显示（或与 `costDisplay` / `replyFooterTokens` / `replyFooterTemplate` 配合） |
 | `replyFooterTokens` | 关 | 在回复页脚展示会话累计 Token 消耗（`累计 ↑… ↓…`）与缓存命中率（`缓存命中 …%`）；独立于 `usageDisplay`，不泄露上下文占用或账号额度，仍受 `replyFooterEnabled` / `replyFooterUsage` 约束 |
-| `replyFooterTemplate` | 关（默认布局） | 自定义回复页脚模板（≤256 字符），支持 `{model}`、`{cost}`、`{tokens}`、`{tokensRaw}`、`{inputTokens}`、`{outputTokens}`、`{cacheHit}`、`{cacheHitPct}`、`{context}`、`{quota}`、`{credits}`、`{extension}`、`{waiting}`、`{duration}`、`{timing}`、`{usage}`、`{session}`、`{contextSharing}`、`{brand}`、`{console}`、`{extra}`（对应 `botmux send --footer-extra`）；空值段与空括号自动折叠，收件人固定在末尾 |
+| `replyFooterQuotaRemaining` | 关 | 将回复页脚的 5h / 7d 账号额度切换为剩余百分比（如 `5h 剩98% · 7d 剩17%`），替代默认已用百分比 |
+| `replyFooterQuotaReset` | 关 | 在回复页脚的 5h / 7d 账号额度后追加距离下次重置的紧凑倒计时（如 `5h 2% (4h17m) · 7d 83% (2d)`）；无有效未来重置时间时自动省略 |
+| `replyFooterTemplate` | 关（默认布局） | 自定义回复页脚模板（≤256 字符），支持 `{model}`、`{cost}`、`{tokens}`、`{tokensRaw}`、`{inputTokens}`、`{outputTokens}`、`{cacheHit}`、`{cacheHitPct}`、`{context}`、`{quota}`、`{quotaRemaining}`、`{quota5hPct}`、`{quota5hRemainingPct}`、`{quota5hReset}`、`{quota7dPct}`、`{quota7dRemainingPct}`、`{quota7dReset}`、`{credits}`、`{extension}`、`{waiting}`、`{duration}`、`{timing}`、`{usage}`、`{session}`、`{contextSharing}`、`{brand}`、`{console}`、`{extra}`（对应 `botmux send --footer-extra`）；空值段与空括号自动折叠，收件人固定在末尾 |
 | `replyFooterRecipients` | 开 | 「发送给」以及对应的 @ 通知；正文里的 @ 不受影响 |
 | `replyFooterSession` | 关 | 会话名；本会话有名字时只显示名字，没有名字时显示会话 ID 前 8 位，发出本会话话题时换回短 ID；没有可用短 ID 时省略 |
 | `replyFooterContextSharing` | 开 | 回复页脚和实时状态卡显示本机器人在本群的漏读提示与历史查阅状态；仅 `/context-sharing` 为 on/strict 时渲染，off 自动隐藏；私聊不显示。该键只控制展示 |

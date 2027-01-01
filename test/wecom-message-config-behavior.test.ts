@@ -134,6 +134,13 @@ describe('WeCom native feedback identity and generation fences', () => {
     await bridge.receive(message('comment', 'alice', `/feedback ${f.task().streamId}-final inaccurate`));
     expect(f.task().feedback.alice).toMatchObject({ pending: false, reason: 'wrong', comment: 'inaccurate' }); expect(f.core.trigger).toHaveBeenCalledTimes(1);
   });
+  it('rejects non-native feedback buttonPlacement on WeCom', () => {
+    expect(() => validateWecomMessageConfig({ feedback: { enabled: true, buttonPlacement: 'footer' } }))
+      .toThrow('unsupported_wecom_feedback_button_placement');
+    expect(() => validateWecomMessageConfig({ feedback: { enabled: true, buttonPlacement: 'standalone' } }))
+      .toThrow('unsupported_wecom_feedback_button_placement');
+    expect(validateWecomMessageConfig({ feedback: { enabled: true, buttonPlacement: 'native' } }).feedback?.enabled).toBe(true);
+  });
   it('stops exact running turn, hides configured buttons, and refuses a callback whose actor loses ACL while poll waits', async () => {
     const f = setup({ replyCardActions: true }), bridge = f.create(); f.setResult({ ok: true, state: 'running' });
     await bridge.receive(message()); await bridge.tick();

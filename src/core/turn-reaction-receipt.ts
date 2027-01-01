@@ -14,6 +14,11 @@ import { resolveVcMeetingImTurnOrigin } from '../services/vc-meeting-send-policy
 import { dutyStreamingCardSuppressed } from '../utils/duty-turn.js';
 import { logger } from '../utils/logger.js';
 import { isSilentMessageListenerSession } from './message-listener-silence.js';
+import { personalSubstituteOwnerDmRequired } from './personal-substitute-owner-dm-card.js';
+import {
+  DEFAULT_NATIVE_P2P_DONE_REACTION_EMOJI,
+} from './personal-substitute-config.js';
+import type { SubstituteOwnerTurnPolicy } from '../types.js';
 import { RECEIVED_REACTION_EMOJI_TYPE, SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE } from './pending-response.js';
 import { privateReplyEnabled } from './private-reply.js';
 import { isPersonalSubstituteTurn, isSubstituteTurn } from './reply-target.js';
@@ -29,7 +34,7 @@ export function streamingCardDisabledFor(ds: DaemonSession, turnId?: string): bo
   if (dutyStreamingCardSuppressed(ds, turnId)) return true;
   if (isSilentMessageListenerSession(ds.session)) return true;
   if (privateReplyEnabled(ds.session, turnId ?? ds.currentTurnId)) return true;
-  if (isPersonalSubstituteTurn(ds, turnId)) return true;
+  if (personalSubstituteOwnerDmRequired(ds, turnId)) return true;
   if (ds.streamingCardForced) return false;
   try {
     const cfg = getBot(ds.larkAppId).config;
@@ -38,8 +43,9 @@ export function streamingCardDisabledFor(ds: DaemonSession, turnId?: string): bo
       // Substitute (avatar-style) turns hide the streaming card per-turn: the
       // shared chat-scope session serves substitute AND direct @bot turns, so a
       // session-level latch would permanently kill cards for normal turns too.
+      // Bot-WS personal group turns follow ordinary group card policy instead.
       // Callers with a turnId (turn reactions) get an exact per-turn answer.
-      || isSubstituteTurn(ds, turnId);
+      || (isSubstituteTurn(ds, turnId) && !isPersonalSubstituteTurn(ds, turnId));
   } catch { return false; }
 }
 
@@ -58,22 +64,117 @@ function receivedReactionEmojiFor(ds: DaemonSession, fallbackEmoji?: string): st
   } catch { return fallbackEmoji || RECEIVED_REACTION_EMOJI_TYPE; }
 }
 
+export function isNativeDirectOwnerPolicy(policy?: SubstituteOwnerTurnPolicy): boolean {
+  return policy?.transport === 'private-bot'
+    || policy?.personalBridge?.source?.nativeP2p === true
+    || policy?.personalBridge?.source?.nativeGroup === true;
+}
+
+export type PrivateBotReactionPolicySnapshot = {
+  openId: string;
+  unionId?: string;
+  emojiType: string;
+  doneEmojiType: string | null;
+};
+
 export function privateBotP2pReactionPolicy(
   ds: DaemonSession,
   turnId: string,
-): { openId: string; unionId?: string; emojiType: string } | undefined {
+): PrivateBotReactionPolicySnapshot | undefined {
   const policy = ds.session.replyTargets?.[turnId]?.substituteOwnerPolicy;
-  const nativeSource = policy?.personalBridge?.source?.nativeP2p === true
-    || policy?.personalBridge?.source?.nativeGroup === true;
-  if ((policy?.transport !== 'private-bot' && !nativeSource)
-      || !policy?.personalOwner?.openId || !policy.privateBotReactionEmoji) {
+  if (!isNativeDirectOwnerPolicy(policy) || !policy?.personalOwner?.openId) {
     return undefined;
   }
+  const openId = policy.personalOwner.openId;
+  const unionId = policy.personalOwner.unionId;
+  if (policy.personalReaction) {
+    if (!policy.personalReaction.enabled) return undefined;
+    return {
+      openId,
+      ...(unionId ? { unionId } : {}),
+      emojiType: policy.personalReaction.processingEmoji,
+      doneEmojiType: policy.personalReaction.doneEmoji,
+    };
+  }
+  if (!policy.privateBotReactionEmoji) return undefined;
+  const doneEmojiType = policy.privateBotDoneReactionEmoji !== undefined
+    ? (policy.privateBotDoneReactionEmoji.trim() || null)
+    : DEFAULT_NATIVE_P2P_DONE_REACTION_EMOJI;
   return {
-    openId: policy.personalOwner.openId,
-    ...(policy.personalOwner.unionId ? { unionId: policy.personalOwner.unionId } : {}),
+    openId,
+    ...(unionId ? { unionId } : {}),
     emojiType: policy.privateBotReactionEmoji,
+    doneEmojiType,
   };
+}
+
+/** Add a done reaction strictly via the private Bot's owner `user_access_token`.
+ * Never falls back to Bot `tenant_access_token`. Presentation-only: failures
+ * (including missing `im:message.reactions:write_only` scope) are logged at
+ * debug and never block or alter final delivery. */
+export async function addPrivateBotP2pDoneReaction(
+  ds: DaemonSession,
+  messageId: string,
+  turnId: string,
+  emojiType: string,
+  deps: OwnerBotUserDeps = {},
+  policyOverride?: PrivateBotReactionPolicySnapshot,
+): Promise<boolean> {
+  const policy = policyOverride ?? privateBotP2pReactionPolicy(ds, turnId);
+  if (!policy || !messageId.startsWith('om_') || !emojiType.trim()) return false;
+  let bot;
+  try { bot = getBot(ds.larkAppId).config; }
+  catch { return false; }
+  try {
+    const outcome = await addOwnerReactionViaPrivateBot({
+      bot,
+      openId: policy.openId,
+      messageId,
+      emojiType: emojiType.trim(),
+    }, deps);
+    if (!outcome.ok) {
+      logger.debug(`[personal-substitute-native-p2p] done reaction add failed code=${outcome.code} message=${messageId}`);
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Drain pending native personal-substitute processing reactions on worker
+ * crash, forced close, or process retirement. Removes only exact acknowledged
+ * reaction IDs asynchronously, never blocks teardown, and never adds DONE. */
+export function cleanupPendingNativeAckReactions(
+  ds: DaemonSession,
+  deps: OwnerBotUserDeps = {},
+): void {
+  ds.deliveredNativeOwnerTurns?.clear();
+  const pending = ds.pendingAckReactions;
+  if (!pending?.length) return;
+  const nativeEntries: typeof pending = [];
+  const remaining: typeof pending = [];
+  for (const ack of pending) {
+    const turnId = ack.turnId ?? ack.messageId;
+    const policy = ack.nativePolicy ?? privateBotP2pReactionPolicy(ds, turnId);
+    if (policy) {
+      nativeEntries.push({ ...ack, nativePolicy: policy });
+    } else {
+      remaining.push(ack);
+    }
+  }
+  if (nativeEntries.length === 0) return;
+  ds.pendingAckReactions = remaining;
+  for (const ack of nativeEntries) {
+    const turnId = ack.turnId ?? ack.messageId;
+    const resolveId = ack.pendingReactionId
+      ? ack.pendingReactionId.catch(() => undefined)
+      : Promise.resolve(ack.reactionId);
+    void resolveId.then(reactionId => {
+      if (!reactionId) return;
+      return deletePrivateBotP2pReaction(ds, ack.messageId, turnId, reactionId, deps, ack.nativePolicy);
+    }).catch(() => {});
+  }
 }
 
 /** Native P2P receipt failures are presentation-only and never fall back to the
@@ -110,8 +211,9 @@ export async function deletePrivateBotP2pReaction(
   turnId: string,
   reactionId: string,
   deps: OwnerBotUserDeps = {},
+  policyOverride?: PrivateBotReactionPolicySnapshot,
 ): Promise<boolean> {
-  const policy = privateBotP2pReactionPolicy(ds, turnId);
+  const policy = policyOverride ?? privateBotP2pReactionPolicy(ds, turnId);
   if (!policy) return false;
   try {
     const outcome = await deleteOwnerReactionViaPrivateBot({
@@ -285,7 +387,10 @@ export function startTurnReceivedReaction(
     if (silentTurnReactionsFor(ds)) return undefined;
     return startPrivateBotP2pReaction(ds, messageId, turnId, privateBotDeps);
   }
-  if (ds.session.substitutePersonalBridge === true || !messageId.startsWith('om_')
+  if (ds.session.substitutePersonalBridge === true
+    || ds.session.substitutePersonalSession === true
+    || isPersonalSubstituteTurn(ds, turnId)
+    || !messageId.startsWith('om_')
     || (ds.session.vcMeetingReceiver && resolveVcMeetingImTurnOrigin(ds.session, messageId))
     || !streamingCardDisabledFor(ds, turnId)
     || silentTurnReactionsFor(ds)
@@ -312,6 +417,11 @@ export function observeAutoWorktreeOpeningReaction(
   turnId: string,
   sessionStillActive: () => boolean,
 ): ForkWorkerOptions {
+  if (ds.session.substitutePersonalBridge === true
+      || ds.session.substitutePersonalSession === true
+      || isPersonalSubstituteTurn(ds, turnId)) {
+    return { preserveResumeImportSettlement: true };
+  }
   const fallbackEmoji = ds.pendingSubstituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined;
   let observed = false;
   return {
@@ -343,7 +453,7 @@ export function observeAutoWorktreeOpeningReaction(
       // ChildProcess close also follows a spawn error that never emits exit.
       worker.once('close', discard);
       void pendingReactionId.then(reactionId => {
-        if (reactionId === undefined || !owns()) discard();
+        if (!owns() || (reactionId === undefined && !privateBotP2pReactionPolicy(ds, turnId))) discard();
       });
     },
   };

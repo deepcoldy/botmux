@@ -152,6 +152,25 @@ export interface ItemSummary extends BoardItem {
   children?: BoardItemRef[];
 }
 
+export type StewardBoardSnapshotView = 'all' | Exclude<BoardState, 'done' | 'closed'>;
+
+export interface StewardBoardSnapshotResult {
+  items: ItemSummary[];
+  overview: {
+    total: number;
+    decide: number;
+    accept: number;
+    active: number;
+    waiting: number;
+    pendingDecisions: number;
+    overdueChecks: number;
+    staleItems: number;
+    /** Total items in the requested view before applying the candidate limit. */
+    matching: number;
+  };
+  omittedItems: number;
+}
+
 /** 页面上引用另一项时要的几个字段（上级、子任务列表）。 */
 export interface BoardItemRef {
   seq: number;
@@ -255,6 +274,11 @@ interface ItemRow {
   parent_seq?: number | null; waiting_on?: string | null;
   /** 补列前的旧行没有这一列（undefined），与 null 同样处理。 */
   steps_json?: string | null;
+}
+
+interface ItemSnapshotRow extends ItemRow {
+  own_at: number;
+  pending_n: number;
 }
 
 function rowToItem(r: ItemRow): BoardItem {
@@ -1784,6 +1808,75 @@ export class DecisionBoardStore {
       ? a.stateAt - b.stateAt || a.seq - b.seq
       : b.updatedAt - a.updatedAt || b.seq - a.seq);
     return out;
+  }
+
+  /**
+   * Read-only task-snapshot projection. Global counts and the candidate ordering stay in
+   * SQLite; at most `limit` items (and only their links) cross into JavaScript. In particular,
+   * this does not call listItems(), build the whole tree, or read every pending decision.
+   */
+  snapshotForSteward(appId: string, input: {
+    view: StewardBoardSnapshotView;
+    staleHours: number;
+    now: number;
+    limit: number;
+  }): StewardBoardSnapshotResult {
+    const limit = Number.isSafeInteger(input.limit) && input.limit > 0 ? Math.min(input.limit, 500) : 50;
+    const staleCutoff = input.now - input.staleHours * 3_600_000;
+    const cte = `
+      WITH activity AS (
+        SELECT seq, MAX(at) AS at FROM board_events
+        WHERE app_id = ? AND actor != 'system' AND kind NOT IN ('draft', 'receipt') GROUP BY seq
+      ), open_items AS (
+        SELECT i.*, MAX(i.updated_at, i.created_at, COALESCE(a.at, 0)) AS own_at,
+          (SELECT COUNT(*) FROM board_decisions d
+            WHERE d.app_id = i.app_id AND d.seq = i.seq AND d.handled_at IS NULL) AS pending_n
+        FROM board_items i LEFT JOIN activity a ON a.seq = i.seq
+        WHERE i.app_id = ? AND i.state NOT IN ('done', 'closed')
+    )`;
+    const overviewRow = this.stmt(`${cte}
+      SELECT COUNT(*) AS total,
+        COALESCE(SUM(state = 'decide'), 0) AS decide,
+        COALESCE(SUM(state = 'accept'), 0) AS accept,
+        COALESCE(SUM(state = 'active'), 0) AS active,
+        COALESCE(SUM(state = 'waiting'), 0) AS waiting,
+        COALESCE(SUM(CASE WHEN next_check_at IS NOT NULL AND next_check_at <= ? AND own_at <= next_check_at THEN 1 ELSE 0 END), 0) AS overdueChecks,
+        COALESCE(SUM(CASE WHEN own_at < ? THEN 1 ELSE 0 END), 0) AS staleItems,
+        COALESCE(SUM(CASE WHEN ? = 'all' OR state = ? THEN 1 ELSE 0 END), 0) AS matching
+      FROM open_items`).get(appId, appId, input.now, staleCutoff, input.view, input.view) as {
+        total: number; decide: number; accept: number; active: number; waiting: number;
+        overdueChecks: number; staleItems: number; matching: number;
+      };
+    const pending = this.stmt(`SELECT COUNT(DISTINCT d.batch_id) AS n FROM board_decisions d
+      JOIN board_items i ON i.app_id = d.app_id AND i.seq = d.seq
+      WHERE d.app_id = ? AND d.handled_at IS NULL AND i.state NOT IN ('done', 'closed')`).get(appId) as { n: number };
+    const rows = this.stmt(`${cte}
+      SELECT * FROM open_items WHERE (? = 'all' OR state = ?)
+      ORDER BY CASE
+        WHEN pending_n > 0 THEN 0
+        WHEN next_check_at IS NOT NULL AND next_check_at <= ? AND own_at <= next_check_at THEN 1
+        WHEN state IN ('decide', 'accept') OR own_at < ? THEN 2
+        WHEN state = 'active' THEN 3 ELSE 4 END,
+        own_at ASC, seq ASC
+      LIMIT ?`).all(appId, appId, input.view, input.view, input.now, staleCutoff, limit) as ItemSnapshotRow[];
+    const items = rows.map(row => {
+      const { parentSeq: _raw, ...item } = rowToItem(row);
+      return {
+        ...item,
+        links: this.links(appId, item.seq),
+        // Drafts, tree-derived progress and explainers are intentionally outside this narrow projection.
+        hasDraft: false,
+        pendingDecisions: row.pending_n,
+        unseen: !!item.stewardEventAt && (!item.ownerSeenAt || item.stewardEventAt > item.ownerSeenAt),
+        lastActivityAt: row.own_at,
+        ownActivityAt: row.own_at,
+      };
+    });
+    return {
+      items,
+      overview: { ...overviewRow, pendingDecisions: pending.n },
+      omittedItems: Math.max(0, overviewRow.matching - items.length),
+    };
   }
 
   counts(appId: string): Record<BoardView, number> {

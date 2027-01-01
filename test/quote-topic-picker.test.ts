@@ -8,8 +8,9 @@
  * carry both, a 普通群 reply chain carries `root_id` only, and flat chatter
  * carries neither.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
+  claimQuoteFollowUp,
   groupChatMessagesIntoTopics,
   stashQuoteFollowUp,
   takeQuoteFollowUp,
@@ -377,6 +378,69 @@ describe('renderQuoteTranscript', () => {
     const r = renderQuoteTranscript([textMsg({ id: 'om_1', text: '   ' })], '空话题');
     expect(r.rendered).toBe(0);
   });
+
+  it('marks partial-read gaps honestly, deduplicates overlapping ids, and never claims completeness', () => {
+    const partial = renderQuoteTranscript(
+      [
+        textMsg({ id: 'om_2', text: '较近一条', sender: 'A', createTime: 200 }),
+        textMsg({ id: 'om_2', text: '重复副本', sender: 'A', createTime: 200 }),
+        textMsg({ id: 'om_3', text: '最新一条', sender: 'B', createTime: 300 }),
+      ],
+      '长话题',
+      undefined,
+      false,
+      undefined,
+      {
+        partial: true,
+        failedPage: 2,
+        pagesFetched: 1,
+        retainedCount: 2,
+        reason: 'Request failed with status code 503',
+        errorCode: 99991500,
+        httpStatus: 503,
+        retryable: true,
+      },
+    );
+    expect(partial.partial).toBe(true);
+    expect(partial.totalUnknown).toBe(true);
+    expect(partial.rendered).toBe(2);
+    expect(partial.text).toContain('truncated="partial"');
+    expect(partial.text).toContain('第 2 页');
+    expect(partial.text).toContain('/quote');
+    expect(partial.text).not.toContain('已全部包含');
+    expect(partial.text).toContain('较近一条');
+    expect(partial.text).toContain('最新一条');
+    expect(partial.text).not.toContain('重复副本');
+  });
+
+  it('reports cap truncation with unknown total (not retryable partial gap) when all 120 capped messages were fetched and only the 121st probe page failed', () => {
+    const fullCap = Array.from({ length: QUOTE_TRANSCRIPT_MAX_MESSAGES }, (_, i) =>
+      textMsg({ id: `om_cap_${i + 1}`, text: `消息 ${i + 1}`, sender: 'A', createTime: 100 + i }),
+    );
+    const res = renderQuoteTranscript(
+      fullCap,
+      '120条长话题',
+      undefined,
+      false,
+      undefined,
+      {
+        partial: true,
+        failedPage: 4,
+        pagesFetched: 3,
+        retainedCount: QUOTE_TRANSCRIPT_MAX_MESSAGES,
+        reason: 'Request failed with status code 503',
+        httpStatus: 503,
+        retryable: true,
+      },
+    );
+    expect(res.partial).toBe(false);
+    expect(res.totalUnknown).toBe(true);
+    expect(res.rendered).toBe(QUOTE_TRANSCRIPT_MAX_MESSAGES);
+    expect(res.text).toContain('truncated="tail"');
+    expect(res.text).toContain(`超过 ${QUOTE_TRANSCRIPT_MAX_MESSAGES} 条`);
+    expect(res.text).not.toContain('truncated="partial"');
+    expect(res.text).not.toContain('重新执行 /quote');
+  });
 });
 
 describe('quote follow-up parking', () => {
@@ -399,5 +463,51 @@ describe('quote follow-up parking', () => {
     expect(a).not.toBe(b);
     expect(takeQuoteFollowUp(a)).toBe('指令 A');
     expect(takeQuoteFollowUp(b)).toBe('指令 B');
+  });
+
+  it('atomically reserves a token in flight, blocks concurrent/post-commit reuse, releases for retry, and enforces scope & expiry', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-31T00:00:00Z'));
+      const scope = { larkAppId: 'cli_a', sessionId: 'sess_1', invokerOpenId: 'ou_owner' };
+      const token = stashQuoteFollowUp('提炼本话题风险点', scope);
+
+      // Scope mismatches never consume or leak the token.
+      expect(claimQuoteFollowUp(token, { ...scope, invokerOpenId: 'ou_other' })).toEqual({ status: 'mismatch', reason: 'invoker' });
+      expect(claimQuoteFollowUp(token, { ...scope, sessionId: 'sess_2' })).toEqual({ status: 'mismatch', reason: 'session' });
+      expect(claimQuoteFollowUp(token, { ...scope, larkAppId: 'cli_b' })).toEqual({ status: 'mismatch', reason: 'session' });
+
+      // Atomic claim puts the token in flight; concurrent competitors get in_flight.
+      const first = claimQuoteFollowUp(token, scope);
+      expect(first.status).toBe('claimed');
+      if (first.status !== 'claimed') throw new Error('expected claimed');
+      expect(first.text).toBe('提炼本话题风险点');
+      expect(claimQuoteFollowUp(token, scope)).toEqual({ status: 'in_flight' });
+      expect(takeQuoteFollowUp(token, scope)).toBeUndefined();
+
+      // Releasing after a failed read or refused admission restores retryability.
+      first.release();
+      const retry = claimQuoteFollowUp(token, scope);
+      expect(retry.status).toBe('claimed');
+      if (retry.status !== 'claimed') throw new Error('expected retry claimed');
+      retry.commit();
+
+      // Post-commit clicks see consumed (never missing/degraded) until expiry.
+      expect(claimQuoteFollowUp(token, scope)).toEqual({ status: 'consumed' });
+      expect(takeQuoteFollowUp(token, scope)).toBeUndefined();
+
+      // Unconsumed token expires cleanly after TTL; releasing an in-flight token past TTL does not revive it.
+      const expiring = stashQuoteFollowUp('待过期指令', scope);
+      const held = claimQuoteFollowUp(expiring, scope);
+      expect(held.status).toBe('claimed');
+      vi.advanceTimersByTime(31 * 60 * 1000);
+      // While still held in flight, a competitor still sees in_flight rather than expired.
+      expect(claimQuoteFollowUp(expiring, scope)).toEqual({ status: 'in_flight' });
+      if (held.status === 'claimed') held.release();
+      // Once released past TTL, the expired entry is gone (degrades cleanly to missing).
+      expect(claimQuoteFollowUp(expiring, scope)).toEqual({ status: 'missing' });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -14,7 +14,7 @@ import { chatAppLink, threadAppLink } from '../im/lark/lark-hosts.js';
 import { getMessageDetail, getMessageThreadId, getChatModeStrict, replyMessage, updateMessage } from '../im/lark/client.js';
 import { normalizeCardActionData } from '../im/lark/card-action-data.js';
 import { resolveCardOperatorUnionId } from '../im/lark/card-handler.js';
-import { handleSkillFeedbackCardAction, renderFeedbackCard } from '../im/lark/skill-feedback-card.js';
+import { handleSkillFeedbackCardAction, renderFeedbackCard, stripFeedbackElements } from '../im/lark/skill-feedback-card.js';
 import { surfaceFeedbackStore, renderFeedbackSurfaceState } from './feedback-surface-delivery.js';
 import { feedbackMaintenanceActive, acquireFeedbackSendLease } from './feedback-maintenance.js';
 import { resolveFeedbackPresentation } from './feedback-presentation.js';
@@ -29,7 +29,7 @@ async function removeInlineFeedback(dataDir: string, appId: string, messageId: s
   if (typeof content !== 'string') throw new Error('feedback_refresh_target_missing');
   const card = JSON.parse(content);
   if (!Array.isArray(card.body?.elements)) throw new Error('feedback_answer_card_invalid');
-  card.body.elements = card.body.elements.filter((element: { element_id?: string }) => !element.element_id?.startsWith('botmux_feedback'));
+  card.body.elements = stripFeedbackElements(card.body.elements, { includeFollowup: true });
   await updateMessage(appId, messageId, JSON.stringify(card), { beforeWrite: async () => {
     signal?.throwIfAborted();
     if (!configured(dataDir) && !getBot(appId).config.feedbackPresentation) throw new Error('feedback_presentation_disabled');

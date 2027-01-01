@@ -71,7 +71,7 @@ export function topicSnippet(text: string, terms: readonly string[]): string {
   start = Math.max(0,end-158);
   return `${start ? '…' : ''}${points.slice(start,end).join('')}${end < points.length ? '…' : ''}`;
 }
-function configuredBots(provided?: readonly BotDisplay[]): readonly BotDisplay[] {
+export function configuredBots(provided?: readonly BotDisplay[]): readonly BotDisplay[] {
   if (provided) return provided;
   try { return loadBotConfigs(); } catch { return []; }
 }

@@ -7,7 +7,7 @@ import { recentRepoChoices } from './recent-repo-choices.js';
 import { createdGroupWorkingDir } from '../services/created-groups-store.js';
 import { renderInboundMessageLocation, type InboundMessageLocation } from './reply-message.js';
 import { isWorkflowNodeSessionMarker, workflowHandoffInputOptions } from './workflow-node-session.js';
-import { resolveSessionGroupSettings } from './session-model.js';
+import { resolveSessionGroupSettings, resolveSessionLaunchModel } from './session-model.js';
 import { isLeadOnlySession } from './lead-only.js';
 import { deploymentContinuationCandidate, claimDeploymentContinuation, deploymentContinuationClaimCurrent, setDeploymentContinuation } from '../services/deployment-continuation.js';
 import { canTalk } from '../im/lark/event-dispatcher.js';
@@ -35,6 +35,8 @@ import { expandHome, validateWorkingDir } from './working-dir.js';
 import { config } from '../config.js';
 import { assistantMultiUserGroupsOff, assistantSoloGroupAdmission, resolveAssistantSpawn } from './assistant-spawn.js';
 import * as sessionStore from '../services/session-store.js';
+import { rememberRemoteCheckpoint } from '../services/durable-primary-turn-admission.js';
+import { synchronizeClaimedRemoteSession } from '../services/durable-session-primary.js';
 import type { TakeoverFailureBudget } from './takeover-failure-budget.js';
 import { groupContextEpoch, groupContextForPrompt } from '../services/group-context-prompt.js';
 import {
@@ -60,7 +62,7 @@ import { isNonHumanLarkSender } from '../utils/lark-sender.js';
 import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
 import { preparedOwner } from './codex-app-reboot-recovery.js';
 import { restorePreparedCodexAppWorker, forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, withWorkerSpawnRetry, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
-import { trackOpeningRoute } from './opening-route.js';
+import { releaseFailedOpeningOnInput, trackOpeningRoute } from './opening-route.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 import { createCliAdapterSync, resolveEffectiveCliId, isDshOfficialRunnerCliId } from '../adapters/cli/registry.js';
 import { codexRunsPromptHooks } from '../adapters/cli/codex.js';
@@ -102,6 +104,9 @@ import {
   isSuspendableBackendType,
   persistentBackendTargetForSession,
   probePersistentBackendTarget,
+  probePersistentBackendTargetAfterKill,
+  persistentSessionName,
+  retireReadonlyPane,
   probePersistentBackendTargets,
   createHerdrAgentProbeBatch,
   persistentBackendTargetKey,
@@ -155,6 +160,7 @@ import {
   storedRuntimeSessionAnchorId,
 } from './types.js';
 import type { DaemonSession, GroupJoinContext } from './types.js';
+import { sessionBirthRoute, type SessionBirthCaller } from './bot-read-only-routing.js';
 import { attentionSendSupported, attentionSendSupportedForTurn } from './attention-send-capability.js';
 import { evaluateVcMeetingManagedSend } from '../services/vc-meeting-send-policy.js';
 import { findVcMeetingDeliveryByKey } from '../services/vc-meeting-delivery-store.js';
@@ -197,7 +203,7 @@ import { hookEnvelopeFits } from './hook-envelope-budget.js';
 import { listRelatedTopicsByTag } from '../services/topic-search/query.js';
 import { normalizeTopicTagPath } from '../services/topic-search/index-store.js';
 import { readTopicSessions } from '../services/topic-search/sources.js';
-import { CLAUDE_STRIPPED_INVISIBLE_RE } from '../services/claude-transcript.js';
+import { startsWithCliComposerPrefix } from './cli-composer-prefix.js';
 import { hasInstalledPromptHookCached, hasInstalledSessionRulesHookCached } from '../adapters/hook-installer.js';
 import { restoreCodexCleanupArchive } from '../services/codex-cleanup-archive.js';
 import { isSharedAdoptSession } from './shared-adopt.js';
@@ -1275,15 +1281,20 @@ function renderLegacySubstituteTarget(trigger: SubstituteTrigger): string {
 }
 
 /** Legacy prompt envelope. This whole string remains user-role input for the
- * terminal CLIs; Codex App uses the two trust-separated renderers below. */
+ * terminal CLIs; Codex App uses the two trust-separated renderers below.
+ *
+ * Personal-substitute turns (including colleague DM / group rounds that are
+ * not self-chat) carry no per-turn `<target>`: the frozen owner identity is
+ * redundant with the substitute instruction and leaks owner open_id/union_id
+ * into the visible composer. The legacy configured-target group substitute
+ * (`!isPersonalSubstituteTrigger`) keeps its effective `<target>` contract. */
 function renderSubstituteTrigger(trigger?: SubstituteTrigger): string {
   if (!trigger) return '';
-  const disclosure = isPersonalSubstituteTrigger(trigger)
-    ? 'none'
-    : trigger.disclosure ?? 'prefix';
+  const personal = isPersonalSubstituteTrigger(trigger);
+  const disclosure = personal ? 'none' : trigger.disclosure ?? 'prefix';
   return [
     '<substitute_trigger>',
-    ...(personalSelfChat(trigger.ownerPolicy) ? [] : [`  ${renderLegacySubstituteTarget(trigger)}`]),
+    ...(personal ? [] : [`  ${renderLegacySubstituteTarget(trigger)}`]),
     `  <disclosure>${xmlEscape(disclosure)}</disclosure>`,
     `  <instruction>${xmlEscape(substituteInstruction(trigger))}</instruction>`,
     ...(trigger.customPrompt ? [`  <custom_prompt>${xmlEscape(trigger.customPrompt)}</custom_prompt>`] : []),
@@ -1300,7 +1311,7 @@ function renderSubstitutePolicy(trigger?: SubstituteTrigger): string {
     : trigger.disclosure ?? 'prefix';
   return [
     '<substitute_policy>',
-    `  <match>${trigger.personalSubstitute === true ? 'personal_global_trigger' : 'configured_target_mention'}</match>`,
+    `  <match>${isPersonalSubstituteTrigger(trigger) ? 'personal_global_trigger' : 'configured_target_mention'}</match>`,
     `  <disclosure>${disclosure}</disclosure>`,
     `  <instruction>${substituteInstruction(trigger)}</instruction>`,
     ...(trigger.customPrompt ? [`  <custom_prompt>${xmlEscape(trigger.customPrompt)}</custom_prompt>`] : []),
@@ -1320,6 +1331,63 @@ function renderSubstituteTarget(trigger?: SubstituteTrigger): string {
     ...(observedMention ? [`  ${observedMention}`] : []),
     '</substitute_target>',
   ].join('\n');
+}
+
+/** User-role identity counterpart for terminal UserPromptSubmit hooks. Personal
+ * turns keep the no-target contract; legacy configured-target turns retain the
+ * exact effective target (including observed fills) outside the hidden envelope.
+ * This is deliberately separate from the Codex App renderer above. */
+function renderHookSubstituteTarget(trigger: SubstituteTrigger): string {
+  if (isPersonalSubstituteTrigger(trigger)) return '';
+  return [
+    '<substitute_target>',
+    `  ${renderLegacySubstituteTarget(trigger)}`,
+    '</substitute_target>',
+  ].join('\n');
+}
+
+function isObservedTargetMention(
+  observed: NonNullable<SubstituteTrigger['observedMention']>,
+  mention: LarkMention,
+): boolean {
+  return Boolean(
+    (observed.appId && mention.appId === observed.appId)
+    || (observed.openId && mention.openId === observed.openId)
+    || (observed.userId && mention.userId === observed.userId)
+    || (observed.unionId && mention.unionId === observed.unionId),
+  );
+}
+
+/** Split the legacy mixed block only at a real terminal-hook boundary. The
+ * envelope key sets accept substitutePolicy but not substitute/substituteTarget,
+ * so a missed split fails safe: mixed identity remains visible user-role text
+ * instead of being promoted by Codex TUI's developer additionalContext. */
+export function splitSubstituteForHook<K extends string>(
+  blocks: ReadonlyArray<{ key: K; text: string }>,
+  trigger?: SubstituteTrigger,
+  mentions?: LarkMention[],
+): Array<{ key: K; text: string }> {
+  const observed = trigger && !isPersonalSubstituteTrigger(trigger) ? trigger.observedMention : undefined;
+  return blocks.flatMap(block => {
+    // The ordinary mentions block duplicates the observed target in production.
+    // Remove only that identity from the hidden block; other mentions retain
+    // their existing channel. Without reliable structured evidence, keep the
+    // whole block visible under a non-envelope key rather than risking promotion.
+    if (block.key === 'mentions' && observed) {
+      const hasStableIdentity = !!(observed.appId || observed.openId || observed.userId || observed.unionId);
+      if (!mentions || !hasStableIdentity) return [{ key: 'substituteTarget' as K, text: block.text }];
+      const remaining = mentions.filter(mention => !isObservedTargetMention(observed, mention));
+      if (remaining.length === mentions.length) return [{ key: 'substituteTarget' as K, text: block.text }];
+      return remaining.length > 0 ? [{ ...block, text: renderMentionBlock(remaining) }] : [];
+    }
+    if (block.key !== 'substitute' || !trigger) return [block];
+    const policy = renderSubstitutePolicy(trigger);
+    const target = renderHookSubstituteTarget(trigger);
+    return [
+      ...(policy ? [{ key: 'substitutePolicy' as K, text: policy }] : []),
+      ...(target ? [{ key: 'substituteTarget' as K, text: target }] : []),
+    ];
+  });
 }
 
 export function formatAttachmentsHint(attachments?: LarkAttachment[], locale?: Locale, cliId?: string): string {
@@ -2297,11 +2365,15 @@ export type NewTopicOpts = {
 
 export type NewTopicBlockKey = 'routing' | 'skill' | 'identity' | 'credentials' | 'sessionId' | 'role' | 'steward'
   | 'summaryMemory' | 'responseStyle' | 'formatting' | 'whiteboard' | 'groupJoin' | 'chatContextPolicy' | 'chatContext' | 'groupHistory'
-  | 'relatedTopics' | 'messageLocation' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments'
+  | 'relatedTopics' | 'messageLocation' | 'userMessage' | 'sender' | 'substitute' | 'substitutePolicy' | 'substituteTarget' | 'senderNote' | 'attachments'
   | 'mentions' | 'availableBots';
 
 const NEW_TOPIC_ENVELOPE_KEYS: ReadonlySet<NewTopicBlockKey> = new Set<NewTopicBlockKey>([
   'responseStyle', 'whiteboard', 'steward', 'sender', 'mentions', 'availableBots', 'relatedTopics', 'messageLocation',
+  // 只隐藏宿主拥有的 substitutePolicy。legacy mixed substitute 与事件侧
+  // substituteTarget 均不在白名单：拆分若遗漏会留在 user-role PTY，绝不会
+  // 被 Codex TUI 的 developer additionalContext 提升权限。
+  'substitutePolicy',
 ]);
 
 function renderPromptMessageLocation(location: InboundMessageLocation | undefined, replyDelivery: ReplyDelivery): string {
@@ -2412,8 +2484,9 @@ function buildCompactTraexBuiltinSkillCatalog(
 }
 
 /** opening 的 hook 模式（#794 后续）：whiteboard/sender/mentions 搬进 hook envelope，
- *  PTY 文本只剩用户正文（+ role/summaryMemory 等稳定上下文）。与 follow-up 同一套
- *  sidecar/claim 机制。inline 模式（hookMode=false）输出与历史完全一致。 */
+ *  PTY 文本只剩用户正文（+ role/summaryMemory 等稳定上下文）；legacy substituteTarget
+ *  例外，始终以 user-role 可见文本保留。与 follow-up 同一套 sidecar/claim 机制。
+ *  inline 模式（hookMode=false）输出与历史完全一致。 */
 export function buildNewTopicBlocks(
   userMessage: string,
   sessionId: string,
@@ -2670,7 +2743,8 @@ export function buildNewTopicBlocks(
     : userMessage;
   // bare（transcript + solo）：裸文本 + `[附件]`/`[@提及]` 行，附件/提及已折进正文，
   // 下面的 sender / senderNote / attachHint / mentionBlock 一并跳过。
-  // hook 模式（#794 后续）：PTY 文本只保留用户正文，不再包 <user_message> 外壳。
+  // hook 模式（#794 后续）：PTY 文本只保留用户正文与未隐藏的 user-role 块
+  // （含 legacy substituteTarget），不再包 <user_message> 外壳。
   // 理由同 follow-up：会话发现主防线是 collectBotmuxSessionIdentities 按文件名排除，
   // 标题提取有 ?? rawContent 兜底。inline 且非 bare 时保持原样。
   const userBlock = bare
@@ -2864,8 +2938,8 @@ export function buildNewTopicCliInput(
   // 与旧行为一致。否则首轮按 bot 语言、续轮回落进程默认会造成同会话语言混排。
   locale = locale ?? localeForBot(opts?.larkAppId);
   // hook 注入模式（#794 后续）：opening 也走 sidecar——whiteboard/sender/mentions/
-  // availableBots 写入 per-turn sidecar，PTY 文本只剩用户正文（+ role/summaryMemory
-  // 等稳定上下文），不再包 `<user_message>` 外壳。无须注入的 envelope（空）时不落盘
+  // availableBots 与宿主 substitutePolicy 写入 per-turn sidecar；legacy substituteTarget
+  // 与其余未隐藏块留在 user-role PTY，不再包 `<user_message>` 外壳。无须注入的 envelope（空）时不落盘
   // sidecar、仍去 `<user_message>`；缺失 turnId、正文/PTY 文本清洗后以 `!`/`/` 开头
   // （防止触发 Claude 交互式 Bash 或原生斜杠命令）或条件不满足/超限时 fail-closed 回退 inline。
   const hookTurnId = opts.turnId;
@@ -2890,10 +2964,10 @@ export function buildNewTopicCliInput(
       stewardOnly: !!renderStewardContextBlock(opts?.larkAppId, opts?.chatId),
     }) : undefined;
   if (hookTurnId && hookConfigPath) {
-    const blocks = buildNewTopicBlocks(
+    const blocks = splitSubstituteForHook(buildNewTopicBlocks(
       userMessage, sessionId, cliId, cliPathOverride, attachments, mentions,
       availableBots, followUps, botIdentity, locale, sender, opts, true,
-    );
+    ), opts.substituteTrigger, mentions);
     const { keys: envelopeKeys, envelope: hookEnvelope } = newTopicHookEnvelope(
       blocks, cliId, () => hasInstalledSessionRulesHookCached(hookConfigPath),
     );
@@ -3039,10 +3113,12 @@ export function buildNewTopicCliInput(
  * Mirrors buildNewTopicPrompt structure but for subsequent messages.
  * Session ID is omitted for adopt mode and CLIs with injectsSessionContext.
  */
-export type FollowUpBlockKey = 'messageLocation' | 'sessionId' | 'role' | 'steward' | 'credentials' | 'summaryMemory' | 'responseStyle' | 'formatting' | 'reminder' | 'attentionPolicy' | 'whiteboard' | 'groupHistory' | 'sessionHistory' | 'relatedTopics' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments' | 'mentions';
+export type FollowUpBlockKey = 'messageLocation' | 'sessionId' | 'role' | 'steward' | 'credentials' | 'summaryMemory' | 'responseStyle' | 'formatting' | 'reminder' | 'attentionPolicy' | 'whiteboard' | 'groupHistory' | 'sessionHistory' | 'relatedTopics' | 'userMessage' | 'sender' | 'substitute' | 'substitutePolicy' | 'substituteTarget' | 'senderNote' | 'attachments' | 'mentions';
 
 export const FOLLOW_UP_ENVELOPE_KEYS: ReadonlySet<FollowUpBlockKey> = new Set<FollowUpBlockKey>([
   'responseStyle', 'formatting', 'reminder', 'whiteboard', 'steward', 'sender', 'mentions', 'messageLocation', 'sessionHistory', 'relatedTopics',
+  // 同 opening：仅宿主 policy 可隐藏；事件身份始终留在 user-role PTY。
+  'substitutePolicy',
 ]);
 
 /**
@@ -3394,7 +3470,8 @@ function buildFollowUpBlocksResult(
 
   // bare（transcript + solo）：裸文本 + `[附件]`/`[@提及]` 行，附件/提及已折进正文，
   // 下面的 sender / senderNote / attachments / mentions 块一并跳过；substitute 保留。
-  // hook 模式（#794 后续）：PTY 文本只保留用户正文，不再包 <user_message> 外壳。
+  // hook 模式（#794 后续）：PTY 文本只保留用户正文与未隐藏的 user-role 块
+  // （含 legacy substituteTarget），不再包 <user_message> 外壳。
   // 外壳的唯一作用是给 transcript 消费方（会话发现 / 标题提取）做结构标记，
   // 但会话发现的主防线是 collectBotmuxSessionIdentities 的按文件名排除（不依赖
   // transcript 内容），标题提取有 ?? rawContent 兜底，所以 hook 模式下可以去掉。
@@ -3552,17 +3629,6 @@ const PROMPT_HOOK_LOCAL_BACKENDS = new Set(['tmux', 'herdr', 'zellij', 'zmx', 'h
  *     `<BOT_HOME>/users/<owner>/claude/settings.json`）；
  *  7. （在调用点）存在权威 `turnId` 且 envelope 未超该 CLI 的上限（hook-envelope-budget.ts）。
  */
-/** Whether `text` begins with Claude Code's composer Bash-mode (`!`) or native
- *  slash-command (`/`) prefix once Claude-stripped invisible characters and
- *  leading whitespace are removed. Hook mode strips `<user_message>`, so any
- *  turn matching this predicate MUST fall back to inline `<user_message>` to
- *  prevent untrusted IM text from executing interactive `!` shell commands or
- *  native `/exit`/`/config`/`/clear` commands directly in the composer. */
-function startsWithCliComposerPrefix(text: string): boolean {
-  const trimmed = text.replace(CLAUDE_STRIPPED_INVISIBLE_RE, '').trimStart();
-  return trimmed.startsWith('!') || trimmed.startsWith('/');
-}
-
 type EnvelopeInjectionCfg = {
   promptInjection?: PromptInjection;
   cliId?: CliId;
@@ -4005,7 +4071,7 @@ function finalizeCliTurnInput(
   if (opts?.attachments?.length) {
     payload = { ...payload, attachments: opts.attachments.map(attachment => ({ ...attachment })) };
   }
-  if ((opts?.cliId === 'qodercli' || opts?.cliId === 'onlyloops' || opts?.cliId === 'linbo') && opts.attachments?.length) {
+  if ((opts?.cliId === 'qodercli' || opts?.cliId === 'onlyloops' || opts?.cliId === 'linbo' || opts?.cliId === 'arkloop') && opts.attachments?.length) {
     const localImages = extractLocalImagePaths(opts.attachments);
     if (localImages?.length) {
       payload = { ...payload, localImages };
@@ -4078,8 +4144,8 @@ function buildFollowUpCliInputUnmarked(
   // turnId 是 claim 的权威键：缺失时无法做 turn 绑定，回退 inline（避免 reminder 被
   // 剥离却无 sidecar 可领）。
   //
-  // #794 后续：sender/mentions 也搬进 hook envelope，PTY 文本只剩用户正文（+ role/
-  // summaryMemory 等稳定上下文）。模型经 system-reminder 仍看得到发送者与提及，
+  // #794 后续：sender/mentions 也搬进 hook envelope，PTY 文本只剩用户正文、未隐藏的
+  // user-role 块与稳定上下文。模型经 system-reminder 仍看得到发送者与提及，
   // 输入框不再出现 <user_message>/<sender>/<mentions> 标签。代价：hook 注入内容不落
   // transcript，insight 发送者归因对 hook 模式会话降级为「未知用户」（用户已确认接受）。
   const hookTurnId = opts?.turnId;
@@ -4091,9 +4157,11 @@ function buildFollowUpCliInputUnmarked(
       sessionId,
       stewardOnly: !!renderStewardContextBlock(opts?.larkAppId, opts?.chatId),
     })) {
-    const blocks = buildFollowUpBlocks(content, sessionId, opts, true);
-    // messageLocation 是宿主元数据，与 sender 同类：hook 模式下进 envelope，
-    // 输入框与 transcript 仍只有用户正文。
+    const blocks = splitSubstituteForHook(
+      buildFollowUpBlocks(content, sessionId, opts, true), opts.substituteTrigger, opts.mentions,
+    );
+    // messageLocation 是宿主元数据，与 sender 同类：hook 模式下进 envelope；
+    // 输入框与 transcript 保留用户正文及未隐藏的 user-role 块。
     const ptyText = blocks
       .filter((b) => !FOLLOW_UP_ENVELOPE_KEYS.has(b.key))
       .map((b) => b.text)
@@ -6404,6 +6472,57 @@ async function restoreActiveSessionsBeforeCapacityReady(
     }
 
     const tag = ds.session.sessionId.substring(0, 8);
+    // A read-only Codex App runner cannot inherit the old worker's MCP
+    // authority. Only replace an idle, delivered turn on its managed target.
+    // Leave in-flight and prepared dispatches to their existing recovery path.
+    const row = ds.session;
+    if (row.substituteReadOnly && row.cliId === 'codex-app'
+        && (backendType === 'tmux' || backendType === 'hc')
+        && row.lastTurn?.outcome === 'delivered' && row.lastTurn.turnId === row.lastCliInputTurnId
+        && !!row.lastTurn.turnId
+        && (!row.ordinaryTurnRecovery || (row.ordinaryTurnRecovery.status === 'completed'
+          && row.ordinaryTurnRecovery.currentTurnId === row.lastTurn.turnId))
+        && !preparedOwners.get(row.sessionId) && !hasProtectedSessionMutationOwnership(ds)
+        && !deploymentContinuationCandidate(row)) {
+      if (!stillOwnsRestoreRegistration(ds) || ds.worker) continue;
+      // Check the unfiltered store too: quarantined rows never enter the registry.
+      // Only the witnessed tmux path verifies the exact pane at destruction time.
+      const conflicts = (other: Session) => other.status === 'active' && other.sessionId !== row.sessionId
+        && (other.persistentBackendTarget?.sessionName === backendTarget.sessionName
+          || persistentSessionName(backendType, other.sessionId) === backendTarget.sessionName);
+      const shared = sessions.some(conflicts) || sessionStore.listSessions().some(conflicts)
+        || [...activeSessions.values()].some(other => other !== ds
+          && (conflicts(other.session) || persistentBackendTargetForSession(other)?.sessionName === backendTarget.sessionName));
+      let cwdReady = true;
+      if (row.workingDir) {
+        try { cwdReady = statSync(row.workingDir).isDirectory(); } catch { cwdReady = false; }
+      }
+      if (shared || !cwdReady || row.persistentBackendTarget !== backendTarget
+          || backendTarget.backendType !== 'tmux' || !backendTarget.socketName || row.nativeStatusRelayWitness !== undefined
+          || backendTarget.sessionName !== persistentSessionName(backendType, row.sessionId)
+          || probePersistentBackendTarget(backendTarget) !== 'exists') {
+        logger.warn(`[${tag}] Cannot confirm managed read-only backing; deferring restore`);
+        continue;
+      }
+      try {
+        if (sessionStore.getSession(row.sessionId) !== row || !stillOwnsRestoreRegistration(ds) || ds.worker
+            || !retireReadonlyPane(backendTarget, row)) {
+          logger.warn(`[${tag}] Unverified read-only pane or changed owner; deferring restore`);
+          continue;
+        }
+        if (probePersistentBackendTargetAfterKill(backendTarget) !== 'missing') {
+          logger.warn(`[${tag}] Read-only backing retirement unconfirmed; deferring restore`);
+          continue;
+        }
+      } catch (error) {
+        logger.warn(`[${tag}] Read-only backing retirement failed; deferring restore: ${String(error)}`);
+        continue;
+      }
+      logger.info(`[${tag}] Cold-resuming delivered read-only session without replay`);
+      missingBackend.add(ds);
+      toReattach.push(ds);
+      continue;
+    }
     logger.info(`[${tag}] ${backendType} session alive, queued for re-attach`);
     toReattach.push(ds);
     // A pending external import selects a new native target. Never reattach the
@@ -6803,6 +6922,18 @@ function activeCanonicalTakeoverUnsupportedReason(
   return undefined;
 }
 
+/** Reuse an already-materialized owner after its fenced re-claim. Reconcile the
+ * exact runtime object with canonical progress before it writes another snapshot. */
+export function reuseClaimedDurableActiveRemoteSession(
+  owner: DaemonSession, claimed: Session, persist?: (session: Session) => void,
+): { session: Session; owner: DaemonSession } {
+  synchronizeClaimedRemoteSession(owner.session, claimed);
+  // Re-claim is the retry boundary for a prior local write failure too. Skipping
+  // an unchanged live object would leave its older on-disk row stuck indefinitely.
+  persist?.(owner.session);
+  return { session: owner.session, owner };
+}
+
 /**
  * Materialize one already-active canonical Remote Runner Session on this
  * replica after the caller has acquired its distributed Session lease. The
@@ -6895,6 +7026,7 @@ export async function takeOverDurableActiveRemoteSession(
       };
     }
 
+    rememberRemoteCheckpoint(persisted, canonical);
     const ds: DaemonSession = {
       session: persisted,
       worker: null,
@@ -7419,6 +7551,21 @@ export function resolveScheduledTaskExecutionPosition(
   return task.scope !== 'chat' && task.rootMessageId ? 'topic' : 'top-level';
 }
 
+/** Save-time scope for model/effort validation. A loud new-topic/task fire
+ * publishes an om_ seed and therefore launches a thread; their silent deferred
+ * sessions stay chat-scoped. Top-level chat-mode promotions are revalidated at
+ * fire time once the real anchor and regular-group mode are known. */
+export function resolveScheduledTaskModelValidationScope(
+  task: Pick<ScheduledTask,
+    'executionPosition' | 'scope' | 'rootMessageId' | 'deliver' | 'silent' | 'resultDelivery'>,
+): 'thread' | 'chat' {
+  if (isSchedulePrivateDelivery(task.resultDelivery)) return 'chat';
+  if (resolveScheduledTaskScope(task) === 'thread') return 'thread';
+  const position = resolveScheduledTaskExecutionPosition(task);
+  return task.silent !== true && (position === 'new-topic' || position === 'task')
+    ? 'thread' : 'chat';
+}
+
 async function buildScheduledTargetNotice(params: {
   kind: 'chat' | 'thread';
   taskName: string;
@@ -7578,6 +7725,9 @@ export async function executeScheduledTask(
   const routeForFire = () => scheduleRoute(larkAppId, task.id, task.name + '\n' + effectivePrompt);
   const incompatible = (target?: DaemonSession) =>
     !privateDelivery && !!target && usesRoutedConversation(larkAppId, routeForFire(), target);
+  // The authenticated creator decides whose session at an anchor this fire uses.
+  const scheduledTrustedCaller = trustedCallerForScheduledTask(task, larkAppId);
+  const fireRoute = (at: string) => sessionBirthRoute(larkAppId, at, scheduledTrustedCaller);
 
   // --follow-active: keep the last landing point while a human holds it open;
   // otherwise re-target to where a human spoke most recently (persisting the
@@ -7603,7 +7753,7 @@ export async function executeScheduledTask(
       // A routed human topic is not an eligible landing point. Filter before
       // resolution so the next fire keeps a bot-only isolated topic.
       listCandidates: chatId => [...sessionStore.findActiveThreadSessionsByChat(chatId)].filter(candidate =>
-        !incompatible(activeSessions.get(sessionKey(candidate.rootMessageId, larkAppId)))),
+        !incompatible(activeSessions.get(fireRoute(candidate.rootMessageId).key))),
     });
 
   const larkClient = await import('../im/lark/client.js');
@@ -7674,9 +7824,9 @@ export async function executeScheduledTask(
     : resolveScheduledTaskExecutionPosition(task);
   // Keep scheduled work out of a manually selected group provider.
   const isolateSchedule = requestedPosition === 'top-level'
-    ? separateSchedule(larkAppId, task.chatId, routeForFire(), activeSessions.get(sessionKey(task.chatId, larkAppId)))
+    ? separateSchedule(larkAppId, task.chatId, routeForFire(), activeSessions.get(fireRoute(task.chatId).key))
     : requestedPosition === 'topic' && !!task.rootMessageId
-      && incompatible(activeSessions.get(sessionKey(task.rootMessageId, larkAppId)));
+      && incompatible(activeSessions.get(fireRoute(task.rootMessageId).key));
   const executionPosition = !privateDelivery && isolateSchedule ? 'new-topic' : requestedPosition;
   const followActiveFreshTopic = followActiveOpenedFreshTopic(taskBeforeFollowActive,
     executionPosition === 'new-topic' && isolateSchedule ? { ...task, executionPosition } : task);
@@ -7792,6 +7942,12 @@ export async function executeScheduledTask(
             `scheduled staged session ${staged.session.sessionId} lost its active registration`,
           );
         }
+        // A true-but-deferred start still holds the route, but already handed
+        // over its prompt. Do not replace its callback or fork the turn again.
+        if (!staged.initialStartPending || staged.session.scheduledRun?.runId !== runtime.runId
+          || staged.session.scheduledRun?.turnId !== scheduledTurnId
+          || (staged.scheduledStagedInput && staged.pendingPrompt === undefined)
+          || staged.session.queuedActivationPending) return 'deferred';
         try {
           await runtime.prepareTurnIdentity?.(staged, scheduledTurnId);
         } catch (err) {
@@ -7807,6 +7963,7 @@ export async function executeScheduledTask(
         // restores progress feedback (and an automatic retry keeps it hidden).
         applyProgressPolicy(staged.session);
         sessionStore.updateSession(staged.session);
+        const openingRoute = trackOpeningRoute(staged);
         try {
           if (!(await persistDispatch(staged))) {
             if (activeSessions.get(stagedKey) === staged) activeSessions.delete(stagedKey);
@@ -7846,14 +8003,17 @@ export async function executeScheduledTask(
           };
           const stagedPrompt = staged.scheduledStagedInput ?? rebuildStagedInput();
           refreshCliVersion(bot.config);
-          forkWorker(staged, stagedPrompt, scheduledTurnId);
+          if (openingRoute.fork(options => forkWorker(staged, stagedPrompt, scheduledTurnId, options))) {
+            noteTurnDispatched(staged, scheduledTurnId);
+          }
         } catch (err) {
           if (silent) disarmSilentScheduledTurn(staged, scheduledTurnId);
+          openingRoute.failFork(true);
           throw err;
         }
-        staged.initialStartPending = false;
         staged.pendingPrompt = undefined;
         staged.pendingPromptEnqueuedAt = undefined;
+        openingRoute.release();
         logger.info(
           `[scheduler] Task "${task.name}" (${task.id}) resumed staged session `
           + `${staged.session.sessionId} after refused admission`,
@@ -7862,7 +8022,6 @@ export async function executeScheduledTask(
       });
     }
   }
-  const scheduledTrustedCaller = trustedCallerForScheduledTask(task, larkAppId);
   const rawTopicTitle = task.topicTitle?.trim();
   const createsOwnTopic = executionPosition === 'new-topic' || executionPosition === 'task';
   const hasDynamicTopicTitle = !!rawTopicTitle
@@ -7913,7 +8072,7 @@ export async function executeScheduledTask(
 
   if (privateDelivery) {
     anchor = privateScheduleExecutionAnchor(task.id, executionPosition, scheduledTurnId);
-    isContinuation = executionPosition !== 'new-topic' && !!activeSessions.get(sessionKey(anchor, larkAppId));
+    isContinuation = executionPosition !== 'new-topic' && !!activeSessions.get(fireRoute(anchor).key);
   } else if (executionPosition === 'new-topic') {
     if (silent) {
       anchor = `schedule-run:${task.id}:${scheduledTurnId.slice(scheduledTurnId.lastIndexOf(':') + 1)}`;
@@ -7960,7 +8119,7 @@ export async function executeScheduledTask(
       // hidden session. The visible Lark root stays deferred until the first
       // botmux send; no seed message and no banner are posted.
       anchor = `schedule-task:${task.id}`;
-      isContinuation = !!activeSessions.get(sessionKey(anchor, larkAppId));
+      isContinuation = !!activeSessions.get(fireRoute(anchor).key);
     } else {
       // Two rootless snapshots admitted near-simultaneously (e.g. two run-now
       // clicks) must not each send a seed: distinct om_ anchors take different
@@ -7972,7 +8131,7 @@ export async function executeScheduledTask(
       // helper, so no lock-order inversion is possible.
       const firstFire = await withActiveSessionKeyLock(
         activeSessions,
-        sessionKey(`schedule-task:${task.id}`, larkAppId),
+        fireRoute(`schedule-task:${task.id}`).key,
         async () => {
           // Authority, not schedules.json: a sandboxed agent can write a root
           // into the projection and steer this fire into a topic of its choosing.
@@ -8026,7 +8185,7 @@ export async function executeScheduledTask(
       : resolveRegularGroupMode(larkAppId, task.chatId);
     // Keep banners required as real topic roots. Flat chats need no seed.
     const needsTopicRoot = chatMode === 'topic' || regularGroupMode === 'new-topic';
-    if ((silent || !needsTopicRoot) && busyOwner(activeSessions.get(sessionKey(task.chatId, larkAppId)))) {
+    if ((silent || !needsTopicRoot) && busyOwner(activeSessions.get(fireRoute(task.chatId).key))) {
       return 'deferred';
     }
     let topLevelTriggerId: string | undefined;
@@ -8075,13 +8234,13 @@ export async function executeScheduledTask(
       isContinuation = false;
     } else {
       anchor = task.chatId;
-      isContinuation = !!activeSessions.get(sessionKey(anchor, larkAppId));
+      isContinuation = !!activeSessions.get(fireRoute(anchor).key);
       if (topLevelTriggerId && chatMode === 'group' && regularGroupMode === 'shared') {
         sharedTopicRootId = topLevelTriggerId;
       }
     }
   } else {
-    if (task.rootMessageId && busyOwner(activeSessions.get(sessionKey(task.rootMessageId, larkAppId)))) {
+    if (task.rootMessageId && busyOwner(activeSessions.get(fireRoute(task.rootMessageId).key))) {
       return 'deferred';
     }
     // Without a banner there is no reply API call to enforce the stop policy.
@@ -8181,14 +8340,8 @@ export async function executeScheduledTask(
   const firePrompt = silent
     ? `${buildSilentScheduleHint(task.name, localeForBot(larkAppId))}\n\n${effectivePrompt}`
     : effectivePrompt;
-  // Per-task model / effort, resolved against the bot that is about to run it.
-  // Stale intent is dropped with a warning rather than failing the run.
-  const modelOverride = resolveScheduleModelOverride(task, bot.config);
-  for (const warning of modelOverride.warnings) {
-    logger.warn(`[scheduler] Task "${task.name}" (${task.id}): ${warning}`);
-  }
 
-  const key = sessionKey(anchor, larkAppId);
+  const { key, botReadOnly } = fireRoute(anchor);
   const freezeScheduledReplyTarget = (selected: DaemonSession): void => {
     // Receipt-only host delivery requires an exact frozen target for EVERY
     // scheduled turn, not only a shared-chat banner. Thread scope resolves the
@@ -8244,6 +8397,8 @@ export async function executeScheduledTask(
       }
     }
     if (existing) {
+      const failedOpeningRelease = releaseFailedOpeningOnInput(existing);
+      try {
       const reservedState = existing.pendingRepo
         ? 'pending_repo'
         : existing.pendingRepoCommitInFlight
@@ -8281,6 +8436,18 @@ export async function executeScheduledTask(
       const resumableOwner = isRelayableRealSession(existing)
         || !!existing.session.suspendedColdResume;
       if (isContinuation && resumableOwner) {
+        // This process is already running; resolve only for accurate logging,
+        // using the same immutable group snapshot that session actually owns.
+        const modelOverride = resolveScheduleModelOverride(task, bot.config, [{
+          chatId: existing.chatId,
+          scope: existing.scope ?? existing.session.scope ?? 'thread',
+          chatType: existing.chatType,
+          groupDefaultModelsSnapshot: existing.session.groupDefaultModels ?? null,
+          launchModel: resolveSessionLaunchModel(existing, bot.config),
+        }]);
+        for (const warning of modelOverride.warnings) {
+          logger.warn(`[scheduler] Task "${task.name}" (${task.id}): ${warning}`);
+        }
         // Model and effort are CLI process launch arguments, so a fire that
         // reuses this task's existing session runs on whatever that process
         // started with. Documented as fresh-spawn-only (ScheduledTask.model) and
@@ -8419,6 +8586,7 @@ export async function executeScheduledTask(
               scheduledTrustedCaller ? { trustedCaller: scheduledTrustedCaller } : {},
             )) {
               noteTurnDispatched(existing, scheduledTurnId);
+              failedOpeningRelease?.commit();
               settleFollowActiveSession();
               logger.info(`[scheduler] Task "${task.name}" injected into live session ${existing.session.sessionId}${silent ? ' (silent)' : ''}`);
               return 'dispatched';
@@ -8432,10 +8600,19 @@ export async function executeScheduledTask(
           throw new Error(`scheduled continuation lost active session ${existing.session.sessionId}`);
         }
         try {
-          if (forkWorker(existing, input, { resume: existing.hasHistory, turnId: scheduledTurnId })) {
+          const accepted = forkWorker(existing, input, { resume: existing.hasHistory, turnId: scheduledTurnId }, {
+            onAdmission(value) {
+              if (value === 'rejected') failedOpeningRelease?.rollback();
+              else if (value === 'accepted') failedOpeningRelease?.commit();
+              else failedOpeningRelease?.defer();
+            },
+          });
+          if (accepted) {
             noteTurnDispatched(existing, scheduledTurnId);
-          }
+            failedOpeningRelease?.defer();
+          } else failedOpeningRelease?.rollback();
         } catch (err) {
+          failedOpeningRelease?.rollback();
           if (silent) disarmSilentScheduledTurn(existing, scheduledTurnId);
           throw err;
         }
@@ -8452,8 +8629,12 @@ export async function executeScheduledTask(
       // fresh-topic collision preserves the occupant and lets the registration
       // CAS below report the loss observably.
       if (isContinuation && isDisposableCommandScratch(existing)) {
+        failedOpeningRelease?.commit();
         await closeSession(existing.session.sessionId);
         if (activeSessions.get(key) === existing) activeSessions.delete(key);
+      }
+      } finally {
+        failedOpeningRelease?.settle();
       }
     }
 
@@ -8467,6 +8648,7 @@ export async function executeScheduledTask(
     const runtimeScope: 'thread' | 'chat' = privateDelivery ? 'chat' : deferredFreshTopic
       ? 'chat'
       : scope === 'chat' && anchor !== task.chatId ? 'thread' : scope;
+    const executionChatId = privateDelivery ? anchor : task.chatId;
     // 个人助理模式：定时会话归 chat 的主人（私聊 = 建任务的人），cwd 固定在主人的 work/；
     // 群未认领 → 本次失败（宁可漏一次，也不在共享目录里起会话）。
     const assistantSpawn = resolveAssistantSpawn(larkAppId, task.chatId, task.chatType === 'p2p' ? 'p2p' : 'group',
@@ -8474,8 +8656,7 @@ export async function executeScheduledTask(
     if (assistantSpawn.kind === 'unclaimed') {
       throw new Error(`assistant mode: chat ${task.chatId} has no assistant owner; scheduled run refused`);
     }
-    const executionChatId = privateDelivery ? anchor : task.chatId;
-    const session = sessionStore.createSession(executionChatId, anchor, `${t('schedule.title_prefix', undefined, localeForBot(larkAppId))} ${task.name}`, task.chatType === 'p2p' ? 'p2p' : 'group', undefined, { source: 'schedule', creatorFacts: { receiverBot: larkAppId, kind: 'connector/service', stableId: 'botmux:scheduler', source: 'service', evidenceId: `schedule:${task.id}:${runtime?.runId ?? scheduledTurnId}` } });
+    const session = sessionStore.createSession(executionChatId, anchor, `${t('schedule.title_prefix', undefined, localeForBot(larkAppId))} ${task.name}`, task.chatType === 'p2p' ? 'p2p' : 'group', undefined, { source: 'schedule', botReadOnly, creatorFacts: { receiverBot: larkAppId, kind: 'connector/service', stableId: 'botmux:scheduler', source: 'service', evidenceId: `schedule:${task.id}:${runtime?.runId ?? scheduledTurnId}` } });
     if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
     const now = Date.now();
     session.larkAppId = larkAppId;
@@ -8508,10 +8689,6 @@ export async function executeScheduledTask(
       };
     }
     session.lastMessageAt = new Date(now).toISOString();
-    // Effort is persisted with the session (mirroring trigger-session): unlike
-    // the model it is not re-resolved from the bot on every spawn, so a later
-    // resume of this scheduled session must find it here.
-    if (modelOverride.reasoningEffort) session.reasoningEffort = modelOverride.reasoningEffort;
     sessionStore.updateSession(session);
     messageQueue.ensureQueue(anchor);
 
@@ -8532,10 +8709,6 @@ export async function executeScheduledTask(
       initialStartPending: true,
       pendingPrompt: firePrompt,
       pendingPromptEnqueuedAt: Date.now(),
-      // In-memory only, exactly like the trigger API's per-turn model: persisting
-      // it would let it outrank the bot's configured model for every later
-      // resume of this session (see resolveSessionLaunchModel).
-      ...(modelOverride.model ? { spawnModelOverride: modelOverride.model } : {}),
     };
     noteTurnStarted(ds, scheduledTurnId);
     freezeScheduledReplyTarget(ds);
@@ -8597,10 +8770,40 @@ export async function executeScheduledTask(
         await closeSession(session.sessionId);
         return 'deferred';
       }
+      // Settle model/effort after the last await, against the immutable group
+      // snapshot created above and the same live bot config used for this fork.
+      const liveBotCfg = getBot(larkAppId).config;
+      // Resolve the launch model on the real ds so launch-time routing (Codex
+      // defaultTasks backup route, pins, quota fallback) is included; the
+      // explicit task model path short-circuits inside the override resolver.
+      const launchModel = resolveSessionLaunchModel(ds, liveBotCfg);
+      const modelOverride = resolveScheduleModelOverride(task, liveBotCfg, [{
+        chatId: executionChatId,
+        scope: runtimeScope,
+        chatType: task.chatType === 'p2p' ? 'p2p' : 'group',
+        groupDefaultModelsSnapshot: session.groupDefaultModels ?? null,
+        launchModel,
+      }]);
+      for (const warning of modelOverride.warnings) {
+        logger.warn(`[scheduler] Task "${task.name}" (${task.id}): ${warning}`);
+      }
+      // Effort rides the durable session for later resumes; model stays a
+      // one-shot in-memory spawn override (mirroring trigger-session).
+      if (modelOverride.reasoningEffort) {
+        session.reasoningEffort = modelOverride.reasoningEffort;
+        sessionStore.updateSession(session);
+      }
+      if (modelOverride.model) ds.spawnModelOverride = modelOverride.model;
       if (openingRoute.fork(options => forkWorker(ds, prompt, scheduledTurnId, options))) noteTurnDispatched(ds, scheduledTurnId);
     } catch (err) {
       if (silent) disarmSilentScheduledTurn(ds, scheduledTurnId);
-      await releaseStartRefusedForMissingDir(ds, err);
+      // The scheduler treats an exception after dispatch admission as a
+      // terminal run failure. A pre-dispatch error still belongs to the same
+      // run's staged retry. Never replay the failed prompt as a follower.
+      if (openingRoute.forkThrew) {
+        const { isTerminalMissingWorkingDirError } = await import('./working-dir-recovery.js');
+        openingRoute.failFork(!!runtime?.runId || isTerminalMissingWorkingDirError(err));
+      }
       throw err;
     }
     ds.pendingPrompt = undefined;
@@ -8786,7 +8989,6 @@ export async function deliverOwnerBatchTurn(
       : undefined;
 
   refreshCliVersion(bot.config);
-  const key = sessionKey(anchor, larkAppId);
   if (input.resumeClosedSessionId
     && ![...activeSessions.values()].some(ds => ds.session.sessionId === input.resumeClosedSessionId)) {
     const resumed = await resumeSession(input.resumeClosedSessionId, activeSessions);
@@ -8794,9 +8996,16 @@ export async function deliverOwnerBatchTurn(
       throw new Error(`superagent adopt resume failed (${resumed.error})${resumed.activeSessionId ? `: occupied by ${resumed.activeSessionId}` : ''}`);
     }
   }
+  const requiredSessionId = input.expectedSessionId ?? input.resumeClosedSessionId;
+  // A turn addressed to one exact session keeps that session's own slot; any
+  // other turn goes where the caller's next message would.
+  const required = requiredSessionId === undefined ? undefined
+    : [...activeSessions.values()].find(ds => ds.session.sessionId === requiredSessionId
+      && ds.larkAppId === larkAppId && sessionAnchorId(ds) === anchor);
+  const birth = sessionBirthRoute(larkAppId, anchor, trustedCaller);
+  const key = required ? activeSessionKey(required) : birth.key;
   return withActiveSessionKeyLock(activeSessions, key, async () => {
     const existing = activeSessions.get(key);
-    const requiredSessionId = input.expectedSessionId ?? input.resumeClosedSessionId;
     if (requiredSessionId && existing?.session.sessionId !== requiredSessionId) {
       throw new Error('self_continue_session_changed');
     }
@@ -8919,6 +9128,7 @@ export async function deliverOwnerBatchTurn(
     const sharedTopicRootId = sharedRootFor(await postBanner());
     const session = sessionStore.createSession(chatId, anchor, input.sessionTitle, chatType, undefined, {
       source: 'ordinary-feishu', creatorFacts: creatorFactsFromTrustedCaller(larkAppId, trustedCaller, turnId),
+      botReadOnly: birth.botReadOnly,
     });
     const now = Date.now();
     session.larkAppId = larkAppId;
@@ -9045,7 +9255,8 @@ export async function deliverWorkflowNodeTurn(
   const { larkAppId, chatId, handoffMessageId: turnId } = input;
   const anchor = input.publishRoot;
   refreshCliVersion(bot.config);
-  const key = sessionKey(anchor, larkAppId);
+  // A node turn carries no proven sender, so it is a visitor's turn.
+  const { key, botReadOnly } = sessionBirthRoute(larkAppId, anchor);
   return withActiveSessionKeyLock(activeSessions, key, async () => {
     const existing = activeSessions.get(key);
     if (existing) {
@@ -9093,7 +9304,7 @@ export async function deliverWorkflowNodeTurn(
       }
     }
 
-    const session = sessionStore.createSession(chatId, anchor, input.sessionTitle, 'group', undefined, { source: 'ordinary-feishu' });
+    const session = sessionStore.createSession(chatId, anchor, input.sessionTitle, 'group', undefined, { source: 'ordinary-feishu', botReadOnly });
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.scope = 'thread';
@@ -9186,7 +9397,7 @@ export async function launchInternalTaskSession(input: InternalTaskSessionLaunch
   const blocked = (reason: string): InternalTaskSessionLaunchResult => ({ sessionId: input.sessionId, state: 'blocked', reason });
   if ((input.requiresOriginalUser && input.deployment !== 'local') || (input.deployment === 'local' && !input.prepareAuthority)) return blocked('original_user_authority_unavailable');
   if (!input.workingDir || !isAbsolute(input.workingDir) || !existsSync(input.workingDir) || !statSync(input.workingDir).isDirectory()) return blocked('internal_working_directory_unavailable');
-  const key = sessionKey(input.rootMessageId, input.larkAppId), turnId = input.binding.eventId;
+  const { key } = sessionBirthRoute(input.larkAppId, input.rootMessageId), turnId = input.binding.eventId;
   return withActiveSessionKeyLock(activeSessions, key, async () => {
     const existing = activeSessions.get(key);
     if (existing && existing.session.sessionId !== input.sessionId) return blocked('internal_topic_already_owned');
@@ -9491,6 +9702,8 @@ export interface SpawnDashboardSessionArgs {
   ownerUnionId?: string;
   /** 原始发起者；foreign-bot 无 owner 时仍保留给 report / 审计。 */
   creatorOpenId?: string;
+  /** 已认证的发起人，决定会话按机主还是按访客起。`ownerOpenId` 是分配出来的归属，不算证据；缺省按访客。 */
+  caller?: SessionBirthCaller;
 }
 
 /** 在新建的飞书群里为某个 bot 拉起一条 chat-scope 会话（dashboard「创建会话」用）。
@@ -9514,7 +9727,7 @@ export async function spawnDashboardSession(
   // chat-scope：锚点就是 chatId。先挡掉「同群同 bot 已有真会话」的撞键（会被
   // Map.set 覆盖而泄漏 worker）。queued 占位 / 纯 scratch 不算冲突。
   const anchor = chatId;
-  const key = sessionKey(anchor, larkAppId);
+  const { key, botReadOnly } = sessionBirthRoute(larkAppId, anchor, args.caller);
   const existing = activeSessions.get(key);
   if (existing && (existing.worker || existing.session.queued || existing.pendingRepo
     || existing.initialStartPending || existing.worktreeCreating || isRelayableRealSession(existing)
@@ -9583,7 +9796,7 @@ export async function spawnDashboardSession(
     }
 
     const resolvedTitle = args.title || deriveSessionTitleFromContent(content);
-    const session = sessionStore.createSession(chatId, bannerMessageId ?? chatId, resolvedTitle, 'group', undefined, { freezeCreator: true });
+    const session = sessionStore.createSession(chatId, bannerMessageId ?? chatId, resolvedTitle, 'group', undefined, { freezeCreator: true, botReadOnly });
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.scope = 'chat';
@@ -9752,10 +9965,10 @@ export async function createHeadlessSession(
   const headlessId = newHeadlessId();
   const chatId = headlessChatId(headlessId);
   const title = args.title?.trim() || 'Headless session';
-  const key = sessionKey(chatId, larkAppId);
+  const { key, botReadOnly } = sessionBirthRoute(larkAppId, chatId);
   const registered = await withActiveSessionKeyLock(activeSessions, key, () => {
     if (activeSessions.has(key)) return undefined;
-    const session = sessionStore.createSession(chatId, chatId, title, 'group', undefined, { freezeCreator: true });
+    const session = sessionStore.createSession(chatId, chatId, title, 'group', undefined, { freezeCreator: true, botReadOnly });
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
     session.larkAppId = larkAppId;

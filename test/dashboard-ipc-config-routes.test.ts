@@ -171,6 +171,9 @@ const CASES: readonly Case[] = [
   ['/api/bot-guest-tool-policy', JSON.stringify({ mode: 'readonly', readOnlyTools: ALL_READ_ONLY_TOOLS_OFF }), 200, {
     ok: true, sandbox: true, sandboxMode: 'readonly', guestToolPolicy: { mode: 'readonly', source: 'configured' }, readOnlyTools: ALL_READ_ONLY_TOOLS_OFF,
   }, { sandbox: 'readonly', guestToolPolicy: 'readonly', readOnlyTools: ALL_READ_ONLY_TOOLS_OFF }],
+  ['/api/bot-guest-tool-policy', JSON.stringify({ mode: 'guarded' }), 200, {
+    ok: true, sandbox: false, sandboxMode: 'off', guestToolPolicy: { mode: 'guarded', source: 'configured' },
+  }, { guestToolPolicy: 'guarded' }],
   ['/api/bot-guest-tool-policy', JSON.stringify({ mode: 'everything' }), 400, {
     ok: false, error: 'bad_guest_tool_policy',
   }],
@@ -874,6 +877,40 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(persistedBot()).not.toHaveProperty('sandbox');
   });
 
+  it('switches between approval and read-only without losing or keeping the wrong sandbox', async () => {
+    const start = (row: object) => {
+      writeFileSync(configPath, JSON.stringify([{ larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', ...row }]));
+      __testOnly_resetBotRegistry();
+      loadBotConfigs().forEach(registerBot);
+    };
+    // The Bot's own file sandbox is a separate choice and stays.
+    start({ sandbox: 'oncall' });
+    expect((await put('/api/bot-guest-tool-policy', JSON.stringify({ mode: 'guarded' }))).status).toBe(200);
+    expect(persistedBot()).toMatchObject({ sandbox: 'oncall', guestToolPolicy: 'guarded' });
+    // Read-only came with its own sandbox, which must not outlive it.
+    start({ sandbox: 'readonly', guestToolPolicy: 'readonly' });
+    expect((await put('/api/bot-guest-tool-policy', JSON.stringify({ mode: 'guarded' }))).status).toBe(409);
+    expect(persistedBot()).toMatchObject({ sandbox: 'readonly', guestToolPolicy: 'readonly' });
+    expect((await put('/api/bot-guest-tool-policy', JSON.stringify({ mode: 'guarded', confirmAccessExpansion: true }))).status).toBe(200);
+    expect(persistedBot()).toMatchObject({ guestToolPolicy: 'guarded' });
+    expect(persistedBot()).not.toHaveProperty('sandbox');
+  });
+
+  it('rejects a new tiered write while reading its persisted legacy value as readonly', async () => {
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', guestToolPolicy: 'tiered',
+    }]));
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(registerBot);
+    expect(persistedBot()).toMatchObject({ guestToolPolicy: 'tiered' });
+    const before = readFileSync(configPath, 'utf8');
+
+    const res = await put('/api/bot-guest-tool-policy', JSON.stringify({ mode: 'tiered' }));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ ok: false, error: 'guest_tool_policy_tiered_removed' });
+    expect(readFileSync(configPath, 'utf8')).toBe(before);
+  });
+
   it('enforces consent when the legacy sandbox route removes a read-only floor', async () => {
     writeFileSync(configPath, JSON.stringify([{
       larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', sandbox: 'readonly',
@@ -1310,6 +1347,30 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(persistedBot()).not.toHaveProperty('silentTurnReceipt');
     expect(getBot(APP_ID).config.silentTurnReceipt).toBeUndefined();
     expect(await shown()).toBe(true);
+  });
+
+  it('/api/bot-card-prefs silentTurnRecheck round-trips through PUT, disk and the defaults GET', async () => {
+    const shown = async (): Promise<unknown> => {
+      const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      expect(res.status).toBe(200);
+      return (await res.json()).silentTurnRecheck;
+    };
+    // Default off: an unset field projects as false.
+    expect(await shown()).toBe(false);
+
+    const on = await put('/api/bot-card-prefs', '{"silentTurnRecheck":true}');
+    expect(on.status).toBe(200);
+    expect(await on.json()).toMatchObject({ ok: true, silentTurnRecheck: true });
+    expect(persistedBot().silentTurnRecheck).toBe(true);
+    expect(getBot(APP_ID).config.silentTurnRecheck).toBe(true);
+    expect(await shown()).toBe(true);
+
+    const off = await put('/api/bot-card-prefs', '{"silentTurnRecheck":false}');
+    expect(off.status).toBe(200);
+    expect(await off.json()).toMatchObject({ ok: true, silentTurnRecheck: false });
+    expect(persistedBot()).not.toHaveProperty('silentTurnRecheck');
+    expect(getBot(APP_ID).config.silentTurnRecheck).toBeUndefined();
+    expect(await shown()).toBe(false);
   });
 
   it('/api/bot-card-prefs botToBotSerialInput tri-state round-trips through PUT, disk and the defaults GET', async () => {

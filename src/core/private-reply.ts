@@ -1,5 +1,6 @@
 import type { Session } from '../types.js';
 import { replyMessage, sendUserMessage } from '../im/lark/client.js';
+import { isLarkOutboundCancelledError, isLarkTransportDisabledError } from '../im/lark/outbound-cancel.js';
 import { readRoleReplyPrivately, readRolePrivateReplyNotice } from './role-resolver.js';
 import { pickTurnReplyTarget } from './reply-target.js';
 import { classifyStreamingCardPostError } from './streaming-card-post-slot.js';
@@ -26,7 +27,7 @@ export function privateReplyEnabled(s: Pick<ReplySession, 'larkAppId' | 'chatId'
 export async function sendPrivateReply(
   s: ReplySession, turnId: string | undefined, content: string, msgType = 'text', uuid?: string,
   options?: { senderOpenId?: string; senderIsBot?: boolean; failClosed?: boolean;
-    beforeWrite?: () => void | Promise<void>; responseKind?: TurnSendKind },
+    beforeWrite?: () => void | Promise<void>; onPossibleCommit?: () => void; responseKind?: TurnSendKind },
 ): Promise<string | undefined> {
   // 出口兜底：这里只往定时结果目标或提问人私聊发，卡片页脚的会话名换回短 ID。
   content = msgType === 'interactive' ? stripReplyFooterSessionName(content, replyFooterShortSessionId(s.sessionId)) : content;
@@ -41,10 +42,17 @@ export async function sendPrivateReply(
   let messageId: string;
   try {
     const args = [s.larkAppId!, sender, content, msgType, uuid] as const;
-    messageId = options?.beforeWrite
-      ? await sendUserMessage(...args, undefined, { beforeWrite: options.beforeWrite })
+    const dmOptions = options?.beforeWrite || options?.onPossibleCommit
+      ? {
+          ...(options.beforeWrite ? { beforeWrite: options.beforeWrite } : {}),
+          ...(options.onPossibleCommit ? { onPossibleCommit: options.onPossibleCommit } : {}),
+        }
+      : undefined;
+    messageId = dmOptions
+      ? await sendUserMessage(...args, undefined, dmOptions)
       : await sendUserMessage(...args);
   } catch (err) {
+    if (isLarkOutboundCancelledError(err) || isLarkTransportDisabledError(err)) throw err;
     // When the caller passed an explicit idempotency UUID and DM delivery ended
     // in a commit-unknown error (e.g. HTTP 500 code=2200 or timeout), never fall
     // open to the public group — the DM may already have landed under that UUID.

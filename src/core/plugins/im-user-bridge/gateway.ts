@@ -21,6 +21,7 @@ import {
   parseImUserBridgeAttachments,
   parseImUserBridgeEmojisResponse,
   parseImUserBridgeErrorBody,
+  parseImUserBridgeRetryAfterMs,
   parseImUserBridgeMembersResponse,
   parseImUserBridgeInboundPollRequest,
   parseImUserBridgeInboundPollResponse,
@@ -141,6 +142,7 @@ export type ImUserBridgeOperationFailure = {
   message: string;
   pluginId?: string;
   candidates?: string[];
+  retryAfterMs?: number;
 };
 
 export type ImUserBridgeMembersOutcome =
@@ -1529,10 +1531,12 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       }
       const rawBody = await readResponseTextLimited(response, inboundResponseMaxBytes, controller.signal);
       if (controller.signal.aborted || opts.signal?.aborted) return timeoutFailure(pluginId);
+      const retryAfterHeader = response.headers.get('retry-after');
       let parsedJson: unknown;
       try {
         parsedJson = JSON.parse(rawBody);
       } catch {
+        const retryAfterMs = response.ok ? undefined : parseImUserBridgeRetryAfterMs(undefined, retryAfterHeader, now());
         return {
           ok: false,
           status: response.ok ? 502 : mapUpstreamErrorStatus(response.status),
@@ -1541,6 +1545,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
             : `plugin_im_user_bridge_http_status:${response.status}`,
           message: '桥接插件返回了无法解析的入站响应',
           pluginId,
+          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
         };
       }
       if (!response.ok) {
@@ -1550,12 +1555,15 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
           '入站长轮询失败',
           secrets,
         );
+        const retryAfterMs = errBody.retryAfterMs
+          ?? parseImUserBridgeRetryAfterMs(undefined, retryAfterHeader, now());
         return {
           ok: false,
           status: mapUpstreamErrorStatus(response.status),
           code: errBody.code,
           message: errBody.message,
           pluginId,
+          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
         };
       }
       const result = parseImUserBridgeInboundPollResponse(parsedJson, platform, secrets);

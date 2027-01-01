@@ -148,7 +148,9 @@ vi.mock('../src/im/lark/card-handler.js', () => ({
 }));
 
 import { buildExternalEventTopicMessage, triggerSessionTurn } from '../src/core/trigger-session.js';
+import { trackOpeningRoute } from '../src/core/opening-route.js';
 import { parseBotConfigsFromText, registerBot, __testOnly_resetBotRegistry, LarkTransportDisabledError } from '../src/bot-registry.js';
+import { botReadOnlySessionRoutingAnchor } from '../src/core/bot-read-only-admission.js';
 import { sessionKey } from '../src/core/types.js';
 import { entryCreationKey } from '../src/core/thread-delivery-key.js';
 import { admitQueuedActivationTail, withActiveSessionKeyLock, __testOnly_sessionAgentConfig } from '../src/core/worker-pool.js';
@@ -231,16 +233,21 @@ describe('triggerSessionTurn rootMessageId target', () => {
       });
       return true;
     });
-    mockCreateSession.mockImplementation((chatId: string, rootMessageId: string, title: string, chatType: 'group' | 'p2p', _id: unknown, intent: any) => ({
-      sessionId: 'sess_new',
-      cliLaunchSnapshot: intent?.cliLaunchSnapshot,
-      chatId,
-      rootMessageId,
-      title,
-      chatType,
-      status: 'active',
-      createdAt: '2026-06-01T00:00:00.000Z',
-    }));
+    mockCreateSession.mockImplementation((chatId: string, rootMessageId: string, title: string, chatType: 'group' | 'p2p', _id: unknown, intent: any) => {
+      const groupDefaultModels = chatType === 'p2p'
+        ? undefined : mockGetBot()?.config?.groupDefaultModels?.[chatId];
+      return {
+        sessionId: 'sess_new',
+        cliLaunchSnapshot: intent?.cliLaunchSnapshot,
+        chatId,
+        rootMessageId,
+        title,
+        chatType,
+        status: 'active',
+        createdAt: '2026-06-01T00:00:00.000Z',
+        ...(groupDefaultModels ? { groupDefaultModels: structuredClone(groupDefaultModels) } : {}),
+      };
+    });
   });
 
   it('uses the connector default pool for a private chat even if its ID is listed in group overrides', async () => {
@@ -945,6 +952,36 @@ describe('triggerSessionTurn rootMessageId target', () => {
       expect(mockSendMessage).not.toHaveBeenCalled();
     });
 
+    it('with a visitor policy, joins the owner\'s session only for a turn the host attributes to the owner', async () => {
+      mockGetBot.mockReturnValue(undefined);
+      registerBot({
+        larkAppId: APP, larkAppSecret: 'x', cliId: 'claude-code', workingDir: '/tmp', allowedUsers: ['ou_owner'], guestToolPolicy: 'guarded',
+      } as never).resolvedAllowedUsers = ['ou_owner'];
+      const keyOf = (lane: 'unrestricted' | 'guarded') => sessionKey(botReadOnlySessionRoutingAnchor(ROOT, lane), APP);
+      const send = vi.fn();
+      const owned = existingDs({ worker: { killed: false, send } as never });
+      owned.session.readOnlySessionLane = 'unrestricted';
+      const activeSessions = new Map<string, DaemonSession>([[keyOf('unrestricted'), owned]]);
+
+      // An outside event, and a turn run as somebody else: both beside the owner's session.
+      expect(await triggerSessionTurn(request(), { larkAppId: APP, activeSessions })).toMatchObject({ ok: true });
+      expect(await triggerSessionTurn(runAsRequest({ rootMessageId: ROOT }), deps(activeSessions))).toMatchObject({ ok: true });
+      expect(send).not.toHaveBeenCalled();
+      expect([...activeSessions.keys()].sort()).toEqual([keyOf('guarded'), keyOf('unrestricted')].sort());
+      expect(mockCreateSession).toHaveBeenCalledTimes(1);
+      expect(mockCreateSession.mock.calls[0][5].botReadOnly.lane).toBe('guarded');
+
+      admit.mockResolvedValue({ ok: true, openId: 'ou_owner', unionId: 'on_owner' });
+      vi.mocked(resolveSender).mockResolvedValue({ openId: 'ou_owner', type: 'user', name: 'Owner' } as any);
+      // A webhook may run with the owner's identity, but its content comes from outside.
+      expect(await triggerSessionTurn(runAsRequest({ rootMessageId: ROOT }), {
+        ...deps(activeSessions), verifiedUserWebhook: true, webhookChatScope: [CHAT],
+      })).toMatchObject({ ok: true });
+      expect(send).not.toHaveBeenCalled();
+      expect(await triggerSessionTurn(runAsRequest({ rootMessageId: ROOT }), deps(activeSessions))).toMatchObject({ ok: true });
+      expect(send).toHaveBeenCalledTimes(1);
+    });
+
     const webhookRequest = (person: boolean, target: Partial<TriggerRequest['target']>, options: TriggerRequest['options']): TriggerRequest => {
       const req = runAsRequest(target, options);
       if (!person) delete req.runAs;
@@ -1278,6 +1315,107 @@ describe('triggerSessionTurn rootMessageId target', () => {
     expect(ds?.session.reasoningEffort).toBe('xhigh');
   });
 
+  it('validates an Antigravity effort-only trigger against the thread group default', async () => {
+    mockGetBot.mockReturnValue({
+      config: {
+        larkAppId: APP, cliId: 'antigravity', workingDir: '/tmp', model: 'gemini-3-pro',
+        groupDefaultModels: { [CHAT]: { antigravity: 'gemini-helium-low' } },
+      },
+      botName: 'Antigravity', botOpenId: 'ou_bot',
+    });
+    const req = request();
+    req.options = { reasoningEffort: 'high' };
+    const activeSessions = new Map<string, DaemonSession>();
+
+    const res = await triggerSessionTurn(req, { larkAppId: APP, activeSessions });
+
+    expect(res).toMatchObject({ ok: false, errorCode: 'bad_request' });
+    expect(mockCreateSession).not.toHaveBeenCalled();
+    expect(mockForkWorker).not.toHaveBeenCalled();
+  });
+
+  it('inherits model and effort from the same group snapshot when options are absent', async () => {
+    const botConfig = {
+      larkAppId: APP, cliId: 'codex' as const, workingDir: '/tmp',
+      model: 'gpt-6.2-sol', reasoningEffort: 'ultra' as const,
+      groupDefaultModels: {
+        [CHAT]: { codex: { model: 'gpt-5.6-luna', reasoningEffort: 'high' as const } },
+      },
+    };
+    mockGetBot.mockReturnValue({ config: botConfig, botName: 'Bot', botOpenId: 'ou_bot' });
+    const activeSessions = new Map<string, DaemonSession>();
+
+    const res = await triggerSessionTurn(request(), { larkAppId: APP, activeSessions });
+
+    expect(res).toMatchObject({ ok: true, action: 'queued' });
+    const ds = activeSessions.get(sessionKey(ROOT, APP))!;
+    expect(__testOnly_sessionAgentConfig(ds, botConfig)).toMatchObject({
+      model: 'gpt-5.6-luna', reasoningEffort: 'high',
+    });
+  });
+
+  it('revalidates after the topic-seed wait instead of reusing stale opening validation', async () => {
+    const botConfig = {
+      larkAppId: APP, cliId: 'antigravity' as const, workingDir: '/tmp', model: 'gemini-3-pro',
+      groupDefaultModels: { [CHAT]: { antigravity: 'gemini-3-pro' } },
+    };
+    mockGetBot.mockReturnValue({ config: botConfig, botName: 'Antigravity', botOpenId: 'ou_bot' });
+    mockSendMessage.mockImplementationOnce(async () => {
+      botConfig.groupDefaultModels[CHAT] = { antigravity: 'gemini-helium-low' };
+      return 'om_new_topic';
+    });
+    const req = request({ rootMessageId: undefined });
+    req.options = { reasoningEffort: 'high' };
+    const activeSessions = new Map<string, DaemonSession>();
+
+    const res = await triggerSessionTurn(req, { larkAppId: APP, activeSessions });
+
+    expect(res).toMatchObject({ ok: false, errorCode: 'bad_request' });
+    expect(mockCreateSession).not.toHaveBeenCalled();
+    expect(mockForkWorker).not.toHaveBeenCalled();
+  });
+
+  it('does not apply a thread group default to an ordinary chat-scope trigger', async () => {
+    mockGetChatMode.mockResolvedValue('group');
+    mockGetBot.mockReturnValue({
+      config: {
+        larkAppId: APP, cliId: 'antigravity', workingDir: '/tmp', model: 'gemini-3-pro',
+        regularGroupReplyMode: 'chat',
+        groupDefaultModels: { [CHAT]: { antigravity: 'gemini-helium-low' } },
+      },
+      botName: 'Antigravity', botOpenId: 'ou_bot',
+    });
+    const req = request({ rootMessageId: undefined });
+    req.options = { reasoningEffort: 'high' };
+    const activeSessions = new Map<string, DaemonSession>();
+
+    const res = await triggerSessionTurn(req, { larkAppId: APP, activeSessions });
+
+    expect(res).toMatchObject({ ok: true, action: 'queued' });
+    expect(activeSessions.get(sessionKey(CHAT, APP))?.session.reasoningEffort).toBe('high');
+  });
+
+  it('keeps an entry Agent default ahead of the group default for trigger validation', async () => {
+    mockGetBot.mockReturnValue({
+      config: {
+        larkAppId: APP, cliId: 'codex', backendType: 'tmux', workingDir: '/tmp', codexRpcInput: true,
+        groupDefaultModels: { [CHAT]: { antigravity: 'gemini-helium-low' } },
+      },
+      botName: 'Bot', botOpenId: 'ou_bot',
+    });
+    const req = request();
+    req.options = { reasoningEffort: 'high' };
+    const activeSessions = new Map<string, DaemonSession>();
+
+    const res = await triggerSessionTurn(req, {
+      larkAppId: APP, activeSessions,
+      connectorAgent: { kind: 'cli', selectionKey: 'antigravity' } as const,
+    });
+
+    expect(res).toMatchObject({ ok: true, action: 'queued' });
+    expect(activeSessions.get(sessionKey(ROOT, APP))?.session.reasoningEffort).toBe('high');
+  });
+
   it('stamps per-turn reasoningEffort onto a claude-code session', async () => {
     mockGetBot.mockReturnValue({
       config: { larkAppId: APP, cliId: 'claude-code', workingDir: '/tmp' },
@@ -1587,6 +1725,46 @@ describe('triggerSessionTurn rootMessageId target', () => {
       mode: 'thread', rootMessageId: 'om_new_topic',
     });
     expect(incumbent.session.replyThreadAliases?.om_new_topic).toBeDefined();
+  });
+
+  describe('failed opening replacement admission', () => {
+    function failedOpening(): DaemonSession {
+      const ds = existingDs({
+        worker: null, hasHistory: false, initialStartPending: true,
+        pendingPrompt: 'ORIGINAL_OPENING', scheduledStagedInput: { content: 'ORIGINAL_STRUCTURED' } as any,
+      });
+      const route = trackOpeningRoute(ds);
+      expect(() => route.fork(() => { throw new Error('original spawn failed'); })).toThrow('original spawn failed');
+      route.failFork();
+      return ds;
+    }
+
+    function sessionsFor(ds: DaemonSession): Map<string, DaemonSession> {
+      return new Map([[sessionKey(ROOT, APP), ds]]);
+    }
+
+    it('restores the old opening when the replacement fork throws before admission', async () => {
+      const ds = failedOpening();
+      mockForkWorker.mockImplementationOnce(() => { throw new Error('replacement spawn failed'); });
+      await expect(triggerSessionTurn(request(), { larkAppId: APP, activeSessions: sessionsFor(ds) }))
+        .rejects.toThrow('replacement spawn failed');
+      expect(ds.pendingPrompt).toBe('ORIGINAL_OPENING');
+      expect(ds.scheduledStagedInput).toEqual({ content: 'ORIGINAL_STRUCTURED' });
+      expect(ds.initialStartPending).toBe(true);
+    });
+
+    it('restores the old opening when a silently preparing replacement is rejected later', async () => {
+      const ds = failedOpening();
+      mockForkWorker.mockImplementationOnce((_target: DaemonSession, _input: unknown, _turn: unknown, options: any) => {
+        queueMicrotask(() => options.onAdmission('rejected'));
+        return true;
+      });
+      const result = await triggerSessionTurn(request(), { larkAppId: APP, activeSessions: sessionsFor(ds) });
+      expect(result).toMatchObject({ ok: true, action: 'queued' });
+      await vi.waitFor(() => expect(ds.pendingPrompt).toBe('ORIGINAL_OPENING'));
+      expect(ds.scheduledStagedInput).toEqual({ content: 'ORIGINAL_STRUCTURED' });
+      expect(ds.initialStartPending).toBe(true);
+    });
   });
 
   describe('shared regular group explicit topicMessage anchoring', () => {
@@ -1994,6 +2172,7 @@ describe('triggerSessionTurn rootMessageId target', () => {
       expect(webhookRes.ok).toBe(true);
       expect(incumbent.session.turnReplyContexts?.[webhookRes.triggerId!]).toEqual({
         target: { mode: 'thread', rootMessageId: 'om_webhook_seed' },
+        deliverySink: 'lark',
       });
       expect(incumbent.session.replyThreadAliases?.om_webhook_seed).toBeDefined();
 

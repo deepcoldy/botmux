@@ -12,6 +12,7 @@ import {
   type CreateAskInput,
   type PendingAsk,
 } from './ask-types.js';
+import type { AskCardClick } from './ask-broker.js';
 
 /** Receipt schema versions this build reads.
  * - 1: baseline receipt.
@@ -217,7 +218,10 @@ export function createExplicitAskContinuation(deps: {
   appId: string;
   register: (input: CreateAskInput) => Promise<AskResult>;
   canResume: (receipt: ExplicitAskReceipt) => boolean;
-  dispatch: (receipt: ExplicitAskReceipt, key: string) => Promise<boolean>;
+  /** `click`: who clicked the card and where it sits, when this process saw the click settle it. */
+  dispatch: (receipt: ExplicitAskReceipt, key: string, click?: AskCardClick) => Promise<boolean>;
+  /** The verified card click this exact result object came from, if any. */
+  cardClickFor?: (result: AskResult) => AskCardClick | undefined;
   onError: (error: unknown) => void;
   releaseHandoff?: (input: CreateAskInput) => void;
   hasHandoff?: (input: CreateAskInput) => boolean;
@@ -244,6 +248,8 @@ export function createExplicitAskContinuation(deps: {
   const running = new Map<string, Promise<AskResult>>();
   /** Receipts whose recovery turn is being dispatched right now. */
   const dispatching = new Set<string>();
+  /** Receipt key → the click. In memory only: a restart in between drops it. */
+  const cardClicks = new Map<string, AskCardClick>();
   let sweeping = false;
   const handoffMissing = (): AskResult => ({ kind: 'invalidated', reason: 'durable Ask handoff missing; do not reuse an old confirmation',
     selected: null, by: null, comment: null, timedOut: false });
@@ -375,6 +381,8 @@ export function createExplicitAskContinuation(deps: {
     const promise = deps.register(registerInput).then(result => {
       const receipt = read(key)!;
       write(key, withCard({ ...receipt, result: receipt.result ?? result, settledAt: receipt.settledAt ?? now() }));
+      const click = receipt.result ? undefined : deps.cardClickFor?.(result);
+      if (click) cardClicks.set(key, click);
       deps.releaseHandoff?.(frozenInput);
       return result;
     }).finally(() => running.delete(key));
@@ -485,6 +493,7 @@ export function createExplicitAskContinuation(deps: {
           const nativeGatewaySettled = isNativeGatewayReceipt(receipt) && receipt.result !== undefined;
           if (receipt.acknowledged || receipt.delivered || receipt.retirement && receipt.result?.kind === 'invalidated'
             || nativeGatewaySettled) {
+            cardClicks.delete(key);
             // A retirement recorded on an old settled decision restarts retention.
             const retainedSince = Math.max(receipt.settledAt ?? 0, receipt.retirement?.requestedAt ?? 0);
             if (now() - retainedSince >= CONSUMED_RECEIPT_RETENTION_MS) rmSync(pathFor(key), { force: true });
@@ -541,7 +550,10 @@ export function createExplicitAskContinuation(deps: {
           if (receipt.input.deliveryTarget || receipt.input.chatId.startsWith('doc:')) continue;
           dispatching.add(key);
           try {
-            if (await deps.dispatch(receipt, `ask-${key}`)) {
+            const click = cardClicks.get(key);
+            const sent = click
+              ? await deps.dispatch(receipt, `ask-${key}`, click) : await deps.dispatch(receipt, `ask-${key}`);
+            if (sent) {
               // Re-read: a normal claimant may have acknowledged during dispatch.
               write(key, { ...read(key)!, delivered: true });
             }

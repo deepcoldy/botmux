@@ -308,6 +308,8 @@ export default {
 
 Botmux 通过统一的 MCP Gateway 把当前会话启用的所有插件 MCP 聚合给 Agent。不同插件的工具重名时，Gateway 会自动加前缀区分。插件集合和凭证快照按 CLI 进程固定，改了启用状态或配置要新开会话。
 
+Codex（`codex`）和 Codex App（`codex-app`）使用同一个 Codex 目录时，共用 `config.toml` 中的 `[mcp_servers.botmux]` 入口。每个会话通过自己的 Gateway 连接调用插件，无需为 Codex App 单独注册 MCP 服务器。
+
 #### 可信调用身份
 
 当一轮对话由真实飞书用户触发时，Gateway 在转发 `tools/call` 时会附上一份**由宿主盖章、模型伪造不了**的调用身份，方便插件按人做权限控制或审计。

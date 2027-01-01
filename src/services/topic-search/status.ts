@@ -6,6 +6,7 @@ import { pidNotProvablyGone } from '../../utils/process-alive.js';
 import { openTopicIndex,sameRevision,sourceSchema,topicIndexPath,assertTopicIndexEngine } from './index-store.js';
 import { enumerateSources,sourceRevision,type SourceKind,type SourceStatus } from './sources.js';
 import { openReadonlySource } from './readonly-sqlite.js';
+import { GROUP_CONTEXT_READABLE_VERSIONS } from './group-context.js';
 import type { DatabaseSyncLike } from '../sqlite-compat.js';
 import { resolveFleetDaemonEnv } from '../../core/fleet-runtime.js';
 
@@ -25,7 +26,7 @@ function optionalCoverage(files: { path: string }[], kind: 'group_context'|'outp
   if (!files.length) return 'absent';
   const states: SourceStatus[] = [];
   for (const file of files) {
-    const source = openReadonlySource(file.path,kind === 'group_context' ? [1,2,3,4,5] : [0],kind === 'group_context' ? ['messages','chat_meta'] : ['outputs']);
+    const source = openReadonlySource(file.path,kind === 'group_context' ? GROUP_CONTEXT_READABLE_VERSIONS : [0],kind === 'group_context' ? ['messages','chat_meta'] : ['outputs']);
     if (source.status !== 'ready') { states.push(source.status); continue; }
     try { states.push(source.db.prepare(`SELECT 1 FROM ${kind === 'group_context' ? 'messages' : 'outputs'} LIMIT 1`).get() ? 'ready' : 'empty'); }
     catch { states.push('unreadable'); }

@@ -4,11 +4,68 @@ import {
   type MessageResource,
 } from '../im/lark/message-parser.js';
 import { buildHistoryMentionNames } from '../im/lark/history-mention-names.js';
+import {
+  isAbortCancellationError,
+  runBoundedOptionalRead,
+  type MessageListPartialGap,
+} from '../im/lark/message-list-recovery.js';
 import type { ExpandMergeForwardFn, ResolveMergedCardFn } from './quoted-render.js';
 import type { GuidanceTurn } from '../services/private-guidance.js';
 
 export const HISTORY_READ_USAGE = 'botmux history [--limit N] [--scope session|thread|chat|ambient] [--view full|index] [--query text] [--type text,interactive] [--since ISO] [--until ISO] [--with-card-json] [--session-id id]';
 export const QUOTED_READ_USAGE = 'botmux quoted <message_id> [<id> ...] [--raw] [--no-download] [--session-id id] (at most 20 ids)';
+
+/** Bounded optional-read budgets for on-demand `botmux history` enrichment and
+ *  root-timestamp / thread-id lookups so one stalled optional read never drops
+ *  already-fetched messages. */
+export const DEFAULT_HISTORY_DETAIL_TIMEOUT_MS = 5_000;
+export const DEFAULT_AMBIENT_ROOT_TIMEOUT_MS = 3_000;
+export const DEFAULT_THREAD_ROOT_RESOLVE_TIMEOUT_MS = 3_000;
+
+export interface HistoryPartialReadMetadata {
+  partialRead?: Omit<MessageListPartialGap, 'partial'>;
+  olderMessagesMayBeMissing?: true;
+  partialReadHint?: string;
+}
+
+export function isHistoryResultIncomplete(input: {
+  detailFailureCount: number;
+  hasPartialGap: boolean;
+  ambientRootUnavailable: boolean;
+}): boolean {
+  return input.detailFailureCount > 0 || input.hasPartialGap || input.ambientRootUnavailable;
+}
+
+export function buildHistoryPartialReadMetadata(
+  gap: MessageListPartialGap | undefined,
+  ambientRootUnavailable = false,
+): HistoryPartialReadMetadata {
+  if (!gap && !ambientRootUnavailable) return {};
+  const hints: string[] = [];
+  if (gap) {
+    hints.push(
+      `拉取第 ${gap.failedPage} 页更早消息时失败（${gap.reason}），已保留前 ${gap.pagesFetched} 页成功获取的近期消息；更早历史存在缺口，请勿将本结果当作完整话题，可稍后重试 \`botmux history\` 补读。`,
+    );
+  }
+  if (ambientRootUnavailable) {
+    hints.push('话题根消息时间戳暂不可读，本次 ambient 结果未按话题根创建时间截断，可稍后重试。');
+  }
+  return {
+    ...(gap ? {
+      partialRead: {
+        failedPage: gap.failedPage,
+        pagesFetched: gap.pagesFetched,
+        retainedCount: gap.retainedCount,
+        reason: gap.reason,
+        ...(gap.errorCode !== undefined ? { errorCode: gap.errorCode } : {}),
+        ...(gap.httpStatus !== undefined ? { httpStatus: gap.httpStatus } : {}),
+        retryable: true,
+      },
+      olderMessagesMayBeMissing: true as const,
+    } : {}),
+    ...(hints.length ? { partialReadHint: hints.join(' ') } : {}),
+  };
+}
 
 export { parseHistoryReadOptions } from '../core/history-read-options.js';
 export type { HistoryReadOptions } from '../core/history-read-options.js';
@@ -143,7 +200,9 @@ export async function readHistoryMessages(
   options: HistoryReadOptions,
   withCardJson: boolean,
   deps: { expandMergeForward: ExpandMergeForwardFn; resolveMergedCard: ResolveMergedCardFn },
+  readLimits?: { detailTimeoutMs?: number; signal?: AbortSignal },
 ) {
+  readLimits?.signal?.throwIfAborted();
   const candidates = raw.filter(message => {
     const time = Number(message.create_time);
     if (options.since !== undefined && (!Number.isFinite(time) || time < options.since)) return false;
@@ -152,8 +211,11 @@ export async function readHistoryMessages(
   });
   const detailFailures: string[] = [];
   const detailsDeferred: string[] = [];
+  const detailTimeoutMs = readLimits?.detailTimeoutMs;
+  const callerSignal = readLimits?.signal;
   const mentionNames = buildHistoryMentionNames(appId, candidates);
   const messages = (await mapHistoryReads(candidates, async rawMessage => {
+    callerSignal?.throwIfAborted();
     const numberer = createImgNumberer();
     let resources = extractResources(rawMessage.msg_type ?? 'text', rawMessage.body?.content ?? '', numberer);
     const parsed = parseApiMessage(rawMessage, numberer, {
@@ -171,7 +233,23 @@ export async function readHistoryMessages(
         && parsed.msgType === 'interactive'
         && formatACardMayOmitLinks(rawMessage.body?.content ?? '');
       if (parsed.msgType === 'interactive' && (requireCardDetail || hydrateFormatALinks)) {
-        const merged = await deps.resolveMergedCard(appId, parsed.messageId, createImgNumberer()).catch(() => null);
+        let merged: Awaited<ReturnType<ResolveMergedCardFn>> = null;
+        try {
+          merged = detailTimeoutMs || callerSignal
+            ? await runBoundedOptionalRead(
+                signal => deps.resolveMergedCard(appId, parsed.messageId, createImgNumberer(), {
+                  ...(detailTimeoutMs ? { timeoutMs: detailTimeoutMs } : {}),
+                  signal,
+                }),
+                detailTimeoutMs,
+                `history card detail ${parsed.messageId}`,
+                callerSignal,
+              )
+            : await deps.resolveMergedCard(appId, parsed.messageId, createImgNumberer());
+        } catch (err) {
+          if (isAbortCancellationError(err, callerSignal)) throw err;
+          merged = null;
+        }
         if (merged) {
           parsed.content = merged.text;
           resources = merged.resources;
@@ -186,13 +264,24 @@ export async function readHistoryMessages(
       }
       if (parsed.msgType === 'merge_forward') {
         try {
-          const expanded = await deps.expandMergeForward(appId, parsed.messageId, parsed, numberer);
+          const expanded = detailTimeoutMs || callerSignal
+            ? await runBoundedOptionalRead(
+                signal => deps.expandMergeForward(appId, parsed.messageId, parsed, numberer, undefined, undefined, {
+                  ...(detailTimeoutMs ? { timeoutMs: detailTimeoutMs } : {}),
+                  signal,
+                }),
+                detailTimeoutMs,
+                `history merge_forward ${parsed.messageId}`,
+                callerSignal,
+              )
+            : await deps.expandMergeForward(appId, parsed.messageId, parsed, numberer);
           resources = [...resources, ...expanded.extraResources];
           if (cardContentHasUpgradeFallback(parsed.content)) {
             deferred = true;
             detailFailures.push(parsed.messageId);
           }
-        } catch {
+        } catch (err) {
+          if (isAbortCancellationError(err, callerSignal)) throw err;
           deferred = true;
           detailFailures.push(parsed.messageId);
         }

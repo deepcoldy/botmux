@@ -56,6 +56,7 @@ export type ExpandMergeForwardFn = (
   numberer: ReturnType<typeof createImgNumberer>,
   initialDetail?: { items?: any[] },
   initialDetailFormat?: QuotedDetailFormat,
+  requestOptions?: { timeoutMs?: number; signal?: AbortSignal },
 ) => Promise<{ extraResources: MessageResource[] }>;
 
 /** Subset of resolveMergedCardContent used here (dependency-injected so tests
@@ -65,6 +66,7 @@ export type ResolveMergedCardFn = (
   larkAppId: string,
   messageId: string,
   numberer: ReturnType<typeof createImgNumberer>,
+  requestOptions?: { timeoutMs?: number; signal?: AbortSignal },
 ) => Promise<{ text: string; structuredContent: string; resources: MessageResource[] } | null>;
 
 export interface RenderedQuotedMessage extends LarkMessage {

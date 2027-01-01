@@ -4008,6 +4008,32 @@ describe('stripBotMentions', () => {
   it('@本 bot 后直接黏 CJK 正文仍剥掉（不得用字符边界误伤）', () => {
     expect(stripBotMentions('@Claude你好 /stop', [selfMention], SELF)).toBe('你好 /stop');
   });
+
+  it('匹配表格转义后的本 bot 名字，并保留他人身份与换行形式', () => {
+    const self = { name: 'Bot|Ops', openId: 'ou_bot' };
+    const other = { name: 'Bot|Ops', openId: 'ou_other_bot' };
+    const table = (cell: string) => [
+      '| C |',
+      '| --- |',
+      `| ${cell} |`,
+    ].join('\n');
+    const input = table('@Bot\\|Ops /status');
+
+    expect(stripBotMentions(input, [self], { botOpenId: 'ou_bot' }))
+      .toBe(table('/status'));
+    expect(stripBotMentions(input, [self, other], { botOpenId: 'ou_bot' }))
+      .toBe(input);
+    expect(stripBotMentions(input, [other], { botOpenId: 'ou_bot' }))
+      .toBe(input);
+
+    for (const [name, renderedName] of [
+      ['Bot\\Ops', '@Bot\\\\Ops'],
+      ['Bot\nOps', '@Bot<br>Ops'],
+    ] as const) {
+      expect(stripBotMentions(table(`${renderedName} /status`), [{ name, openId: 'ou_bot' }], { botOpenId: 'ou_bot' }))
+        .toBe(table('/status'));
+    }
+  });
 });
 
 // ─── stripCommandLaneMentions（两条 daemon 命令入口共用的命令车道归一化）─────
@@ -4312,6 +4338,32 @@ describe('resolveMentions & card <at id=...> tags', () => {
     const result = resolveMentions(text, mentions);
     expect(result).toBe('说 @Alice 好');
     expect(result).not.toContain('Carol');
+  });
+
+  it('closes positional fallback after a named mention_key binding regardless of tag order', () => {
+    const mentions = [
+      { key: '@_user_1', name: 'Alice', openId: 'ou_A' },
+      { key: '@_user_2', name: 'Carol', openId: 'ou_C' },
+    ];
+    expect(resolveMentions('<at id=ou_A mention_key=@_user_1></at> 说 <at id=ou_unknown></at> 好', mentions))
+      .toBe('@Alice 说 好');
+    expect(resolveMentions('<at id=ou_unknown></at> 说 <at id=ou_A mention_key=@_user_1></at> 好', mentions))
+      .toBe('说 @Alice 好');
+  });
+
+  it('keeps positional fallback for unkeyed tags in cross-app keyed/unkeyed cards', () => {
+    const mentions = [
+      { key: '@_user_1', name: 'Alice', openId: 'ou_receiver_A' },
+      { key: '@_user_2', name: 'Bob', openId: 'ou_receiver_B' },
+    ];
+    expect(resolveMentions(
+      '<at id=ou_sender_A mention_key=@_user_1></at> 和 <at id=ou_sender_B></at>',
+      mentions,
+    )).toBe('@Alice 和 @Bob');
+    expect(resolveMentions(
+      '<at id=ou_sender_A></at> 和 <at id=ou_sender_B mention_key=@_user_2></at>',
+      mentions,
+    )).toBe('@Alice 和 @Bob');
   });
 
   it('strips bare <at id=ou_xxx></at> tags in interactive events when mentions key is missing (undefined) (P2-2)', () => {

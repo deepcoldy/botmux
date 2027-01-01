@@ -1,6 +1,7 @@
 import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter, normalizeReplyFooterTemplate, type ReplyFooterPreferences } from './reply-footer.js';
 import { normalizeReactionEventTriggerConfig, type ReactionEventTriggerConfig } from '../im/lark/reaction-event.js';
 import { normalizeReplyFooterCost } from './reply-turn-cost.js';
+import { normalizeDocCommentDefaultChatId } from '../core/doc-comment-routing.js';
 /**
  * Per-bot card-behaviour preferences. Mirrors the brand-store / oncall-store
  * pattern: cross-process file lock + atomic write of bots.json, plus an
@@ -112,12 +113,17 @@ export interface BotCardPrefs extends ReplyFooterPreferences, MermaidSettings {
   claudeAdvisorButton: boolean;
   /** Prefer manual or CLI auto-summarized session title in streaming card headers. Default false; only true persists. */
   streamingCardAutoTitle: boolean;
+  /** Opt-in: asynchronously summarize each new topic in shared sessions via one-shot CLI call. Default false; only true persists. */
+  streamingCardSharedTopicAiTitle: boolean;
   pinStreamingCard: boolean;
   silentTurnReactions: boolean;
   /** Explicit-@ turns ending with BOTMUX_NOTHING_TO_SEND still post the
    * 「已处理完毕」 text receipt. Default true; only an explicit false persists.
    *  The required-reply-missing warning is unaffected. */
   silentTurnReceipt: boolean;
+  /** Person-addressed turns ending in deliberate silence trigger one recheck
+   *  turn. Default false; only an explicit true persists. */
+  silentTurnRecheck: boolean;
   receivedReactionEmoji: string | null;
   doneReactionEmoji: string | null;
   /** Feishu reaction-event wake-up trigger; absent/off means no event routing. */
@@ -232,6 +238,7 @@ export interface BotCardPrefs extends ReplyFooterPreferences, MermaidSettings {
   regularGroupMentionMode: 'always' | 'topic' | 'never' | 'ambient';
   /** 文档订阅新订阅默认评论触发范围（default 'mention-only'）。 */
   docSubscribeDefaultMode: 'mention-only' | 'all';
+  docCommentDefaultChatId: string;
   /** Explicit /summary records a project-local summary.md when enabled. */
   summaryMemory: boolean;
   /** Target path for summary memory. Relative paths resolve against the current project root. */
@@ -260,9 +267,11 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       claudeEffortApplyNow: c.claudeEffortApplyNow === true,
       claudeAdvisorButton: c.claudeAdvisorButton === true,
       streamingCardAutoTitle: c.streamingCardAutoTitle === true,
+      streamingCardSharedTopicAiTitle: c.streamingCardSharedTopicAiTitle === true,
       pinStreamingCard: c.pinStreamingCard === true,
       silentTurnReactions: c.silentTurnReactions === true,
       silentTurnReceipt: c.silentTurnReceipt !== false,
+      silentTurnRecheck: c.silentTurnRecheck === true,
       receivedReactionEmoji: readReactionEmoji(c.receivedReactionEmoji),
       doneReactionEmoji: readReactionEmoji(c.doneReactionEmoji),
       reactionEventTrigger: normalizeReactionEventTriggerConfig(c.reactionEventTrigger) ?? null,
@@ -318,6 +327,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       regularGroupMentionMode: c.regularGroupMentionMode === 'topic' || c.regularGroupMentionMode === 'never' || c.regularGroupMentionMode === 'ambient'
         ? c.regularGroupMentionMode : 'always',
       docSubscribeDefaultMode: c.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only',
+      docCommentDefaultChatId: c.docCommentDefaultChatId ?? '',
       summaryMemory: c.summaryMemory === true,
       summaryMemoryPath: typeof c.summaryMemoryPath === 'string' && c.summaryMemoryPath.trim() ? c.summaryMemoryPath.trim() : 'summary.md',
     };
@@ -336,9 +346,11 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       claudeEffortApplyNow: false,
       claudeAdvisorButton: false,
       streamingCardAutoTitle: false,
+      streamingCardSharedTopicAiTitle: false,
       pinStreamingCard: false,
       silentTurnReactions: false,
       silentTurnReceipt: true,
+      silentTurnRecheck: false,
       receivedReactionEmoji: null,
       doneReactionEmoji: null,
       reactionEventTrigger: null,
@@ -389,6 +401,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       regularGroupReplyMode: 'chat-topic',
       regularGroupMentionMode: 'always',
       docSubscribeDefaultMode: 'mention-only',
+      docCommentDefaultChatId: '',
       summaryMemory: false,
       summaryMemoryPath: 'summary.md',
     };
@@ -434,6 +447,11 @@ async function updateBotCardPrefsInternal(
   // Validate the whole submitted pair before entering the write transaction.
   // Omitted fields never clear existing (including legacy/custom) values.
   patch = { ...patch };
+  if (patch.docCommentDefaultChatId !== undefined) {
+    const chatId = normalizeDocCommentDefaultChatId(patch.docCommentDefaultChatId);
+    if (!chatId && patch.docCommentDefaultChatId !== '') return { ok: false, reason: 'invalid_doc_comment_default_chat_id' };
+    patch.docCommentDefaultChatId = chatId ?? '';
+  }
   const diagrams = mermaidPatch(patch);
   if (!diagrams) return { ok: false, reason: 'invalid_mermaid_settings' };
   if (patch.groupJoinStatusCardBody !== undefined) patch.groupJoinStatusCardBody = patch.groupJoinStatusCardBody.trim();
@@ -539,6 +557,9 @@ async function updateBotCardPrefsInternal(
   let committedTopicStartConfirm: boolean | undefined;
   let committedReplyCost: ReplyFooterPreferences['replyFooterCost'];
   let committedSilentTurnReceipt: boolean | undefined;
+  // Default-off opt-in: only an explicit true is persisted; publish the
+  // committed value in onCommitted for cross-entry (/botconfig) commit order.
+  let committedSilentTurnRecheck: boolean | undefined;
   const r = await rmwBotEntry<BotCardPrefs>(larkAppId, (entry) => {
     Object.assign(entry, diagrams);
     if (diagrams.replyCardMermaid === false) delete entry.replyCardMermaid;
@@ -567,9 +588,12 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'claudeEffortApplyNow', patch.claudeEffortApplyNow);
     apply(entry, 'claudeAdvisorButton', patch.claudeAdvisorButton);
     apply(entry, 'streamingCardAutoTitle', patch.streamingCardAutoTitle);
+    apply(entry, 'streamingCardSharedTopicAiTitle', patch.streamingCardSharedTopicAiTitle);
     apply(entry, 'pinStreamingCard', patch.pinStreamingCard);
     apply(entry, 'silentTurnReactions', patch.silentTurnReactions);
     applyDefaultTrue(entry, 'silentTurnReceipt', patch.silentTurnReceipt);
+    apply(entry, 'silentTurnRecheck', patch.silentTurnRecheck);
+    committedSilentTurnRecheck = entry.silentTurnRecheck === true ? true : undefined;
     // Capture the actual committed value for ordered memory publication in
     // onCommitted; a delayed older continuation must not resurrect false.
     committedSilentTurnReceipt = entry.silentTurnReceipt === false ? false : undefined;
@@ -671,6 +695,7 @@ async function updateBotCardPrefsInternal(
     applyMode(entry, 'regularGroupReplyMode', patch.regularGroupReplyMode);
     applyMention(entry, 'regularGroupMentionMode', patch.regularGroupMentionMode);
     applyDocMode(entry, 'docSubscribeDefaultMode', patch.docSubscribeDefaultMode);
+    applyStr(entry, 'docCommentDefaultChatId', patch.docCommentDefaultChatId);
     apply(entry, 'summaryMemory', patch.summaryMemory);
     applyStr(entry, 'summaryMemoryPath', patch.summaryMemoryPath);
     committedReactionEmojis = {
@@ -705,9 +730,11 @@ async function updateBotCardPrefsInternal(
         claudeEffortApplyNow: entry.claudeEffortApplyNow === true,
         claudeAdvisorButton: entry.claudeAdvisorButton === true,
         streamingCardAutoTitle: entry.streamingCardAutoTitle === true,
+        streamingCardSharedTopicAiTitle: entry.streamingCardSharedTopicAiTitle === true,
         pinStreamingCard: entry.pinStreamingCard === true,
         silentTurnReactions: entry.silentTurnReactions === true,
         silentTurnReceipt: entry.silentTurnReceipt !== false,
+        silentTurnRecheck: entry.silentTurnRecheck === true,
         receivedReactionEmoji: readReactionEmoji(entry.receivedReactionEmoji),
         doneReactionEmoji: readReactionEmoji(entry.doneReactionEmoji),
         reactionEventTrigger: entry.reactionEventTrigger ?? null,
@@ -768,6 +795,7 @@ async function updateBotCardPrefsInternal(
           ? entry.regularGroupMentionMode
           : 'always',
         docSubscribeDefaultMode: entry.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only',
+        docCommentDefaultChatId: normalizeDocCommentDefaultChatId(entry.docCommentDefaultChatId) ?? '',
         summaryMemory: entry.summaryMemory === true,
         summaryMemoryPath: typeof entry.summaryMemoryPath === 'string' && entry.summaryMemoryPath.trim() ? entry.summaryMemoryPath.trim() : 'summary.md',
       },
@@ -788,6 +816,7 @@ async function updateBotCardPrefsInternal(
     currentBot.config.topicStartConfirm = committedTopicStartConfirm;
     currentBot.config.replyFooterCost = committedReplyCost;
     currentBot.config.silentTurnReceipt = committedSilentTurnReceipt;
+    currentBot.config.silentTurnRecheck = committedSilentTurnRecheck;
   } }).catch(error => {
     if (error instanceof BrowserBridgeDisabledError) return { ok: false as const, reason: 'codex_browser_not_enabled' };
     throw error;
@@ -838,12 +867,18 @@ async function updateBotCardPrefsInternal(
   if (patch.streamingCardAutoTitle !== undefined) {
     bot.config.streamingCardAutoTitle = patch.streamingCardAutoTitle || undefined;
   }
+  if (patch.streamingCardSharedTopicAiTitle !== undefined) {
+    bot.config.streamingCardSharedTopicAiTitle = patch.streamingCardSharedTopicAiTitle || undefined;
+  }
   if (patch.pinStreamingCard !== undefined) {
     bot.config.pinStreamingCard = patch.pinStreamingCard || undefined;
   }
   if (patch.silentTurnReactions !== undefined) {
     bot.config.silentTurnReactions = patch.silentTurnReactions || undefined;
   }
+  // silentTurnRecheck is published in onCommitted in lock/commit order (same
+  // cross-entry overlap as silentTurnReceipt); a post-lock assignment here could
+  // resurrect a value a newer /botconfig commit already removed.
   // silentTurnReceipt is published in onCommitted in lock/commit order; writing
   // it here after unlock could let a delayed older card-prefs request overwrite
   // a newer /botconfig (or card-prefs) commit (cross-entry overlap regression).
@@ -989,6 +1024,9 @@ async function updateBotCardPrefsInternal(
   if (patch.docSubscribeDefaultMode !== undefined) {
     bot.config.docSubscribeDefaultMode = patch.docSubscribeDefaultMode === 'all' ? 'all' : undefined;
   }
+  if (patch.docCommentDefaultChatId !== undefined) {
+    bot.config.docCommentDefaultChatId = patch.docCommentDefaultChatId || undefined;
+  }
   if (patch.summaryMemory !== undefined) {
     bot.config.summaryMemory = patch.summaryMemory || undefined;
   }
@@ -1013,6 +1051,7 @@ async function updateBotCardPrefsInternal(
     `disableStreamingCard=${r.result.disableStreamingCard} ` +
     `hiddenStreamingCardButtons=${r.result.hiddenStreamingCardButtons.join(',') || '-'} ` +
     `streamingCardAutoTitle=${r.result.streamingCardAutoTitle} ` +
+    `streamingCardSharedTopicAiTitle=${r.result.streamingCardSharedTopicAiTitle} ` +
     `pinStreamingCard=${r.result.pinStreamingCard} ` +
     `silentTurnReactions=${r.result.silentTurnReactions} ` +
     `silentTurnReceipt=${r.result.silentTurnReceipt} ` +

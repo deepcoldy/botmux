@@ -1025,15 +1025,26 @@ describe('frozen reply context', () => {
 
     expect(frozenReplyContextForTurn(ds, 'om_a')).toEqual({
       target: { mode: 'thread', rootMessageId: 'om_root_a' },
+      deliverySink: 'lark',
       quoteTargetId: 'om_a',
       replyTargetSenderOpenId: 'ou_a',
       replyTargetSenderIsBot: false,
     });
     expect(frozenReplyContextForTurn(ds, 'om_b')).toEqual({
       target: { mode: 'thread', rootMessageId: 'om_root_b' },
+      deliverySink: 'lark',
       quoteTargetId: 'om_b',
       replyTargetSenderOpenId: 'ou_b',
       replyTargetSenderIsBot: true,
+    });
+
+    ds.session.turnReplyContexts!.om_a!.deliverySink = 'http_wait';
+    ds.session.turnReplyContexts!.om_a!.deliverySinkAttempt = 4;
+    rehomeReplyTargetState(ds as DaemonSession);
+
+    expect(ds.session.turnReplyContexts!.om_a).toMatchObject({
+      deliverySink: 'http_wait',
+      deliverySinkAttempt: 4,
     });
   });
 });

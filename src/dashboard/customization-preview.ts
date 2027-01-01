@@ -24,6 +24,7 @@ import {
   buildNewTopicBlocks,
   FOLLOW_UP_ENVELOPE_KEYS,
   newTopicHookEnvelope,
+  splitSubstituteForHook,
   type FollowUpBlockKey,
   type NewTopicBlockKey,
   type PromptPreviewTurnOverrides,
@@ -568,7 +569,7 @@ export function buildCustomizationPreview(input: {
       sessionBackendType: 'tmux' as const,
       substituteTrigger,
     };
-    const blocks = runWithPromptPreview({ state, skillBodies, onKey: (key, renderedText) => blockKeys.push({ key, text: renderedText }) }, () => stage === 'new'
+    const renderedBlocks = runWithPromptPreview({ state, skillBodies, onKey: (key, renderedText) => blockKeys.push({ key, text: renderedText }) }, () => stage === 'new'
       ? buildNewTopicBlocks(
         text, SAMPLE_SESSION_ID, scenario.cliId, undefined, attachments, mentions, availableBots,
         undefined, scope === 'wecom' ? undefined : { name: 'Preview Bot', openId: 'ou_preview_bot' },
@@ -582,6 +583,7 @@ export function buildCustomizationPreview(input: {
         mentions,
         sender: scope === 'wecom' ? undefined : SAMPLE_SENDER,
       }, hookMode));
+    const blocks = hookMode ? splitSubstituteForHook(renderedBlocks, substituteTrigger, mentions) : renderedBlocks;
     const resolveBlockKeys = makeBlockKeyResolver(catalog, stage, blockKeys);
     if (stage === 'new') {
       const typed = blocks as Array<{ key: NewTopicBlockKey; text: string }>;

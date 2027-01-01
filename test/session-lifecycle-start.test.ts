@@ -70,6 +70,7 @@ vi.mock('node:child_process', async (importOriginal) => {
 
 vi.mock('../src/services/hook-runner.js', () => ({
   emitHookEvent: (...args: unknown[]) => emitHookEventMock(...args),
+  hasOutboundHook: () => false,
 }));
 
 const offerSessionTagOnSpawnMock = vi.hoisted(() => vi.fn());
@@ -382,7 +383,7 @@ import { prepareFollowUpReforkInput } from '../src/core/session-manager.js';
 import { config } from '../src/config.js';
 import { logger } from '../src/utils/logger.js';
 import { botLocale, t as tr } from '../src/i18n/index.js';
-import { invalidateGlobalConfigCache, readGlobalConfig } from '../src/global-config.js';
+import { invalidateGlobalConfigCache, readGlobalConfig, writePersonalSubstituteConfig } from '../src/global-config.js';
 import { setLinkRefRuntime, type LinkRefRuntime } from '../src/services/link-ref-runtime.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { retireCodexAppDispatchAfterBackingMissing } from '../src/utils/codex-app-dispatch-ledger.js';
@@ -7922,9 +7923,11 @@ describe('Codex App clean-input feature gate', () => {
       'turn-steer-tail': { target: { mode: 'thread', rootMessageId: 'om_root' },
         requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted' },
     };
-    // Admit a plain-human steerable follow-up into the tail.
+    // Admit a plain-human steerable follow-up into the tail, including listener provenance.
+    const trustedCaller = { requestLarkAppId: 'app_test', requestUserOpenId: 'ou_requester',
+      senderType: 'user' as const, observedByListener: true as const };
     expect(sendWorkerInput(ds, { content: 'follow', codexAppSteerable: true }, 'turn-steer-tail', {
-      codexAppSteerable: true,
+      codexAppSteerable: true, trustedCaller,
     })).toBe(true);
     // The PERSISTED tail entry must carry the frozen flag (admit must not strip).
     const tailEntry = ds.session.queuedActivationTail?.find(e => e.turnId === 'turn-steer-tail');
@@ -7938,7 +7941,7 @@ describe('Codex App clean-input feature gate', () => {
     // both still carry the flag (promote exactInput + acceptCodexAppDispatch COPY).
     expect(ds.session.queuedActivationInput?.codexAppSteerable).toBe(true);
     expect(ds.session.codexAppDispatchLedger?.find(e => e.codexAppSteerable)).toMatchObject({
-      requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted',
+      requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted', trustedCaller,
     });
   });
 
@@ -8144,9 +8147,11 @@ describe('Codex App clean-input feature gate', () => {
       om_root: { target: { mode: 'thread', rootMessageId: 'om_root' },
         requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted' },
     };
-    forkWorker(ds, 'opening', { turnId: 'om_root' });
+    const trustedCaller = { requestLarkAppId: 'app_test', requestUserOpenId: 'ou_requester',
+      senderType: 'user' as const, observedByListener: true as const };
+    forkWorker(ds, 'opening', { turnId: 'om_root', trustedCaller });
     expect(ds.session.codexAppDispatchLedger?.[0]).toMatchObject({
-      turnId: 'om_root', requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted',
+      turnId: 'om_root', requesterOpenId: 'ou_requester', requesterIsBot: false, replyTargetSenderOpenId: 'ou_quoted', trustedCaller,
     });
   });
 
@@ -8173,7 +8178,10 @@ describe('Codex App clean-input feature gate', () => {
       'turn-b': { target: { mode: 'thread', rootMessageId: 'om_topic_b' } },
     };
 
-    expect(sendWorkerInput(ds, 'late A input', 'turn-a')).toBe(true);
+    const trustedCaller = { requestLarkAppId: 'app_test', requestUserOpenId: 'ou_requester',
+      senderType: 'user' as const, observedByListener: true as const };
+    expect(sendWorkerInput(ds, 'late A input', 'turn-a', { trustedCaller })).toBe(true);
+    expect(ds.session.codexAppDispatchLedger?.[0]?.trustedCaller).toEqual(trustedCaller);
     expect(ds.session.codexAppDispatchLedger?.[0]?.replyTarget)
       .toEqual({ mode: 'thread', rootMessageId: 'om_topic_a' });
     expect(ds.session.codexAppDispatchLedger?.[0]).toMatchObject({
@@ -15433,6 +15441,7 @@ describe('folded-turn reply relay', () => {
     config.session.dataDir = backgroundDataDir;
   });
   afterEach(() => {
+    vi.unstubAllEnvs();
     config.session.dataDir = previousDataDir;
     rmSync(backgroundDataDir, { recursive: true, force: true });
   });
@@ -15494,6 +15503,48 @@ describe('folded-turn reply relay', () => {
     expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
       type: 'absorbed_reply_delivered', turnId: 'om_task', replyUuid: 'om_task-a1',
     }));
+  });
+
+  it('never posts standalone Antigravity progress or follow-up cards for a personal substitute turn', async () => {
+    vi.useFakeTimers();
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(backgroundDataDir, 'config.json'));
+    const owner = 'ou_personal_antigravity_owner';
+    writePersonalSubstituteConfig({
+      enabled: true,
+      targetBotAppId: 'cli_antigravity',
+      transport: 'platform',
+      targets: [{ openId: owner }],
+    });
+    vi.mocked(getBot).mockImplementation(() => defaultBot({
+      cliId: 'antigravity', larkAppId: 'cli_antigravity', followUpReply: true,
+    }));
+    const policy = { personal: true, personalOwner: { openId: owner } };
+    const sessionReply = vi.fn(async () => 'om_source_forbidden');
+    const { worker } = forkWithReply({
+      larkAppId: 'cli_antigravity',
+      session: {
+        ...makeDs().session,
+        cliId: 'antigravity',
+        replyTargets: {
+          om_task: { updatedAt: new Date().toISOString(), substituteOwnerPolicy: policy },
+          om_followup: { updatedAt: new Date().toISOString(), substituteOwnerPolicy: policy },
+        },
+      },
+    }, sessionReply);
+    sessionReply.mockClear();
+
+    worker.emit('message', { ...reply('om_task', 'PRIVATE PROGRESS'), progress: true, antigravityProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+    worker.emit('message', { ...reply('om_followup', 'PRIVATE FOLLOW UP'), progress: true, backgroundProgress: true });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(sessionReply).not.toHaveBeenCalled();
+    for (const [turnId, replyUuid] of [['om_task', 'om_task-a1'], ['om_followup', 'om_followup-a1']]) {
+      expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'absorbed_reply_skipped', turnId, replyUuid,
+      }));
+    }
+    expect(worker.send.mock.calls.some(([msg]: any[]) => msg.type === 'absorbed_reply_delivered')).toBe(false);
   });
 
   it('stops retrying an ordinary Antigravity progress reply once followUpReply is turned off', async () => {

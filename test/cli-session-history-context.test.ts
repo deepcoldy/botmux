@@ -18,8 +18,8 @@ const operatorFollowUp = '后台确认：先跑已有产物的冒烟测试。';
 const groupFollowUp = '那下一步呢？';
 const start = Date.parse('2026-11-22T10:00:00+08:00');
 
-function feishuMessage(id: string, step: number, content: string) {
-  return { message_id: `om_${id}`, root_id: 'om_original', chat_id: 'oc_main',
+function feishuMessage(id: string, step: number, content: string, chatId: string = 'oc_main') {
+  return { message_id: `om_${id}`, root_id: 'om_original', chat_id: chatId,
     create_time: String(start + step), msg_type: 'text', body: { content: JSON.stringify({ text: content }) },
     sender: { id: 'ou_group_member', sender_type: 'user' } };
 }
@@ -93,7 +93,7 @@ it.each(['chat', 'thread'] as const)('recovers alternating Feishu and Dashboard 
     const containers = {
       'chat:oc_main': rows,
       'thread:omt_original': rows,
-      'chat:oc_other': [feishuMessage('other', 0, '另一个群的飞书消息')],
+      'chat:oc_other': [feishuMessage('other', 0, '另一个群的飞书消息', 'oc_other')],
     };
     const procStart = readProcessStartIdentity(process.pid);
     expect(procStart).toBeTruthy();

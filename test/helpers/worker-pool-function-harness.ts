@@ -4,18 +4,20 @@ import { groupContextSharingStatus } from '../../src/services/group-context-sett
 import { replyFooterPresentation } from '../../src/services/reply-card-render.js';
 import { resolveNamedSessionTitle } from '../../src/core/cli-auto-title.js';
 import { privateReplyEnabled } from '../../src/core/private-reply.js';
-import { fallbackTurnId } from '../../src/core/reply-target.js';
+import { fallbackTurnId, isPersonalSubstituteTurn } from '../../src/core/reply-target.js';
+import { personalSubstituteOwnerDmTarget } from '../../src/core/personal-substitute-owner-dm-card.js';
 import { recordInternalWorkerOutputException } from '../../src/services/internal-task-output-policy.js';
 import { InternalParentWaitStore } from '../../src/core/internal-parent-wait.js';
 import { beginDelivery, confirmDeliveryAdmission, deliveryAttemptCurrent, deliveryRows, latestDeliveryMatches, messageDeliveryCliSupported, noteDeliveryAdmissionAttempt, observeDelivery, pendingCancellation, rollbackDeliveryAdmissionAttempt } from '../../src/core/message-delivery.js';
 /** Execute a production closure with explicit host dependencies, matching the
  * worker-function harness while the pool still has no importable host seam. */
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import ts from 'typescript';
+import type ts from 'typescript';
+import { compiledSlice, typescript } from './source-slices.js';
 import { controllerForSession } from '../../src/core/session-controller.js';
 import { activeSessionKey, sessionAnchorId } from '../../src/core/types.js';
 import { larkToolIdentityEnabled } from '../../src/core/lark-tool-binding.js';
@@ -38,6 +40,7 @@ import { isStructuredNoticeProtocolMessage } from '../../src/services/structured
 import { hasProvenHandoffActor, resolveFinalOutputHandoffActor } from '../../src/services/final-output-handoff-store.js';
 import { nativeFinalPublicationContent } from '../../src/services/output-delivery-journal.js';
 import { ProtectedResultStore } from '../../src/services/protected-result-store.js';
+import { isLarkOutboundCancelledError, LarkOutboundCancelledError } from '../../src/im/lark/outbound-cancel.js';
 import { protectedResultEgressPolicy, protectedResultReadPolicy } from '../../src/core/plugins/mcp/result-egress-policy.js';
 import { recordSubstituteRouteReply } from '../../src/services/substitute-route-audit.js';
 import {
@@ -47,6 +50,7 @@ import {
   releaseBotRoundAdmittedTurnIfTracked,
 } from '../../src/services/bot-round-guard.js';
 import { substituteOwnerDeliveryDecision } from '../../src/core/reply-target.js';
+import { checkOutboundText, OUTBOUND_CHECK_TRANSPORT } from '../../src/core/outbound-check.js';
 import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../../src/core/substitute-owner-reply.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
 import { hasRecoverableActivationHead } from '../../src/core/deferred-schedule-settlement.js';
@@ -56,6 +60,7 @@ import { hasStructuredBridgeTurnTerminal } from '../../src/services/turn-termina
 import { ordinaryTurnRecoveryArmed } from '../../src/services/ordinary-turn-recovery.js';
 import { sessionCardSandboxMode } from '../../src/adapters/cli/sandbox-mode.js';
 import { fileSandboxOnlyMode } from '../../src/adapters/cli/file-sandbox-mode.js';
+import { withoutReplySecrets } from '../../src/core/guest-guard/secret-redaction.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
 import { scheduledResultDeliveryForTurn } from '../../src/core/schedule-result-delivery.js';
 import { hasPendingSessionTurns } from '../../src/core/session-turn-queue.js';
@@ -63,12 +68,23 @@ import { findScheduleRunTrigger } from '../../src/services/schedule-run-log-stor
 import { notifySessionClose } from '../../src/features/preview-card/lifecycle-hook.js';
 import { acceptQueuedRecoveryReplyCardHandoff } from '../../src/core/reply-card-turn-start.js';
 import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
+import {
+  recordTurnDeliverySink,
+  restoreTurnDeliverySink,
+  snapshotTurnDeliverySink,
+  syncTurnDeliverySinkFromLedger,
+} from '../../src/core/turn-absorption.js';
 import { recordGuidanceSteerSuccessor, recordLateGuidanceFailure, recordLateGuidanceFinal, recordSteeredGuidanceFailure, recordSteeredGuidanceFinal } from '../../src/services/private-guidance.js';
 import { resolveStaleWindowLaunchModel } from '../../src/core/card-runtime-identity.js';
 import { cancelQuotaFallbackChainSwitch } from '../../src/core/quota-fallback-switch-cancel.js';
 import { noteNextStepDirectSubmit } from '../../src/core/reply-card-turn-ownership.js';
 import { checkFinalOnlyRouterDelivery } from '../../src/core/superagent/final-delivery-guard.js';
 import { getBotBrand } from '../../src/bot-registry.js';
+import {
+  beginManagedTurnOriginPending,
+  noteManagedTurnPublication,
+  settleManagedTurnOriginPending,
+} from '../../src/core/managed-turn-epoch.js';
 
 /** Partial bot-registry mocks can omit getBotBrand; accessing the missing mock
  * export throws even under typeof, so resolve it defensively. */
@@ -138,6 +154,10 @@ const WORKER_POOL_WEAK_CONTAINERS: Record<string, () => WeakMap<object, any> | W
   // scope, so each fixture gets a fresh empty set (no worker is retiring).
   lifecycleRetiringWorkers: () => new WeakMap<object, any>(),
   latestWorkerRestartEpisodes: () => new WeakMap<object, number>(),
+  // Progress ordering helpers use per-session WeakMaps in worker-pool.ts. Keep
+  // epochs isolated to each sliced fixture while executing the real functions.
+  progressDeliveryStates: () => new WeakMap<object, any>(),
+  progressDeliveryTerminals: () => new WeakMap<object, any>(),
   // Startup-failure notice reset map (sandbox guidance PR): requestSessionRestart
   // writes through it inside the sliced restart closure; fixtures do not model
   // setupWorkerHandlers registration, so a fresh empty map makes the optional
@@ -157,6 +177,10 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   if (key === 'noteDeliveryAdmissionAttempt') return noteDeliveryAdmissionAttempt;
   if (key === 'rollbackDeliveryAdmissionAttempt') return rollbackDeliveryAdmissionAttempt;
   if (key === 'confirmDeliveryAdmission') return confirmDeliveryAdmission;
+  if (key === 'recordTurnDeliverySink') return recordTurnDeliverySink;
+  if (key === 'snapshotTurnDeliverySink') return snapshotTurnDeliverySink;
+  if (key === 'restoreTurnDeliverySink') return restoreTurnDeliverySink;
+  if (key === 'syncTurnDeliverySinkFromLedger') return syncTurnDeliverySinkFromLedger;
   // isWorkerReadyForSuspend (PR #5377) reads the restart coordinator fence;
   // scopes that do not model a restart have none in flight.
   if (key === 'isSessionRestartInFlight') return () => false;
@@ -249,12 +273,20 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   if (key === 'shouldEmitAntigravityBackgroundReply') return shouldEmitAntigravityBackgroundReply;
   if (key === 'sessionPromptInjection') return sessionPromptInjection;
   if (key === 'effectiveReplyDelivery') return effectiveReplyDelivery;
+  if (key === 'PROGRESS_ACTIVE_DELIVERY_STATE_MAX') return 256;
+  if (key === 'progressDeliveryKey') return scope[key] ??= loadWorkerPoolClosure(key, scope);
+  if (key === 'writeProgressDeliveryState'
+    || key === 'beginProgressDelivery' || key === 'progressDeliveryIsCurrent' || key === 'terminateProgressDelivery') {
+    return scope[key] ??= loadWorkerPoolFunction(key, scope);
+  }
   if (key === 'normalizeReplyFooter') return normalizeReplyFooter;
   if (key === 'resolveReplyFooterPolicy') return resolveReplyFooterPolicy;
   if (key === 'replyFooterPresentation') return replyFooterPresentation;
   if (key === 'resolveNamedSessionTitle') return resolveNamedSessionTitle;
   if (key === 'privateReplyEnabled') return privateReplyEnabled;
   if (key === 'fallbackTurnId') return fallbackTurnId;
+  if (key === 'isPersonalSubstituteTurn') return isPersonalSubstituteTurn;
+  if (key === 'personalSubstituteOwnerDmTarget') return personalSubstituteOwnerDmTarget;
   if (key === 'footerSessionNameForTurn') return scope[key] ??= loadWorkerPoolFunction(key, scope);
   if (key === 'footerTurnLeavesChat' || key === 'footerContextSharingForTurn' || key === 'sessionContextSharing') {
     return scope[key] ??= loadWorkerPoolFunction(key, scope);
@@ -268,6 +300,8 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
     return resolveHarnessBotBrand();
   }
   if (key === 'deliverAntigravityBackgroundCarriers') return scope[key] ??= loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
+  if (key === 'checkOutboundText') return checkOutboundText;
+  if (key === 'OUTBOUND_CHECK_TRANSPORT') return OUTBOUND_CHECK_TRANSPORT;
   if (key === 'ANTIGRAVITY_PROVIDER_DEDUP_MS') return ANTIGRAVITY_PROVIDER_DEDUP_MS;
   if (key === 'handoffAntigravityBackgroundDelivery') return handoffAntigravityBackgroundDelivery;
   if (key === 'readAntigravityBackgroundDelivery') return readAntigravityBackgroundDelivery;
@@ -288,6 +322,7 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   if (key === 'ordinaryTurnRecoveryArmed') return ordinaryTurnRecoveryArmed;
   if (key === 'sessionCardSandboxMode') return sessionCardSandboxMode;
   if (key === 'fileSandboxOnlyMode') return fileSandboxOnlyMode;
+  if (key === 'withoutReplySecrets') return withoutReplySecrets;
   // The absorbed_reply success path retires a card commentary note once the
   // same text is delivered standalone. Source-sliced delivery harnesses use
   // minimal ds fixtures without commentary state; no-op the helper here (the
@@ -296,6 +331,9 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   if (key === 'executionObserverSupported') return executionObserverSupported;
   if (key === 'contractTerminalStatus') return contractTerminalStatus;
   if (key === 'sameExecution') return sameExecution;
+  if (key === 'noteManagedTurnPublication') return noteManagedTurnPublication;
+  if (key === 'beginManagedTurnOriginPending') return beginManagedTurnOriginPending;
+  if (key === 'settleManagedTurnOriginPending') return settleManagedTurnOriginPending;
   if (key === 'sameRuntime') return sameRuntime;
   if (key === 'decideCodexAppSettlementActivationToken') return decideCodexAppSettlementActivationToken;
   if (key === 'isOrdinaryImExecutionConsumed') return isOrdinaryImExecutionConsumed;
@@ -341,6 +379,8 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   if (key === 'checkFinalOnlyRouterDelivery') return checkFinalOnlyRouterDelivery;
   if (key === 'nativeFinalPublicationContent') return nativeFinalPublicationContent;
   if (key === 'ProtectedResultStore') return ProtectedResultStore;
+  if (key === 'LarkOutboundCancelledError') return LarkOutboundCancelledError;
+  if (key === 'isLarkOutboundCancelledError') return isLarkOutboundCancelledError;
   // #5563: the plugin_result_delivery slice computes host readProtection via
   // these policy helpers; source slicing erases the module import, so wire the
   // real bindings instead of falling back to globalThis (undefined call hung
@@ -447,7 +487,8 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
 //
 // The real source file is immutable for a normal test process — the one test
 // that "writes" worker-pool.ts does so through memfs and seeds the identical
-// captured content — so the parsed SourceFile and the compiled wrapper
+// captured content — so the parsed SourceFile, the compiled slices
+// (source-slices.ts, shared across the processes of one run) and the wrapper
 // factories are safe to share. Each load still builds a fresh scope Proxy and
 // invokes the cached factory, so the extracted closure is a fresh per-scope
 // function and fixture isolation is unchanged.
@@ -455,22 +496,12 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
 const WORKER_POOL_SOURCE_PATH = fileURLToPath(
   new URL('../../src/core/worker-pool.ts', import.meta.url),
 );
-let workerPoolSourceFile: ts.SourceFile | undefined;
 const workerPoolFunctionFactories = new Map<string, (scope: Record<string, any>) => any>();
 const workerPoolClosureFactories = new Map<string, (scope: Record<string, any>) => any>();
 
-/** Cached TS AST of src/core/worker-pool.ts shared by every source-slice loader. */
-export function getWorkerPoolSourceFile(): ts.SourceFile {
-  if (!workerPoolSourceFile) {
-    workerPoolSourceFile = ts.createSourceFile(
-      'worker-pool.ts',
-      readFileSync(WORKER_POOL_SOURCE_PATH, 'utf8'),
-      ts.ScriptTarget.Latest,
-      true,
-      ts.ScriptKind.TS,
-    );
-  }
-  return workerPoolSourceFile;
+/** Compiled JavaScript for a slice of worker-pool.ts; `key` identifies the slice. */
+export function workerPoolSlice(key: string, compile: (source: ts.SourceFile) => string): string {
+  return compiledSlice(WORKER_POOL_SOURCE_PATH, key, module => compile(module.ast));
 }
 
 function createPoolScopeProxy(scope: Record<string, any>): Record<string, any> {
@@ -484,12 +515,14 @@ function createPoolScopeProxy(scope: Record<string, any>): Record<string, any> {
 function getPoolFunctionFactory(name: string): (scope: Record<string, any>) => any {
   let factory = workerPoolFunctionFactories.get(name);
   if (!factory) {
-    const source = getWorkerPoolSourceFile();
-    const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
-    if (!declaration) throw new Error(`Missing pool function: ${name}`);
-    const compiled = ts.transpileModule(declaration.getText(source).replace(/^export\s+/, ''), {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-    }).outputText;
+    const compiled = workerPoolSlice(`function:${name}`, source => {
+      const ts = typescript();
+      const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
+      if (!declaration) throw new Error(`Missing pool function: ${name}`);
+      return ts.transpileModule(declaration.getText(source).replace(/^export\s+/, ''), {
+        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+      }).outputText;
+    });
     factory = new Function('scope', `with (scope) { ${compiled}; return ${name}; }`) as (
       scope: Record<string, any>,
     ) => any;
@@ -509,17 +542,19 @@ export function loadWorkerPoolFunction<T extends (...args: any[]) => any>(
 export function loadWorkerPoolClosure<T extends (...args: any[]) => any>(name: string, scope: Record<string, any>): T {
   let factory = workerPoolClosureFactories.get(name);
   if (!factory) {
-    const source = getWorkerPoolSourceFile();
-    let declaration: ts.VariableDeclaration | undefined;
-    const visit = (node: ts.Node): void => {
-      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) declaration = node;
-      ts.forEachChild(node, visit);
-    };
-    visit(source);
-    if (!declaration) throw new Error(`Missing pool closure: ${name}`);
-    const compiled = ts.transpileModule(`const ${declaration.getText(source)};`, {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-    }).outputText;
+    const compiled = workerPoolSlice(`closure:${name}`, source => {
+      const ts = typescript();
+      let declaration: ts.VariableDeclaration | undefined;
+      const visit = (node: ts.Node): void => {
+        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) declaration = node;
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+      if (!declaration) throw new Error(`Missing pool closure: ${name}`);
+      return ts.transpileModule(`const ${declaration.getText(source)};`, {
+        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+      }).outputText;
+    });
     factory = new Function('scope', `with (scope) { ${compiled}; return ${name}; }`) as (
       scope: Record<string, any>,
     ) => any;

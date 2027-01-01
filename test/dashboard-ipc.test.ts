@@ -66,6 +66,7 @@ import * as asyncTriggerStore from '../src/services/async-trigger-store.js';
 import * as sandboxStore from '../src/services/sandbox-store.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import * as scheduler from '../src/core/scheduler.js';
+import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
 import { scheduleSupportLines } from '../src/core/schedule-followup.js';
 import * as botRegistry from '../src/bot-registry.js';
 import { sanitizeLocalAddressText } from '../src/im/lark/local-address-policy.js';
@@ -6489,6 +6490,137 @@ describe('GET /api/sessions', () => {
     }
   });
 
+  it('posts the resume notice but no card write when an owner-DM conflict preserves the current card', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-resume-preserved-'));
+    const previousDir = config.session.dataDir;
+    const previousRegistry = workerPool.getActiveSessionsRegistry();
+    const registry = new Map<string, any>();
+    const replySpy = vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_resume_notice' as any);
+    const deleteSpy = vi.spyOn(larkClient, 'deleteMessage').mockResolvedValue(true as any);
+    const appId = 'cli_resume_preserved';
+    try {
+      config.session.dataDir = dir;
+      registerBot({ larkAppId: appId, larkAppSecret: 'secret', cliId: 'claude-code' });
+      setLarkAppId(appId);
+      sessionStore.init(appId);
+      workerPool.setActiveSessionsRegistry(registry);
+      const row = sessionStore.createSession('oc_resume_preserved', 'om_resume_preserved', 'Preserved task', 'group');
+      Object.assign(row, {
+        larkAppId: appId,
+        cliId: 'claude-code',
+        scope: 'thread',
+        workingDir: dir,
+        streamCardId: 'om_owner_closed',
+        streamCardNonce: 'runtime-conflict-nonce',
+        ownerDmStreamCard: {
+          messageId: 'om_owner_closed', turnId: 'om_owner_turn', ownerOpenId: 'ou_owner', nonce: 'persisted-proof-nonce',
+        },
+      });
+      sessionStore.updateSession(row);
+      sessionStore.closeSession(row.sessionId);
+
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const response = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/${row.sessionId}/resume`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ reconcileStreamingCard: true }),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, sessionId: row.sessionId });
+      await vi.waitFor(() => expect(replySpy).toHaveBeenCalledTimes(1));
+
+      // The generic text notice is the only public write. The conflicted private
+      // card keeps its exact runtime and durable identities without a successor.
+      expect(replySpy).toHaveBeenCalledWith(appId, row.rootMessageId, expect.any(String), 'text', true);
+      expect(replySpy.mock.calls.filter(call => call[3] === 'interactive')).toHaveLength(0);
+      expect(deleteSpy).not.toHaveBeenCalled();
+      const resumed = registry.get(sessionKey(row.rootMessageId, appId));
+      expect(resumed).toMatchObject({
+        streamCardId: 'om_owner_closed', streamCardNonce: 'runtime-conflict-nonce',
+        session: { status: 'active' },
+      });
+      expect(sessionStore.getSessionFresh(row.sessionId)).toMatchObject({
+        status: 'active', streamCardId: 'om_owner_closed', streamCardNonce: 'runtime-conflict-nonce',
+        ownerDmStreamCard: { messageId: 'om_owner_closed', nonce: 'persisted-proof-nonce' },
+      });
+    } finally {
+      replySpy.mockRestore();
+      deleteSpy.mockRestore();
+      if (handle) await handle.close();
+      handle = null;
+      workerPool.setActiveSessionsRegistry(previousRegistry);
+      sessionStore.init('test-app');
+      config.session.dataDir = previousDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('stays silent when close wins between resume announcement and owner-DM preservation', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-resume-preserved-close-race-'));
+    const previousDir = config.session.dataDir;
+    const previousRegistry = workerPool.getActiveSessionsRegistry();
+    const registry = new Map<string, any>();
+    const replySpy = vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_resume_notice' as any);
+    const deleteSpy = vi.spyOn(larkClient, 'deleteMessage').mockResolvedValue(true as any);
+    const appId = 'cli_resume_preserved_close_race';
+    let closeRace: Promise<unknown> | null = null;
+    let offEvents: (() => void) | undefined;
+    try {
+      config.session.dataDir = dir;
+      registerBot({ larkAppId: appId, larkAppSecret: 'secret', cliId: 'claude-code' });
+      setLarkAppId(appId);
+      sessionStore.init(appId);
+      workerPool.setActiveSessionsRegistry(registry);
+      const row = sessionStore.createSession('oc_resume_close_race', 'om_resume_close_race', 'Close race task', 'group');
+      Object.assign(row, {
+        larkAppId: appId,
+        cliId: 'claude-code',
+        scope: 'thread',
+        workingDir: dir,
+        streamCardId: 'om_owner_close_race',
+        streamCardNonce: 'runtime-conflict-nonce',
+        ownerDmStreamCard: {
+          messageId: 'om_owner_close_race', turnId: 'om_owner_turn', ownerOpenId: 'ou_owner', nonce: 'persisted-proof-nonce',
+        },
+      });
+      sessionStore.updateSession(row);
+      sessionStore.closeSession(row.sessionId);
+
+      // resumeSession announces the reactivated row immediately before returning
+      // to the route. Win the lifecycle race from that real announcement, before
+      // reconcileResumedStreamingCard classifies the conflicted owner-DM card.
+      offEvents = dashboardEventBus.subscribe(event => {
+        if (event.type === 'session.spawned' && event.body?.session?.sessionId === row.sessionId && !closeRace) {
+          closeRace = workerPool.closeSession(row.sessionId, { awaitWorkerExit: false });
+        }
+      });
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const response = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/${row.sessionId}/resume`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ reconcileStreamingCard: true }),
+      });
+      expect(response.status).toBe(200);
+      expect(closeRace).not.toBeNull();
+      if (closeRace) await closeRace;
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(sessionStore.getSessionFresh(row.sessionId)?.status).toBe('closed');
+      expect(replySpy).not.toHaveBeenCalled();
+      expect(deleteSpy).not.toHaveBeenCalled();
+    } finally {
+      offEvents?.();
+      replySpy.mockRestore();
+      deleteSpy.mockRestore();
+      if (handle) await handle.close();
+      handle = null;
+      workerPool.setActiveSessionsRegistry(previousRegistry);
+      sessionStore.init('test-app');
+      config.session.dataDir = previousDir;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('clears the startup restore-failure marker on close then resume so the stale label cannot return', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-restore-failure-lifecycle-'));
     const previousDir = config.session.dataDir;
@@ -9157,6 +9289,122 @@ describe('POST/PATCH /api/schedules — per-task model & effort', () => {
       const res = await create(base, { reasoningEffort: 'ultra' });
       expect(res.status).toBe(400);
       expect((await res.json()).field).toBe('reasoningEffort');
+    });
+  });
+
+  it('validates an effort-only new-topic task against every target group default', async () => {
+    await withServer('antigravity', 'gemini-3-pro', async base => {
+      getBot(APP).config.groupDefaultModels = {
+        oc_target: { antigravity: 'gemini-helium-low' },
+        oc_other: { antigravity: 'gemini-3-pro' },
+      };
+      const before = scheduleStore.listTasks(APP);
+      const body = {
+        chatIds: ['oc_target', 'oc_other'], executionPosition: 'new-topic', reasoningEffort: 'high',
+      };
+      const rejected = await create(base, body);
+      expect(rejected.status).toBe(400);
+      expect((await rejected.json()).field).toBe('reasoningEffort');
+      expect(scheduleStore.listTasks(APP)).toEqual(before);
+
+      getBot(APP).config.groupDefaultModels.oc_target = { antigravity: 'gemini-4-neon' };
+      const accepted = await create(base, body);
+      expect(accepted.status).toBe(200);
+      expect((await accepted.json()).task.reasoningEffort).toBe('high');
+    });
+  });
+
+  it('does not apply group defaults to a silent deferred new-topic save', async () => {
+    await withServer('antigravity', 'gemini-3-pro', async base => {
+      getBot(APP).config.groupDefaultModels = {
+        oc_target: { antigravity: 'gemini-helium-low' },
+      };
+      const res = await create(base, {
+        executionPosition: 'new-topic', silent: true, reasoningEffort: 'high',
+      });
+      expect(res.status).toBe(200);
+      expect((await res.json()).task.reasoningEffort).toBe('high');
+    });
+  });
+
+  it('PATCH validates the settled silent/scope fields together with effort', async () => {
+    await withServer('antigravity', 'gemini-3-pro', async base => {
+      getBot(APP).config.groupDefaultModels = {
+        oc_target: { antigravity: 'gemini-helium-low' },
+      };
+      const created = await create(base, { executionPosition: 'new-topic', silent: true });
+      const task = (await created.json()).task;
+      const patch = (body: Record<string, unknown>) => fetch(`${base}/api/schedules/${task.id}`, {
+        method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      });
+
+      const rejected = await patch({ silent: false, reasoningEffort: 'high' });
+      expect(rejected.status).toBe(400);
+      expect((await rejected.json()).field).toBe('reasoningEffort');
+      expect(scheduleStore.getTask(task.id, APP)?.reasoningEffort).toBeUndefined();
+
+      const accepted = await patch({ silent: true, reasoningEffort: 'high' });
+      expect(accepted.status).toBe(200);
+      expect(scheduleStore.getTask(task.id, APP)?.reasoningEffort).toBe('high');
+    });
+  });
+
+  it('PATCH validates against host authority rather than a divergent writable projection', async () => {
+    await withServer('antigravity', 'gemini-3-pro', async base => {
+      const authority = ScheduleAuthorityStore.open(config.session.dataDir);
+      authority.initializeApp(APP, []);
+      scheduler.setScheduleAuthorityStore(authority);
+      try {
+        const created = await create(base, { chatId: 'oc_authority', executionPosition: 'new-topic' });
+        expect(created.status).toBe(200);
+        const task = (await created.json()).task;
+        scheduleStore.updateTask(task.id, { chatId: 'oc_projection' }, APP);
+        getBot(APP).config.groupDefaultModels = {
+          oc_authority: { antigravity: 'gemini-helium-low' },
+          oc_projection: { antigravity: 'gemini-3-pro' },
+        };
+
+        const res = await fetch(`${base}/api/schedules/${task.id}`, {
+          method: 'PATCH', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ reasoningEffort: 'high' }),
+        });
+
+        expect(res.status).toBe(400);
+        expect((await res.json()).field).toBe('reasoningEffort');
+        expect(scheduler.getRuntimeTask(task.id, APP)?.chatId).toBe('oc_authority');
+        expect(scheduler.getRuntimeTask(task.id, APP)?.reasoningEffort).toBeUndefined();
+      } finally {
+        scheduler.setScheduleAuthorityStore(null);
+        authority.close();
+      }
+    });
+  });
+
+  it('PATCH follows the implicit private-execution to group-delivery redirect', async () => {
+    await withServer('antigravity', 'gemini-3-pro', async base => {
+      const task = scheduler.addTask({
+        name: '私聊执行', schedule: 'every 1h', prompt: '检查', workingDir: '/tmp',
+        chatId: 'oc_target', executionPosition: 'new-topic', larkAppId: APP,
+        owner: { kind: 'ownerless' },
+        resultDelivery: { users: ['ou_owner'], chats: [] },
+      });
+      expect(task.chatId).toBe('schedule-private');
+      getBot(APP).config.groupDefaultModels = {
+        oc_target: { antigravity: 'gemini-helium-low' },
+      };
+
+      const res = await fetch(`${base}/api/schedules/${task.id}`, {
+        method: 'PATCH', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          resultDelivery: { users: [], chats: ['oc_target'] }, reasoningEffort: 'high',
+        }),
+      });
+
+      expect(res.status).toBe(400);
+      expect((await res.json()).field).toBe('reasoningEffort');
+      expect(scheduleStore.getTask(task.id, APP)).toMatchObject({
+        chatId: 'schedule-private', reasoningEffort: undefined,
+      });
     });
   });
 

@@ -4,8 +4,11 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { realpathSync } from 'node:fs';
+import { parse as parseToml } from 'smol-toml';
 import { resolveBotmuxWrapperBinDir } from '../src/core/botmux-wrapper.js';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
+import { createCodexAdapter } from '../src/adapters/cli/codex.js';
+import { createCodexAppAdapter } from '../src/adapters/cli/codex-app.js';
 import { createRelayAdapter } from '../src/adapters/cli/relay.js';
 import { createSeedAdapter } from '../src/adapters/cli/seed.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
@@ -105,6 +108,27 @@ describe('plugin MCP Gateway installer', () => {
     expect(text.match(/\[mcp_servers\.botmux\]/g)).toHaveLength(1);
     expect(text).not.toContain('botmux plugin demo');
     expect(text).not.toContain('legacy-without-leading-marker');
+  });
+
+  it.each(['default', 'custom'])('shares the Codex gateway with codex-app under the %s home', (mode) => {
+    vi.stubEnv('CODEX_HOME', '');
+    const app = createCodexAppAdapter();
+    const dir = join(home, mode === 'custom' ? 'custom-codex' : '.codex');
+    if (mode === 'custom') vi.stubEnv('CODEX_HOME', dir);
+    const path = join(dir, 'config.toml');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path, '[mcp_servers.keep]\ncommand = "keep"\n');
+
+    expect(ensureGatewayEntry(app).state).toBe('installed');
+    expect(parseToml(readFileSync(path, 'utf8')).mcp_servers).toMatchObject({
+      keep: { command: 'keep' },
+      botmux: {
+        args: ['mcp', 'serve'],
+        env_vars: expect.arrayContaining(['BOTMUX_SESSION_ID', 'BOTMUX_MCP_GATEWAY_SOCKET']),
+      },
+    });
+    expect(ensureGatewayEntry(createCodexAdapter()).state).toBe('unchanged');
+    expect(inspectGatewayEntry(app).state).toBe('configured');
   });
 
   it('writes the configured Gateway ceiling as the Codex outer timeout', () => {

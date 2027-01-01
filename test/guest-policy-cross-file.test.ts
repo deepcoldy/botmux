@@ -107,21 +107,24 @@ describe('cross-file guest policy confirmation', () => {
     expect(JSON.parse(readFileSync(process.env.BOTS_CONFIG!, 'utf8'))[0].guestToolPolicy).toBe('off');
   });
 
-  it('rejects legacy DM-only to group tiered through the real default resolver', async () => {
+  it('normalizes a legacy tiered block to readonly and strips the retired key on the next save', async () => {
     writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE!, JSON.stringify({
       personalSubstitute: {
         enabled: true, targetBotAppId: APP_ID, targets: [{ openId: 'ou_owner' }],
-        readOnlyTools: false, enableDm: true, tieredAccessEnabled: false,
+        readOnlyTools: false, enableDm: true, tieredAccessEnabled: true,
       },
     }));
-    const before = readFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE!, 'utf8');
-    expect(await applySettingsWrite({ personalSubstitute: { tieredAccessEnabled: true } }, settingsDeps()))
-      .toMatchObject({ ok: false, error: 'personalSubstitute_confirm_access_expansion' });
-    expect(readFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE!, 'utf8')).toBe(before);
+    const normalized = readGlobalConfig({ fresh: true, strict: true }).personalSubstitute;
+    expect(normalized).toMatchObject({ enabled: true, readOnlyTools: true });
+    expect(normalized).not.toHaveProperty('tieredAccessEnabled');
 
     expect((await applySettingsWrite({
-      personalSubstitute: { tieredAccessEnabled: true, confirmAccessExpansion: true },
+      personalSubstitute: { customPrompt: 'status' },
     }, settingsDeps())).ok).toBe(true);
-    expect(readGlobalConfig({ fresh: true }).personalSubstitute?.tieredAccessEnabled).toBe(true);
+    const persisted = JSON.parse(readFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE!, 'utf8')).personalSubstitute;
+    expect(persisted).toMatchObject({ readOnlyTools: true, legacyUniqueOwnerRequired: true, customPrompt: 'status' });
+    expect(persisted).not.toHaveProperty('tieredAccessEnabled');
+    expect(readGlobalConfig({ fresh: true, strict: true }).personalSubstitute)
+      .toMatchObject({ readOnlyTools: true, legacyUniqueOwnerRequired: true });
   });
 });

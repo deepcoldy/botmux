@@ -10,6 +10,7 @@ import {
   applyClientDefaults,
   setPlatformTeams,
   removePlatformBinding,
+  setPlatformSubdomainSeparator,
 } from './helpers/tunnel-client-ip-family-mocks.js';
 
 vi.mock('ws', () => ({ WebSocket: FakeWebSocket, createWebSocketStream }));
@@ -19,6 +20,7 @@ vi.mock('node:net', () => ({ default: { connect: netConnect } }));
 vi.mock('../src/platform/binding.js', () => ({
   setPlatformTeams: (...args: unknown[]) => setPlatformTeams(...args),
   removePlatformBinding: (...args: unknown[]) => removePlatformBinding(...args),
+  setPlatformSubdomainSeparator: (...args: unknown[]) => setPlatformSubdomainSeparator(...args),
 }));
 
 import { startPlatformTunnelClient } from '../src/platform/tunnel-client.js';

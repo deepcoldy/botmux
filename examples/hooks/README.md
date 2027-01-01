@@ -31,6 +31,7 @@ Then trigger a matching event and inspect `/tmp/botmux-hook.log`.
 | `osascript-notify.sh` | Shows a macOS Notification Center alert |
 | `http-webhook.sh` | POSTs the stdin payload to an HTTP endpoint |
 | `prompt-gate.sh` | **Synchronous** pre-submit check: allows or denies a message before it reaches the CLI |
+| `outbound-gate.sh` | **Synchronous** check of replies botmux forwards on its own: allows, replaces or withholds the text (needs `jq`) |
 
 ## Synchronous gate hooks
 
@@ -64,6 +65,11 @@ Keep `timeoutMs` small — the wait lands directly on the inbound message path.
 A hook that times out or cannot be spawned follows `onError`, which defaults to
 `allow` so a broken checker cannot brick the bot. Full contract:
 `docs-site/docs/en/hooks.md`.
+
+`outbound-gate.sh` goes on the `outbound.submit` event, also with
+`"mode": "sync"`. It must print a verdict: the exit code is ignored, and a
+missing or malformed verdict follows `onError`. See "Outbound gate" in the same
+document for the format and for what does not pass through it.
 
 Use absolute paths in `hooks.json`. If the command needs configuration, pass it
 as command arguments or environment variables inherited by the botmux daemon.

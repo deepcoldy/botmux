@@ -23,6 +23,7 @@ import {
 } from './dashboard/session-content-search.js';
 import { TopicIndexError } from './services/topic-search/query.js';
 import { queryTopicSearchOffMainThread } from './dashboard/topic-search-client.js';
+import * as sessionStore from './services/session-store.js';
 import { proxySessionStopControl } from './dashboard/session-stop-control.js';
 import { prepareDashboardGroupCreate } from './core/group-ipc-options.js';
 import { groupSerialInputOrOff } from './core/group-serial-input.js';
@@ -273,7 +274,7 @@ import {
 } from './dashboard/workbench-ticket.js';
 import { handleWorkbenchStandingLink } from './dashboard/standing-link.js';
 import { createTerminalFrontProxy, parseTerminalFrontPath } from './dashboard/terminal-front-proxy.js';
-import { signTerminalWakeProof } from './core/terminal-control-grant.js';
+import { signPersonalOwnerDmProof, signTerminalWakeProof, verifyPersonalOwnerDmProof } from './core/terminal-control-grant.js';
 import {
   centralViewLinkPath,
   mintTerminalViewCapability,
@@ -308,9 +309,9 @@ import { invalidWorkingDirs } from './utils/working-dir.js';
 import { applyGlobalSessionEnvOps, assertGlobalConfigReadable, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, readBuiltinCodexUpdateSource, readGlobalConfig, updateGlobalConfigBlock, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { personalSubstituteRevision } from './core/personal-substitute-revision.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
-import { DEFAULT_NATIVE_P2P_REACTION_EMOJI, DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT, DEFAULT_PROGRESS_REMINDER_SEC, effectivePersonalSubstituteTriggerPrefixes, personalSubstituteTransport } from './core/personal-substitute-config.js';
-import { supportsGuestLaunch } from './core/guest-governance/capabilities.js';
+import { DEFAULT_NATIVE_P2P_DONE_REACTION_EMOJI, DEFAULT_NATIVE_P2P_REACTION_EMOJI, DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT, effectivePersonalSubstituteTriggerPrefixes, personalSubstituteTransport } from './core/personal-substitute-config.js';
 import { resolveGuestToolPolicy, type ResolvedGuestToolPolicy } from './core/guest-tool-policy.js';
+import { guestGuardSupport } from './core/guest-guard/support.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { validatePersonalSubstituteTargetBot } from './core/personal-substitute-target-policy.js';
 import { resolveOAuthRedirectBase, type OAuthRedirectBaseSource } from './utils/oauth-redirect.js';
@@ -537,6 +538,7 @@ import {
   type PlatformBinding,
 } from './platform/binding.js';
 import { startPlatformTunnelClient, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
+import { createPlatformOAuthRedirectRepairTrigger } from './platform/oauth-redirect-repair.js';
 import { readPlatformBotsInfo } from './platform/bots-info.js';
 import { probeLarkCapabilities } from './platform/lark-capabilities-client.js';
 import {
@@ -1545,6 +1547,10 @@ durableApiTokenStore?.startPolling({
   },
   onInactive: tokenId => endDashboardAuthSession(apiTokenAuthSessionId(tokenId)),
 });
+const personalOwnerDmUnionIdForTurn = (sessionId: string, turnId: string): string | undefined => {
+  const policy = sessionStore.getSession(sessionId)?.replyTargets?.[turnId]?.substituteOwnerPolicy;
+  return policy?.personal === true ? policy.personalOwner?.unionId : undefined;
+};
 const terminalFrontProxy = createTerminalFrontProxy({
   resolvePort: sessionId => (
     aggregator.terminalProxyPortOf(sessionId) ?? liveV3TerminalPortForSession(v3RunsDir(), sessionId)
@@ -1561,6 +1567,21 @@ const terminalFrontProxy = createTerminalFrontProxy({
       }
     : {}),
   resolveActor: dashboardRequestIdentity,
+  personalOwnerDmUnionId: personalOwnerDmUnionIdForTurn,
+  ownerDmProof: (sessionId, turnId, capability) => {
+    const ownerUnionId = personalOwnerDmUnionIdForTurn(sessionId, turnId);
+    if (!ownerUnionId || !peerForwardConfig.secret) return null;
+    return signPersonalOwnerDmProof(peerForwardConfig.secret, {
+      sessionId, turnId, ownerUnionId, capability: capability ?? 'controlled',
+    });
+  },
+  verifyOwnerDmProof: (sessionId, turnId, capability, proof) => {
+    const ownerUnionId = personalOwnerDmUnionIdForTurn(sessionId, turnId);
+    if (!ownerUnionId || !peerForwardConfig.secret) return false;
+    return verifyPersonalOwnerDmProof(peerForwardConfig.secret, {
+      sessionId, turnId, ownerUnionId, capability,
+    }, proof);
+  },
   control: terminalControl,
   // P1-5: bound `?viewToken=` capabilities are refused once the auth session
   // they were minted under ended, and their bridged sockets are indexed so
@@ -1958,7 +1979,7 @@ interface ResolvedDashboardSettings {
       online: boolean;
       legacyReplyAsOwner: boolean;
       readOnlySupported: boolean;
-      guestLaunchSupported: boolean;
+      guestGuardSupported: boolean;
       guestToolPolicy: ResolvedGuestToolPolicy;
       sandbox: BotConfig['sandbox'];
       ownerGroupFollow: { enabled: boolean };
@@ -2185,7 +2206,7 @@ function personalSubstituteBotOptions(
       online: onlineByAppId.has(bot.larkAppId),
       legacyReplyAsOwner: bot.substituteMode?.replyAsOwner === true,
       readOnlySupported: substituteReadOnlySupportReason(bot) === undefined,
-      guestLaunchSupported: supportsGuestLaunch(bot),
+      guestGuardSupported: guestGuardSupport(bot).ok,
       guestToolPolicy: resolveGuestToolPolicy(bot, personal),
       sandbox: bot.sandbox,
       ownerGroupFollow: { enabled: bot.ownerGroupFollow?.enabled === true },
@@ -2797,14 +2818,14 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       targetBotAppId: personalSubstitute?.targetBotAppId ?? null,
       enableGroup: personalSubstitute?.enableGroup !== false,
       enableDm: personalSubstitute?.enableDm !== false,
-      chatScope: personalSubstitute?.chatScope ?? 'all',
       allowExternal: personalSubstitute?.allowExternal === true,
       replyMode: personalSubstitute?.replyMode ?? 'quote',
       replyFormat: personalSubstitute?.replyFormat ?? DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT,
-      progressReminderSec: personalSubstitute?.progressReminderSec ?? DEFAULT_PROGRESS_REMINDER_SEC,
       // Leave the field absent for existing installations with legacy DM behavior.
       dmReplyMode: personalSubstitute?.dmReplyMode,
       disableControlCard: personalSubstitute?.disableControlCard === true,
+      ownerDmStreamingCard: personalSubstitute?.ownerDmStreamingCard !== false
+        && personalSubstitute?.disableControlCard !== true,
       requireMention: personalSubstitute?.requireMention !== false,
       triggerPrefixes: effectivePersonalSubstituteTriggerPrefixes(personalSubstitute),
       groupRequirePrefix: personalSubstitute?.groupRequirePrefix !== false,
@@ -2812,9 +2833,9 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       nativeP2pEnabled: personalSubstitute?.nativeP2pEnabled === true,
       nativeP2pReactionReceipts: personalSubstitute?.nativeP2pReactionReceipts !== false,
       nativeP2pReactionEmoji: personalSubstitute?.nativeP2pReactionEmoji ?? DEFAULT_NATIVE_P2P_REACTION_EMOJI,
+      nativeP2pDoneReactionEmoji: personalSubstitute?.nativeP2pDoneReactionEmoji ?? DEFAULT_NATIVE_P2P_DONE_REACTION_EMOJI,
       ownerSendSignature: personalSubstitute?.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
       readOnlyTools: personalSubstitute?.readOnlyTools !== false,
-      tieredAccessEnabled: personalSubstitute?.tieredAccessEnabled === true,
       ...(personalSubstitute?.targets === undefined && personalTarget?.substituteMode?.targets
         ? { targets: structuredClone(personalTarget.substituteMode.targets) } : {}),
       botOptions: personalSubstituteBotOptions(botSnapshot),
@@ -10824,6 +10845,7 @@ const server = createServer(async (req, res) => {
               chatId, content, column, role, coworkers,
               images: parsedImages.images,
               postBanner: appId === creatorLarkAppId,
+              ...(allowOwnerActor ? { actor: 'owner' } : {}),
             }),
           });
           const b = await up.json().catch(() => null);
@@ -11247,6 +11269,9 @@ const hostedTunnelStateReporter = new HostedTunnelStateReporter({
     }
   },
 });
+const requestPlatformOAuthRedirectRepair = createPlatformOAuthRedirectRepairTrigger({
+  log: message => logger.warn(`[platform-tunnel] ${message}`),
+});
 const platformTunnels = new PlatformTunnelSupervisor({
   readBindings: readPlatformBindings,
   removeBinding: (platformUrl, expected) => removePlatformBinding(platformUrl, expected),
@@ -11286,6 +11311,7 @@ const platformTunnels = new PlatformTunnelSupervisor({
       binding,
       representedBindings: hooks.representedBindings,
       onRepresentedBindingsChanged: hooks.onRepresentedBindingsChanged,
+      onOAuthRedirectRepairRequired: requestPlatformOAuthRedirectRepair,
       getDashboardPort: () => boundDashboardPort,
       getDashboardToken: currentDashboardToken,
       getVersion: () => version,

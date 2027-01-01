@@ -16,9 +16,11 @@ import {
   type StewardPlatformReadOptions,
 } from '../../platform/steward-owner-read-client.js';
 import {
-  filterStewardSessions,
+  STEWARD_SESSION_INDEX_LIMIT,
+  STEWARD_SESSION_LIMIT_MAX,
   normalizeStewardMessageLimit,
   projectStewardMessagesDocument,
+  queryStewardSessions,
   type StewardSessionSummary,
 } from './session-read.js';
 import {
@@ -27,6 +29,22 @@ import {
   type MessageAckView,
 } from './message-ack.js';
 import { evaluateNativeOwnerSendGate } from '../native-owner-send-policy.js';
+import {
+  buildStewardSnapshot,
+  isStewardSnapshotView,
+  normalizeStewardSnapshotInteger,
+  STEWARD_SNAPSHOT_DEFAULT_MESSAGE_PREVIEW_CHARS,
+  STEWARD_SNAPSHOT_DEFAULT_STALE_HOURS,
+  STEWARD_SNAPSHOT_CANDIDATE_LIMIT,
+  STEWARD_SNAPSHOT_MAX_MESSAGE_PREVIEW_CHARS,
+  STEWARD_SNAPSHOT_MAX_STALE_HOURS,
+  type StewardSnapshotBoardReader,
+  type StewardSnapshotBoardData,
+  type StewardSnapshotMessagesResult,
+  type StewardSnapshotRequest,
+  type StewardSnapshotSessionsResult,
+  type StewardSnapshotView,
+} from './snapshot.js';
 
 const SEND_TEXT_MAX_BYTES = 128 * 1024;
 const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/;
@@ -121,6 +139,10 @@ export interface StewardHostServiceDeps {
   readLocalSessionMessages(sessionId: string, limit: number): Promise<{ status: number; body: unknown; botAppId?: string }>;
   platformCredentialsUrl(): string | null;
   platform?: PlatformReader;
+  /** Lazy production board reader; absent in core-only/test hosts. */
+  board?: StewardSnapshotBoardReader;
+  /** Snapshot clock seam; production uses Date.now. */
+  now?: () => number;
   send?: typeof sendOwnerTextViaPlatform;
   sendOverrides?: Partial<OwnerPlatformSendDeps>;
   /** Fresh shared-config assertion at the final provider-write fence. */
@@ -187,6 +209,10 @@ export interface StewardMessagesRequest {
   targetSessionId: string;
   machineId?: string;
   limit: number;
+}
+
+export interface StewardSnapshotHostRequest extends StewardSnapshotRequest {
+  action: 'snapshot';
 }
 
 function fail(code: string, status = 400, details: Record<string, unknown> = {}): never {
@@ -334,6 +360,30 @@ function parseMessages(body: Record<string, unknown>): StewardMessagesRequest {
   };
 }
 
+function parseSnapshot(body: Record<string, unknown>): StewardSnapshotHostRequest {
+  const rawView = body.view ?? 'all';
+  if (!isStewardSnapshotView(rawView)) fail('invalid_view');
+  const view: StewardSnapshotView = rawView;
+  const staleHours = normalizeStewardSnapshotInteger(body.staleHours, STEWARD_SNAPSHOT_DEFAULT_STALE_HOURS, STEWARD_SNAPSHOT_MAX_STALE_HOURS);
+  if (staleHours === undefined) fail('invalid_stale_hours');
+  const messagePreviewChars = normalizeStewardSnapshotInteger(
+    body.messagePreviewChars,
+    STEWARD_SNAPSHOT_DEFAULT_MESSAGE_PREVIEW_CHARS,
+    STEWARD_SNAPSHOT_MAX_MESSAGE_PREVIEW_CHARS,
+  );
+  if (messagePreviewChars === undefined) fail('invalid_message_preview_chars');
+  if (body.allMachines !== undefined && typeof body.allMachines !== 'boolean') fail('invalid_all_machines');
+  if (body.includePr !== undefined && typeof body.includePr !== 'boolean') fail('invalid_include_pr');
+  return {
+    action: 'snapshot',
+    view,
+    staleHours,
+    messagePreviewChars,
+    allMachines: body.allMachines === true,
+    includePr: body.includePr === true,
+  };
+}
+
 function sendFailure(outcome: Extract<OwnerPlatformSendOutcome, { ok: false }>, credentialsUrl: string | null): never {
   const code = outcome.code === 'platform_not_deployed' ? 'platform_send_as_user_unsupported' : outcome.code;
   const status = code === 'text_too_large' ? 413
@@ -407,6 +457,7 @@ export class StewardHostService {
       case 'check-send-as-owner': return this.checkSendAsOwner(parseOwnerSendPreflight(body), ctx);
       case 'sessions': return this.sessions(parseSessions(body));
       case 'session-messages': return this.messages(parseMessages(body));
+      case 'snapshot': return this.snapshot(parseSnapshot(body), ctx);
       default: return fail('unknown_steward_action', 400);
     }
   }
@@ -761,32 +812,44 @@ export class StewardHostService {
       : row);
   }
 
-  private async localSessions(request: StewardSessionsRequest): Promise<Record<string, unknown>> {
+  private async localSessions(
+    request: StewardSessionsRequest,
+    limit: number = STEWARD_SESSION_LIMIT_MAX,
+  ): Promise<Record<string, unknown>> {
     const machineId = this.deps.localMachineId();
-    const sessions = filterStewardSessions(this.localRows(await this.deps.listLocalSessions(), machineId), {
+    const page = queryStewardSessions(this.localRows(await this.deps.listLocalSessions(), machineId), {
       ...(request.botAppId ? { botAppId: request.botAppId } : {}),
       ...(request.statuses?.length ? { statuses: new Set(request.statuses) } : {}),
       ...(request.query ? { query: request.query } : {}),
-    });
-    return { ok: true, scope: 'local', ...(machineId ? { machineId } : {}), sessions, total: sessions.length };
+    }, limit);
+    return {
+      ok: true, scope: 'local', ...(machineId ? { machineId } : {}),
+      sessions: page.sessions, total: page.sessions.length,
+      ...(page.truncated ? { truncated: true } : {}),
+    };
   }
 
-  private async sessions(request: StewardSessionsRequest): Promise<Record<string, unknown>> {
+  private async sessions(
+    request: StewardSessionsRequest,
+    options?: StewardPlatformReadOptions,
+    limit: number = STEWARD_SESSION_LIMIT_MAX,
+  ): Promise<Record<string, unknown>> {
     const localMachineId = this.deps.localMachineId();
     const remoteRequested = request.allMachines === true || (!!request.machineId && request.machineId !== localMachineId);
-    if (!remoteRequested) return this.localSessions(request);
-    const result = await this.platform.sessions({
+    if (!remoteRequested) return this.localSessions(request, limit);
+    const filter = {
       ...(request.machineId && request.machineId !== localMachineId ? { machineId: request.machineId } : {}),
       ...(request.botAppId ? { botAppId: request.botAppId } : {}),
       ...(request.statuses?.length ? { statuses: request.statuses } : {}),
       ...(request.query ? { query: request.query } : {}),
-    });
+    };
+    const result = options ? await this.platform.sessions(filter, options) : await this.platform.sessions(filter);
     if (!result.ok) {
       // An older platform cannot fulfil the aggregate promise. Only the explicit
       // all-machines form degrades to a clearly marked local-only response; a
       // selected remote machine never receives a misleading local substitute.
       if (request.allMachines && (result.code === 'platform_endpoint_unsupported' || result.code === 'platform_unbound')) {
-        const local = await this.localSessions({ ...request, allMachines: false });
+        const local = await this.localSessions({ ...request, allMachines: false }, limit);
         return { ...local, scope: 'all-machines', partial: true, degraded: result.code };
       }
       return platformFailure(result.code, 'status' in result ? result.status : undefined);
@@ -807,20 +870,58 @@ export class StewardHostService {
         }
       }
     }
-    const sessions: StewardSessionSummary[] = filterStewardSessions(rows, {
+    const page = queryStewardSessions(rows, {
       ...(request.botAppId ? { botAppId: request.botAppId } : {}),
       ...(request.statuses?.length ? { statuses: new Set(request.statuses) } : {}),
       ...(request.query ? { query: request.query } : {}),
-    });
+    }, limit);
+    const sessions: StewardSessionSummary[] = page.sessions;
     return {
       ok: true, scope: request.allMachines ? 'all-machines' : 'machine',
       ...(request.machineId ? { machineId: request.machineId } : {}),
       machines, sessions, total: sessions.length,
+      ...(page.truncated ? { truncated: true } : {}),
       ...(machines.some(machine => machine.error) ? { partial: true } : {}),
     };
   }
 
-  private async messages(request: StewardMessagesRequest): Promise<Record<string, unknown>> {
+  private async snapshot(request: StewardSnapshotHostRequest, ctx: StewardRequestContext): Promise<Record<string, unknown>> {
+    let board: StewardSnapshotBoardData | undefined;
+    const now = this.deps.now?.() ?? Date.now();
+    try {
+      board = await this.deps.board?.snapshot({
+        view: request.view,
+        staleHours: request.staleHours,
+        now,
+        candidateLimit: STEWARD_SNAPSHOT_CANDIDATE_LIMIT,
+      });
+    } catch (error) {
+      if (error instanceof StewardRequestError) throw error;
+      fail('snapshot_unavailable', 503);
+    }
+    if (!board) fail('snapshot_unavailable', 503);
+    try {
+      return await buildStewardSnapshot(request, board, {
+        sessions: async allMachines => await this.sessions(
+          { action: 'sessions', allMachines },
+          ctx.signal ? { signal: ctx.signal } : undefined,
+          STEWARD_SESSION_INDEX_LIMIT,
+        ) as unknown as StewardSnapshotSessionsResult,
+        messages: async session => await this.messages({
+          action: 'session-messages',
+          targetSessionId: session.sessionId,
+          limit: 1,
+          ...(session.machineId ? { machineId: session.machineId } : {}),
+        }, ctx.signal ? { signal: ctx.signal } : undefined) as unknown as StewardSnapshotMessagesResult,
+        ...(this.deps.board?.prState ? { prState: ref => this.deps.board!.prState!(ref) } : {}),
+      }, now, ctx.signal ? { signal: ctx.signal } : {}) as unknown as Record<string, unknown>;
+    } catch (error) {
+      if (error instanceof Error && error.message === 'snapshot_read_timeout') fail('snapshot_read_timeout', 503);
+      throw error;
+    }
+  }
+
+  private async messages(request: StewardMessagesRequest, options?: StewardPlatformReadOptions): Promise<Record<string, unknown>> {
     const localMachineId = this.deps.localMachineId();
     if (!request.machineId || request.machineId === localMachineId) {
       const result = await this.deps.readLocalSessionMessages(request.targetSessionId, request.limit);
@@ -837,9 +938,13 @@ export class StewardHostService {
         ...(localMachineId ? { machineId: localMachineId } : {}),
       });
     }
-    const result = await this.platform.messages({
-      machineId: request.machineId, sessionId: request.targetSessionId, limit: request.limit,
-    });
+    const result = options
+      ? await this.platform.messages({
+        machineId: request.machineId, sessionId: request.targetSessionId, limit: request.limit,
+      }, options)
+      : await this.platform.messages({
+        machineId: request.machineId, sessionId: request.targetSessionId, limit: request.limit,
+      });
     if (!result.ok) return platformFailure(result.code, 'status' in result ? result.status : undefined);
     return projectStewardMessagesDocument(result.value, {
       sessionId: request.targetSessionId, machineId: request.machineId, limit: request.limit,

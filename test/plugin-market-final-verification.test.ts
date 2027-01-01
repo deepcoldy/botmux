@@ -18,7 +18,8 @@ import * as paths from '../src/core/plugins/paths.js';
 import * as globalConfig from '../src/global-config.js';
 import { normalizePluginIdList } from '../src/core/plugins/ids.js';
 import { assertPluginBindingTransition, enabledPluginDependents } from '../src/core/plugins/dependencies.js';
-import { resolveEffectivePluginIds, updateBotPluginOverride } from '../src/core/plugins/effective.js';
+import { isPluginEnabledAnywhere, resolveEffectivePluginIds, tryReadBotsForPluginRefresh, updateBotPluginOverride } from '../src/core/plugins/effective.js';
+import { parseBotConfigsJson } from '../src/setup/bot-config-editor.js';
 import { resolveDashboardIdentity } from '../src/dashboard/request-identity.js';
 import { ControlCsrfTokens, guardControlRequest } from '../src/dashboard/control-csrf.js';
 
@@ -167,7 +168,8 @@ function cliHarness(hooks: {
     ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const calls = { service: vi.fn(hooks.service ?? (async () => [])), skills: vi.fn(hooks.skills ?? (async () => {})) };
   const scope: Record<string, any> = {
-    ...globalConfig, normalizePluginIdList, resolveEffectivePluginIds, updateBotPluginOverride,
+    ...globalConfig, normalizePluginIdList, isPluginEnabledAnywhere, resolveEffectivePluginIds,
+    tryReadBotsForPluginRefresh, parseBotConfigsJson, updateBotPluginOverride,
     enabledPluginDependents, ...fs,
     rmSync: hooks.rm ?? fs.rmSync,
     BOTS_JSON_FILE: join(home, 'bots.json'), loadBotsJson: bots,

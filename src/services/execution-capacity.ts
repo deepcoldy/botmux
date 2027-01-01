@@ -332,12 +332,11 @@ function isEvictableClosedCapacityRecord(
   if (record.history.some(input => input.outcome === 'not_started' || executionCapacityTerminalPending(record, input))) {
     return false;
   }
-  if (record.queueNotice && (record.queueNotice.state === 'pending' || record.queueNotice.state === 'unknown')) {
-    return false;
-  }
-  if (record.priorQueueNotices?.some(n => n.state === 'pending' || n.state === 'unknown')) {
-    return false;
-  }
+  // Older versions left pending notices on cancelled waits. With no remaining
+  // input they can never be claimed, but an unknown send may still ACK.
+  const blocksEviction = (notice: CapacityQueueNotice) => notice.state === 'unknown'
+    || (notice.state === 'pending' && record.phase !== 'cancelled');
+  if ((record.queueNotice && blocksEviction(record.queueNotice)) || record.priorQueueNotices?.some(blocksEviction)) return false;
   const lastActivity = latestCapacityRecordActivityMs(record, row);
   return lastActivity > 0 && now - lastActivity >= CLOSED_CAPACITY_RECORD_RETENTION_MS;
 }
@@ -403,6 +402,16 @@ export function flushExecutionCapacityTerminals(appId: string, committedRecords?
 function trimExecutionCapacityPriorNotices(record: ExecutionCapacityRecord): void {
   if (record.priorQueueNotices) record.priorQueueNotices = retainLatestResolved(record.priorQueueNotices,
     notice => notice.state === 'sent' || notice.state === 'suppressed');
+}
+function suppressCancelledQueueNotices(record: ExecutionCapacityRecord, scope: 'wait' | 'teardown'): void {
+  // Older cancellations can leave unclaimable pending notices in priorQueueNotices.
+  // A claimed send can still ACK by UUID after requeue; only teardown retires it.
+  for (const notice of [record.queueNotice, ...(record.priorQueueNotices ?? [])]) {
+    if (notice && (notice.state === 'pending' || (scope === 'teardown' && notice.state === 'unknown'))) {
+      notice.state = 'suppressed';
+    }
+  }
+  trimExecutionCapacityPriorNotices(record);
 }
 function archive(record: ExecutionCapacityRecord, request: CapacityRequest): void {
   appendExecutionCapacityHistory(record, [{ ...request, state: 'terminal' }]);
@@ -1547,6 +1556,7 @@ export function cancelWaitingExecutionCapacity(botId: string, sessionId: string)
       terminalReason: 'capacity_wait_cancelled', terminalAt: Date.now(), terminalPreDispatch: true })));
     record.pending = [];
     record.warmContinuation = undefined;
+    suppressCancelledQueueNotices(record, 'wait');
     record.phase = 'cancelled';
     record.retryNotBefore = undefined;
     record.reason = 'capacity_wait_cancelled';
@@ -1750,12 +1760,7 @@ function finishExecutionCapacityTeardown(botId: string, sessionId: string, gener
     record.detachedBackgroundTasks = undefined;
     record.lastDeliveredAt = undefined;
     record.warmContinuation = undefined;
-    for (const notice of [record.queueNotice, ...(record.priorQueueNotices ?? [])]) {
-      if (notice && (notice.state === 'pending' || notice.state === 'unknown')) {
-        notice.state = 'suppressed';
-      }
-    }
-    trimExecutionCapacityPriorNotices(record);
+    suppressCancelledQueueNotices(record, 'teardown');
     record.phase = 'cancelled';
     record.reason = 'execution_teardown_confirmed';
     publish(rows, record);

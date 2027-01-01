@@ -177,6 +177,8 @@ botmux list --json   # JSON 输出
 
 `suspend` 都可以加 `--dry-run` 先看会影响哪些会话。
 
+用 `botmux delete --help` 查看用法。`delete`、`del` 和 `rm` 每次只接受一个目标。多传目标或附加 `--dry-run`、`--bot` 等不支持的选项时，命令会报错，不会关闭会话。旧版本可能忽略目标之后的参数并直接执行关闭，请勿用真实会话试验。
+
 `delete` 的效果和在飞书里发 `/close` 一样。daemon 在线时由它来收尾；daemon 拒绝或连不上时命令直接报错，不会在本地强行杀进程。只有确认 daemon 已经离线，才会在本地清理。
 
 ### 批量休眠长期空闲的会话
@@ -392,6 +394,7 @@ botmux autostart status   # 查看状态
 | `botmux goal run <目标>` | 在命令行无头跑一个目标，`--json` 输出结果 | [Workflow](/workflow) |
 | `botmux create-group --bot <名称> [--bot ...]` | 用一个或多个机器人新建飞书群 | [多机器人](/multi-bot) |
 | `botmux board ...` | 决策看板（只有管家机器人的会话可用） | [决策看板](/decision-board) |
+| `botmux steward snapshot\|digest [--view ...] [--all-machines] [--include-pr] [--json]` | 管家只读、0-Token 任务完成度快照；`steward sessions` / `session-messages` 提供同套白名单会话读取 | [决策看板](/decision-board) |
 | `botmux owner-board boards\|list\|show\|decide --bot <appId>` | 本机其他工具读管家的决策看板、替你提交决定（JSON） | [决策看板](/decision-board) |
 | `botmux whiteboard ...` | 本地项目白板 | [白板](/whiteboard) |
 

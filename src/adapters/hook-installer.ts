@@ -33,6 +33,7 @@ import {
   zcodeSessionHookCommandParts,
 } from './hook-command.js';
 import { shellQuote } from '../core/cli-launch-mode.js';
+import { CLAUDE_PROMPT_HOOK_TIMEOUT_SECONDS } from '../services/claude-native-wake.js';
 import { grokHooksDir } from '../services/grok-paths.js';
 
 // ─── 类型 ────────────────────────────────────────────────────────────────────
@@ -989,7 +990,7 @@ export function buildAuditedClaudeHooks(
   };
   if (sessionStartCommand) hooks.SessionStart = [{ hooks: [{ type: 'command', command: sessionStartCommand }] }];
   if (preCompactCommand) hooks.PreCompact = [{ hooks: [{ type: 'command', command: preCompactCommand, timeout: 10 }] }];
-  if (userPromptSubmitCommand) hooks.UserPromptSubmit = [{ hooks: [{ type: 'command', command: userPromptSubmitCommand, timeout: 10 }] }];
+  if (userPromptSubmitCommand) hooks.UserPromptSubmit = [{ hooks: [{ type: 'command', command: userPromptSubmitCommand, timeout: CLAUDE_PROMPT_HOOK_TIMEOUT_SECONDS }] }];
   if (stopFailureCommand) hooks.StopFailure = [{ hooks: [{ type: 'command', command: stopFailureCommand, timeout: 10 }] }];
   return hooks;
 }

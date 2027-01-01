@@ -25,7 +25,6 @@ function obs(overrides: Partial<ClaudeOpenTurnObservation> = {}): ClaudeOpenTurn
     readyPatternVisible: true,
     busyPatternVisible: false,
     programStatusHeldBusy: false,
-    pendingBackgroundAgents: false,
     idleSettleInFlight: false,
     cliAlive: true,
     nowMs: 1_000,
@@ -120,13 +119,12 @@ describe('ClaudeOpenTurnWatchdog two-clock state machine', () => {
     expect(wd.evaluate(obs({ nowMs: 5_000, apiRequestInFlight: true, activitySeq: 1 }))).toBe('release-timeout');
   });
 
-  it('pauses both clocks during authoritative busy signals (OSC 7501, busy footer, background agents, permission dialog)', () => {
+  it('pauses both clocks during authoritative busy signals (OSC 7501, busy footer, permission dialog)', () => {
     const wd = new ClaudeOpenTurnWatchdog({ bareQuietMs: 2_000 });
     wd.hold(obs({ nowMs: 0 }), 'screen');
     for (const [label, patch] of [
       ['programStatusHeldBusy', { programStatusHeldBusy: true }],
       ['busyPatternVisible', { busyPatternVisible: true }],
-      ['pendingBackgroundAgents', { pendingBackgroundAgents: true }],
       ['non-composer screen', { readyPatternVisible: false }],
     ] as const) {
       expect(wd.evaluate(obs({ nowMs: 100_000, ...patch })), label).toBe('wait');
@@ -136,17 +134,17 @@ describe('ClaudeOpenTurnWatchdog two-clock state machine', () => {
     expect(wd.evaluate(obs({ nowMs: 102_000 }))).toBe('release-timeout');
   });
 
-  it('re-anchors both clocks on user_stop so an already-held turn gets the full stop grace window, and is not starved by pendingBackgroundAgents/programStatusHeldBusy', () => {
+  it('re-anchors both clocks on user_stop so an already-held turn gets the full stop grace window, and is not starved by programStatusHeldBusy', () => {
     const wd = new ClaudeOpenTurnWatchdog({ inflightQuietMs: 60_000, userStopQuietMs: 1_500 });
     wd.hold(obs({ nowMs: 0, unmatchedToolUseCount: 1 }), 'screen');
     expect(wd.evaluate(obs({ nowMs: 12_000, unmatchedToolUseCount: 1 }))).toBe('wait');
     // Stop requested at t=12_000ms after 12s held: must NOT expire immediately at +50ms!
     wd.noteUserStop('1:om_turn_1:', 12_000);
     expect(wd.isUserStopRequestedFor('1:om_turn_1:')).toBe(true);
-    expect(wd.evaluate(obs({ nowMs: 12_050, unmatchedToolUseCount: 1, pendingBackgroundAgents: true, programStatusHeldBusy: true }))).toBe('wait');
-    expect(wd.evaluate(obs({ nowMs: 13_499, unmatchedToolUseCount: 1, pendingBackgroundAgents: true, programStatusHeldBusy: true }))).toBe('wait');
-    // At +1_500ms after the stop instant, releases cleanly even with lingering background agents / stale OSC working.
-    expect(wd.evaluate(obs({ nowMs: 13_500, unmatchedToolUseCount: 1, pendingBackgroundAgents: true, programStatusHeldBusy: true }))).toBe('release-timeout');
+    expect(wd.evaluate(obs({ nowMs: 12_050, unmatchedToolUseCount: 1, programStatusHeldBusy: true }))).toBe('wait');
+    expect(wd.evaluate(obs({ nowMs: 13_499, unmatchedToolUseCount: 1, programStatusHeldBusy: true }))).toBe('wait');
+    // At +1_500ms after the stop instant, releases cleanly even with stale OSC working.
+    expect(wd.evaluate(obs({ nowMs: 13_500, unmatchedToolUseCount: 1, programStatusHeldBusy: true }))).toBe('release-timeout');
   });
 
   it('releases durable turns at the same bounded deadline for ambiguous settlement, while preserving cliAlive and turnKey fences', () => {

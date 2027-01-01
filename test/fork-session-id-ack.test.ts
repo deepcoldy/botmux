@@ -9,10 +9,12 @@ import { loadWorkerPoolClosure, loadWorkerPoolFunction } from './helpers/worker-
 import { isRestartableSharedClient, isSharedAdoptSession } from '../src/core/shared-adopt.js';
 import { RestartCoordinator } from '../src/core/restart-coordinator.js';
 import {
-  applyCliAutoTitleToSession,
+  applyObservedCliAutoTitle,
+  cliAutoTitleObservationForTurn,
   createCliAutoTitlePoller,
   currentCliAutoTitle,
   resolveStreamingCardTitle,
+  type CliAutoTitleObservation,
 } from '../src/core/cli-auto-title.js';
 
 function setup() {
@@ -410,17 +412,23 @@ describe('native episode transition during an in-flight title read', () => {
       }
       return true;
     });
-    const record = loadWorkerPoolClosure<(rawTitle: string) => boolean>('recordCliAutoTitle', {
-      ds, worker, workerGeneration, applyCliAutoTitleToSession,
+    const record = loadWorkerPoolClosure<(rawTitle: string, observation: CliAutoTitleObservation) => boolean>('recordCliAutoTitle', {
+      ds, worker, workerGeneration, applyObservedCliAutoTitle,
       sessionStore: { updateSession }, logger: { warn: vi.fn() },
       scheduleStreamingCardTitlePatch: titlePatch, t: 'test-native-episode',
     });
+    const captureObservation = (): CliAutoTitleObservation => cliAutoTitleObservationForTurn(
+      ds.session as any,
+      (ds as any).currentTurnId,
+      ds.session.cliSessionId,
+    );
     const reads: Array<(title: string) => void> = [];
-    const poller = createCliAutoTitlePoller({
+    const poller = createCliAutoTitlePoller<CliAutoTitleObservation>({
       isEligible: () => true,
       getCurrentTitle: () => currentCliAutoTitle(ds.session as any),
+      captureContext: captureObservation,
       readTitle: () => new Promise<string>(resolve => { reads.push(resolve); }),
-      onTitleChanged: title => { record(title); },
+      onTitleChanged: (title, observation) => { if (observation) record(title, observation); },
       retryDelaysMs: [],
     });
     const handle = loadWorkerPoolMessageHandlers(['cli_session_id'], {

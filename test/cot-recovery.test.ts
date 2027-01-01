@@ -11,7 +11,7 @@ vi.mock('../src/bot-registry.js', () => ({
 import { getBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import {
-  abortCotMessage, canResumeCotMessage, cotRecoveryMatches, finalizeCotMessage,
+  abortCotMessage, canResumeCotMessage, cotRecoveryMatches, cotSweepDisposition, stageAppCotCompletion, finalizeCotMessage,
   handleCotThinkingUpdate, resumeCotMessage, settleCotMessageForShutdown, sweepOrphanCotMessages,
 } from '../src/im/lark/cot-message.js';
 
@@ -69,6 +69,153 @@ beforeEach(() => {
   request.mockReset().mockImplementation(async req => intercept?.(req) ?? deliver(req));
 });
 afterEach(() => { vi.useRealTimers(); rmSync(dataDir, { recursive: true, force: true }); });
+
+describe('Codex App persistent progress', () => {
+  const app = (attempt = 2, backendType = 'tmux') => makeDs({ session: { cliId: 'codex-app', backendType,
+    codexAppDispatchLedger: [{ dispatchId: 'dispatch', state: 'prepared', turnId: 'om_turn', dispatchAttempt: attempt }] } });
+
+  it.each(['graceful', 'crash', 'hc'])('continues a single bubble and only closes on the real final (%s)', async mode => {
+    const session = () => app(2, mode === 'hc' ? 'hc' : 'tmux');
+    const old = session();
+    update(old, 'before', 'om_turn', 2);
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'REASONING_MESSAGE_START') === true);
+    if (mode !== 'crash') { abortCotMessage(old); await settleCotMessageForShutdown(old); }
+    const next = session();
+    await sweepOrphanCotMessages('app1', binding => cotRecoveryMatches(next, binding));
+    expect(completes()).toHaveLength(0);
+    expect(resumeCotMessage(next)).toBe(true);
+    expect(resumeCotMessage(next)).toBe(true);
+    update(next, 'after', 'om_turn', 2);
+    const starts = () => entities.get('cot1')!.events.filter(e => e.type === 'REASONING_MESSAGE_START');
+    await settled(() => starts().length === 2);
+    expect(new Set(starts().map(e => e.content.messageId)).size).toBe(2);
+    expect(sequence).toBe(1);
+    expect(entities.get('cot1')!.status).toBe('open');
+    next.session.codexAppDispatchLedger = [];
+    finalizeCotMessage(next, 'om_turn', 'completed', 2);
+    await settled(() => entities.get('cot1')!.status === 'done');
+    expect(markers()).toEqual([]);
+  });
+
+  it.each(['sweep', 'shutdown', 'abort'])('honors a committed App final before late terminal IPC (%s)', async mode => {
+    const old = app();
+    update(old, 'before', 'om_turn', 2);
+    await settled(() => markers().includes('cot1.json'));
+    old.session.codexAppDispatchLedger = [];
+    stageAppCotCompletion(old, { turnId: 'om_turn', dispatchAttempt: 2 });
+    const next = mode === 'sweep' ? app() : old;
+    if (mode === 'sweep') {
+      next.session = JSON.parse(JSON.stringify(old.session));
+      await sweepOrphanCotMessages('app1', binding => cotSweepDisposition(next, binding));
+      expect(resumeCotMessage(next)).toBe(false);
+    } else if (mode === 'shutdown') await settleCotMessageForShutdown(old);
+    else abortCotMessage(old);
+    await settled(() => entities.get('cot1')?.status === 'done');
+    finalizeCotMessage(next, 'om_turn', 'completed', 2);
+    await flush();
+    expect(entities.get('cot1')?.status).toBe('done');
+    expect(markers()).toEqual([]);
+  });
+
+  it.each(['attemptless', 'resume-revoked'] as const)('commits legacy/revoked recovery success as done (%s)', async mode => {
+    const old = app();
+    if (mode === 'attemptless') old.session.codexAppDispatchLedger![0]!.dispatchAttempt = undefined;
+    const attempt = mode === 'attemptless' ? undefined : 2;
+    update(old, 'before', 'om_turn', attempt);
+    await settled(() => markers().includes('cot1.json'));
+    if (mode === 'resume-revoked') old.initConfig = { readIsolation: true };
+    old.session.codexAppDispatchLedger = [];
+    stageAppCotCompletion(old, { turnId: 'om_turn', dispatchAttempt: attempt });
+    expect(old.session.codexAppCotCompletions?.[0]?.turnKey).toBe(`om_turn|${attempt ?? ''}`);
+    abortCotMessage(old);
+    await settled(() => entities.get('cot1')?.status === 'done');
+    await settled(() => markers().length === 0);
+    expect(markers()).toEqual([]);
+  });
+
+  it('retains committed success through a failed sweep and receipt eviction', async () => {
+    const ds = app();
+    update(ds, 'before', 'om_turn', 2);
+    await settled(() => markers().includes('cot1.json'));
+    await settleCotMessageForShutdown(ds);
+    ds.session.codexAppDispatchLedger = [];
+    stageAppCotCompletion(ds, { turnId: 'om_turn', dispatchAttempt: 2 });
+    intercept = () => Promise.reject(new Error('offline'));
+    await sweepOrphanCotMessages('app1', binding => cotSweepDisposition(ds, binding));
+    expect(markers()).toEqual(['cot1.json']);
+    intercept = undefined;
+    ds.session.codexAppCotCompletions = [];
+    await sweepOrphanCotMessages('app1', binding => cotSweepDisposition(ds, binding));
+    expect(entities.get('cot1')?.status).toBe('done');
+  });
+
+  it('settles only the old entity when the ledger pops before its final on a newer display', async () => {
+    const old = app();
+    update(old, 'before', 'om_turn', 2); await flush();
+    await settleCotMessageForShutdown(old);
+    const next = app();
+    next.currentTurnId = 'om_new';
+    await sweepOrphanCotMessages('app1', binding => cotRecoveryMatches(next, binding));
+    expect(resumeCotMessage(next)).toBe(false);
+    next.session.codexAppDispatchLedger = [];
+    expect(finalizeCotMessage(next, 'om_turn', 'completed', 2)).toBe(true);
+    await settled(() => entities.get('cot1')?.status === 'done');
+    expect(sequence).toBe(1);
+  });
+
+  it('retires a late create acknowledgement after a superseding attempt has already finished', async () => {
+    let release!: () => void;
+    intercept = req => {
+      if (req.method !== 'POST') return;
+      intercept = undefined;
+      const ack = deliver(req);
+      return new Promise(resolve => { release = () => resolve(ack); });
+    };
+    const old = app(1);
+    update(old, 'before', 'om_turn', 1); await flush();
+    await settleCotMessageForShutdown(old);
+    const next = app();
+    next.currentTurnId = 'om_turn';
+    update(next, 'after', 'om_turn', 2); await flush();
+    finalizeCotMessage(next, 'om_turn', 'completed', 2); await flush();
+    release();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect([entities.get('cot1')?.status, entities.get('cot2')?.status]).toEqual(['done', 'done']);
+    expect(markers()).toEqual([]);
+  });
+
+  it.each([true, false])('never reposts a missing bubble on silent recovery (inherited CLI: %s)', async inherited => {
+    const next = app();
+    if (inherited) {
+      next.session.cliId = undefined;
+      vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, cliId: 'codex-app' } } as any);
+    }
+    next.suppressRecoveryCard = true;
+    update(next, 'fresh', 'om_turn', 2); await flush();
+    expect(sequence).toBe(0);
+    next.suppressRecoveryCard = undefined;
+    update(next, 'new user input', 'om_turn', 2); await flush();
+    expect(sequence).toBe(1);
+  });
+
+  it.each(['retry', 'cancel', 'cold', 'isolate', 'inherited'])('does not attach to an invalidated reservation (%s)', async mode => {
+    const old = app();
+    update(old, 'before', 'om_turn', 2);
+    await settled(() => markers().includes('cot1.json'));
+    await settleCotMessageForShutdown(old);
+    const next = app(mode === 'retry' ? 3 : 2);
+    if (mode === 'inherited') {
+      next.session.cliId = undefined;
+      vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, cliId: 'codex-app' } } as any);
+    }
+    if (mode === 'cancel' || mode === 'inherited') next.session.codexAppDispatchLedger = [];
+    if (mode === 'cold') next.session.suspendedColdResume = true;
+    if (mode === 'isolate') next.initConfig = { readIsolation: true };
+    await sweepOrphanCotMessages('app1', binding => cotRecoveryMatches(next, binding));
+    expect(resumeCotMessage(next)).toBe(false);
+    expect(entities.get('cot1')?.status).toBe('error');
+  });
+});
 
 describe.each(['antigravity', 'codex'])('surviving %s thinking stream', cliId => {
   beforeEach(() => {

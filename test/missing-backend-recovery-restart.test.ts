@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { AntigravityStartupAuthRetryController, captureAntigravityStartupAuthLogBaseline, classifyAntigravityStartupAuthLog, readAntigravityStartupAuthLogSegment } from '../src/services/antigravity-startup-auth-recovery.js';
 import { MissingBackendRecovery } from '../src/core/missing-backend-recovery.js';
 import { InflightInputTracker } from '../src/core/inflight-input-tracker.js';
 import { classifyRestartTeardown } from '../src/adapters/backend/destroy-result.js';
@@ -90,6 +92,41 @@ describe('missing backend recovery across the real restart continuation', () => 
     await advanceUntil(() => h.writes.length === 1);
     expect(h.scope.spawnCli).toHaveBeenCalledTimes(1); expect(h.scope.spawnCli.mock.calls[0][0].model).toBe('updated-model'); expect(h.writes).toEqual(['om_0']); expect(h.notifications).toEqual([]); h.controller.dispose();
   });
+  it('antigravity auth retry journals queued inputs when the replacement spawn fails', async () => {
+    const h = harness();
+    h.scope.lastInitConfig.cliId = 'antigravity';
+    h.scope.backend = {};
+    h.scope.freshCliNeverReady = () => true;
+    h.scope.backendScreenEvidenceIsAuthoritativeForMutation = () => false;
+    h.scope.antigravityStartupAuthRetry = new AntigravityStartupAuthRetryController();
+    const dir = mkdtempSync(join(tmpdir(), 'agy-auth-journal-'));
+    const logPath = join(dir, 'session.log');
+    writeFileSync(logPath, '');
+    const baseline = captureAntigravityStartupAuthLogBaseline(logPath);
+    writeFileSync(logPath, [
+      'keyring.go:60] keyringAuth: loaded unified token (scopeSet=consumer), expiry=x expired=true',
+      'browser.go:402] token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": EOF',
+    ].join('\n'), { flag: 'a' });
+    h.scope.antigravityStartupAuthLogBaseline = baseline;
+    h.scope.antigravityStartupAuthRetryTimer = undefined;
+    h.scope.antigravityStartupAuthRetryTimerGeneration = -1;
+    h.scope.readAntigravityStartupAuthLogSegment = readAntigravityStartupAuthLogSegment;
+    h.scope.classifyAntigravityStartupAuthLog = classifyAntigravityStartupAuthLog;
+    h.scope.maybeRetryAntigravityStartupAuth = loadWorkerFunction('maybeRetryAntigravityStartupAuth', h.scope);
+    h.scope.spawnCli.mockRejectedValueOnce(new Error('late launch failure'));
+    // Enqueue accepted plain inputs directly (sendToPty adds CLI-specific policy).
+    h.queue.normal.push({ content: 'first', turnId: 'om_first' }, { content: 'second', turnId: 'om_second' });
+    const maybeRetry = h.scope.maybeRetryAntigravityStartupAuth as (source: string) => boolean;
+    expect(maybeRetry('unit test')).toBe(true);
+    await vi.advanceTimersByTimeAsync(1_500); // auth backoff fires the restart
+    await advanceUntil(() => h.scope.sendFatalWorkerErrorAndExit.mock.calls.length === 1);
+    expect(h.scope.killCli).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(readFileSync(h.scope.unsentInputJournalPath(), 'utf8')).inputs.map((item: any) => item.turnId))
+      .toEqual(['om_first', 'om_second']);
+    rmSync(dir, { recursive: true, force: true });
+    h.controller.dispose();
+  });
+
   it('persists accepted unwritten inputs if replacement fails after kill', async () => {
     const h = harness(); h.scope.spawnCli.mockRejectedValueOnce(new Error('late launch failure'));
     h.input('first', 'om_first'); h.input('second', 'om_second'); await advanceUntil(() => h.scope.sendFatalWorkerErrorAndExit.mock.calls.length === 1);

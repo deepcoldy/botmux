@@ -8,6 +8,12 @@ import { t } from './ui.js';
 import { controlCsrfHeaders } from './control-csrf.js';
 import type { WecomOnboardingSnapshot } from '../../im/wecom/contract/dashboard-dto.js';
 import { cliAvailabilityStatus, useCliAvailability } from './cli-availability.js';
+import {
+  MANUAL_LARK_SETUP_ERRORS,
+  sanitizeLarkNetworkDetail,
+  sanitizeLarkStructuredDetail,
+  type LarkNetworkFailureSubtype,
+} from '../../setup/lark-setup-feedback.js';
 // DingTalk setup/identify is provided by the official plugin UI and host CLI.
 export type OnboardingPlatform = 'lark' | 'wecom';
 
@@ -104,6 +110,21 @@ type OnboardingJob = {
   suggestedOwner?: string;
   error?: string;
   message?: string;
+  errorDetail?: string;
+  apiCode?: number;
+  networkSubtype?: LarkNetworkFailureSubtype;
+  httpStatus?: number;
+  posixCode?: string;
+  nonJsonResponse?: boolean;
+  botCapabilityWarning?: {
+    error: string;
+    detail?: string;
+    apiCode?: number;
+    networkSubtype?: LarkNetworkFailureSubtype;
+    httpStatus?: number;
+    posixCode?: string;
+    nonJsonResponse?: boolean;
+  };
 };
 
 type CliOption = {
@@ -273,13 +294,95 @@ function isSessionFailure(error?: string): boolean {
     || error === 'session_changed';
 }
 
+function manualServiceLabel(brand?: 'feishu' | 'lark'): string {
+  return brand === 'lark' ? t('botOnboarding.serviceLark') : t('botOnboarding.serviceFeishu');
+}
+
+function manualFailedTitle(job: OnboardingJob): string {
+  switch (job.error) {
+    case MANUAL_LARK_SETUP_ERRORS.invalidCredentials:
+      return t('botOnboarding.manualFailedTitleCredentials');
+    case MANUAL_LARK_SETUP_ERRORS.botFeatureDisabled:
+      return t('botOnboarding.manualFailedTitleBotDisabled');
+    case MANUAL_LARK_SETUP_ERRORS.platformPolicy:
+      return t('botOnboarding.manualFailedTitlePlatformPolicy');
+    case MANUAL_LARK_SETUP_ERRORS.network:
+      return t('botOnboarding.manualFailedTitleNetwork');
+    case MANUAL_LARK_SETUP_ERRORS.apiRefused:
+      return t('botOnboarding.manualFailedTitleApiRefused');
+    case 'unusable_owner':
+      return t('botOnboarding.manualFailedTitleOwner');
+    default:
+      return t('botOnboarding.manualFailedTitleGeneric');
+  }
+}
+
+export function manualFailureDescription(job: OnboardingJob): string {
+  const service = manualServiceLabel(job.brand);
+  switch (job.error) {
+    case MANUAL_LARK_SETUP_ERRORS.invalidCredentials:
+      return t('botOnboarding.manualFailedDescCredentials', { service });
+    case MANUAL_LARK_SETUP_ERRORS.botFeatureDisabled:
+      return t('botOnboarding.manualFailedDescBotDisabled', { service });
+    case MANUAL_LARK_SETUP_ERRORS.platformPolicy:
+      return t('botOnboarding.manualFailedDescPlatformPolicy', { service });
+    case MANUAL_LARK_SETUP_ERRORS.apiRefused: {
+      const detail = sanitizeLarkStructuredDetail(job.errorDetail, {
+        apiCode: job.apiCode,
+        httpStatus: job.httpStatus,
+      });
+      return detail
+        ? t('botOnboarding.manualFailedDescApiRefused', { service, detail })
+        : t('botOnboarding.manualFailedDescGeneric', { service });
+    }
+    case MANUAL_LARK_SETUP_ERRORS.network: {
+      switch (job.networkSubtype) {
+        case 'timeout':
+          return t('botOnboarding.manualFailedDescNetworkTimeout', { service });
+        case 'proxy':
+          return t('botOnboarding.manualFailedDescNetworkProxy', { service });
+        case 'tls':
+          return t('botOnboarding.manualFailedDescNetworkTls', { service });
+        case 'dns':
+          return t('botOnboarding.manualFailedDescNetworkDns', { service });
+        case 'gateway': {
+          const detail = sanitizeLarkNetworkDetail(job.errorDetail, {
+            networkSubtype: 'gateway',
+            httpStatus: job.httpStatus,
+          }) ?? 'HTTP 5xx';
+          return t('botOnboarding.manualFailedDescNetworkGateway', { service, detail });
+        }
+        default:
+          return t('botOnboarding.manualFailedDescNetworkGeneric', { service });
+      }
+    }
+    case MANUAL_LARK_SETUP_ERRORS.unknown:
+      return job.nonJsonResponse
+        ? t('botOnboarding.manualFailedDescNonJson', { service })
+        : t('botOnboarding.manualFailedDescGeneric', { service });
+    default:
+      return job.message ?? t('botOnboarding.manualFailedDescGeneric', { service });
+  }
+}
+
+function manualBotConsoleUrl(job: OnboardingJob): string | undefined {
+  if (job.error !== MANUAL_LARK_SETUP_ERRORS.botFeatureDisabled) return undefined;
+  if (typeof job.appId !== 'string' || !/^cli_[A-Za-z0-9]{1,64}$/.test(job.appId)) return undefined;
+  const host = job.brand === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn';
+  return `${host}/app/${encodeURIComponent(job.appId)}`;
+}
+
 export function statusText(job: OnboardingJob): string {
   if (job.status === 'waiting_for_scan') {
     return job.registrationMode === 'compat'
       ? t('botOnboarding.waitingCompat')
       : t('botOnboarding.waiting', { name: job.appName ?? '' });
   }
-  if (job.status === 'verifying') return t('botOnboarding.verifying');
+  if (job.status === 'verifying') {
+    return job.registrationMode === 'manual'
+      ? t('botOnboarding.startingManual')
+      : t('botOnboarding.verifying');
+  }
   if (job.status === 'configuring_permissions') {
     return job.permissionStatusMsg
       ? `${t('botOnboarding.configuringPermissions')} ${job.permissionStatusMsg}`
@@ -306,7 +409,7 @@ export function statusText(job: OnboardingJob): string {
     return t('botOnboarding.completed', { name: job.appName ?? t('botOnboarding.botFallback') });
   }
   if (job.status === 'failed') {
-    if (job.registrationMode === 'manual') return t('botOnboarding.createFailedTitle');
+    if (job.registrationMode === 'manual') return manualFailedTitle(job);
     if (job.appId) return t('botOnboarding.partialFailureTitle');
     if (job.error === 'qr_expired') return t('botOnboarding.qrExpiredTitle');
     if (isSessionFailure(job.error)) return t('botOnboarding.authIncompleteTitle');
@@ -803,9 +906,21 @@ function OnboardingJobView(props: {
         </div>
       ) : null}
       {job.status === 'completed' ? (
-        job.activationPending ? (
-          <p className="hint-warn">{t('botOnboarding.activationPendingHint')}</p>
-        ) : job.liveStarted === false ? (
+        <>
+          {job.botCapabilityWarning ? (
+            <p className="hint-warn">
+              {t('botOnboarding.manualProbeWarning')}
+              {manualFailureDescription({
+                ...job,
+                ...job.botCapabilityWarning,
+                error: job.botCapabilityWarning.error,
+                errorDetail: job.botCapabilityWarning.detail,
+              })}
+            </p>
+          ) : null}
+          {job.activationPending ? (
+            <p className="hint-warn">{t('botOnboarding.activationPendingHint')}</p>
+          ) : job.liveStarted === false ? (
           <>
             <p className="hint-warn">
               {job.registrationMode === 'local' ? t('botOnboarding.restartHintLocal') : t('botOnboarding.restartHint')}
@@ -816,13 +931,14 @@ function OnboardingJobView(props: {
           <p className="hint-ok">{job.registrationMode === 'local'
             ? (job.liveStarted ? t('botOnboarding.liveOkLocal') : t('botOnboarding.restartHintLocal'))
             : (job.liveStarted ? t('botOnboarding.liveOk') : t('botOnboarding.restartHint'))}</p>
-        )
+        )}
+        </>
       ) : null}
       {job.status === 'failed' ? (
         <>
           <p className="hint-warn">
             {job.registrationMode === 'manual'
-              ? (job.message ?? t('botOnboarding.createFailedDescription'))
+              ? manualFailureDescription(job)
               : job.appId
                 ? t('botOnboarding.partialFailureDescription')
                 : job.error === 'qr_expired'
@@ -831,9 +947,18 @@ function OnboardingJobView(props: {
                     ? t('botOnboarding.authIncompleteDescription')
                     : t('botOnboarding.createFailedDescription')}
           </p>
+          {job.registrationMode === 'manual' && manualBotConsoleUrl(job) ? (
+            <p className="onboarding-field-hint">
+              <a href={manualBotConsoleUrl(job)} target="_blank" rel="noopener noreferrer">
+                {t('botOnboarding.manualOpenConsole', { service: manualServiceLabel(job.brand) })}
+              </a>
+            </p>
+          ) : null}
           <details className="onboarding-technical">
             <summary>{t('botOnboarding.technicalDetails')}</summary>
-            <code>{job.message ?? job.error ?? 'unknown'}</code>
+            <code>{job.registrationMode === 'manual'
+              ? (job.errorDetail ?? job.message ?? job.error ?? 'unknown')
+              : (job.message ?? job.error ?? 'unknown')}</code>
           </details>
           <div className="actions onboarding-actions">
             <button type="button" onClick={props.onClose}>{t('botOnboarding.close')}</button>
