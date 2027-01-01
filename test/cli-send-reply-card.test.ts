@@ -1529,7 +1529,8 @@ describe('real CLI send into a running reply card', () => {
       const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'Footer feedback'], {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
         env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
-          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId },
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
+          BOTMUX_DAEMON_IPC_PORT: '7951', BOTMUX_TEST_DURABLE_SEND: '1' },
         timeout: 30_000,
       });
       expect(result.status, String(result.stderr)).toBe(0);
@@ -1541,9 +1542,13 @@ describe('real CLI send into a running reply card', () => {
       expect(feedback.columns[0].elements[0].tag).toBe('button');
       expect(feedback.columns[0].elements[0].size).toBeUndefined();
       expect(String(result.stderr)).toContain('capability_check_failed');
-      expect(String(result.stderr)).toContain('本次已改用带边框按钮');
-      // Reinstalling the SQL cannot fix a store this process may not open.
-      expect(String(result.stderr)).not.toContain('supabase-schema');
+      const relay = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_DURABLE='))
+        .map(line => JSON.parse(line.slice('CAPTURE_DURABLE='.length)))
+        .find(entry => entry.path === `/api/sessions/${key.sessionId}/turn-delivery`);
+      // Only the presentation actually applied by the CLI crosses IPC; the
+      // daemon still owns policy resolution and every correlation field.
+      expect(relay?.body.feedbackDowngrade).toEqual({ buttonPlacement: 'standalone', buttonVariant: 'button' });
+      expect(relay?.body).not.toHaveProperty('policy');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -1635,7 +1640,7 @@ describe('real CLI send into a running reply card', () => {
         // indexing under a turn it has since moved on to.
         expect(posts[1].body.expectedTurnId).toBe(key.turnId);
         // Correlation fields are the daemon's to derive, never the CLI's.
-        for (const field of ['turnId', 'sessionId', 'chatId', 'botAppId', 'policy']) {
+        for (const field of ['turnId', 'sessionId', 'chatId', 'botAppId', 'policy', 'feedbackDowngrade']) {
           expect(posts[1].body).not.toHaveProperty(field);
         }
         expect(String(result.stderr)).not.toContain('turn delivery indexing failed');

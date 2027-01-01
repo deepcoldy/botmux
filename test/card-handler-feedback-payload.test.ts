@@ -136,7 +136,7 @@ describe('feedback payload through the public card handler', () => {
     expect(find(good, 'botmux_feedback_reasons')).toBeUndefined();
     for (const card of [bad, reasoned, good]) {
       expect(JSON.stringify(card)).toContain('原回答正文');
-      expect(JSON.stringify(card)).not.toContain('已选择');
+      expect(find(card, 'botmux_feedback_status')).toBeUndefined();
     }
     expect(await store.listFeedbackRevisions(delivery.deliveryId, 'ou_requester')).toMatchObject([
       { revision: 1, result: 'bad' }, { revision: 2, result: 'bad', reasonKey: 'unclear' }, { revision: 3, result: 'good' },

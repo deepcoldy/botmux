@@ -8,7 +8,7 @@ import { reconcileFeedbackSurfaces } from '../src/services/feedback-extension-ru
 import { normalizeFeedbackPolicy } from '../src/services/feedback-policy.js';
 import { normalizeFeedbackPresentation } from '../src/services/feedback-presentation.js';
 import { defaultFeedbackTemplate } from '../src/services/feedback-template.js';
-import { buildFeedbackElement } from '../src/im/lark/skill-feedback-card.js';
+import { buildFeedbackElement, renderFeedbackCard } from '../src/im/lark/skill-feedback-card.js';
 import { recordRelayedTurnDelivery } from '../src/core/relayed-turn-delivery.js';
 
 describe('feedback surface event reconciliation', () => {
@@ -296,6 +296,64 @@ describe('feedback surface event reconciliation', () => {
       });
     } finally { extensions.close(); source.close(); rmSync(directory, { recursive: true, force: true }); }
   });
+  it.each([
+    {
+      name: 'replays standalone and bordered together through storage and redraw',
+      downgrade: { buttonPlacement: 'standalone', buttonVariant: 'button' },
+      expectedPolicy: normalizeFeedbackPolicy({ enabled: true, audience: 'everyone' }),
+      expectedTag: 'button', expectedSize: undefined,
+    },
+    {
+      name: 'keeps footer when only the plain variant was downgraded',
+      downgrade: { buttonVariant: 'button' },
+      expectedPolicy: normalizeFeedbackPolicy({ enabled: true, audience: 'everyone', buttonPlacement: 'footer' }),
+      expectedTag: 'button', expectedSize: 'small',
+    },
+    {
+      name: 'keeps the actual plain presentation when no downgrade reached the relay',
+      downgrade: undefined,
+      expectedPolicy: normalizeFeedbackPolicy({ enabled: true, audience: 'everyone', buttonPlacement: 'footer', buttonVariant: 'plain' }),
+      expectedTag: 'interactive_container', expectedSize: undefined,
+    },
+  ])('$name', async ({ downgrade, expectedPolicy, expectedTag, expectedSize }) => {
+    const directory = mkdtempSync(join(tmpdir(), 'feedback-relay-downgrade-'));
+    const source = await SkillFeedbackStore.open(directory);
+    try {
+      const policy = normalizeFeedbackPolicy({ enabled: true, audience: 'everyone', buttonPlacement: 'footer', buttonVariant: 'plain' });
+      const ds = { larkAppId: 'app', chatId: 'oc_chat', session: { sessionId: 'session', rootMessageId: 'om_root', status: 'active',
+        cliId: 'claude-code' }, managedTurnOrigin: { turnId: 'turn' } } as any;
+      const result = await recordRelayedTurnDelivery({
+        ds, body: { messageId: 'om_relay', content: 'answer', ...(downgrade ? { feedbackDowngrade: downgrade } : {}) },
+        store: source, feedback: { policy },
+      });
+      expect(result).toMatchObject({ ok: true, duplicate: false });
+      const delivery = source.findDeliveryByPlatformMessage('lark', 'app', 'om_relay')!;
+      expect(delivery.policy).toEqual(expectedPolicy);
+      const redrawn = renderFeedbackCard(delivery.baseCard!, delivery.policy!, { result: 'incorrect' });
+      for (const card of [delivery.baseCard, redrawn]) {
+        const feedback = (card as any).body.elements[0];
+        const control = feedback.columns[0].elements[0];
+        expect(control.tag).toBe(expectedTag);
+        expect(control.size).toBe(expectedSize);
+      }
+    } finally { source.close(); rmSync(directory, { recursive: true, force: true }); }
+  });
+  it.each([null, [], 'button', { buttonVariant: 'plain' }, { buttonPlacement: 'footer' }, { extra: true }])(
+    'rejects an invalid relay downgrade before touching storage: %j', async feedbackDowngrade => {
+      const findDeliveryByPlatformMessage = vi.fn();
+      const recordTurnDelivery = vi.fn();
+      const policy = normalizeFeedbackPolicy({ enabled: true, audience: 'everyone', buttonVariant: 'plain' });
+      const ds = { larkAppId: 'app', chatId: 'oc_chat', session: { sessionId: 'session', rootMessageId: 'om_root', status: 'active',
+        cliId: 'claude-code' }, managedTurnOrigin: { turnId: 'turn' } } as any;
+      await expect(recordRelayedTurnDelivery({
+        ds, body: { messageId: 'om_invalid', content: 'answer', feedbackDowngrade },
+        store: { findDeliveryByPlatformMessage, recordTurnDelivery } as any,
+        feedback: { policy },
+      })).rejects.toThrow('invalid_feedback_downgrade');
+      expect(findDeliveryByPlatformMessage).not.toHaveBeenCalled();
+      expect(recordTurnDelivery).not.toHaveBeenCalled();
+    },
+  );
   it.each(['substantive', 'clarification'] as const)(
     'still routes a %s answer by a binding made after the answer was recorded in the same turn, without its context',
     async answerKind => {
