@@ -8393,11 +8393,11 @@ function loadKnownBotOpenIdsForApp(larkAppId: string): Set<string> {
 }
 
 /** CLIs whose model→Lark delivery is the daemon's stdout-runner fallback card
- *  (NOT the model calling `botmux send`): mira (Web API runner) and mir (local
- *  mircli runner). They can't @-trigger a peer bot themselves, so for bot-to-bot
- *  handoffs the fallback card must carry the real <at> back to the dispatcher. */
+ *  (NOT the model calling `botmux send`): headless runner CLIs. They can't
+ *  @-trigger a peer bot themselves, so for bot-to-bot handoffs the fallback card
+ *  must carry the real <at> back to the dispatcher. */
 function isRunnerDeliveryCli(cliId?: string): boolean {
-  return cliId === 'mira' || cliId === 'mir' || cliId === 'dsh' || cliId === 'dsh-web' || cliId === 'linbo' || cliId === 'arkloop';
+  return cliId === 'dsh' || cliId === 'dsh-web' || cliId === 'linbo' || cliId === 'arkloop';
 }
 
 /** A topic opened by `botmux dispatch` carries a verified report binding: its

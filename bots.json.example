@@ -41,13 +41,6 @@
     "workingDir": "~/projects"
   },
   {
-    "larkAppId": "cli_xxx_bot5",
-    "larkAppSecret": "your_secret_5",
-    "cliId": "mira",
-    "allowedUsers": ["erin@company.com"],
-    "workingDir": "~/projects"
-  },
-  {
     "larkAppId": "cli_xxx_bot6",
     "larkAppSecret": "your_secret_6",
     "cliId": "pi",

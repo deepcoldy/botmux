@@ -2032,8 +2032,8 @@ function renderResponseStyleBlock(
   }
   // The contract is operator free text rendered into an XML-like envelope.
   // Escape tag-like content so a rule that quotes <user_message> or a closing
-  // envelope tag cannot be parsed as envelope structure by Mir's extractor,
-  // TraeX's fixed-context block/budget logic, or the display stripers.
+  // envelope tag cannot be parsed as envelope structure by the runner prompt
+  // extractors, TraeX's fixed-context block/budget logic, or the display stripers.
   return contract ? `<botmux_response_style>${xmlEscape(contract)}</botmux_response_style>` : '';
 }
 
@@ -2718,7 +2718,7 @@ export function buildNewTopicBlocks(
   // it once here on the opening turn (and on cold refork) instead of repeating
   // it on every follow-up. The former hideLocalAddresses prompt rule was
   // removed by #4068 (deterministic sanitization owns address safety).
-  const formattingBlock = !adapter.injectsSessionContext && !noTransport && cliId !== 'mira'
+  const formattingBlock = !adapter.injectsSessionContext && !noTransport
     ? `<botmux_formatting>${feishuReplyPresentationGuidance(locale)}</botmux_formatting>`
     : '';
   const groupJoinContextBlock = renderGroupJoinContextBlock(opts?.groupJoinContext);
@@ -3202,7 +3202,7 @@ function followUpFormattingBlock(
   opts: Pick<FollowUpOpts, 'cliId' | 'larkAppId' | 'locale' | 'isAdoptMode' | 'isRefork'> | undefined,
   state: { noTransport: boolean; injectsSessionContext: boolean },
 ): string {
-  if (state.noTransport || opts?.cliId === 'mira') return '';
+  if (state.noTransport) return '';
   // #4068 removed the opt-in hideLocalAddresses prompt reminder by maintainer
   // decision: host-path/local-address safety is owned by deterministic output
   // sanitization (local-address policy + card-command sanitizers), not prompt
@@ -3216,7 +3216,7 @@ function followUpFormattingBlock(
 }
 
 function followUpSessionHistoryHint(session: Session | undefined, opts: FollowUpOpts | undefined, noTransport: boolean): string {
-  if (noTransport || opts?.isAdoptMode || opts?.cliId === 'mira'
+  if (noTransport || opts?.isAdoptMode
     || zeroPromptInjectionForBot(opts?.larkAppId, opts?.cliId, opts?.promptInjection)
     || !session?.dutyPrivateTranscript) return '';
   return t('ai.followup.session_history', undefined, opts?.locale);
@@ -3398,7 +3398,7 @@ function buildFollowUpBlocksResult(
   const codexAppChat = isCodexAppCliId(roleCliId) && !noTransport && !isDutyTurn(opts?.turnId);
   const dshOfficialChat = isDshOfficialRunnerCliId(roleCliId, dshRuntime)
     && !noTransport && !isDutyTurn(opts?.turnId);
-  if (opts?.cliId !== 'mira' && !transcript && !codexAppChat && !dshOfficialChat && !opts?.omitReminder) {
+  if (!transcript && !codexAppChat && !dshOfficialChat && !opts?.omitReminder) {
     // Send-mode CLIs — including Hermes, which no longer gets reverse
     // send-first guidance (#653) and now shares this standard path — get the
     // anti-resend variant only when the experimental dashboard toggle is on
@@ -3429,7 +3429,7 @@ function buildFollowUpBlocksResult(
       dshDeliveryReminder = reminder;
     }
     blocks.push({ key: 'reminder', text: `<botmux_reminder>${reminder}</botmux_reminder>` });
-  } else if (dshOfficialChat && !transcript && !opts?.omitReminder && opts?.cliId !== 'mira') {
+  } else if (dshOfficialChat && !transcript && !opts?.omitReminder) {
     // dsh 官方 runner 自动回传 final：不能注入「必须 botmux send」的标准提醒
     // （与 runner preamble 矛盾），但整条省略会丢掉无关消息的
     // BOTMUX_NOTHING_TO_SEND 静默契约（worker 只抑制纯哨兵 final）。改用
@@ -3559,7 +3559,7 @@ function buildFollowUpContentResult(
         noTransport,
         zeroInjection: zeroPromptInjectionForBot(opts.larkAppId, opts.cliId, opts.promptInjection),
       }),
-      noTransport || opts.cliId === 'mira' ? undefined : feishuReplyPresentationGuidance(opts.locale),
+      noTransport ? undefined : feishuReplyPresentationGuidance(opts.locale),
       sessionHistoryHint || undefined,
     ) };
   }

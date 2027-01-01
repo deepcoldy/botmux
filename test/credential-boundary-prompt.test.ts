@@ -270,7 +270,7 @@ describe('buildBotmuxSystemPromptText — claude-family path', () => {
     } finally { stubbedBots.delete(appId); }
   });
 
-  it.each(['codex-app', 'dsh', 'mir'] as const)(
+  it.each(['codex-app', 'dsh'] as const)(
     '%s does not duplicate the managed lark app on argv',
     (cli) => {
       const args = createCliAdapterSync(cli).buildArgs({
@@ -280,8 +280,8 @@ describe('buildBotmuxSystemPromptText — claude-family path', () => {
     },
   );
 
-  it('includes managed local guidance for Codex but excludes cloud Mira', () => {
-    const appId = 'cli_mira_control';
+  it('includes managed local guidance for Codex but excludes cloud Riff', () => {
+    const appId = 'cli_riff_control';
     stubbedBots.set(appId, {
       config: {
         larkAppId: appId,
@@ -290,13 +290,13 @@ describe('buildBotmuxSystemPromptText — claude-family path', () => {
       },
     });
     try {
-      const opening = (cliId: 'codex' | 'mira') => buildNewTopicPrompt(
+      const opening = (cliId: 'codex' | 'riff') => buildNewTopicPrompt(
         'read the linked doc', `sess-${cliId}`, cliId, undefined, undefined, undefined,
         undefined, undefined, { name: 'Bot', openId: 'ou_bot' }, 'zh', undefined,
         { larkAppId: appId, chatId: 'oc_chat', larkToolResume: false },
       );
       expect(opening('codex')).toContain('<botmux_lark_tool>');
-      expect(opening('mira')).not.toContain('<botmux_lark_tool>');
+      expect(opening('riff')).not.toContain('<botmux_lark_tool>');
     } finally {
       stubbedBots.delete(appId);
     }

@@ -6,7 +6,6 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createCodexAppAdapter } from '../src/adapters/cli/codex-app.js';
 import { createAtomcodeAdapter } from '../src/adapters/cli/atomcode.js';
 import { createMinimaxAdapter } from '../src/adapters/cli/minimax.js';
-import { createMirAdapter } from '../src/adapters/cli/mir.js';
 import { createDshAdapter } from '../src/adapters/cli/dsh.js';
 import { createAntigravityAcpAdapter } from '../src/adapters/cli/antigravity-acp.js';
 import { createQodercliAdapter } from '../src/adapters/cli/qodercli.js';
@@ -33,7 +32,6 @@ describe('named executable entries', () => {
     ['codex', createCodexAppAdapter, '--codex-bin'],
     ['atomcode', createAtomcodeAdapter, '--atomcode-bin'],
     ['mcode', createMinimaxAdapter, '--mcode-bin'],
-    ['mircli', createMirAdapter, '--mircli-bin'],
     ['dsh', createDshAdapter, '--dsh-bin'],
     ['agy', createAntigravityAcpAdapter, '--agy-bin'],
     ['qodercli', createQodercliAdapter, '--qoder-bin'],

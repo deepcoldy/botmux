@@ -342,9 +342,10 @@ export const BOTMUX_SHELL_HINTS: string[] = [
  * Build the `<botmux_routing>` (+ optional `<identity>`) text injected via a
  * CLI's system-prompt flag (`--append-system-prompt`) for adapters that set
  * `injectsSessionContext`. Single source of truth shared by claude-code and
- * mir — keeps the routing/identity wording from drifting between them. The
- * session-manager omits these blocks from the per-message envelope for such
- * adapters, so this is the only place the model learns the routing rules.
+ * `injectsSessionContext` adapters — keeps the routing/identity wording from
+ * drifting between them. The session-manager omits these blocks from the
+ * per-message envelope for such adapters, so this is the only place the model
+ * learns the routing rules.
  *
  * Real envelope tags stay structural, while complete `<...>` tokens inside
  * prose are escaped selectively so they cannot look like child elements.
@@ -458,7 +459,7 @@ export function nativeGatewayDisplayName(botName: string | undefined, larkAppId:
 }
 
 /**
- * `--bot-name` / `--bot-open-id` for a runner CLI (codex-app, mir, mira, dsh),
+ * `--bot-name` / `--bot-open-id` for a runner CLI (codex-app, dsh),
  * whose runner renders them into its own instructions. A native gateway's core
  * passes only a human display name (nativeGatewayDisplayName) and never an
  * open_id; every other process passes both, as each adapter always did.
@@ -672,7 +673,7 @@ export function buildBotmuxSystemPromptText(opts: {
   // prompt for injectsSessionContext CLIs. The former gated
   // `ai.routing.no_local_addresses` line was removed by #4068 (address safety
   // lives in deterministic sanitization now).
-  if (!noTransport && cliId !== 'mira') {
+  if (!noTransport) {
     routingInner.push(escapeXmlTagLikeTokens(feishuReplyPresentationGuidance(locale)));
   }
   // Trigger-user auth: this session acts with ONE person's credentials, and the

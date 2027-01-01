@@ -3,7 +3,7 @@
 botmux 不绑定某一个 AI 编程工具。每个机器人用 `cliId` 指定底层跑哪个 CLI / Agent，适配器负责把飞书消息送进去、把回复带回来。换 CLI 只是改一个字段。
 
 - **本地 CLI**：每个会话都是本机上一个真实进程。默认 tmux 后端下可以 `tmux attach` 进去直接看（pty / zellij / herdr 后端另说）。
-- **API / 远端 Agent**：少数适配器（如 Mira App、riff、Remote Runner）不在本机起 CLI 进程，而是调用远端服务。最小配置见 [API / 远端适配器](#remote-agents)。
+- **API / 远端 Agent**：少数适配器（如 riff、Remote Runner）不在本机起 CLI 进程，而是调用远端服务。最小配置见 [API / 远端适配器](#remote-agents)。
 
 **这页适合**：想换底层 CLI、接一个新工具，或者想知道某个 CLI 能不能指定模型。
 **不需要新适配器的情况**：套一层网关 / 启动器（aiden、ttadk、ccr 等）见 [套 wrapper / 网关接入](#套-wrapper--网关接入)；严格兼容 Codex 的独立发行版见 [Codex 兼容发行版](#codex-兼容发行版)。
@@ -74,8 +74,6 @@ macOS 上用 Codex / Codex App 时，如果 PATH 里找不到 `codex`，botmux �
 | `relay` | Relay（Seed 新版） | `relay` | 本地进程 | ✅ |
 | `dsh` | DeepSeek Harness（见 [下文](#deepseek-harnessdsh)） | `dsh` | 本地进程（SDK JSON-RPC） | ✅ |
 | `dsh-web` | DeepSeek Harness Web（见 [下文](#deepseek-harness-webdsh-web)） | DSH Web Host | 官方 API Gateway（共享会话） | ✅ |
-| `mir` | Mir CLI（本地 mircli，见 [下文](#mir-cli-与-mcp-bridge)） | `mircli` | 本地进程 | |
-| `mira` | Mira App | 无 | API / 远端 | |
 | `riff` | riff | 无 | 云 Agent（API） | |
 | `mojo` | Mojo | `mojo` | API 驱动（宿主机执行 / 云沙箱） | ✅ |
 | `remote-runner` | 通用远端 Runner（见 [协议说明](https://github.com/deepcoldy/botmux/blob/master/docs/remote-runner.md)） | `botmux-remote-runner` | 远端协议 | ✅ |
@@ -234,29 +232,13 @@ Dashboard 的「Codex 运行时」可以直接切到「自定义兼容版」，�
 
 ## API / 远端适配器 {#remote-agents}
 
-下面四种适配器的 Agent 不跑在本机终端里。`riff`、`mojo`、`remote-runner` 会自动配上同名的会话后端，不用再写 `backendType`。
+下面三种适配器的 Agent 不跑在本机终端里。`riff`、`mojo`、`remote-runner` 会自动配上同名的会话后端，不用再写 `backendType`。
 
 | `cliId` | 最小配置 | 登录方式 |
 |---------|----------|----------|
-| `mira` | 只写 `cliId` | 读本机 Mira.app 的登录 Cookie |
 | `riff` | `cliId` + `riff.baseUrl` | JWT，或本机 ByteCloud 登录态 |
 | `mojo` | 只写 `cliId`，`mojo` 在 PATH 上 | 本机 `mojo auth login`，或注入 JWT |
 | `remote-runner` | `cliId`，provider 不叫 `botmux-remote-runner` 时加 `cliPathOverride` | 由 provider 自己负责 |
-
-### Mira App
-
-`botmux setup` 里选 **Mira → Mira App（Web API）**，写成 `cliId: "mira"`。botmux 用内置 runner 调 Mira 的 Web API，不需要装 CLI。
-
-```json
-{ "cliId": "mira" }
-```
-
-登录：
-
-1. 默认在 macOS 上打开 Mira.app 并登录。botmux 用 `sqlite3` 命令读 `~/Library/Application Support/mira/Cookies` 里的 `mira_session`，所以本机要有 `sqlite3`。
-2. 不在 macOS 上，或 Cookie 在别的位置：在 daemon 环境或机器人的 `env` 里设置 `MIRA_COOKIE_HEADER`（完整 Cookie 头）或 `MIRA_SESSION`（只填 `mira_session` 的值），也可以用 `MIRA_COOKIE_DB` 指向 Cookie 库。这些是登录凭据，别发到群里。
-
-找不到 Cookie 时会报「Open Mira.app and sign in」。模型不看 `model` 字段，跟随 Mira 自己的设置。本地 Mir CLI 是另一个适配器，见 [Mir CLI 与 MCP Bridge](#mir-cli-与-mcp-bridge)。
 
 ### riff
 
@@ -442,38 +424,6 @@ TraeX 机器人可以把 `model` 设成 `auto`，再给一个有序的模型池�
 给 Bot 选 **DeepSeek Harness Web**（`cliId: "dsh-web"`）后，BotMux 和浏览器都使用同一个 DSH Web Host。「接管终端」打开该会话的 DSH 原生页面，可以在 Web 里继续输入；飞书回复按 BotMux 提交的轮次归属投递。
 
 在 BotMux daemon 环境设置 `BOTMUX_DSH_WEB_URL` 与 `BOTMUX_DSH_WEB_TOKEN_FILE`。BotMux 通过 DSH 官方 Gateway 提交消息、订阅事件。安装[会话导航插件](https://github.com/deepcoldy/botmux/tree/master/examples/dsh-web)并登录 DSH Web 后，即可通过接管按钮打开原会话。模型、工具和凭据由 DSH Host 提供；Host 须能访问会话工作目录。BotMux worker 文件沙盒与读取隔离不适用于这一运行时。
-
-### Mir CLI 与 MCP Bridge
-
-`botmux setup` 里选 **Mira → Mir CLI（本地 mircli）**，配置会写成 `cliId: "mir"`（另一项「Mira App（Web API）」是 `cliId: "mira"`）。它在本机执行 `mircli -p --lean`，所以跑 daemon 的同一系统用户要先完成 Mir CLI 的登录和初始化。DevBox、macOS、其它 Linux 规则一样：
-
-- botmux 能找到 `mircli`，或用 `cliPathOverride` 指向它的绝对路径。
-- `~/.mira/config.json` 里已有 `device_id`（通常由 `mircli mcp --device-id <id>` 或 Mir CLI 初始化流程写入）。
-- `miramcp` 装在 Mir CLI 的标准位置（如 `~/.local/bin/miramcp`），或用 `MIRAMCP_BIN` 指过去。
-
-会话收到消息、调用 `mircli` 之前，botmux 会尽量先拉起 MCP Bridge：
-
-```bash
-miramcp run --device-id <device_id>
-```
-
-已经在跑（看 `~/.mira/miramcp/miramcp.pid` 和本机 `9801` 端口）就不会重复启动。查看状态：
-
-```bash
-mircli mcp status
-```
-
-不想自动拉起，二选一：在 `~/.mira/config.json` 里写
-
-```json
-{"auto_start_bridge": false}
-```
-
-或只对 botmux 进程关闭：
-
-```bash
-MIRCLI_AUTO_START_MIRAMCP=0 botmux start
-```
 
 ### AtomCode
 

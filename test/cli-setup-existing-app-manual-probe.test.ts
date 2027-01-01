@@ -235,7 +235,7 @@ describe('existing-app manual AppSecret fallback bot capability probe', () => {
     process.argv = ['node', 'botmux', 'setup', '--no-open-platform-auto'];
     mocks.fetchOpenPlatformAppSecret.mockRejectedValue(new Error('secret endpoint unavailable'));
     mocks.createInterface.mockReturnValue(fakeRl([SYNTHETIC_SECRET, '', 'owner@example.com']));
-    mocks.pickCliSelection.mockResolvedValue('mira');
+    mocks.pickCliSelection.mockResolvedValue('riff');
     mocks.pickChoice.mockImplementation(async (_rl: unknown, spec: any) => {
       const resolved = typeof spec === 'function' ? spec() : spec;
       const title: string = resolved.title ?? '';
@@ -283,7 +283,7 @@ describe('existing-app manual AppSecret fallback bot capability probe', () => {
     process.argv = ['node', 'botmux', 'setup', '--no-open-platform-auto'];
     mocks.fetchOpenPlatformAppSecret.mockRejectedValue(new Error('secret endpoint unavailable'));
     mocks.createInterface.mockReturnValue(fakeRl([SYNTHETIC_SECRET, '', 'owner@example.com']));
-    mocks.pickCliSelection.mockResolvedValue('mira');
+    mocks.pickCliSelection.mockResolvedValue('riff');
     mocks.pickChoice.mockImplementation(async (_rl: unknown, spec: any) => {
       const resolved = typeof spec === 'function' ? spec() : spec;
       const title: string = resolved.title ?? '';

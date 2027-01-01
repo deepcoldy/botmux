@@ -223,7 +223,7 @@ describe('dashboard sessions filters', () => {
   it('derives CLI filter options from the shared CLI registry', () => {
     expect(CLI_FILTER_OPTIONS).toContain('codex');
     expect(CLI_FILTER_OPTIONS).toContain('codex-app');
-    expect(CLI_FILTER_OPTIONS).toContain('mira');
+    expect(CLI_FILTER_OPTIONS).toContain('riff');
     expect(CLI_FILTER_OPTIONS).toContain('pi');
     expect(CLI_FILTER_OPTIONS).toContain('kiro-cli');
     expect(CLI_FILTER_OPTIONS).toContain('unknown');

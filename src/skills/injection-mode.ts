@@ -280,7 +280,7 @@ export function shouldInstallGlobalSkills(skillsDir: string): boolean {
  *    coco/traex/mtr/kiro-cli/genius/grok — where
  *    global|prompt|off applies.
  *  - 'none': neither — the CLI has no skill mechanism (antigravity/aiden/hermes/
- *    mir/mira/codex-app), so there's nothing to configure.
+ *    codex-app), so there's nothing to configure.
  * Capability-based (not a hardcoded id list) so claude-family forks like relay
  * are classified correctly without per-fork upkeep.
  */

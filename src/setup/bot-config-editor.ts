@@ -27,14 +27,14 @@ export const CLI_ID_CHOICES: Record<string, CliId> = {
   '9': 'mtr',
   '10': 'hermes',
   '11': 'codex-app',
-  '12': 'mira',
+  // '12' 是已移除的旧 API 适配器，序号留空、不复用。
   '13': 'seed',
   '14': 'traex',
   '15': 'pi',
   '16': 'copilot',
   '17': 'oh-my-pi',
   '18': 'relay',
-  '19': 'mir',
+  // '19' 是已移除的旧本地 runner 适配器，序号留空、不复用。
   '20': 'kimi',
   // 新增 CLI 一律追加到尾部：序号是脚本化 setup（非 TTY 管道喂数字）的稳定接口，
   // 插位会让老脚本静默选错 CLI。

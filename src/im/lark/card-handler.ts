@@ -8201,7 +8201,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // Defense-in-depth: the router already refuses raw passthrough for CLIs with
       // no raw input surface (resolvePassthroughCommands returns an empty set), but
       // this button path previously had NO cliId gate at all — which is exactly how a
-      // builder-side gate that hand-wrote a single cliId let mira/mir/dsh/ebsd grow a
+      // builder-side gate that hand-wrote a single cliId let dsh/ebsd grow a
       // button whose /compact gets dropped as non-frame input or, worse, delivered to
       // the model as an ordinary user message. Refuse here too, so the button path can
       // never reopen a channel the router deliberately closed.

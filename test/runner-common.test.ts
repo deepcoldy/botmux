@@ -90,10 +90,10 @@ describe('createRunnerTerminal', () => {
     writeLine('hi');
     writeLine();
     prompt();
-    emitMarker('mir-ready', { ok: true });
+    emitMarker('runner-ready', { ok: true });
     const expected: string[] = [];
     const ref = new RunnerControlWriter(c => { expected.push(c); return true as never; });
-    ref.line('hi'); ref.line(''); ref.display('› '); ref.marker('mir-ready', { ok: true });
+    ref.line('hi'); ref.line(''); ref.display('› '); ref.marker('runner-ready', { ok: true });
     expect(stdout).toEqual(expected);
     expect(stderr).toEqual([]);
   });

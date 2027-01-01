@@ -49,7 +49,7 @@ function fakeRawPty(opts: { throwOnWrite?: boolean; rejectWrite?: boolean } = {}
   return { pty, writes };
 }
 
-/** Faithful mirror of codex-app-runner.ts / mira-runner.ts handleInput buffer
+/** Faithful mirror of codex-app-runner.ts / dsh-runner.ts handleInput buffer
  *  logic: accumulate stdin bytes, enqueue (and base64-decode the control line)
  *  only on a newline. Used to prove no cross-message buffer contamination. */
 function makeRunnerSim() {

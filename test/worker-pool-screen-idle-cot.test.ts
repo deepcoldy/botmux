@@ -511,8 +511,6 @@ describe('screen_update working -> idle CoT finalization (real adapter registry)
     ['genius', { cliId: 'genius' }],
     ['codex-app signed socket', { cliId: 'codex-app' }],
     ['headless dsh OSC', { cliId: 'dsh', dshRuntime: 'official' }],
-    ['mira OSC', { cliId: 'mira' }],
-    ['mir OSC', { cliId: 'mir' }],
     ['minimax runner framing', { cliId: 'minimax' }],
     ['ordinary cursor structured bridge', { cliId: 'cursor' }],
     ['opencode2 structured transcript bridge', { cliId: 'opencode2' }],

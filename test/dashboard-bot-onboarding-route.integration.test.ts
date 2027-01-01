@@ -54,7 +54,7 @@ describe('Dashboard bot onboarding HTTP route', () => {
               cookie: 'botmux_dashboard_token=' + token,
               origin,
             },
-            body: JSON.stringify({ cliId: 'mira', workingDir: homedir(), registrationMode }),
+            body: JSON.stringify({ cliId: 'riff', workingDir: homedir(), registrationMode }),
             signal: AbortSignal.timeout(3_000),
           });
           responses.push({ status: response.status, body: await response.json() });
@@ -63,7 +63,7 @@ describe('Dashboard bot onboarding HTTP route', () => {
           const response = await loopbackFetch(origin + '/api/bot-onboarding/start', {
             method: 'POST',
             headers: { 'content-type': 'application/json', cookie: 'botmux_dashboard_token=' + token, origin },
-            body: JSON.stringify({ cliId: 'mira', workingDir: homedir(), registrationMode: 'web', cloneSourceAppId: 'cli_source', autoAvoidApproval }),
+            body: JSON.stringify({ cliId: 'riff', workingDir: homedir(), registrationMode: 'web', cloneSourceAppId: 'cli_source', autoAvoidApproval }),
             signal: AbortSignal.timeout(3_000),
           });
           responses.push({ status: response.status, body: await response.json() });
@@ -72,7 +72,7 @@ describe('Dashboard bot onboarding HTTP route', () => {
           method: 'POST',
           headers: { 'content-type': 'application/json', cookie: 'botmux_dashboard_token=' + token, origin },
           body: JSON.stringify({
-            cliId: 'mira', workingDir: homedir(), registrationMode: 'web', sessionMode: 'qr',
+            cliId: 'riff', workingDir: homedir(), registrationMode: 'web', sessionMode: 'qr',
             appSource: 'existing', existingAppId: 'cli_existingweb', accessMode: 'auto',
           }),
           signal: AbortSignal.timeout(3_000),
@@ -81,7 +81,7 @@ describe('Dashboard bot onboarding HTTP route', () => {
         const invalidExistingResponse = await loopbackFetch(origin + '/api/bot-onboarding/start', {
           method: 'POST',
           headers: { 'content-type': 'application/json', cookie: 'botmux_dashboard_token=' + token, origin },
-          body: JSON.stringify({ cliId: 'mira', workingDir: homedir(), appSource: 'existing' }),
+          body: JSON.stringify({ cliId: 'riff', workingDir: homedir(), appSource: 'existing' }),
           signal: AbortSignal.timeout(3_000),
         });
         responses.push({ status: invalidExistingResponse.status, body: await invalidExistingResponse.json() });
@@ -195,7 +195,7 @@ describe('Dashboard bot onboarding HTTP route', () => {
 
         const results = {
           validManual: await post(JSON.stringify({
-            cliId: 'mira',
+            cliId: 'riff',
             workingDir: homedir(),
             registrationMode: 'manual',
             brand: 'lark',
@@ -204,7 +204,7 @@ describe('Dashboard bot onboarding HTTP route', () => {
             owner: 'owner@example.com, +86 130-1111-2222',
           })),
           validSpaceMobileOnly: await post(JSON.stringify({
-            cliId: 'mira',
+            cliId: 'riff',
             workingDir: homedir(),
             registrationMode: 'manual',
             appId: 'cli_newmanual93',
@@ -212,7 +212,7 @@ describe('Dashboard bot onboarding HTTP route', () => {
             owner: '+1 415 555 0123',
           })),
           validSpaceSplitIds: await post(JSON.stringify({
-            cliId: 'mira',
+            cliId: 'riff',
             workingDir: homedir(),
             registrationMode: 'manual',
             appId: 'cli_newmanual92',
@@ -220,14 +220,14 @@ describe('Dashboard bot onboarding HTTP route', () => {
             owner: 'ou_alpha ou_beta',
           })),
           missingOwner: await post(JSON.stringify({
-            cliId: 'mira',
+            cliId: 'riff',
             workingDir: homedir(),
             registrationMode: 'manual',
             appId: 'cli_newmanual98',
             appSecret: 'sec_98',
           })),
           badAppId: await post(JSON.stringify({
-            cliId: 'mira',
+            cliId: 'riff',
             workingDir: homedir(),
             registrationMode: 'manual',
             appId: 'local_spoof',
@@ -235,7 +235,7 @@ describe('Dashboard bot onboarding HTTP route', () => {
             owner: 'owner@example.com',
           })),
           cloneBlocked: await post(JSON.stringify({
-            cliId: 'mira',
+            cliId: 'riff',
             workingDir: homedir(),
             registrationMode: 'manual',
             cloneSourceAppId: 'cli_existing1',
@@ -244,7 +244,7 @@ describe('Dashboard bot onboarding HTTP route', () => {
             owner: 'owner@example.com',
           })),
           duplicateApp: await post(JSON.stringify({
-            cliId: 'mira',
+            cliId: 'riff',
             workingDir: homedir(),
             registrationMode: 'manual',
             appId: 'cli_existing1',
@@ -258,7 +258,7 @@ describe('Dashboard bot onboarding HTTP route', () => {
         const corruptContent = '{ corrupted';
         writeFileSync(join(botmuxDir, 'bots.json'), corruptContent);
         results.corruptBotsJson = await post(JSON.stringify({
-          cliId: 'mira',
+          cliId: 'riff',
           workingDir: homedir(),
           registrationMode: 'manual',
           appId: 'cli_newmanual95',
@@ -398,7 +398,7 @@ describe('Dashboard bot onboarding HTTP route', () => {
             appId: 'cli_custommanual',
             appSecret: 'custom-secret',
             owner: 'owner@example.com',
-            cliId: 'mira',
+            cliId: 'riff',
             workingDir: homedir(),
             dirMode: 'fixed',
           }),
@@ -516,10 +516,10 @@ describe('Dashboard bot onboarding HTTP route', () => {
           signal: AbortSignal.timeout(3_000),
         }).then(async r => ({ status: r.status, body: await r.json() }));
 
-        const multiRoot = await post({ cliId: 'mira', dirMode: 'card', workingDir: ${JSON.stringify(dirA)} + ',' + ${JSON.stringify(dirB)} });
-        const badRoot = await post({ cliId: 'mira', dirMode: 'card', workingDir: ${JSON.stringify(dirA)} + ',' + ${JSON.stringify(missingDir)} });
-        const blankFixed = await post({ cliId: 'mira', dirMode: 'fixed' });
-        const explicitMissingFixed = await post({ cliId: 'mira', dirMode: 'fixed', workingDir: ${JSON.stringify(missingDir)} });
+        const multiRoot = await post({ cliId: 'riff', dirMode: 'card', workingDir: ${JSON.stringify(dirA)} + ',' + ${JSON.stringify(dirB)} });
+        const badRoot = await post({ cliId: 'riff', dirMode: 'card', workingDir: ${JSON.stringify(dirA)} + ',' + ${JSON.stringify(missingDir)} });
+        const blankFixed = await post({ cliId: 'riff', dirMode: 'fixed' });
+        const explicitMissingFixed = await post({ cliId: 'riff', dirMode: 'fixed', workingDir: ${JSON.stringify(missingDir)} });
 
         console.log('DIR_RESULTS=' + JSON.stringify({
           startedInputs,
