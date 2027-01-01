@@ -48,6 +48,9 @@ interface TrackedThread {
   baselineAtMs: number;
   probedAtMs?: number;
   newestAtMs: number;
+  /** Next unread descending page while a probe is split across rounds. */
+  nextPageToken?: string;
+  visitedPageTokens?: readonly string[];
   /** Not probed since the chat was last signaled. */
   owed: boolean;
   failures: number;
@@ -86,6 +89,9 @@ export interface NativeGroupLookbackProbe {
   threadId: string;
   rootMessageId?: string;
   baselineAtMs: number;
+  /** In-memory only: durable baseline remains the restart recovery point. */
+  pageToken?: string;
+  visitedPageTokens?: readonly string[];
 }
 
 export class NativeGroupThreadLookback {
@@ -194,7 +200,8 @@ export class NativeGroupThreadLookback {
     this.tokens = Math.min(REQUEST_BURST, this.tokens + elapsed * REQUESTS_PER_MS);
   }
 
-  private duePriority(chatId: string, chat: TrackedChat, now: number): Priority | undefined {
+  private duePriority(chatId: string, chat: TrackedChat, now: number,
+    queueRunnable: (chatId: string) => boolean = () => true): Priority | undefined {
     // The round that first sees a chat only records where it stands.
     if (chat.firstSeenRound === this.round || chat.queue.length > 0 || chat.blockedUntilMs > now) return undefined;
     const rank = this.ranks.get(chatId);
@@ -206,14 +213,16 @@ export class NativeGroupThreadLookback {
     // One routine check at a time, in chat order. After a start every chat is due,
     // and sharing the probes among all of them would delay the front ones most.
     return rank !== undefined && age >= FALLBACK_INTERVAL_MS
-      && ![...this.chats.values()].some(other => other.priority === 2 && other.queue.length > 0) ? 2 : undefined;
+      && ![...this.chats].some(([otherId, other]) =>
+        other.priority === 2 && other.queue.length > 0 && queueRunnable(otherId)) ? 2 : undefined;
   }
 
   /** Chats to list now. Each one returned has been charged for one request. */
-  takeDueChats(now: number, limit: number, ready: (chatId: string) => boolean): string[] {
+  takeDueChats(now: number, limit: number, ready: (chatId: string) => boolean,
+    probeReady: (chatId: string) => boolean = ready): string[] {
     this.refill(now);
     const due = [...this.chats].flatMap(([chatId, chat]) => {
-      const priority = ready(chatId) ? this.duePriority(chatId, chat, now) : undefined;
+      const priority = ready(chatId) ? this.duePriority(chatId, chat, now, probeReady) : undefined;
       return priority === undefined ? []
         : [{ chatId, priority, listedAtMs: chat.listedAtMs ?? -1, rank: this.ranks.get(chatId) ?? Number.MAX_SAFE_INTEGER }];
     }).sort((left, right) => left.priority - right.priority || left.listedAtMs - right.listedAtMs
@@ -252,6 +261,8 @@ export class NativeGroupThreadLookback {
       }
       thread.rootMessageId ??= root.rootMessageId;
       if (input.polled.has(root.threadId)) {
+        delete thread.nextPageToken;
+        delete thread.visitedPageTokens;
         thread.probedAtMs = input.now;
         thread.newestAtMs = Math.max(thread.newestAtMs, input.now);
         thread.owed = false;
@@ -259,13 +270,21 @@ export class NativeGroupThreadLookback {
         (thread.probedAtMs === undefined ? fresh : known).push(root.threadId);
       }
     }
-    for (const threadId of [...chat.threads.keys()]) if (!listed.has(threadId)) chat.threads.delete(threadId);
+    // A root leaving the newest page cannot prove that an unfinished probe is
+    // safe to abandon. Keep its baseline and resume it unless ordinary polling
+    // has taken ownership; settled/dormant entries remain bounded by the page.
+    const carried = [...chat.threads].flatMap(([threadId, thread]) =>
+      !listed.has(threadId) && thread.owed && !input.polled.has(threadId) && !input.backingOff(threadId)
+        ? [threadId] : []);
+    for (const [threadId, thread] of [...chat.threads]) {
+      if (!listed.has(threadId) && (!thread.owed || input.polled.has(threadId))) chat.threads.delete(threadId);
+    }
     // The most recently used topic is the likeliest to continue; after it come
     // the others, longest unchecked first.
     const thread = (id: string) => chat.threads.get(id)!;
     known.sort((left, right) => thread(right).newestAtMs - thread(left).newestAtMs);
     const rotating = known.slice(1).sort((left, right) => thread(left).probedAtMs! - thread(right).probedAtMs!);
-    chat.queue = [...fresh, ...(priority === 0
+    chat.queue = [...carried, ...fresh, ...(priority === 0
       ? known : [...known.slice(0, 1), ...rotating.slice(0, KNOWN_PROBES - 1)])];
     chat.priority = priority;
     chat.sweepFound = false;
@@ -284,6 +303,14 @@ export class NativeGroupThreadLookback {
     chat.blockedUntilMs = retryAt(chat.listFailures);
   }
 
+  /** Charge an extra page in a probe that has already been selected. */
+  takeRequest(now: number): boolean {
+    this.refill(now);
+    if (this.tokens < 1) return false;
+    this.tokens -= 1;
+    return true;
+  }
+
   /** The next topic to probe, already charged for one request. Chats take turns,
    * so one with many topics, or one that keeps rising, cannot hold up the others. */
   takeProbe(now: number, ready: (chatId: string) => boolean): NativeGroupLookbackProbe | undefined {
@@ -299,7 +326,19 @@ export class NativeGroupThreadLookback {
     return {
       chatId, threadId, baselineAtMs: thread.baselineAtMs,
       ...(thread.rootMessageId ? { rootMessageId: thread.rootMessageId } : {}),
+      ...(thread.nextPageToken ? { pageToken: thread.nextPageToken } : {}),
+      ...(thread.visitedPageTokens ? { visitedPageTokens: [...thread.visitedPageTokens] } : {}),
     };
+  }
+
+  /** Save the next unrequested page after every successful response, including
+   * when the following request later fails or has no budget this round. */
+  noteProbeContinuation(probe: NativeGroupLookbackProbe, nextPageToken: string,
+    visitedPageTokens: readonly string[]): void {
+    const thread = this.chats.get(probe.chatId)?.threads.get(probe.threadId);
+    if (!thread) return;
+    thread.nextPageToken = nextPageToken;
+    thread.visitedPageTokens = [...visitedPageTokens];
   }
 
   /** A probe leaves the queue only once it is answered, so an aborted round
@@ -310,10 +349,21 @@ export class NativeGroupThreadLookback {
     watermarkMs: number;
     newestAtMs: number;
     found: boolean;
+    /** False when budget stopped before the read reached the safe floor. */
+    coveredBaseline: boolean;
   }): void {
     const chat = this.chats.get(probe.chatId);
     const thread = chat?.threads.get(probe.threadId);
     if (!chat || !thread) return;
+    // A partial page proves nothing about older rows. Keep the same queue head
+    // and baseline so a later round resumes instead of freezing an unseen reply.
+    if (!input.found && !input.coveredBaseline) {
+      thread.owed = true;
+      chat.signal = Math.max(chat.signal, Signal.Likely);
+      return;
+    }
+    delete thread.nextPageToken;
+    delete thread.visitedPageTokens;
     chat.queue = chat.queue.filter(id => id !== probe.threadId);
     thread.probedAtMs = input.now;
     thread.newestAtMs = Math.max(thread.newestAtMs, input.newestAtMs);
@@ -335,10 +385,14 @@ export class NativeGroupThreadLookback {
   }
 
   /** The topic stays owed and keeps its baseline, so a later probe misses nothing. */
-  noteProbeFailed(probe: NativeGroupLookbackProbe): void {
+  noteProbeFailed(probe: NativeGroupLookbackProbe, options: { restartFromFirstPage?: true } = {}): void {
     const chat = this.chats.get(probe.chatId);
     const thread = chat?.threads.get(probe.threadId);
     if (!chat || !thread) return;
+    if (options.restartFromFirstPage) {
+      delete thread.nextPageToken;
+      delete thread.visitedPageTokens;
+    }
     chat.queue = chat.queue.filter(id => id !== probe.threadId);
     thread.owed = true;
     thread.failures += 1;

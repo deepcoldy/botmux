@@ -6,6 +6,7 @@ import { withFileLockSync } from '../utils/file-lock.js';
 import {
   advanceNativeP2pResetGeneration,
   archiveNativeP2pEvictedChats,
+  readNativeP2pChatTopicBaselines,
   readNativeP2pChatWatermarks,
   readNativeP2pResetGeneration,
 } from './session-store.js';
@@ -419,10 +420,14 @@ export class PersonalSubstituteNativeP2pStore {
     if (!validTimestamp(input.discoveredAtMs)) throw new Error('invalid_native_p2p_discovery');
     this.mutate(store => {
       const owner = this.owner(store, input.larkAppId, input.ownerOpenId);
+      const rediscovered = input.chats.filter(chat => !owner.chats[chat.chatId]);
       const archivedWatermarks = readNativeP2pChatWatermarks(
         input.larkAppId, input.ownerOpenId, owner.epoch, owner.resetGeneration ?? 0,
-        input.chats.filter(chat => !owner.chats[chat.chatId]).map(chat => chat.chatId),
-        dirname(this.filename),
+        rediscovered.map(chat => chat.chatId), dirname(this.filename),
+      );
+      const archivedTopicBaselines = readNativeP2pChatTopicBaselines(
+        input.larkAppId, input.ownerOpenId, owner.epoch, owner.resetGeneration ?? 0,
+        rediscovered.map(chat => chat.chatId), dirname(this.filename),
       );
       for (const chat of input.chats) {
         const existing = owner.chats[chat.chatId];
@@ -437,9 +442,13 @@ export class PersonalSubstituteNativeP2pStore {
           else delete existing.chatMode;
           continue;
         }
+        const watermarkMs = Math.max(owner.baselineAtMs, archivedWatermarks.get(chat.chatId) ?? 0);
+        const archivedTopicBaseline = archivedTopicBaselines.get(chat.chatId) ?? watermarkMs;
+        const topicBaselineMs = Math.min(watermarkMs, Math.max(owner.baselineAtMs, archivedTopicBaseline));
         owner.chats[chat.chatId] = {
           ...chat,
-          watermarkMs: Math.max(owner.baselineAtMs, archivedWatermarks.get(chat.chatId) ?? 0),
+          watermarkMs,
+          ...(topicBaselineMs < watermarkMs ? { topicBaselineMs } : {}),
           lastDiscoveredAtMs: input.discoveredAtMs,
           settled: [],
           pending: [],

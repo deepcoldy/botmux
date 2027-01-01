@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PersonalSubstituteNativeGroupPoller } from '../src/core/personal-substitute-native-group-poller.js';
+import { NativeGroupThreadLookback } from '../src/core/personal-substitute-native-group-lookback.js';
 import { PersonalSubstituteNativeGroupMembership } from '../src/core/personal-substitute-native-group-membership.js';
 import { nativeGroupManagedChatIds } from '../src/core/personal-substitute-native-ownership.js';
 import { PersonalSubstituteNativeP2pStore } from '../src/services/personal-substitute-native-p2p-store.js';
@@ -56,7 +57,7 @@ class Clock {
 interface FakeMessage {
   id: string; text: string; at: number; sender: string; thread?: string; root?: string; recalled?: true;
 }
-interface Request { kind: 'chats' | 'read' | 'lookback' | 'thread' | 'probe'; id: string; at: number }
+interface Request { kind: 'chats' | 'read' | 'lookback' | 'thread' | 'probe'; id: string; at: number; pageToken?: string | null }
 
 /** The provider behaviour this feature depends on: a chat lists topic roots but
  * never their replies, and a topic ignores start_time. */
@@ -64,6 +65,8 @@ class FakeLark {
   readonly messages = new Map<string, FakeMessage[]>();
   readonly requests: Request[] = [];
   readonly failing = new Set<string>();
+  /** A page token fails once as expired, then becomes usable again. */
+  readonly invalidPageTokensOnce = new Set<string>();
   /** Requests for these run into the client's timeout. */
   readonly hanging = new Set<string>();
   /** Keep the chat order as it is, whatever gets posted. */
@@ -106,8 +109,12 @@ class FakeLark {
     const newestFirst = query.get('sort_type') === 'ByCreateTimeDesc';
     this.requests.push({
       kind: inThread ? (newestFirst ? 'probe' : 'thread') : (newestFirst ? 'lookback' : 'read'),
-      id, at: this.clock.now,
+      id, at: this.clock.now, pageToken: query.get('page_token'),
     });
+    const pageToken = query.get('page_token');
+    if (pageToken && this.invalidPageTokensOnce.delete(pageToken)) {
+      return { status: 400, json: { code: 230001, msg: 'expired page token' } };
+    }
     if (this.failing.has(id)) return { status: 502, json: {} };
     if (this.hanging.has(id)) {
       this.clock.now += 10 * SECOND;
@@ -418,6 +425,33 @@ describe('topics opened on old top-level messages', () => {
     expect(store.cursor(APP, OWNER.openId, 'oc_5')!.topicBaselineMs).toBe(newer);
   });
 
+  it('keeps an unseen reply across capacity eviction, rediscovery and a restart', async () => {
+    const { clock, lark, store, start, ids } = setup({ baselineAtMs: START - 7 * HOUR });
+    addQuietGroups(lark, 8, 3);
+    const first = start();
+    await clock.run(30 * MINUTE);
+    lark.failing.add('omt_5_1');
+    lark.post('oc_5', 'om_unseen_after_eviction', '/bot question', { root: 'om_5_1' });
+    const newer = clock.now + 1;
+    lark.post('oc_5', 'om_newer_before_eviction', 'a later top-level message', { at: newer });
+    while (store.cursor(APP, OWNER.openId, 'oc_5')!.watermarkMs < newer) await clock.run(SECOND);
+    const capacity = Array.from({ length: 200 }, (_, index) => ({
+      chatId: `oc_capacity_${index}`, chatMode: 'group' as const, isExternal: false,
+    }));
+    store.registerDiscoveredChats({
+      larkAppId: APP, ownerOpenId: OWNER.openId, discoveredAtMs: newer + SECOND, chats: capacity,
+    });
+    expect(store.cursor(APP, OWNER.openId, 'oc_5')).toBeUndefined();
+    while (!store.cursor(APP, OWNER.openId, 'oc_5')) await clock.run(SECOND);
+    await first.stop();
+    expect(ids()).toEqual([]);
+    lark.failing.clear();
+    start();
+    await clock.run(20 * MINUTE);
+    expect(ids()).toEqual(['om_unseen_after_eviction']);
+    expect(store.cursor(APP, OWNER.openId, 'oc_5')!.topicBaselineMs).toBe(newer);
+  }, 30_000);
+
   it('still checks the front group after others push it down', async () => {
     const { clock, lark, start, ids } = setup({ baselineAtMs: START - 7 * HOUR });
     addQuietGroups(lark, 8, 12);
@@ -525,6 +559,52 @@ describe('topics opened on old top-level messages', () => {
     expect(ids()).toEqual(['om_unranked']);
   });
 
+  it('keeps another chat fallback runnable while a full chat has a queued sweep', () => {
+    const lookback = new NativeGroupThreadLookback();
+    const window = ['oc_full', 'oc_front_1', 'oc_front_2', 'oc_front_3', 'oc_quiet'];
+    lookback.observe(window, () => 0);
+    lookback.noteListed('oc_full', {
+      now: 0, watermarkMs: 0,
+      roots: [{ threadId: 'omt_waiting', rootMessageId: 'om_waiting', createdAtMs: 0 }],
+      polled: new Set(), backingOff: () => false,
+    });
+    lookback.observe(window, () => 0);
+    const now = 20 * MINUTE;
+    // The full chat cannot provide a probe; its queued sweep must not disable
+    // the frozen-order chat's independent background fallback.
+    expect(lookback.takeProbe(now, chatId => chatId !== 'oc_full')).toBeUndefined();
+    expect(lookback.takeDueChats(now, 10, chatId => chatId === 'oc_quiet')).toEqual(['oc_quiet']);
+  });
+
+  it('keeps an incomplete thread floor when its root leaves the newest page', () => {
+    const { store } = setup({ baselineAtMs: 0 });
+    store.registerDiscoveredChats({
+      larkAppId: APP, ownerOpenId: OWNER.openId, discoveredAtMs: 0,
+      chats: [{ chatId: 'oc_disappearing', chatMode: 'group', isExternal: false }],
+    });
+    store.settleMessage(APP, OWNER.openId, 'oc_disappearing', 'om_top_100', 100, { holdTopicBaseline: true });
+    const lookback = new NativeGroupThreadLookback();
+    lookback.observe(['oc_disappearing'], () => store.cursor(APP, OWNER.openId, 'oc_disappearing')?.topicBaselineMs);
+    lookback.observe(['oc_disappearing'], () => store.cursor(APP, OWNER.openId, 'oc_disappearing')?.topicBaselineMs);
+    lookback.noteListed('oc_disappearing', {
+      now: 0, watermarkMs: 100,
+      roots: [{ threadId: 'omt_old', rootMessageId: 'om_old', createdAtMs: 0 }],
+      polled: new Set(), backingOff: () => false,
+    });
+    const probe = lookback.takeProbe(0, () => true)!;
+    lookback.noteProbeContinuation(probe, 'next-page', ['next-page']);
+    lookback.noteProbed(probe, { now: 0, watermarkMs: 100, newestAtMs: 0, found: false, coveredBaseline: false });
+    store.settleMessage(APP, OWNER.openId, 'oc_disappearing', 'om_top_200', 200, { holdTopicBaseline: true });
+    lookback.noteListed('oc_disappearing', {
+      now: 1, watermarkMs: 200, roots: [], polled: new Set(), backingOff: () => false,
+    });
+    const progress = lookback.takeProgress();
+    store.advanceTopicBaselines(APP, OWNER.openId, progress);
+    expect(progress).toEqual([]);
+    expect(store.cursor(APP, OWNER.openId, 'oc_disappearing')!.topicBaselineMs).toBe(0);
+    expect(lookback.takeProbe(1, () => true)).toMatchObject({ threadId: 'omt_old', pageToken: 'next-page' });
+  });
+
   it('stops chasing a topic that never loads', async () => {
     const { clock, lark, start } = setup({ baselineAtMs: START - 7 * HOUR });
     addQuietGroups(lark, 8, 3);
@@ -551,19 +631,75 @@ describe('topics opened on old top-level messages', () => {
     expect(ids().sort()).toEqual(asked);
   }, 30_000);
 
-  it('finds a question behind a run of recalled replies', async () => {
-    const { clock, lark, start, ids } = setup({ baselineAtMs: START - 5 * HOUR });
+  it('finds a question beyond one probe round after the watermark moves and the poller restarts', async () => {
+    const { clock, lark, store, start, ids } = setup({ baselineAtMs: START - 5 * HOUR });
     lark.addChat('oc_recalled');
     const root = passedRoot(lark, 'oc_recalled', 'recalled');
-    start();
+    const first = start();
     await clock.run(5 * MINUTE);
+    lark.failing.add('omt_recalled');
     lark.post('oc_recalled', 'om_hidden', '/bot question', { root });
-    for (let reply = 1; reply <= 15; reply += 1) {
+    for (let reply = 1; reply <= 400; reply += 1) {
       lark.post('oc_recalled', `om_gone_${reply}`, 'gone', { root, at: clock.now + reply, recalled: true });
     }
-    await clock.run(5 * MINUTE);
+    const newer = clock.now + 401;
+    lark.post('oc_recalled', 'om_recalled_newer_top', 'a later top-level message', { at: newer });
+    while (store.cursor(APP, OWNER.openId, 'oc_recalled')!.watermarkMs < newer) await clock.run(SECOND);
+    await first.stop();
+    expect(ids()).toEqual([]);
+    lark.failing.clear();
+    start();
+    await clock.run(20 * MINUTE);
     expect(ids()).toEqual(['om_hidden']);
-  });
+  }, 30_000);
+
+  it('restarts from the first page after an expired continuation', async () => {
+    const { clock, lark, start, ids } = setup({ baselineAtMs: START - 5 * HOUR });
+    lark.addChat('oc_expired');
+    const root = passedRoot(lark, 'oc_expired', 'expired');
+    start();
+    await clock.run(5 * MINUTE);
+    lark.post('oc_expired', 'om_after_expired', '/bot question', { root });
+    for (let reply = 1; reply <= 60; reply += 1) {
+      lark.post('oc_expired', `om_expired_gone_${reply}`, 'gone', { root, at: clock.now + reply, recalled: true });
+    }
+    lark.invalidPageTokensOnce.add('10');
+    await clock.run(20 * MINUTE);
+    expect(ids()).toEqual(['om_after_expired']);
+    const probes = lark.requests.filter(request => request.kind === 'probe' && request.id === 'omt_expired');
+    const expired = probes.findIndex(request => request.pageToken === '10');
+    expect(expired).toBeGreaterThanOrEqual(0);
+    expect(probes[expired + 1]?.pageToken ?? null).toBeNull();
+  }, 30_000);
+
+  it('charges every recalled-topic page against the per-round request budget', async () => {
+    const { clock, lark, start } = setup({ baselineAtMs: START - 7 * HOUR });
+    for (const group of [0, 1]) {
+      lark.addChat(`oc_${group}`);
+      for (let topic = 0; topic < 8; topic += 1) {
+        lark.post(`oc_${group}`, `om_${group}_${topic}`, 'chatter', { at: START - 4 * HOUR + topic * SECOND });
+      }
+      lark.post(`oc_${group}`, `om_${group}_latest`, 'chatter', { at: START - HOUR - group * MINUTE });
+    }
+    lark.post('oc_1', 'om_initial_front', 'chatter', { at: START });
+    start();
+    await clock.run(12 * MINUTE);
+    for (let topic = 0; topic < 8; topic += 1) {
+      for (let reply = 0; reply < 1_000; reply += 1) {
+        lark.post('oc_0', `om_recalled_${topic}_${reply}`, 'gone', { root: `om_0_${topic}`, recalled: true });
+      }
+    }
+    const from = lark.requests.length;
+    await clock.run(MINUTE);
+    const probes = lark.requests.slice(from).filter(request => request.kind === 'probe');
+    const rounds = new Map<number, number>();
+    for (const request of probes) {
+      rounds.set(request.at, (rounds.get(request.at) ?? 0) + 1);
+    }
+    expect(rounds.size).toBeGreaterThan(0);
+    expect(Math.max(...rounds.values())).toBeLessThanOrEqual(8);
+    expect(probes.length).toBeLessThanOrEqual(40 + 60);
+  }, 30_000);
 
   it('does not wake a dormant topic for a reply from before the chat watermark', async () => {
     const { clock, lark, store, start, ids } = setup({ baselineAtMs: START - 7 * HOUR });

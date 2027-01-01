@@ -1150,29 +1150,45 @@ export class PersonalSubstituteNativeGroupPoller {
   /** One newest-first message page for a lookback. Anything but an authorization
    * or rate-limit problem stays confined to the chat or topic it came from. The
    * lookback has its own retries, so a request is not repeated here. */
-  private async newestMessages(
+  private async newestMessagePage(
     auth: { token: string; credentialKey: string },
     container: { type: 'chat' | 'thread'; id: string; chatId: string },
     pageSize: number,
     signal: AbortSignal,
-  ): Promise<Record<string, unknown>[]> {
+    pageToken?: string,
+  ): Promise<{ rows: Record<string, unknown>[]; hasMore: boolean; nextPageToken?: string }> {
     try {
       const data = await this.request(auth, '/open-apis/im/v1/messages', new URLSearchParams({
         container_id_type: container.type,
         container_id: container.id,
         sort_type: 'ByCreateTimeDesc',
         page_size: String(pageSize),
+        ...(pageToken ? { page_token: pageToken } : {}),
       }), signal, 1);
       if (!Array.isArray(data.items)) throw new NativeGroupChatFailure();
-      return data.items.flatMap(value => {
+      const rows = data.items.flatMap(value => {
         const raw = record(value);
         const chatId = nonEmptyString(raw?.chat_id);
         return raw && (!chatId || chatId === container.chatId) ? [raw] : [];
       });
+      return {
+        rows,
+        hasMore: data.has_more === true,
+        ...(data.has_more === true ? { nextPageToken: nonEmptyString(data.page_token) } : {}),
+      };
     } catch (error) {
       if (error instanceof NativeGroupRetryable && error.kind !== 'rate_limited') throw new NativeGroupChatFailure();
       throw error;
     }
+  }
+
+  private async newestMessages(
+    auth: { token: string; credentialKey: string },
+    container: { type: 'chat' | 'thread'; id: string; chatId: string },
+    pageSize: number,
+    signal: AbortSignal,
+  ): Promise<Record<string, unknown>[]> {
+    return (await this.newestMessagePage(auth, container, pageSize, signal)).rows;
   }
 
   /** Find topics opened or continued on top-level messages that the incremental
@@ -1191,10 +1207,18 @@ export class PersonalSubstituteNativeGroupPoller {
     const activeThreads = () => this.store.listActiveThreads(
       this.options.larkAppId, active.owner.openId, observedAtMs, this.threadActiveTtlMs, this.maxActiveThreadsPerChat,
     );
+    // A chat keeps a bounded set of topic cursors. Never let a new one push out
+    // another that still has unread replies; it waits in the queue instead.
+    const unread = new Map<string, number>();
+    for (const entry of activeThreads()) {
+      if (!entry.interrupted && (entry.lastPolledAtMs ?? -1) >= entry.lastActiveAtMs) continue;
+      unread.set(entry.chat.chatId, (unread.get(entry.chat.chatId) ?? 0) + 1);
+    }
+    const hasRoom = (chatId: string): boolean => (unread.get(chatId) ?? 0) < this.maxActiveThreadsPerChat;
     const startedAtMs = this.now();
     const outOfTime = () => this.now() - startedAtMs >= LOOKBACK_TIME_LIMIT_MS;
     const due = this.lookback.takeDueChats(observedAtMs, MAX_LOOKBACKS_PER_ITERATION,
-      chatId => (this.chatRetries.get(chatId)?.retryAt ?? 0) <= observedAtMs);
+      chatId => (this.chatRetries.get(chatId)?.retryAt ?? 0) <= observedAtMs, hasRoom);
     for (const chatId of due) {
       if (outOfTime()) break;
       const cursor = this.store.cursor(this.options.larkAppId, active.owner.openId, chatId);
@@ -1221,25 +1245,30 @@ export class PersonalSubstituteNativeGroupPoller {
       });
     }
 
-    // A chat keeps a bounded set of topic cursors. Never let a new one push out
-    // another that still has unread replies; it waits in the queue instead.
-    const unread = new Map<string, number>();
-    for (const entry of activeThreads()) {
-      if (!entry.interrupted && (entry.lastPolledAtMs ?? -1) >= entry.lastActiveAtMs) continue;
-      unread.set(entry.chat.chatId, (unread.get(entry.chat.chatId) ?? 0) + 1);
-    }
-    const hasRoom = (chatId: string): boolean => (unread.get(chatId) ?? 0) < this.maxActiveThreadsPerChat;
-    let probes = 0;
+    let requests = 0;
     let found = 0;
-    while (probes < MAX_LOOKBACK_PROBES_PER_ITERATION && !outOfTime()) {
+    const requestMore = (): boolean => {
+      if (requests >= MAX_LOOKBACK_PROBES_PER_ITERATION || outOfTime()) return false;
+      if (!this.lookback.takeRequest(observedAtMs)) return false;
+      requests += 1;
+      return true;
+    };
+    while (requests < MAX_LOOKBACK_PROBES_PER_ITERATION && !outOfTime()) {
       const probe = this.lookback.takeProbe(observedAtMs, hasRoom);
       if (!probe) break;
-      probes += 1;
+      requests += 1;
       try {
-        if (!await this.probeThread(active, auth, probe, observedAtMs, signal)) continue;
+        if (!await this.probeThread(active, auth, probe, observedAtMs, signal, requestMore)) continue;
         found += 1;
         unread.set(probe.chatId, (unread.get(probe.chatId) ?? 0) + 1);
       } catch (error) {
+        if (error instanceof NativeGroupInvalidContinuation) {
+          // Only this in-memory descending chain is stale. Keep the durable
+          // baseline, back off the topic, and rebuild from the newest page.
+          this.noteThreadFailure(`${probe.chatId}:${probe.threadId}`);
+          this.lookback.noteProbeFailed(probe, { restartFromFirstPage: true });
+          continue;
+        }
         if (!(error instanceof NativeGroupChatFailure) && !nativeGroupChatConflict(error)) throw error;
         this.noteThreadFailure(`${probe.chatId}:${probe.threadId}`);
         this.lookback.noteProbeFailed(probe);
@@ -1248,45 +1277,65 @@ export class PersonalSubstituteNativeGroupPoller {
     this.store.advanceTopicBaselines(this.options.larkAppId, active.owner.openId, this.lookback.takeProgress());
     // Stay at the fast cadence while a rise is unexplained, but never because of
     // a queue that could not move.
-    return found || (probes > 0 && this.lookback.hasUrgentBacklog() ? 1 : 0);
+    return found || (requests > 0 && this.lookback.hasUrgentBacklog() ? 1 : 0);
   }
 
-  /** Register the topic if its newest page holds a reply nobody has handled. */
+  /** Register the topic if any examined row is unhandled. A no-find advances the
+   * baseline only after descending pages reach that baseline or the thread end. */
   private async probeThread(
     active: ActiveNativeGroupConfig,
     auth: { token: string; credentialKey: string },
     probe: NativeGroupLookbackProbe,
     observedAtMs: number,
     signal: AbortSignal,
+    requestMore: () => boolean,
   ): Promise<boolean> {
     const { chatId, threadId } = probe;
     const chatCursor = this.store.cursor(this.options.larkAppId, active.owner.openId, chatId);
     const metadata = this.store.chatMetadata(this.options.larkAppId, active.owner.openId, chatId);
     if (!chatCursor || !metadata?.chatMode) { this.lookback.forget(chatId); return false; }
     const chat: NativeGroupChat = { ...metadata, chatMode: metadata.chatMode };
-    // Judge a row exactly as the topic read will. Counting one it skips would
-    // re-register the topic forever without ever settling anything.
-    const newest = async (pageSize: number) => {
-      const rows = await this.newestMessages(auth, { type: 'thread', id: threadId, chatId }, pageSize, signal);
-      const readable = rows.flatMap(raw => {
-        const converted = raw.deleted === true ? undefined : this.inboundMessage(active, chat, raw, probe);
-        return converted ? [converted] : [];
-      });
-      return { full: rows.length >= pageSize, readable };
-    };
-    let page = await newest(LOOKBACK_PROBE_PAGE_SIZE);
-    // A run of recalled replies must not hide a question right before them.
-    if (page.full && page.readable.length === 0) page = await newest(THREAD_PAGE_SIZE);
     const cursor = this.store.threadCursor(this.options.larkAppId, active.owner.openId, chatId, threadId);
     // A cursor left dormant by an earlier run can be far behind the chat. Replies
     // in between are history, not a reason to wake the topic up.
     const floorAtMs = Math.max(cursor?.watermarkMs ?? 0, probe.baselineAtMs);
     let newestAtMs = 0;
     let found = false;
-    for (const { messageId, createdAtMs } of page.readable) {
-      newestAtMs = Math.max(newestAtMs, createdAtMs);
-      found ||= createdAtMs >= floorAtMs && !cursor?.settledMessageIds.has(messageId)
-        && !this.persistedOutcome(chatId, messageId);
+    let coveredBaseline = false;
+    let pageToken = probe.pageToken;
+    let pageSize = pageToken ? THREAD_PAGE_SIZE : LOOKBACK_PROBE_PAGE_SIZE;
+    const visited = new Set(probe.visitedPageTokens ?? []);
+    for (;;) {
+      // Judge a row exactly as the topic read will. Counting one it skips would
+      // re-register the topic forever without ever settling anything.
+      const page = await this.newestMessagePage(
+        auth, { type: 'thread', id: threadId, chatId }, pageSize, signal, pageToken,
+      );
+      for (const raw of page.rows) {
+        const rawCreatedAtMs = messageCreatedAtMs(raw);
+        // Descending order makes every later page older still. Equality is not
+        // enough: another unexamined row can share the inclusive floor second.
+        if (rawCreatedAtMs !== undefined && rawCreatedAtMs < floorAtMs) coveredBaseline = true;
+        const converted = raw.deleted === true ? undefined : this.inboundMessage(active, chat, raw, probe);
+        if (!converted) continue;
+        const { messageId, createdAtMs } = converted;
+        newestAtMs = Math.max(newestAtMs, createdAtMs);
+        found ||= createdAtMs >= floorAtMs && !cursor?.settledMessageIds.has(messageId)
+          && !this.persistedOutcome(chatId, messageId);
+      }
+      if (!page.hasMore) coveredBaseline = true;
+      // A find needs no further proof: registration keeps the old baseline and
+      // the ordinary ascending reader owns complete delivery and settlement.
+      if (found || coveredBaseline) break;
+      const next = page.nextPageToken;
+      if (!next || visited.has(next)) throw new NativeGroupChatFailure();
+      visited.add(next);
+      this.lookback.noteProbeContinuation(probe, next, [...visited]);
+      // Every additional page consumes the same token, per-round and time budget
+      // as an initial probe. Without budget this probe stays queued and incomplete.
+      if (!requestMore()) break;
+      pageToken = next;
+      pageSize = THREAD_PAGE_SIZE;
     }
     if (found) {
       // An existing cursor keeps its watermark and ledger; only its activity moves.
@@ -1304,7 +1353,9 @@ export class PersonalSubstituteNativeGroupPoller {
       });
     }
     this.threadRetries.delete(`${chatId}:${threadId}`);
-    this.lookback.noteProbed(probe, { now: observedAtMs, watermarkMs: chatCursor.watermarkMs, newestAtMs, found });
+    this.lookback.noteProbed(probe, {
+      now: observedAtMs, watermarkMs: chatCursor.watermarkMs, newestAtMs, found, coveredBaseline,
+    });
     return found;
   }
 
