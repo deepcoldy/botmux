@@ -914,7 +914,7 @@ describe('feedback button alignment', () => {
       expect(card.body.elements.at(-1)).toMatchObject({ flex_mode: 'none', columns: { length: 3 } });
     });
 
-    it('marks the choice, greys the rest, and keeps reasons and comment as before', () => {
+    it('marks the choice and greys the rest, with no status line above the reasons', () => {
       const policy = plainPolicy();
       const clicked = renderFeedbackCard(render(policy), policy, { feedbackId: 'fb_1', result: 'bad' }) as any;
       const index = clicked.body.elements.findIndex((element: any) => element.element_id === 'botmux_reply_actions');
@@ -926,8 +926,72 @@ describe('feedback button alignment', () => {
         expect('disabled' in cell).toBe(false);
       }
       expect(clicked.body.elements.slice(index + 1).map((element: any) => element.element_id))
-        .toEqual(['botmux_feedback_status', 'botmux_feedback_reasons', 'botmux_feedback_comment']);
-      expect(clicked.body.elements[index + 1].content).toBe('已选择：**不好**');
+        .toEqual(['botmux_feedback_reasons', 'botmux_feedback_comment']);
+      expect(clicked.body.elements[index + 1].columns[0].elements[0]).toMatchObject({ tag: 'button', size: 'small' });
+      // Redrawing a card that still has the line, or a second choice, leaves none behind.
+      const again = renderFeedbackCard({ ...clicked, body: { elements: clicked.body.elements.toSpliced(index + 1, 0,
+        { tag: 'markdown', element_id: 'botmux_feedback_status', content: '已选择：**不好**' }) } }, policy, { feedbackId: 'fb_1', result: 'good' }) as any;
+      expect(again.body.elements).toHaveLength(index + 1);
+    });
+
+    it('keeps the status line when no button carries the ✓, and for bordered buttons', () => {
+      const policy = plainPolicy();
+      expect(JSON.stringify(renderFeedbackCard(render(policy), policy, { result: 'gone' }))).toContain('已选择：**gone**');
+      const bordered = plainPolicy({ buttonVariant: 'button' });
+      const clicked = JSON.stringify(renderFeedbackCard(render(bordered), bordered, { result: 'bad' }));
+      expect(clicked).toContain('已选择：**不好**');
+      const reasons = (renderFeedbackCard(render(bordered), bordered, { result: 'bad' }) as any).body.elements
+        .find((element: any) => element.element_id === 'botmux_feedback_reasons');
+      expect('size' in reasons.columns[0].elements[0]).toBe(false);
+    });
+
+    describe('signature after the card is read back', () => {
+      const sent = (policy: ReturnType<typeof plainPolicy>) => JSON.parse(buildCanonicalFinalReplyCard({
+        markdown: 'answer', feedback: { policy }, recipientOpenId: 'ou_1', brand: '',
+      }));
+      const footerOf = (card: any) => card.body.elements.find((element: any) => element.element_id === 'botmux_reply_actions').columns[0].elements[0];
+      /** What Feishu returns: no text_size, recipients outside the grey font. */
+      const readBack = (card: any) => {
+        const footer = footerOf(card);
+        delete footer.text_size;
+        footer.content = footer.content.replace(/<at id=ou_1><\/at>/, "</font>$&<font color='grey'>");
+        return card;
+      };
+
+      it('gets its size and color back', () => {
+        const policy = plainPolicy({ negativeFollowup: { comment: { enabled: false } } });
+        const original = structuredClone(footerOf(sent(policy)));
+        const copy = readBack(sent(policy));
+        expect(footerOf(copy)).not.toEqual(original);
+        expect(footerOf(renderFeedbackCard(copy, policy, { result: 'bad' }))).toEqual(original);
+      });
+
+      it.each([
+        ['unsigned', (footer: any) => { footer.content = '自己写的落款'; }],
+        ['already sized', (footer: any) => { footer.text_size = 'normal'; }],
+        ['not a footer', (footer: any) => { footer.element_id = 'mine'; }],
+      ])('leaves a line alone when it is %s', (_name, change) => {
+        const policy = plainPolicy({ negativeFollowup: { comment: { enabled: false } } });
+        const copy = readBack(sent(policy));
+        change(footerOf(copy));
+        const before = structuredClone(footerOf(copy));
+        expect(footerOf(renderFeedbackCard(copy, policy, { result: 'bad' }))).toEqual(before);
+      });
+
+      it('sizes the line but keeps its colors when it has one of its own', () => {
+        const policy = plainPolicy({ negativeFollowup: { comment: { enabled: false } } });
+        const copy = readBack(sent(policy));
+        footerOf(copy).content += "<font color='red'>!</font>";
+        const { content } = footerOf(copy);
+        expect(footerOf(renderFeedbackCard(copy, policy, { result: 'bad' }))).toMatchObject({ text_size: 'notation', content });
+      });
+
+      it('does not touch a card with bordered buttons', () => {
+        const policy = plainPolicy({ buttonVariant: 'button', negativeFollowup: { comment: { enabled: false } } });
+        const copy = readBack(sent(policy));
+        const before = structuredClone(footerOf(copy));
+        expect(footerOf(renderFeedbackCard(copy, policy, { result: 'good' }))).toEqual(before);
+      });
     });
 
     it('stays clickable after a choice when reselecting is allowed', () => {

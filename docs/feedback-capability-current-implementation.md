@@ -82,7 +82,7 @@ Core 只接受三种语义：
 - `allowReselect` 默认 `false`；只有显式设置 `true` 才允许改选。
 - `buttonAlign` 可选，取值 `left` / `right`，控制按钮行的水平位置；不设置等同于 `left`，此时卡片 JSON 与未引入该字段时完全一致。非 `left` 时，评价按钮行和负向原因按钮行带 `horizontal_align`，「已选择」状态行带 `text_align`，说明表单不变。team / bot / chat 三层均可设置，后面的层覆盖前面的（chat 设为 `left` 可覆盖 bot 的 `right`）；归一化后的 policy 仅在非 `left` 时才带该键，发送时的快照随之保存，旧快照没有该键，按 `left` 渲染。bot 层经 Dashboard 或 `/botconfig` 保存时，显式写的 `left` 会保留在 bots.json 里，用来覆盖 team 层的 `right`。非法取值会报错。
 - `buttonPlacement` 可选，取值 `standalone` / `footer`，控制反馈按钮在飞书最终回复卡上的垂直摆放；不设置等同于 `standalone`（独立占一行插在页脚分割线上方），此时卡片 JSON 与未引入该字段时完全一致。设为 `footer` 时，评价按钮使用 `size: "small"` 并作为嵌套 `column_set`（`element_id: "botmux_feedback"`）并入页脚签名行 `botmux_reply_actions` 的右侧列，外层 `column_set` 使用 `flex_mode: "stretch"`（PC 宽屏与页脚同行左右排布，手机窄屏自动折为两行避免挤压页脚）；点击反馈后原地更新页脚行内的按钮状态，并将「已选择」状态行、负向原因与说明表单渲染在页脚行下方；若卡片无页脚则自动回退到独立行。team / bot / chat 三层均可设置并按同规则覆盖（bot 层显式 `standalone` 会保留以覆盖 team 层 `footer`），归一化后的 policy 仅在 `footer` 时才带该键，旧快照按 `standalone` 渲染。非法取值会报错。Supabase 旧 RPC 未在 `migration_status` 中声明 `feedback_footer_placement_v1`、或能力检查失败时，最终卡会在发送前降级为 `standalone` 并记录升级警告；重新执行最新 `supabase-schema` SQL 后须重启常驻进程以刷新能力缓存。
-- `buttonVariant` 可选，取值 `button` / `plain`，控制飞书回复卡上反馈按钮的样子；不设置等同于 `button`（带边框按钮），此时卡片 JSON 与未引入该字段时完全一致。设为 `plain` 时每个按钮是无边框的小格子：配了 `icon` 就只显示图标（文案作悬停提示），没配就显示文案。点过之后，选中的那个保留颜色并加 `✓`，其余变灰；「已选择」状态行、负向原因和说明框不变。与 `buttonPlacement: "footer"` 合用时，签名行改用 `flex_mode: "none"`，手机窄屏上也和签名同在一行，所以文案宜短。三层覆盖、快照和旧快照规则同上（bot 层显式 `button` 会保留以覆盖 team 层 `plain`）。Supabase 旧 RPC 未声明 `feedback_button_variant_v1`、或能力检查失败时，发送前改用带边框按钮并记录升级警告。
+- `buttonVariant` 可选，取值 `button` / `plain`，控制飞书回复卡上反馈按钮的样子；不设置等同于 `button`（带边框按钮），此时卡片 JSON 与未引入该字段时完全一致。设为 `plain` 时每个按钮是无边框的小格子：配了 `icon` 就只显示图标（文案作悬停提示），没配就显示文案。点过之后，选中的那个保留颜色并加 `✓`，其余变灰，不再另起一行写「已选择」；负向原因改用小号按钮，说明框不变。点击后从飞书回读的卡片会丢掉签名的小字号和灰色，重绘时补回（只补带 botmux 签名标记的页脚）。与 `buttonPlacement: "footer"` 合用时，签名行改用 `flex_mode: "none"`，手机窄屏上也和签名同在一行，所以文案宜短。三层覆盖、快照和旧快照规则同上（bot 层显式 `button` 会保留以覆盖 team 层 `plain`）。Supabase 旧 RPC 未声明 `feedback_button_variant_v1`、或能力检查失败时，发送前改用带边框按钮并记录升级警告。
 - 说明框默认开启、非必填，默认最大 1000 字。
 - 负向原因默认可为空，由业务配置。
 - 新配置立即影响后续新卡，旧卡继续使用发送时快照（`reviewers` 名单同样随 delivery 快照冻结）。
@@ -93,7 +93,7 @@ Core 只接受三种语义：
 
 - 可见语义为 1–3 个；每个可见语义至少有一个按钮。
 - 按钮 2–4 个，key 唯一，只允许 `[a-z0-9_-]+`。
-- 按钮可选 `icon` 和 `color`，只在 `buttonVariant: "plain"` 时使用。`icon` 是飞书图标库的标识，须以 `_outlined` / `_filled` / `_colorful` 结尾（只校验格式，不校验图标是否存在）；`color` 是飞书颜色枚举，如 `green`、`grey-500`。例：
+- 按钮可选 `icon` 和 `color`，只在 `buttonVariant: "plain"` 时使用和校验（其他样式下写错也只是不生效）。`icon` 是飞书图标库的标识，须以 `_outlined` / `_filled` / `_colorful` 结尾；`color` 取飞书颜色枚举，如 `green`、`grey-500`。两者都只校验格式，名字是否存在由飞书决定。例：
 
   ```json
   {
@@ -102,7 +102,14 @@ Core 只接受三种语义：
     "buttons": [
       { "key": "good", "label": "好", "semantic": "positive", "icon": "thumbsup_outlined", "color": "green" },
       { "key": "bad", "label": "不好", "semantic": "negative", "icon": "thumbdown_outlined", "color": "red" }
-    ]
+    ],
+    "negativeFollowup": {
+      "reasons": [
+        { "key": "wrong", "label": "结论不对" }, { "key": "unclear", "label": "没说清" }, { "key": "too_long", "label": "太长了" }
+      ],
+      "comment": { "enabled": false }
+    },
+    "allowReselect": true
   }
   ```
 

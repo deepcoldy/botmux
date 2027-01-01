@@ -344,11 +344,21 @@ describe('feedback policy', () => {
 
     it.each([
       ['icon', 'thumbsup'], ['icon', '_outlined'], ['icon', 'thumbs up_outlined'], ['icon', "a'_outlined"], ['icon', 7], ['icon', null],
-      ['color', '#00ff00'], ['color', 'pink'], ['color', 'green-1000'], ['color', 'green-55'], ['color', null],
-    ])('rejects button %s %j', (field, value) => {
-      const bad = [{ ...buttons[0], [field]: value }, buttons[1]];
-      expect(() => normalizeFeedbackPolicy({ enabled: true, visibleSemantics: ['positive', 'negative'], buttons: bad }))
-        .toThrow(`feedback.buttons[0].${field} must be a Feishu`);
+      ['color', '#00ff00'], ['color', 'rgba(0,0,0,1)'], ['color', 'Green'], ['color', 'green-5'], ['color', 'green-10000'], ['color', 'green_500'], ['color', ''], ['color', true], ['color', null],
+    ])('rejects button %s %j for plain and leaves it out otherwise', (field, value) => {
+      const input = { enabled: true, visibleSemantics: ['positive', 'negative'], buttons: [{ ...buttons[0], [field]: value }, buttons[1]] };
+      expect(() => normalizeFeedbackPolicy({ ...input, buttonVariant: 'plain' })).toThrow(`feedback.buttons[0].${field} must be a Feishu`);
+      for (const bordered of [input, { ...input, buttonVariant: 'button' }]) {
+        const { [field as 'icon']: _bad, ...rest } = buttons[0];
+        expect(normalizeFeedbackPolicy(bordered).buttons[0]).toEqual({ ...rest, style: 'primary' });
+      }
+    });
+
+    it.each([
+      'lime', 'sunflower', 'lime-350', 'sunflower-350', 'green-350', 'grey-350', 'grey-00', 'grey-650', 'grey-950', 'grey-1000', 'blue-50',
+    ])('accepts Feishu color %s', color => {
+      const policy = normalizeFeedbackPolicy({ enabled: true, visibleSemantics: ['positive', 'negative'], buttonVariant: 'plain', buttons: [{ ...buttons[0], color }, buttons[1]] });
+      expect(policy.buttons[0].color).toBe(color);
     });
   });
 });

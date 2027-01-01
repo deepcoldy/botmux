@@ -6,7 +6,7 @@ import type { CompatibleFeedbackStore } from '../../services/feedback-storage-ty
 import { buildCompactActionCell } from './compact-action.js';
 import { buildOncallGroupColumn } from './oncall-group.js';
 import { REPLY_CARD_ACTIONS_ELEMENT_ID } from './reply-card-actions.js';
-import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
+import { REPLY_CARD_FOOTER_ELEMENT_ID, restoreReplyFooterStyle } from './reply-card-footer-signature.js';
 import { logger } from '../../utils/logger.js';
 
 export interface FeedbackCardState { feedbackId?: string; result?: string; reasonKey?: string; comment?: string }
@@ -129,14 +129,16 @@ function feedbackStateElements(policy: FeedbackPolicy, state: FeedbackCardState)
   if (!state.result) return [buildFeedbackElement(policy)];
   const selected = policy.buttons.find(option => option.key === state.result);
   const elements: Record<string, unknown>[] = [buildFeedbackElement(policy, state)];
-  elements.push({ tag: 'markdown', element_id: 'botmux_feedback_status', ...alignProps(policy, 'text_align'), content: `已选择：**${selected?.label ?? state.result}**` });
+  const plain = policy.buttonVariant === 'plain';
+  // A plain choice already reads from its ✓, so the status line would only repeat it.
+  if (!plain || !selected) elements.push({ tag: 'markdown', element_id: 'botmux_feedback_status', ...alignProps(policy, 'text_align'), content: `已选择：**${selected?.label ?? state.result}**` });
   if (!selected || selected.semantic !== 'negative') {
     return elements;
   }
   if (policy.negativeFollowup.reasons.length > 0) {
     elements.push({
       tag: 'column_set', element_id: 'botmux_feedback_reasons', flex_mode: 'flow', horizontal_spacing: 'small', ...alignProps(policy, 'horizontal_align'),
-      columns: policy.negativeFollowup.reasons.map(reason => ({ tag: 'column', width: 'auto', elements: [button(state.reasonKey === reason.key ? `✓ ${reason.label}` : reason.label, state.reasonKey === reason.key ? 'primary' : 'default', versionedValue(state, { action: 'feedback_reason', reason_key: reason.key }))] })),
+      columns: policy.negativeFollowup.reasons.map(reason => ({ tag: 'column', width: 'auto', elements: [button(state.reasonKey === reason.key ? `✓ ${reason.label}` : reason.label, state.reasonKey === reason.key ? 'primary' : 'default', versionedValue(state, { action: 'feedback_reason', reason_key: reason.key }), false, plain ? 'small' : undefined)] })),
     });
   }
   if (policy.negativeFollowup.comment.enabled) {
@@ -369,6 +371,12 @@ export function renderFeedbackCard(baseCard: Record<string, any>, policy: Feedba
   const card = structuredClone(baseCard);
   normalizeReadbackTables(card);
   const elements: Record<string, unknown>[] = card.body?.elements ?? [];
+  if (policy.buttonVariant === 'plain') {
+    for (const element of elements as any[]) {
+      restoreReplyFooterStyle(element);
+      if (Array.isArray(element?.columns)) for (const column of element.columns) column?.elements?.forEach?.(restoreReplyFooterStyle);
+    }
+  }
   const feedbackIndex = elements.findIndex((element: any) => element.element_id === 'botmux_feedback');
   if (feedbackIndex >= 0) {
     let end = feedbackIndex + 1;

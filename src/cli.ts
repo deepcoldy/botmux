@@ -18795,17 +18795,20 @@ async function cmdSend(
     && !asVoice && !sendTopLevel && !vcMeetingManagedSendOrigin) {
     feedbackPolicy = undefined;
   }
+  const feedbackDowngradeHint = (reason?: string) => reason === 'capability_check_failed'
+    ? '当前进程读不到反馈存储（沙盒里的会话会这样），点击照常由常驻进程处理'
+    : 'Supabase 请重新生成并执行 botmux feedback storage supabase-schema SQL，然后重启常驻进程';
   if (feedbackPolicy?.buttonPlacement === 'footer' && effectiveResponseKind === 'final') {
     const { gateFeedbackFooterPlacement } = await import('./services/feedback-footer-placement.js');
     const gated = await gateFeedbackFooterPlacement({ dataDir: resolveDataDir(), policy: feedbackPolicy });
     feedbackPolicy = gated.policy;
-    if (gated.downgraded) console.error(`botmux send: 反馈存储未确认页脚内联能力（${gated.reason}），本次已降级为独立反馈行；Supabase 请重新生成并执行 botmux feedback storage supabase-schema SQL，然后重启常驻进程`);
+    if (gated.downgraded) console.error(`botmux send: 反馈存储未确认页脚内联能力（${gated.reason}），本次已降级为独立反馈行；${feedbackDowngradeHint(gated.reason)}`);
   }
   if (feedbackPolicy?.buttonVariant === 'plain' && effectiveResponseKind === 'final') {
     const { gateFeedbackButtonVariant } = await import('./services/feedback-footer-placement.js');
     const gated = await gateFeedbackButtonVariant({ dataDir: resolveDataDir(), policy: feedbackPolicy });
     feedbackPolicy = gated.policy;
-    if (gated.downgraded) console.error(`botmux send: 反馈存储未确认无边框按钮能力（${gated.reason}），本次已改用带边框按钮；Supabase 请重新生成并执行 botmux feedback storage supabase-schema SQL，然后重启常驻进程`);
+    if (gated.downgraded) console.error(`botmux send: 反馈存储未确认无边框按钮能力（${gated.reason}），本次已改用带边框按钮；${feedbackDowngradeHint(gated.reason)}`);
   }
   // Oncall is session-scoped even when the CLI's turn lease has retired.
   // Reuse a proven existing turn for card indexing without changing send authority.

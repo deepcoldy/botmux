@@ -95,9 +95,9 @@ const DEFAULT_BUTTONS: FeedbackButton[] = [
   { key: 'incorrect', label: '结论有误', semantic: 'negative', style: 'danger' },
 ];
 const KEY = /^[a-z0-9_-]+$/;
-/** Format only: whether Feishu ships an icon of that name is not known here. */
+/** Format only: whether Feishu ships an icon or a color of that name is Feishu's call. */
 export const ICON_TOKEN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}_(outlined|filled|colorful)$/;
-export const COLOR_NAME = /^(neutral|blue|wathet|turquoise|green|yellow|orange|red|carmine|violet|purple|indigo|grey)(-(50|[1-9]00))?$/;
+export const COLOR_NAME = /^[a-z]+(-[0-9]{2,4})?$/;
 
 /** Shared by the full normalizer and the partial layer validator. */
 export function validateButtonAlign(value: unknown, path = 'feedback.buttonAlign'): FeedbackButtonAlign {
@@ -117,14 +117,23 @@ export function validateButtonVariant(value: unknown, path = 'feedback.buttonVar
   return value;
 }
 
-export function validateIconToken(value: unknown, path: string): string {
-  if (typeof value !== 'string' || !ICON_TOKEN.test(value)) throw new Error(`${path} must be a Feishu icon token such as thumbsup_outlined`);
-  return value;
-}
-
-export function validateColorName(value: unknown, path: string): string {
-  if (typeof value !== 'string' || !COLOR_NAME.test(value)) throw new Error(`${path} must be a Feishu color name such as green or grey-500`);
-  return value;
+/**
+ * Only the plain variant reads `icon` and `color`, so only it rejects bad ones.
+ * Elsewhere they are left out, as they were before the fields existed; good ones
+ * are kept because another layer may turn the merged policy plain.
+ */
+function buttonLook(button: Record<string, unknown>, plain: boolean, path: string): Pick<FeedbackButton, 'icon' | 'color'> {
+  const look: Pick<FeedbackButton, 'icon' | 'color'> = {};
+  for (const [field, format, hint] of [
+    ['icon', ICON_TOKEN, 'icon token such as thumbsup_outlined'],
+    ['color', COLOR_NAME, 'color name such as green or grey-500'],
+  ] as const) {
+    const value = button[field];
+    if (value === undefined) continue;
+    if (typeof value === 'string' && format.test(value)) look[field] = value;
+    else if (plain) throw new Error(`${path}.${field} must be a Feishu ${hint}`);
+  }
+  return look;
 }
 
 function object(value: unknown, path: string): Record<string, unknown> {
@@ -244,8 +253,7 @@ export function normalizeFeedbackPolicy(raw: unknown): FeedbackPolicy {
       if (style !== 'primary' && style !== 'default' && style !== 'danger') throw new Error(`feedback.buttons[${index}].style is invalid`);
       return {
         key: key(button.key, `feedback.buttons[${index}]`), label: text(button.label, `feedback.buttons[${index}].label`, 24), semantic: normalizedSemantic, style,
-        ...(button.icon !== undefined ? { icon: validateIconToken(button.icon, `feedback.buttons[${index}].icon`) } : {}),
-        ...(button.color !== undefined ? { color: validateColorName(button.color, `feedback.buttons[${index}].color`) } : {}),
+        ...buttonLook(button, buttonVariant === 'plain', `feedback.buttons[${index}]`),
       };
     });
     unique(buttons.map(button => button.key), 'feedback.buttons');

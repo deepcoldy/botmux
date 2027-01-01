@@ -1542,6 +1542,8 @@ describe('real CLI send into a running reply card', () => {
       expect(feedback.columns[0].elements[0].size).toBeUndefined();
       expect(String(result.stderr)).toContain('capability_check_failed');
       expect(String(result.stderr)).toContain('本次已改用带边框按钮');
+      // Reinstalling the SQL cannot fix a store this process may not open.
+      expect(String(result.stderr)).not.toContain('supabase-schema');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

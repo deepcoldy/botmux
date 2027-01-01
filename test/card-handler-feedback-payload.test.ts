@@ -2,13 +2,16 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { config } from '../src/config.js';
 import { handleCardAction } from '../src/im/lark/card-handler.js';
+import { buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
 import { buildFeedbackElement, handleSkillFeedbackCardAction } from '../src/im/lark/skill-feedback-card.js';
 import { normalizeFeedbackPolicy } from '../src/services/feedback-policy.js';
 import { getSkillFeedbackStore, __testOnly_closeSkillFeedbackStores } from '../src/services/skill-feedback-store.js';
 
+/** What Feishu currently shows; unset means the minimal bordered card. */
+const platform = vi.hoisted(() => ({ card: undefined as any }));
 vi.mock('../src/im/lark/client.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../src/im/lark/client.js')>(),
-  getMessageDetail: vi.fn(async () => ({ items: [{ body: { content: JSON.stringify({
+  getMessageDetail: vi.fn(async () => ({ items: [{ body: { content: JSON.stringify(platform.card ?? {
     schema: '2.0', body: { elements: [
       { tag: 'markdown', content: '原回答正文' },
       { tag: 'column_set', element_id: 'botmux_feedback' },
@@ -17,7 +20,7 @@ vi.mock('../src/im/lark/client.js', async (importOriginal) => ({
   resolveUserUnionId: vi.fn(async () => ({})),
 }));
 
-afterEach(__testOnly_closeSkillFeedbackStores);
+afterEach(() => { platform.card = undefined; return __testOnly_closeSkillFeedbackStores(); });
 
 const deps = { activeSessions: new Map(), lastRepoScan: new Map(), sessionReply: vi.fn() } as any;
 const policy = normalizeFeedbackPolicy({ enabled: true });
@@ -86,6 +89,58 @@ describe('feedback payload through the public card handler', () => {
     ]);
     expect(JSON.stringify(result.card.data)).toContain('已补充说明');
     expect(JSON.stringify(result.card.data)).not.toContain('补充细节');
+  });
+
+  it('walks a plain card from sent to bad, to a reason, to good on real clicks', async () => {
+    const plain = normalizeFeedbackPolicy({
+      enabled: true, audience: 'everyone', allowReselect: true, buttonPlacement: 'footer', buttonVariant: 'plain',
+      visibleSemantics: ['positive', 'negative'],
+      buttons: [
+        { key: 'good', label: '好', semantic: 'positive', icon: 'thumbsup_outlined', color: 'green' },
+        { key: 'bad', label: '不好', semantic: 'negative', icon: 'thumbdown_outlined', color: 'red' },
+      ],
+      negativeFollowup: { reasons: [{ key: 'unclear', label: '没说清' }], comment: { enabled: false } },
+    });
+    const store = await getSkillFeedbackStore(config.session.dataDir);
+    const messageId = `om_${randomUUID()}`;
+    const sent = JSON.parse(buildCanonicalFinalReplyCard({ markdown: '原回答正文', feedback: { policy: plain }, brand: 'botmux' }));
+    const response = await store.createResponse({ interactionId: messageId, content: '原回答正文' });
+    const delivery = await store.createDelivery({
+      responseId: response.responseId, platform: 'lark', platformAppId: 'cli_test', platformMessageId: messageId, policy: plain, baseCard: sent,
+    });
+    const find = (node: any, id: string): any => !node || typeof node !== 'object' ? undefined
+      : node.element_id === id ? node : Object.values(node).map(child => find(child, id)).find(Boolean);
+    const cells = (card: any) => find(card, 'botmux_feedback').columns.map((column: any) => column.elements[0]);
+    const colors = (card: any) => cells(card).map((cell: any) => cell.elements[0].icon.color);
+    // Feishu's read API leaves callback behaviors out.
+    const readBack = (card: any) => JSON.parse(JSON.stringify(card, (name, child) => name === 'behaviors' ? undefined : child));
+    platform.card = readBack(sent);
+    const click = async (element: any) => {
+      const result: any = await handleCardAction({
+        context: { open_message_id: messageId }, operator: { open_id: 'ou_requester' },
+        action: { tag: 'interactive_container', value: element.behaviors[0].value },
+      } as any, deps, 'cli_test');
+      const card = (result.card ?? result.deferredCard).data;
+      platform.card = readBack(card);
+      return card;
+    };
+
+    const bad = await click(cells(sent)[1]);
+    expect(colors(bad)).toEqual(['grey', 'red']);
+    const reasons = find(bad, 'botmux_feedback_reasons');
+    expect(reasons).toBeDefined();
+    const reasoned = await click(reasons.columns[0].elements[0]);
+    expect(colors(reasoned)).toEqual(['grey', 'red']);
+    const good = await click(cells(reasoned)[0]);
+    expect(colors(good)).toEqual(['green', 'grey']);
+    expect(find(good, 'botmux_feedback_reasons')).toBeUndefined();
+    for (const card of [bad, reasoned, good]) {
+      expect(JSON.stringify(card)).toContain('原回答正文');
+      expect(JSON.stringify(card)).not.toContain('已选择');
+    }
+    expect(await store.listFeedbackRevisions(delivery.deliveryId, 'ou_requester')).toMatchObject([
+      { revision: 1, result: 'bad' }, { revision: 2, result: 'bad', reasonKey: 'unclear' }, { revision: 3, result: 'good' },
+    ]);
   });
 
   it.each(actionShapes)('records and updates a feedback click with %s', async (_name, action) => {

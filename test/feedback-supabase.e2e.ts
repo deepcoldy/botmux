@@ -535,6 +535,29 @@ describe.skipIf(!available)('Supabase SQL RPC on disposable PostgreSQL', () => {
     }
   });
 
+  it('checks button icon and color the same way as the local normalizer', async () => {
+    const { call } = await fixture();
+    const response = await call('createResponse', [{ interactionId: 'looks', content: 'answer' }]);
+    const policyWith = (buttonVariant: string, look: Record<string, unknown>) => ({
+      enabled: true, buttonVariant, visibleSemantics: ['positive', 'negative'], buttons: [
+        { key: 'good', label: '好', semantic: 'positive', ...look }, { key: 'bad', label: '不好', semantic: 'negative' },
+      ],
+    });
+    let n = 0;
+    const store = (policy: unknown) => call('createDelivery', [{
+      responseId: response.responseId, platform: 'lark', platformAppId: 'app', platformMessageId: `om_look_${n++}`, policy,
+    }]);
+    for (const color of ['lime', 'sunflower-350', 'grey-00', 'grey-650', 'grey-1000']) {
+      const policy = policyWith('plain', { icon: 'thumbsup_outlined', color });
+      expect((await store(policy)).policy).toEqual(normalizeFeedbackPolicy(policy));
+    }
+    for (const look of [{ color: '#00ff00' }, { color: 'green-5' }, { color: 'Green' }, { color: true }, { color: null }, { icon: 'thumbsup' }, { icon: 7 }]) {
+      await expect(store(policyWith('plain', look))).rejects.toThrow('feedback_policy_invalid');
+      expect(() => normalizeFeedbackPolicy(policyWith('plain', look))).toThrow();
+      expect((await store(policyWith('button', look))).policy).toEqual(normalizeFeedbackPolicy(policyWith('button', look)));
+    }
+  });
+
   it('normalizes legacy policy snapshots without preserving unknown input fields', async () => {
     const { call } = await fixture();
     const response = await call('createResponse', [{ interactionId: 'policy', content: 'answer' }]);

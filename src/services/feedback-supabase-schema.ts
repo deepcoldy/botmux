@@ -132,10 +132,10 @@ BEGIN
       jsonb_typeof(item->'label') IS DISTINCT FROM 'string' OR length(item->>'label') NOT BETWEEN 1 AND 24 OR
       COALESCE(item->>'semantic',item->>'sentiment','') NOT IN ('positive','progress','negative') OR
       (item ? 'style' AND COALESCE(item->>'style','') NOT IN ('primary','default','danger')) OR
-      (item ? 'icon' AND COALESCE(item->>'icon','')!~'${ICON_TOKEN.source}') OR
-      (item ? 'color' AND COALESCE(item->>'color','')!~'${COLOR_NAME.source}') THEN RAISE EXCEPTION 'feedback_policy_invalid'; END IF;
+      (policy->>'buttonVariant'='plain' AND item ? 'icon' AND (jsonb_typeof(item->'icon')<>'string' OR item->>'icon'!~'${ICON_TOKEN.source}')) OR
+      (policy->>'buttonVariant'='plain' AND item ? 'color' AND (jsonb_typeof(item->'color')<>'string' OR item->>'color'!~'${COLOR_NAME.source}')) THEN RAISE EXCEPTION 'feedback_policy_invalid'; END IF;
   END LOOP;
-  SELECT jsonb_agg(jsonb_build_object('key',value->>'key','label',value->>'label','semantic',COALESCE(value->>'semantic',value->>'sentiment'),'style',COALESCE(value->>'style',CASE WHEN COALESCE(value->>'semantic',value->>'sentiment')='positive' THEN 'primary' ELSE 'default' END)) || (CASE WHEN value ? 'icon' THEN jsonb_build_object('icon',value->>'icon') ELSE '{}'::jsonb END) || (CASE WHEN value ? 'color' THEN jsonb_build_object('color',value->>'color') ELSE '{}'::jsonb END) ORDER BY ordinal)
+  SELECT jsonb_agg(jsonb_build_object('key',value->>'key','label',value->>'label','semantic',COALESCE(value->>'semantic',value->>'sentiment'),'style',COALESCE(value->>'style',CASE WHEN COALESCE(value->>'semantic',value->>'sentiment')='positive' THEN 'primary' ELSE 'default' END)) || (CASE WHEN jsonb_typeof(value->'icon')='string' AND value->>'icon'~'${ICON_TOKEN.source}' THEN jsonb_build_object('icon',value->>'icon') ELSE '{}'::jsonb END) || (CASE WHEN jsonb_typeof(value->'color')='string' AND value->>'color'~'${COLOR_NAME.source}' THEN jsonb_build_object('color',value->>'color') ELSE '{}'::jsonb END) ORDER BY ordinal)
     INTO buttons FROM jsonb_array_elements(buttons) WITH ORDINALITY AS items(value,ordinal);
   IF (SELECT COUNT(*)<>COUNT(DISTINCT value->>'key') FROM jsonb_array_elements(buttons)) OR EXISTS(SELECT 1 FROM jsonb_array_elements(buttons) WHERE NOT semantics ? (value->>'semantic')) OR
     EXISTS(SELECT 1 FROM jsonb_array_elements(semantics) semantic_item WHERE NOT EXISTS(SELECT 1 FROM jsonb_array_elements(buttons) button_item WHERE button_item->'semantic'=semantic_item)) THEN RAISE EXCEPTION 'feedback_policy_invalid'; END IF;
