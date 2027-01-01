@@ -17,7 +17,7 @@ import {
 } from './personal-substitute-native-mentions.js';
 import { isNativeTopicId } from './native-topic-id.js';
 import { isPersonalSubstituteOwnerMessage, isPersonalSubstituteOwnerOutboundEcho } from '../services/personal-substitute-state-store.js';
-import { PersonalSubstituteNativeP2pStore, type NativeP2pChatMetadata, type NativeP2pThread } from '../services/personal-substitute-native-p2p-store.js';
+import { nativePageIsBehind, nativeReadPositionMs, PersonalSubstituteNativeP2pStore, type NativeP2pChatMetadata, type NativeP2pThread } from '../services/personal-substitute-native-p2p-store.js';
 import {
   hasNativeP2pAdmission,
   hasNativeP2pSettlement,
@@ -929,7 +929,10 @@ export class PersonalSubstituteNativeP2pPoller {
     let pageToken = cursor.continuation?.pageToken;
     // A page-token chain is one immutable query. Never recompute start_time as
     // messages settle, including after a daemon restart.
-    const startTimeSec = cursor.continuation?.startTimeSec ?? Math.floor(cursor.watermarkMs / 1_000);
+    const readFromMs = nativeReadPositionMs(cursor.watermarkMs, this.now());
+    // An interrupted delivery is finished whatever its age.
+    const startTimeSec = cursor.continuation?.startTimeSec
+      ?? Math.floor((cursor.pendingMessageIds.size > 0 ? cursor.watermarkMs : readFromMs) / 1_000);
     const visited = new Set<string>();
     for (let page = 0; page < MAX_MESSAGE_PAGES_PER_CHAT; page += 1) {
       const params = new URLSearchParams({
@@ -961,7 +964,19 @@ export class PersonalSubstituteNativeP2pPoller {
       for (const value of data.items) {
         if (signal.aborted) throw new Error('native_p2p_iteration_aborted');
         const raw = record(value);
-        if (!raw || (nonEmptyString(raw.chat_id) && raw.chat_id !== chat.chatId) || raw.deleted === true) continue;
+        if (!raw || (nonEmptyString(raw.chat_id) && raw.chat_id !== chat.chatId)) continue;
+        if (raw.deleted === true) {
+          const messageId = nonEmptyString(raw.message_id);
+          if (!messageId || !cursor!.pendingMessageIds.has(messageId)) continue;
+          // Recalled while its delivery was interrupted: there is nothing left to
+          // finish, and waiting for it would keep the chat at this position.
+          const recalledAtMs = Number(raw.create_time);
+          this.recordSettlement(chat.chatId, messageId);
+          this.store.settleMessage(this.options.larkAppId, active.owner.openId, chat.chatId, messageId,
+            Number.isSafeInteger(recalledAtMs) && recalledAtMs >= 0 ? recalledAtMs : cursor!.watermarkMs);
+          cursor = this.store.cursor(this.options.larkAppId, active.owner.openId, chat.chatId)!;
+          continue;
+        }
         if (raw.thread_id !== undefined) {
           // The chat page only exposes roots. A root can acquire a topic
           // after settlement. Never route a child using this container.
@@ -988,7 +1003,7 @@ export class PersonalSubstituteNativeP2pPoller {
         const alreadyPending = cursor!.pendingMessageIds.has(converted.messageId);
         // A pending message may be older than a later watermark in the same
         // interrupted page. Only that durable pending marker bypasses this filter.
-        if (converted.createdAtMs < cursor!.watermarkMs && !alreadyPending) continue;
+        if (converted.createdAtMs < Math.max(cursor!.watermarkMs, readFromMs) && !alreadyPending) continue;
         let quotedMessage: ImUserBridgeQuotedMessageContext | undefined;
         let quoteReadFailure: NativeP2pAuthStopped | NativeP2pRetryable | undefined;
         try {
@@ -1027,14 +1042,17 @@ export class PersonalSubstituteNativeP2pPoller {
         }
         throw new NativeP2pChatFailure();
       }
+      const skipAhead = !!next && cursor.pendingMessageIds.size === 0
+        && nativePageIsBehind(data.items, cursor.watermarkMs, this.now());
       this.store.commitPage({
         larkAppId: this.options.larkAppId,
         ownerOpenId: active.owner.openId,
         chatId: chat.chatId,
         ...(pageToken ? { requestPageToken: pageToken } : {}),
-        ...(next ? { nextPageToken: next } : {}),
+        ...(next && !skipAhead ? { nextPageToken: next } : {}),
         startTimeSec,
       });
+      if (skipAhead) return activity + 1;
       cursor = this.store.cursor(this.options.larkAppId, active.owner.openId, chat.chatId);
       if (!cursor) throw new Error('native_p2p_chat_not_initialized');
       if (!next) break;
@@ -1113,7 +1131,8 @@ export class PersonalSubstituteNativeP2pPoller {
         return [];
       }
       const converted = this.inboundMessage(active, chat, raw);
-      if (!converted || converted.createdAtMs < baselineAtMs) return [];
+      if (!converted || (thread.pending !== converted.messageId
+          && converted.createdAtMs < nativeReadPositionMs(baselineAtMs, this.now()))) return [];
       const position = Number(raw.thread_message_position ?? NaN);
       return [{ converted, position: Number.isSafeInteger(position) && position >= 0 ? position : Number.MAX_SAFE_INTEGER }];
     });

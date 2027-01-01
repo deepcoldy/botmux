@@ -862,7 +862,8 @@ export async function dismissSessionGroup(args: DismissRequest): Promise<Dismiss
 /**
  * The chat was disbanded or this bot was removed from it: close this bot's
  * sessions there as /close does (resumable, worktrees kept). Nothing is posted
- * to the chat, and peers close their own sessions on their own event.
+ * to the chat, and peers close their own sessions on their own event. Sessions
+ * that answer as the owner in a group without the Bot survive its removal.
  */
 export async function closeSessionsInGoneChat(args: {
   larkAppId: string;
@@ -875,15 +876,20 @@ export async function closeSessionsInGoneChat(args: {
     logger.warn(`${tag}: durable primary keeps its sessions; close them through the primary control path`);
     return;
   }
+  // A substitute session of a group without the Bot reads and answers as the
+  // owner. User-token polling may have opened it just now, for the same removal.
+  const outlivesBot = (session: Session): boolean =>
+    args.reason === 'bot_removed' && session.nativeGroupSubstitute === true;
   try {
     await withDismissChatLock(config.session.dataDir, args.chatId, async () =>
       withBotTurnMutation(args.larkAppId, async () => {
       const own = new Set<string>();
       for (const s of listSessionsStrict()) {
-        if (s.chatId === args.chatId && s.status === 'active' && (s.larkAppId ?? args.larkAppId) === args.larkAppId) own.add(s.sessionId);
+        if (s.chatId === args.chatId && s.status === 'active' && (s.larkAppId ?? args.larkAppId) === args.larkAppId
+            && !outlivesBot(s)) own.add(s.sessionId);
       }
       for (const ds of args.activeSessions.values()) {
-        if (ds.larkAppId === args.larkAppId && ds.chatId === args.chatId) own.add(ds.session.sessionId);
+        if (ds.larkAppId === args.larkAppId && ds.chatId === args.chatId && !outlivesBot(ds.session)) own.add(ds.session.sessionId);
       }
       for (const id of own) {
         try {

@@ -16,7 +16,11 @@ import {
   parseNativeInboundMentions,
 } from './personal-substitute-native-mentions.js';
 import { isPersonalSubstituteOwnerOutboundEcho } from '../services/personal-substitute-state-store.js';
-import { PersonalSubstituteNativeP2pStore as PersonalSubstituteNativeGroupStore } from '../services/personal-substitute-native-p2p-store.js';
+import {
+  nativePageIsBehind,
+  nativeReadPositionMs,
+  PersonalSubstituteNativeP2pStore as PersonalSubstituteNativeGroupStore,
+} from '../services/personal-substitute-native-p2p-store.js';
 import type {
   NativeP2pActiveThread,
   NativeP2pChatMetadata,
@@ -62,9 +66,12 @@ const MESSAGE_PAGE_SIZE = 10;
  * The API maximum keeps a long topic from taking many rounds to reach its end. */
 const THREAD_PAGE_SIZE = 50;
 const LOOKBACK_PAGE_SIZE = 50;
-const LOOKBACK_PROBE_PAGE_SIZE = 10;
 const MAX_LOOKBACKS_PER_ITERATION = 2;
-const MAX_LOOKBACK_PROBES_PER_ITERATION = 8;
+/** Enough to spend the lookback's whole request budget at the slowest cadence. */
+const MAX_LOOKBACK_PROBES_PER_ITERATION = 16;
+/** A thousand replies within the answerable time is not a real topic; give up
+ * and retry later rather than follow a provider that always has one more page. */
+const MAX_PAGES_PER_PROBE = 20;
 /** A slow provider must not turn the lookback into a delay for ordinary reads. */
 const LOOKBACK_TIME_LIMIT_MS = 10_000;
 const CHAT_PAGE_SIZE = 20;
@@ -128,8 +135,6 @@ export interface PersonalSubstituteNativeGroupPollerOptions {
   store?: PersonalSubstituteNativeGroupStore;
   /** Complete Bot roster + WS overlay; native reads stop while it is unknown. */
   membership?: PersonalSubstituteNativeGroupMembership;
-  /** Existing non-native Botmux work must never be polled as native intake. */
-  managedChatIds?(): ReadonlySet<string>;
   /** Live/recent native Sessions keep old topics discoverable after the chat
    * leaves the provider's active-first page. Root-only hints are resolved by readChat. */
   activeThreadHints?(): readonly PersonalSubstituteNativeGroupThreadHint[];
@@ -349,6 +354,8 @@ export class PersonalSubstituteNativeGroupPoller {
   private stableCursorChatId?: string;
   private readonly chatRetries = new Map<string, { count: number; retryAt: number }>();
   private readonly threadRetries = new Map<string, { count: number; retryAt: number }>();
+  /** Topics with an unread reply that the topic read has not reached yet. */
+  private readonly awaitedThreads = new Set<string>();
   private readonly lookback = new NativeGroupThreadLookback();
 
   constructor(private readonly options: PersonalSubstituteNativeGroupPollerOptions) {
@@ -438,6 +445,7 @@ export class PersonalSubstituteNativeGroupPoller {
     if (!next || (previous && previous.owner.openId !== next.owner.openId)) {
       this.chatRetries.clear();
       this.threadRetries.clear();
+      this.awaitedThreads.clear();
       try { this.store.resetBot(this.options.larkAppId); }
       catch { this.log.warn(`[personal-substitute-native-group:${this.options.larkAppId}] failed to reset inactive cursors`); }
     }
@@ -581,8 +589,8 @@ export class PersonalSubstituteNativeGroupPoller {
       const chatMode = item?.chat_mode;
       if (!item || (chatMode !== 'group' && chatMode !== 'topic') || !chatId?.startsWith('oc_')
           || typeof item.external !== 'boolean' || seenChatIds.has(chatId) || excludedChatIds.has(chatId)) continue;
-      // Bot membership and managed-chat exclusions are applied before cursor
-      // registration or message reads, not after a message reaches admission.
+      // Bot membership is checked before cursor registration or message reads,
+      // not after a message reaches admission.
       seenChatIds.add(chatId);
       chats.push({
         chatId,
@@ -769,17 +777,16 @@ export class PersonalSubstituteNativeGroupPoller {
   }
 
   private async currentExclusions(signal: AbortSignal): Promise<ReadonlySet<string>> {
-    const botChatIds = await this.membership.snapshot(signal);
-    return new Set([
-      ...botChatIds,
-      ...(this.options.managedChatIds?.() ?? []),
-    ]);
+    // Only the Bot's presence counts: that is what decides who receives the
+    // messages. A session left open in a group says nothing about it, and the
+    // substitute always runs in a session of its own beside ordinary ones.
+    return this.membership.snapshot(signal);
   }
 
   private async chatExcluded(active: ActiveNativeGroupConfig, chatId: string, signal: AbortSignal): Promise<boolean> {
-    // Bot membership and managed-session authority can change while discovery or
-    // a previous delivery is awaiting. Re-read them before every durable claim
-    // so a newly excluded chat is deferred, never settled.
+    // Bot membership can change while discovery or a previous delivery is
+    // awaiting. Re-read it before every durable claim so a newly excluded chat
+    // is deferred, never settled.
     this.reconcile();
     if (signal.aborted || this.active !== active) return true;
     const excluded = await this.currentExclusions(signal);
@@ -833,7 +840,10 @@ export class PersonalSubstituteNativeGroupPoller {
     let pageToken = cursor.continuation?.pageToken;
     // A page-token chain is one immutable query. Never recompute start_time as
     // messages settle, including after a daemon restart.
-    const startTimeSec = cursor.continuation?.startTimeSec ?? Math.floor(cursor.watermarkMs / 1_000);
+    const readFromMs = nativeReadPositionMs(cursor.watermarkMs, this.now());
+    // An interrupted delivery is finished whatever its age.
+    const startTimeSec = cursor.continuation?.startTimeSec
+      ?? Math.floor((cursor.pendingMessageIds.size > 0 ? cursor.watermarkMs : readFromMs) / 1_000);
     const visited = new Set<string>();
     for (let page = 0; page < MAX_MESSAGE_PAGES_PER_CHAT; page += 1) {
       const params = new URLSearchParams({
@@ -867,7 +877,18 @@ export class PersonalSubstituteNativeGroupPoller {
       for (const value of data.items) {
         if (signal.aborted) throw new Error('native_group_iteration_aborted');
         const raw = record(value);
-        if (!raw || (nonEmptyString(raw.chat_id) && raw.chat_id !== chat.chatId) || raw.deleted === true) continue;
+        if (!raw || (nonEmptyString(raw.chat_id) && raw.chat_id !== chat.chatId)) continue;
+        if (raw.deleted === true) {
+          const messageId = nonEmptyString(raw.message_id);
+          if (!messageId || !cursor!.pendingMessageIds.has(messageId)) continue;
+          // Recalled while its delivery was interrupted: there is nothing left to
+          // finish, and waiting for it would keep the chat at this position.
+          this.recordSettlement(chat.chatId, messageId);
+          this.store.settleMessage(this.options.larkAppId, active.owner.openId, chat.chatId,
+            messageId, messageCreatedAtMs(raw) ?? cursor!.watermarkMs, { holdTopicBaseline: true });
+          cursor = this.store.cursor(this.options.larkAppId, active.owner.openId, chat.chatId)!;
+          continue;
+        }
         const converted = this.inboundMessage(active, chat, raw);
         if (!converted) continue;
         this.discoverThread(active, chat, raw, converted, threadHints, threadBaselineAtMs);
@@ -875,7 +896,7 @@ export class PersonalSubstituteNativeGroupPoller {
         const alreadyPending = cursor!.pendingMessageIds.has(converted.messageId);
         // A pending message may be older than a later watermark in the same
         // interrupted page. Only that durable pending marker bypasses this filter.
-        if (converted.createdAtMs < cursor!.watermarkMs && !alreadyPending) continue;
+        if (converted.createdAtMs < Math.max(cursor!.watermarkMs, readFromMs) && !alreadyPending) continue;
         if (await this.chatExcluded(active, chat.chatId, signal)) throw new NativeGroupChatExcluded();
         // Durable admission/settlement is authoritative for every candidate,
         // not only a pending marker: capacity eviction may have removed that
@@ -938,14 +959,17 @@ export class PersonalSubstituteNativeGroupPoller {
         }
         throw new NativeGroupChatFailure();
       }
+      const skipAhead = !!next && cursor.pendingMessageIds.size === 0
+        && nativePageIsBehind(data.items, cursor.watermarkMs, this.now());
       this.store.commitPage({
         larkAppId: this.options.larkAppId,
         ownerOpenId: active.owner.openId,
         chatId: chat.chatId,
         ...(pageToken ? { requestPageToken: pageToken } : {}),
-        ...(next ? { nextPageToken: next } : {}),
+        ...(next && !skipAhead ? { nextPageToken: next } : {}),
         startTimeSec,
       });
+      if (skipAhead) return activity + 1;
       cursor = this.store.cursor(this.options.larkAppId, active.owner.openId, chat.chatId);
       if (!cursor) throw new Error('native_group_chat_not_initialized');
       if (!next) break;
@@ -975,7 +999,10 @@ export class PersonalSubstituteNativeGroupPoller {
     if (!cursor) throw new Error('native_group_thread_not_initialized');
     let activity = 0;
     let pageToken = cursor.continuation?.pageToken;
-    const startTimeSec = cursor.continuation?.startTimeSec ?? Math.floor(cursor.watermarkMs / 1_000);
+    const readFromMs = nativeReadPositionMs(cursor.watermarkMs, this.now());
+    // An interrupted delivery is finished whatever its age.
+    const startTimeSec = cursor.continuation?.startTimeSec
+      ?? Math.floor((cursor.pendingMessageIds.size > 0 ? cursor.watermarkMs : readFromMs) / 1_000);
     const visited = new Set<string>();
     for (let page = 0; page < MAX_MESSAGE_PAGES_PER_CHAT; page += 1) {
       const params = new URLSearchParams({
@@ -1007,11 +1034,21 @@ export class PersonalSubstituteNativeGroupPoller {
       for (const value of data.items) {
         if (signal.aborted) throw new Error('native_group_iteration_aborted');
         const raw = record(value);
-        if (!raw || (nonEmptyString(raw.chat_id) && raw.chat_id !== chat.chatId) || raw.deleted === true) continue;
+        if (!raw || (nonEmptyString(raw.chat_id) && raw.chat_id !== chat.chatId)) continue;
+        if (raw.deleted === true) {
+          const messageId = nonEmptyString(raw.message_id);
+          if (!messageId || !cursor!.pendingMessageIds.has(messageId)) continue;
+          // As for a chat: an interrupted delivery ends with its message.
+          this.recordSettlement(chat.chatId, messageId);
+          this.store.settleThreadMessage(this.options.larkAppId, active.owner.openId, chat.chatId, threadId,
+            messageId, messageCreatedAtMs(raw) ?? cursor!.watermarkMs);
+          cursor = this.store.threadCursor(this.options.larkAppId, active.owner.openId, chat.chatId, threadId)!;
+          continue;
+        }
         const converted = this.inboundMessage(active, chat, raw, container.thread);
         if (!converted || cursor!.settledMessageIds.has(converted.messageId)) continue;
         const alreadyPending = cursor!.pendingMessageIds.has(converted.messageId);
-        if (converted.createdAtMs < cursor!.watermarkMs && !alreadyPending) continue;
+        if (converted.createdAtMs < Math.max(cursor!.watermarkMs, readFromMs) && !alreadyPending) continue;
         if (await this.chatExcluded(active, chat.chatId, signal)) throw new NativeGroupChatExcluded();
         if (this.persistedOutcome(chat.chatId, converted.messageId)) {
           this.store.settleThreadMessage(
@@ -1073,7 +1110,10 @@ export class PersonalSubstituteNativeGroupPoller {
       });
       cursor = this.store.threadCursor(this.options.larkAppId, active.owner.openId, chat.chatId, threadId);
       if (!cursor) throw new Error('native_group_thread_not_initialized');
-      if (!next) break;
+      // The reply a lookback found can be many pages away from the topic's root.
+      const key = `${chat.chatId}:${threadId}`;
+      if (next && this.awaitedThreads.has(key)) activity += 1;
+      if (!next) { this.awaitedThreads.delete(key); break; }
       visited.add(next);
       pageToken = next;
     }
@@ -1153,7 +1193,6 @@ export class PersonalSubstituteNativeGroupPoller {
   private async newestMessagePage(
     auth: { token: string; credentialKey: string },
     container: { type: 'chat' | 'thread'; id: string; chatId: string },
-    pageSize: number,
     signal: AbortSignal,
     pageToken?: string,
   ): Promise<{ rows: Record<string, unknown>[]; hasMore: boolean; nextPageToken?: string }> {
@@ -1162,7 +1201,7 @@ export class PersonalSubstituteNativeGroupPoller {
         container_id_type: container.type,
         container_id: container.id,
         sort_type: 'ByCreateTimeDesc',
-        page_size: String(pageSize),
+        page_size: String(LOOKBACK_PAGE_SIZE),
         ...(pageToken ? { page_token: pageToken } : {}),
       }), signal, 1);
       if (!Array.isArray(data.items)) throw new NativeGroupChatFailure();
@@ -1180,15 +1219,6 @@ export class PersonalSubstituteNativeGroupPoller {
       if (error instanceof NativeGroupRetryable && error.kind !== 'rate_limited') throw new NativeGroupChatFailure();
       throw error;
     }
-  }
-
-  private async newestMessages(
-    auth: { token: string; credentialKey: string },
-    container: { type: 'chat' | 'thread'; id: string; chatId: string },
-    pageSize: number,
-    signal: AbortSignal,
-  ): Promise<Record<string, unknown>[]> {
-    return (await this.newestMessagePage(auth, container, pageSize, signal)).rows;
   }
 
   /** Find topics opened or continued on top-level messages that the incremental
@@ -1225,7 +1255,7 @@ export class PersonalSubstituteNativeGroupPoller {
       if (!cursor) { this.lookback.forget(chatId); continue; }
       let rows: Record<string, unknown>[];
       try {
-        rows = await this.newestMessages(auth, { type: 'chat', id: chatId, chatId }, LOOKBACK_PAGE_SIZE, signal);
+        ({ rows } = await this.newestMessagePage(auth, { type: 'chat', id: chatId, chatId }, signal));
       } catch (error) {
         if (!(error instanceof NativeGroupChatFailure)) throw error;
         this.lookback.noteListFailed(chatId, count => this.failureRetryAt(count));
@@ -1238,7 +1268,7 @@ export class PersonalSubstituteNativeGroupPoller {
       });
       this.lookback.noteListed(chatId, {
         now: observedAtMs,
-        watermarkMs: cursor.watermarkMs,
+        watermarkMs: nativeReadPositionMs(cursor.watermarkMs, observedAtMs),
         roots,
         polled: new Set(activeThreads().filter(entry => entry.chat.chatId === chatId).map(entry => entry.thread.threadId)),
         backingOff: threadId => (this.threadRetries.get(`${chatId}:${threadId}`)?.retryAt ?? 0) > observedAtMs,
@@ -1263,7 +1293,7 @@ export class PersonalSubstituteNativeGroupPoller {
         unread.set(probe.chatId, (unread.get(probe.chatId) ?? 0) + 1);
       } catch (error) {
         if (error instanceof NativeGroupInvalidContinuation) {
-          // Only this in-memory descending chain is stale. Keep the durable
+          // Only this in-memory descending chain is unusable. Keep the durable
           // baseline, back off the topic, and rebuild from the newest page.
           this.noteThreadFailure(`${probe.chatId}:${probe.threadId}`);
           this.lookback.noteProbeFailed(probe, { restartFromFirstPage: true });
@@ -1295,21 +1325,21 @@ export class PersonalSubstituteNativeGroupPoller {
     const metadata = this.store.chatMetadata(this.options.larkAppId, active.owner.openId, chatId);
     if (!chatCursor || !metadata?.chatMode) { this.lookback.forget(chatId); return false; }
     const chat: NativeGroupChat = { ...metadata, chatMode: metadata.chatMode };
+    const watermarkMs = nativeReadPositionMs(chatCursor.watermarkMs, observedAtMs);
     const cursor = this.store.threadCursor(this.options.larkAppId, active.owner.openId, chatId, threadId);
     // A cursor left dormant by an earlier run can be far behind the chat. Replies
     // in between are history, not a reason to wake the topic up.
-    const floorAtMs = Math.max(cursor?.watermarkMs ?? 0, probe.baselineAtMs);
+    const floorAtMs = nativeReadPositionMs(Math.max(cursor?.watermarkMs ?? 0, probe.baselineAtMs), observedAtMs);
     let newestAtMs = 0;
     let found = false;
     let coveredBaseline = false;
     let pageToken = probe.pageToken;
-    let pageSize = pageToken ? THREAD_PAGE_SIZE : LOOKBACK_PROBE_PAGE_SIZE;
     const visited = new Set(probe.visitedPageTokens ?? []);
     for (;;) {
       // Judge a row exactly as the topic read will. Counting one it skips would
       // re-register the topic forever without ever settling anything.
       const page = await this.newestMessagePage(
-        auth, { type: 'thread', id: threadId, chatId }, pageSize, signal, pageToken,
+        auth, { type: 'thread', id: threadId, chatId }, signal, pageToken,
       );
       for (const raw of page.rows) {
         const rawCreatedAtMs = messageCreatedAtMs(raw);
@@ -1328,16 +1358,18 @@ export class PersonalSubstituteNativeGroupPoller {
       // the ordinary ascending reader owns complete delivery and settlement.
       if (found || coveredBaseline) break;
       const next = page.nextPageToken;
-      if (!next || visited.has(next)) throw new NativeGroupChatFailure();
+      if (!next) throw new NativeGroupChatFailure();
+      // Tokens that repeat or never end make this chain useless; begin a new one.
+      if (visited.has(next) || visited.size + 1 >= MAX_PAGES_PER_PROBE) throw new NativeGroupInvalidContinuation(next);
       visited.add(next);
-      this.lookback.noteProbeContinuation(probe, next, [...visited]);
+      this.lookback.noteProbeContinuation(probe, next, [...visited], watermarkMs);
       // Every additional page consumes the same token, per-round and time budget
       // as an initial probe. Without budget this probe stays queued and incomplete.
       if (!requestMore()) break;
       pageToken = next;
-      pageSize = THREAD_PAGE_SIZE;
     }
     if (found) {
+      this.awaitedThreads.add(`${chatId}:${threadId}`);
       // An existing cursor keeps its watermark and ledger; only its activity moves.
       this.store.registerDiscoveredThreads({
         larkAppId: this.options.larkAppId,
@@ -1354,7 +1386,7 @@ export class PersonalSubstituteNativeGroupPoller {
     }
     this.threadRetries.delete(`${chatId}:${threadId}`);
     this.lookback.noteProbed(probe, {
-      now: observedAtMs, watermarkMs: chatCursor.watermarkMs, newestAtMs, found, coveredBaseline,
+      now: observedAtMs, watermarkMs, newestAtMs, found, coveredBaseline,
     });
     return found;
   }
@@ -1392,8 +1424,8 @@ export class PersonalSubstituteNativeGroupPoller {
     const excludedChatIds = await this.currentExclusions(signal);
     if (signal.aborted) return 0;
     const discovered = await this.discoverChats(active, auth, roundStartedAtMs, excludedChatIds, signal);
-    // Discovery itself can yield while Bot membership or a managed session
-    // changes. Revalidate before any chat is scheduled.
+    // Discovery itself can yield while Bot membership changes. Revalidate
+    // before any chat is scheduled.
     this.reconcile();
     if (signal.aborted || this.active !== active) return 0;
     const liveExcludedChatIds = await this.currentExclusions(signal);

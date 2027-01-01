@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import { PersonalSubstituteNativeGroupPoller } from '../src/core/personal-substitute-native-group-poller.js';
 import { NativeGroupThreadLookback } from '../src/core/personal-substitute-native-group-lookback.js';
 import { PersonalSubstituteNativeGroupMembership } from '../src/core/personal-substitute-native-group-membership.js';
-import { nativeGroupManagedChatIds } from '../src/core/personal-substitute-native-ownership.js';
 import { PersonalSubstituteNativeP2pStore } from '../src/services/personal-substitute-native-p2p-store.js';
 import { GROUP_MSG_GET_AS_USER_OAUTH_SCOPES } from '../src/utils/lark-scope-catalog.js';
 import { composeEffectiveSubstituteMode } from '../src/core/personal-substitute-runtime.js';
@@ -64,11 +63,17 @@ interface Request { kind: 'chats' | 'read' | 'lookback' | 'thread' | 'probe'; id
 class FakeLark {
   readonly messages = new Map<string, FakeMessage[]>();
   readonly requests: Request[] = [];
+  /** A container, or one kind of request for it as `kind:id`. */
   readonly failing = new Set<string>();
+  onRequest?: (request: Request) => void;
+  /** This topic answers every probe with an empty page and a new token. */
+  endless?: string;
   /** A page token fails once as expired, then becomes usable again. */
   readonly invalidPageTokensOnce = new Set<string>();
   /** Requests for these run into the client's timeout. */
   readonly hanging = new Set<string>();
+  /** Whatever is posted here does not move these up in the chat order. */
+  readonly unranked = new Set<string>();
   /** Keep the chat order as it is, whatever gets posted. */
   frozenOrder?: string[];
   constructor(private readonly clock: Clock) {}
@@ -89,7 +94,8 @@ class FakeLark {
 
   activeFirst(): string[] {
     if (this.frozenOrder) return this.frozenOrder;
-    const activity = (chatId: string) => Math.max(0, ...this.messages.get(chatId)!.map(message => message.at));
+    const activity = (chatId: string) => this.unranked.has(chatId)
+      ? 0 : Math.max(0, ...this.messages.get(chatId)!.map(message => message.at));
     return [...this.messages.keys()].sort((left, right) => activity(right) - activity(left));
   }
 
@@ -107,15 +113,15 @@ class FakeLark {
     const id = query.get('container_id')!;
     const inThread = query.get('container_id_type') === 'thread';
     const newestFirst = query.get('sort_type') === 'ByCreateTimeDesc';
-    this.requests.push({
+    const request: Request = {
       kind: inThread ? (newestFirst ? 'probe' : 'thread') : (newestFirst ? 'lookback' : 'read'),
       id, at: this.clock.now, pageToken: query.get('page_token'),
-    });
-    const pageToken = query.get('page_token');
-    if (pageToken && this.invalidPageTokensOnce.delete(pageToken)) {
+    };
+    this.requests.push(request);
+    if (request.pageToken && this.invalidPageTokensOnce.delete(request.pageToken)) {
       return { status: 400, json: { code: 230001, msg: 'expired page token' } };
     }
-    if (this.failing.has(id)) return { status: 502, json: {} };
+    if (this.failing.has(id) || this.failing.has(`${request.kind}:${id}`)) return { status: 502, json: {} };
     if (this.hanging.has(id)) {
       this.clock.now += 10 * SECOND;
       throw Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' });
@@ -126,7 +132,11 @@ class FakeLark {
         && (inThread ? message.thread === id : !message.root && message.at >= startAt))
       .map(message => ({ chatId, ...message })))
       .sort((left, right) => (newestFirst ? right.at - left.at : left.at - right.at));
-    const offset = Number(query.get('page_token') ?? 0);
+    this.onRequest?.(request);
+    const offset = Number(request.pageToken ?? 0);
+    if (request.kind === 'probe' && id === this.endless) {
+      return ok({ items: [], has_more: true, page_token: String(offset + 50) });
+    }
     const end = offset + Number(query.get('page_size'));
     return ok({
       items: rows.slice(offset, end).map(message => ({
@@ -147,7 +157,7 @@ class FakeLark {
   }
 }
 
-function setup(options: { baselineAtMs?: number; managedChatIds?: () => ReadonlySet<string> } = {}) {
+function setup(options: { baselineAtMs?: number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'botmux-native-lookback-'));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const clock = new Clock();
@@ -157,6 +167,7 @@ function setup(options: { baselineAtMs?: number; managedChatIds?: () => Readonly
   store.ensureOwner(APP, OWNER.openId, 0, baselineAtMs);
   const handled: Array<{ id: string; at: number; anchor: string; prompt: string }> = [];
   const settled = new Set<string>();
+  const hooks: { handled?: () => void; botAdded?: (chatId: string) => void } = {};
   const mode = composeEffectiveSubstituteMode(APP, undefined, {
     enabled: true, targetBotAppId: APP, transport: 'platform', targets: [OWNER],
     enableGroup: true, requireMention: false, triggerPrefixes: ['/bot'], replyMode: 'thread',
@@ -167,17 +178,19 @@ function setup(options: { baselineAtMs?: number; managedChatIds?: () => Readonly
       handled.push({
         id: ctx.messageId, at: clock.now, anchor: ctx.anchor, prompt: ctx.substituteTrigger.promptText,
       });
+      hooks.handled?.();
     };
+    const membership = new PersonalSubstituteNativeGroupMembership({
+      larkAppId: APP, get: async () => ({ code: 0, data: { items: [], has_more: false } }),
+      now: () => clock.now, log: { warn: vi.fn() },
+    });
+    hooks.botAdded = chatId => membership.noteBotAdded(chatId);
     const poller = new PersonalSubstituteNativeGroupPoller({
       larkAppId: APP,
       readMode: () => mode,
       bot: () => ({ larkAppId: APP, larkAppSecret: 'fixture-secret', brand: 'feishu' }),
       store,
-      membership: new PersonalSubstituteNativeGroupMembership({
-        larkAppId: APP, get: async () => ({ code: 0, data: { items: [], has_more: false } }),
-        now: () => clock.now, log: { warn: vi.fn() },
-      }),
-      managedChatIds: options.managedChatIds ?? (() => new Set()),
+      membership,
       deliver: createPersonalSubstituteInboundDelivery({
         larkAppId: APP, resolveMode: () => mode, ownsSession: () => false,
         handleNewTopic: handle, handleThreadReply: handle,
@@ -204,7 +217,7 @@ function setup(options: { baselineAtMs?: number; managedChatIds?: () => Readonly
     poller.start();
     return poller;
   };
-  return { clock, lark, store, handled, start, ids: () => handled.map(entry => entry.id) };
+  return { clock, lark, store, handled, hooks, start, ids: () => handled.map(entry => entry.id) };
 }
 
 /** A root the chat read has already passed, holding a reply that must stay history. */
@@ -425,6 +438,168 @@ describe('topics opened on old top-level messages', () => {
     expect(store.cursor(APP, OWNER.openId, 'oc_5')!.topicBaselineMs).toBe(newer);
   });
 
+  it('answers what a restart missed, but nothing that is history by then', async () => {
+    const { clock, lark, start, ids } = setup({ baselineAtMs: START - 5 * HOUR });
+    lark.addChat('oc_down');
+    const root = passedRoot(lark, 'oc_down', 'down');
+    const first = start();
+    await clock.run(5 * MINUTE);
+    await first.stop();
+    lark.post('oc_down', 'om_missed_reply', '/bot one', { root });
+    lark.post('oc_down', 'om_missed_top', '/bot two', { at: clock.now + 1 });
+    clock.now += 10 * MINUTE;
+    const second = start();
+    await clock.run(5 * MINUTE);
+    expect(ids().sort()).toEqual(['om_missed_reply', 'om_missed_top']);
+
+    await second.stop();
+    lark.post('oc_down', 'om_stale_reply', '/bot three', { root });
+    lark.post('oc_down', 'om_stale_top', '/bot four', { at: clock.now + 1 });
+    clock.now += 3 * HOUR;
+    lark.post('oc_down', 'om_recent_reply', '/bot five', { root, at: clock.now - 5 * MINUTE });
+    lark.post('oc_down', 'om_recent_top', '/bot six', { at: clock.now - 4 * MINUTE });
+    start();
+    await clock.run(20 * MINUTE);
+    expect(ids().slice(2).sort()).toEqual(['om_recent_reply', 'om_recent_top']);
+  });
+
+  it('finishes a delivery that a crash interrupted, however long the outage was', async () => {
+    const { clock, lark, store, start, ids } = setup({ baselineAtMs: START - 5 * HOUR });
+    lark.addChat('oc_crash');
+    passedRoot(lark, 'oc_crash', 'crash');
+    const first = start();
+    await clock.run(MINUTE);
+    await first.stop();
+    // The crash hit between claiming the message and its outcome.
+    store.claimMessage(APP, OWNER.openId, 'oc_crash', lark.post('oc_crash', 'om_claimed', '/bot question'));
+    clock.now += 3 * HOUR;
+    start();
+    await clock.run(MINUTE);
+    expect(ids()).toEqual(['om_claimed']);
+    expect(store.cursor(APP, OWNER.openId, 'oc_crash')!.pendingMessageIds.size).toBe(0);
+  });
+
+  it('finishes a topic delivery that a crash interrupted, but no other question from that time', async () => {
+    const { clock, lark, store, start, ids } = setup({ baselineAtMs: START - 5 * HOUR });
+    lark.addChat('oc_crash');
+    const root = passedRoot(lark, 'oc_crash', 'crash');
+    const first = start();
+    await clock.run(MINUTE);
+    lark.post('oc_crash', 'om_before', '/bot one', { root });
+    await clock.run(MINUTE);
+    await first.stop();
+    store.claimThreadMessage(APP, OWNER.openId, 'oc_crash', 'omt_crash',
+      lark.post('oc_crash', 'om_claimed', '/bot two', { root }));
+    lark.post('oc_crash', 'om_expired', '/bot three', { root, at: clock.now + 1 });
+    clock.now += 3 * HOUR;
+    start();
+    await clock.run(5 * MINUTE);
+    expect(ids()).toEqual(['om_before', 'om_claimed']);
+    expect(store.threadCursor(APP, OWNER.openId, 'oc_crash', 'omt_crash')!.pendingMessageIds.size).toBe(0);
+  });
+
+  it('is done with a claimed topic reply that was recalled during the outage', async () => {
+    const { clock, lark, store, start, ids } = setup({ baselineAtMs: START - 5 * HOUR });
+    lark.addChat('oc_crash');
+    const root = passedRoot(lark, 'oc_crash', 'crash');
+    const first = start();
+    await clock.run(MINUTE);
+    lark.post('oc_crash', 'om_before', '/bot one', { root });
+    await clock.run(MINUTE);
+    await first.stop();
+    store.claimThreadMessage(APP, OWNER.openId, 'oc_crash', 'omt_crash',
+      lark.post('oc_crash', 'om_claimed', '/bot two', { root, recalled: true }));
+    clock.now += MINUTE;
+    start();
+    await clock.run(MINUTE);
+    expect(ids()).toEqual(['om_before']);
+    expect(store.threadCursor(APP, OWNER.openId, 'oc_crash', 'omt_crash')!.pendingMessageIds.size).toBe(0);
+  });
+
+  it.each([
+    'a claimed message', 'a claimed message behind recalled ones', 'a claimed message that was recalled',
+    'a half-read page chain',
+  ])(
+    'answers new questions right after a long outage that began with %s', async interrupted => {
+      const { clock, lark, store, handled, start, ids } = setup({ baselineAtMs: START - HOUR });
+      lark.addChat('oc_busy');
+      const first = start();
+      await clock.run(MINUTE);
+      await first.stop();
+      const downAt = clock.now;
+      const claimed = interrupted !== 'a half-read page chain';
+      if (interrupted.endsWith('behind recalled ones')) {
+        for (let gone = 0; gone < 25; gone += 1) lark.post('oc_busy', `om_gone_${gone}`, 'gone', { recalled: true });
+      }
+      if (claimed) {
+        store.claimMessage(APP, OWNER.openId, 'oc_busy', lark.post('oc_busy', 'om_claimed', '/bot one', {
+          ...(interrupted.endsWith('was recalled') ? { recalled: true } : {}),
+        }));
+      } else {
+        store.commitPage({
+          larkAppId: APP, ownerOpenId: OWNER.openId, chatId: 'oc_busy',
+          nextPageToken: '10', startTimeSec: Math.floor(downAt / SECOND),
+        });
+      }
+      for (let index = 1; index <= 1_500; index += 1) {
+        lark.post('oc_busy', `om_backlog_${index}`, index === 1 ? '/bot expired' : 'chatter', {
+          at: downAt + index * 28 * SECOND,
+        });
+      }
+      clock.now += 12 * HOUR;
+      start();
+      await clock.run(30 * SECOND);
+      const askedAt = clock.now;
+      lark.post('oc_busy', 'om_fresh', '/bot two');
+      await clock.run(10 * MINUTE);
+      expect(ids()).toEqual([...(claimed && !interrupted.endsWith('was recalled') ? ['om_claimed'] : []), 'om_fresh']);
+      expect(handled.at(-1)!.at - askedAt).toBeLessThanOrEqual(MINUTE);
+      expect(store.cursor(APP, OWNER.openId, 'oc_busy')!.pendingMessageIds.size).toBe(0);
+    }, 30_000);
+
+  it('reaches a new reply at the end of a very long topic before it is too old', async () => {
+    const { clock, lark, handled, start, ids } = setup({ baselineAtMs: START - 7 * HOUR });
+    lark.addChat('oc_epic');
+    const root = passedRoot(lark, 'oc_epic', 'epic');
+    for (let reply = 0; reply < 7_000; reply += 1) {
+      lark.post('oc_epic', `om_epic_${reply}`, 'chatter', { root, at: START - 3 * HOUR + reply });
+    }
+    start();
+    await clock.run(20 * MINUTE);
+    const askedAt = clock.now;
+    lark.post('oc_epic', 'om_last', '/bot question', { root });
+    await clock.run(40 * MINUTE);
+    expect(ids()).toEqual(['om_last']);
+    expect(handled[0]!.at - askedAt).toBeLessThanOrEqual(5 * MINUTE);
+  }, 30_000);
+
+  it('hands over in the middle of a topic when the Bot joins the group', async () => {
+    const { clock, lark, hooks, start, ids } = setup({ baselineAtMs: START - 5 * HOUR });
+    lark.addChat('oc_joined');
+    const root = passedRoot(lark, 'oc_joined', 'joined');
+    start();
+    await clock.run(5 * MINUTE);
+    lark.post('oc_joined', 'om_ours', '/bot one', { root });
+    lark.post('oc_joined', 'om_theirs', '/bot two', { root, at: clock.now + 1 });
+    hooks.handled = () => hooks.botAdded!('oc_joined');
+    await clock.run(5 * MINUTE);
+    expect(ids()).toEqual(['om_ours']);
+  });
+
+  it('serves the other topics of a group where one always has another page', async () => {
+    const { clock, lark, start, ids } = setup({ baselineAtMs: START - 5 * HOUR });
+    lark.addChat('oc_endless');
+    const endless = passedRoot(lark, 'oc_endless', 'endless');
+    const normal = lark.post('oc_endless', 'om_normal', 'an ordinary message', { at: START - 3 * HOUR });
+    lark.post('oc_endless', 'om_endless_reply', 'chatter', { root: endless });
+    lark.endless = 'omt_endless';
+    start();
+    await clock.run(10 * MINUTE);
+    lark.post('oc_endless', 'om_normal_ask', '/bot question', { root: normal });
+    await clock.run(5 * MINUTE);
+    expect(ids()).toEqual(['om_normal_ask']);
+  });
+
   it('keeps an unseen reply across capacity eviction, rediscovery and a restart', async () => {
     const { clock, lark, store, start, ids } = setup({ baselineAtMs: START - 7 * HOUR });
     addQuietGroups(lark, 8, 3);
@@ -523,6 +698,37 @@ describe('topics opened on old top-level messages', () => {
     expect(spent(startedAt, startedAt + 3 * MINUTE)).toBeLessThanOrEqual(3 * 60 + 40);
   }, 60_000);
 
+  it('still gets to a group the order says nothing about while others keep needing it', async () => {
+    const { clock, lark, start, ids } = setup({ baselineAtMs: START - 7 * HOUR });
+    addQuietGroups(lark, 10, 45);
+    start();
+    await clock.run(12 * MINUTE);
+    lark.unranked.add('oc_9');
+    lark.post('oc_9', 'om_silent', '/bot question', { root: 'om_9_3' });
+    // Old topics keep coming back to life everywhere else.
+    for (let turn = 0; turn < 300; turn += 1) {
+      const group = turn % 9;
+      lark.post(`oc_${group}`, `om_revived_${turn}`, 'chatter', { root: `om_${group}_${(turn * 7) % 45}` });
+      await clock.run(5 * SECOND);
+    }
+    expect(ids()).toEqual(['om_silent']);
+  }, 60_000);
+
+  it('answers in a rising group quickly although routine checks never end', async () => {
+    const { clock, lark, handled, start } = setup({ baselineAtMs: START - 7 * HOUR });
+    addQuietGroups(lark, 20, 30);
+    start();
+    await clock.run(30 * MINUTE);
+    const waits: number[] = [];
+    for (const group of [19, 18, 17]) {
+      const askedAt = clock.now;
+      const id = lark.post(`oc_${group}`, `om_rising_${group}`, '/bot question', { root: `om_${group}_${(19 - group) * 4}` });
+      await clock.run(5 * MINUTE);
+      waits.push((handled.find(entry => entry.id === id)?.at ?? Number.POSITIVE_INFINITY) - askedAt);
+    }
+    expect(waits.sort((left, right) => left - right)[1]).toBeLessThanOrEqual(30 * SECOND);
+  }, 60_000);
+
   it('looks less often once looking has proven useless', async () => {
     const { clock, rise, spent } = await unexplainedRises([1, 2], 25);
     const startedAt = clock.now;
@@ -558,6 +764,22 @@ describe('topics opened on old top-level messages', () => {
     await clock.run(12 * MINUTE);
     expect(ids()).toEqual(['om_unranked']);
   });
+
+  it('answers in any of many topics before the question is too old, without help from the chat order', async () => {
+    const { clock, lark, start, ids } = setup({ baselineAtMs: START - 7 * HOUR });
+    addQuietGroups(lark, 8, 45);
+    lark.frozenOrder = lark.activeFirst();
+    start();
+    await clock.run(30 * MINUTE);
+    const asked: string[] = [];
+    for (let turn = 0; turn < 16; turn += 1) {
+      const group = (turn * 7) % 8;
+      asked.push(lark.post(`oc_${group}`, `om_q_${turn}`, '/bot question', { root: `om_${group}_${(turn * 11) % 45}` }));
+      await clock.run(4 * MINUTE);
+    }
+    await clock.run(30 * MINUTE);
+    expect(ids().sort()).toEqual(asked.sort());
+  }, 60_000);
 
   it('keeps another chat fallback runnable while a full chat has a queued sweep', () => {
     const lookback = new NativeGroupThreadLookback();
@@ -663,11 +885,11 @@ describe('topics opened on old top-level messages', () => {
     for (let reply = 1; reply <= 60; reply += 1) {
       lark.post('oc_expired', `om_expired_gone_${reply}`, 'gone', { root, at: clock.now + reply, recalled: true });
     }
-    lark.invalidPageTokensOnce.add('10');
+    lark.invalidPageTokensOnce.add('50');
     await clock.run(20 * MINUTE);
     expect(ids()).toEqual(['om_after_expired']);
     const probes = lark.requests.filter(request => request.kind === 'probe' && request.id === 'omt_expired');
-    const expired = probes.findIndex(request => request.pageToken === '10');
+    const expired = probes.findIndex(request => request.pageToken === '50');
     expect(expired).toBeGreaterThanOrEqual(0);
     expect(probes[expired + 1]?.pageToken ?? null).toBeNull();
   }, 30_000);
@@ -697,8 +919,111 @@ describe('topics opened on old top-level messages', () => {
       rounds.set(request.at, (rounds.get(request.at) ?? 0) + 1);
     }
     expect(rounds.size).toBeGreaterThan(0);
-    expect(Math.max(...rounds.values())).toBeLessThanOrEqual(8);
+    expect(Math.max(...rounds.values())).toBeLessThanOrEqual(16);
     expect(probes.length).toBeLessThanOrEqual(40 + 60);
+  }, 30_000);
+
+  it('keeps a reply posted while the recalled ones were being paged', async () => {
+    const { clock, lark, start, ids } = setup({ baselineAtMs: START - 5 * HOUR });
+    lark.addChat('oc_recalled');
+    const root = passedRoot(lark, 'oc_recalled', 'recalled');
+    start();
+    await clock.run(5 * MINUTE);
+    // More pages than one round reads, so the chat moves on in between.
+    for (let reply = 1; reply <= 900; reply += 1) {
+      lark.post('oc_recalled', `om_gone_${reply}`, 'gone', { root, at: clock.now + reply, recalled: true });
+    }
+    lark.onRequest = ({ kind }) => {
+      if (kind !== 'probe') return;
+      lark.onRequest = undefined;
+      lark.post('oc_recalled', 'om_meanwhile', '/bot question', { root, at: clock.now + 1 });
+      lark.post('oc_recalled', 'om_above', 'a later top-level message', { at: clock.now + 2 });
+    };
+    await clock.run(5 * MINUTE);
+    expect(lark.onRequest).toBeUndefined();
+    expect(ids()).toEqual(['om_meanwhile']);
+  });
+
+  it('reads no further back in a long topic than it has to', async () => {
+    const { clock, lark, start } = setup({ baselineAtMs: START - 5 * HOUR });
+    lark.addChat('oc_long');
+    const root = passedRoot(lark, 'oc_long', 'long');
+    for (let reply = 0; reply < 300; reply += 1) {
+      lark.post('oc_long', `om_long_${reply}`, 'chatter', { root, at: START - 3 * HOUR + reply });
+    }
+    start();
+    await clock.run(20 * MINUTE);
+    expect(lark.count('lookback')).toBeGreaterThan(1);
+    expect(lark.count('probe')).toBeLessThanOrEqual(lark.count('lookback'));
+  });
+
+  /** A question in a topic that cannot be read while its root is pushed out of
+   * the newest messages. */
+  async function unreadableTopicScrolledAway() {
+    const env = setup({ baselineAtMs: START - 5 * HOUR });
+    const { clock, lark } = env;
+    lark.addChat('oc_scrolled');
+    const root = passedRoot(lark, 'oc_scrolled', 'scrolled');
+    env.start();
+    await clock.run(5 * MINUTE);
+    lark.failing.add('omt_scrolled');
+    lark.post('oc_scrolled', 'om_unread', '/bot question', { root });
+    const probes = lark.count('probe');
+    while (lark.count('probe') === probes) await clock.run(SECOND);
+    for (let index = 0; index < 50; index += 1) lark.post('oc_scrolled', `om_over_${index}`, 'chatter');
+    await clock.run(30 * SECOND);
+    return env;
+  }
+
+  it('finds the question once the topic can be read again, although its root has scrolled away', async () => {
+    const { clock, lark, ids } = await unreadableTopicScrolledAway();
+    lark.failing.clear();
+    await clock.run(5 * MINUTE);
+    expect(ids()).toEqual(['om_unread']);
+  });
+
+  it('gives up on a topic that stays unreadable after its root has scrolled away', async () => {
+    const { clock, lark } = await unreadableTopicScrolledAway();
+    await clock.run(30 * MINUTE);
+    const probes = lark.count('probe');
+    for (let turn = 0; turn < 30; turn += 1) {
+      lark.post('oc_scrolled', `om_later_${turn}`, 'chatter');
+      await clock.run(MINUTE);
+    }
+    expect(lark.count('probe')).toBe(probes);
+  });
+
+  it('spends nothing on topics whose root is no longer among the newest messages', async () => {
+    const { clock, lark, start } = setup({ baselineAtMs: START - 7 * HOUR });
+    addQuietGroups(lark, 2, 50);
+    start();
+    await clock.run(12 * MINUTE);
+    // A lively group: every topic is replaced by newer ones, and the order of
+    // the groups changes all the time.
+    for (let turn = 0; turn < 100; turn += 1) {
+      lark.post(`oc_${turn % 2}`, `om_newer_${turn}`, 'chatter');
+      await clock.run(20 * SECOND);
+    }
+    const from = lark.requests.length;
+    await clock.run(20 * MINUTE);
+    expect(lark.requests.slice(from).filter(request => request.kind === 'probe')).toEqual([]);
+  }, 30_000);
+
+  it('keeps checking other groups while one has no room for another topic', async () => {
+    const { clock, lark, store, start, ids } = setup({ baselineAtMs: START - 7 * HOUR });
+    addQuietGroups(lark, 8, 12);
+    lark.frozenOrder = lark.activeFirst();
+    start();
+    await clock.run(12 * MINUTE);
+    for (let topic = 0; topic < 12; topic += 1) {
+      lark.failing.add(`thread:omt_4_${topic}`);
+      lark.post('oc_4', `om_stuck_${topic}`, '/bot question', { root: `om_4_${topic}` });
+    }
+    const waiting = () => store.listActiveThreads(APP, OWNER.openId, clock.now, 15 * MINUTE).length;
+    while (waiting() < 8) await clock.run(SECOND);
+    lark.post('oc_6', 'om_elsewhere', '/bot question', { root: 'om_6_11' });
+    await clock.run(12 * MINUTE);
+    expect(ids()).toEqual(['om_elsewhere']);
   }, 30_000);
 
   it('does not wake a dormant topic for a reply from before the chat watermark', async () => {
@@ -754,35 +1079,9 @@ describe('topics opened on old top-level messages', () => {
     expect(extra.length).toBeGreaterThan(0);
     expect(extra.length).toBeLessThan(ordinary.length);
     // One round is one instant here, and no round may burst past its caps:
-    // one chat page, 8 chat reads, 8 topic reads, 2 lookbacks and 8 probes.
+    // one chat page, 8 chat reads, 8 topic reads, 2 lookbacks and 16 probes.
     const perRound = new Map<number, number>();
     for (const { at } of lark.requests) perRound.set(at, (perRound.get(at) ?? 0) + 1);
-    expect(Math.max(...perRound.values())).toBeLessThanOrEqual(1 + 8 + 8 + 2 + 8);
+    expect(Math.max(...perRound.values())).toBeLessThanOrEqual(1 + 8 + 8 + 2 + 16);
   }, 30_000);
-});
-
-describe('groups with Botmux sessions', () => {
-  const session = (status: 'active' | 'closed') => ({
-    larkAppId: APP, chatType: 'group' as const, chatId: 'oc_worked', status,
-  });
-
-  it('reads a group again once its ordinary sessions are all closed', async () => {
-    let status: 'active' | 'closed' = 'active';
-    const { clock, lark, start, ids } = setup({
-      managedChatIds: () => nativeGroupManagedChatIds(APP, [], [session(status), session('closed')] as any),
-    });
-    lark.addChat('oc_worked');
-    start();
-    lark.post('oc_worked', 'om_root_worked', 'an ordinary message');
-    await clock.run(MINUTE);
-    lark.post('oc_worked', 'om_top', '/bot question');
-    lark.post('oc_worked', 'om_in_topic', '/bot topic question', { root: 'om_root_worked' });
-    await clock.run(20 * MINUTE);
-    expect(ids()).toEqual([]);
-    expect(lark.requests.filter(request => request.kind !== 'chats')).toEqual([]);
-
-    status = 'closed';
-    await clock.run(MINUTE);
-    expect(ids().sort()).toEqual(['om_in_topic', 'om_top']);
-  });
 });

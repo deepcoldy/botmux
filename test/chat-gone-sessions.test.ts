@@ -85,6 +85,17 @@ describe('closeSessionsInGoneChat', () => {
     expect(h.close).toHaveBeenCalledWith('s1', expect.objectContaining({ cardVisibility: 'private' }));
   });
 
+  it.each([
+    { reason: 'bot_removed' as const, closed: ['s-ordinary'] },
+    { reason: 'disbanded' as const, closed: ['s-live', 's-ordinary', 's-stored'] },
+  ])('treats sessions that answer as the owner without the Bot by reason: $reason', async ({ reason, closed }) => {
+    const running = row('s-live', { nativeGroupSubstitute: true });
+    h.rows = [row('s-ordinary'), row('s-stored', { nativeGroupSubstitute: true }), running];
+    active.set('k1', live(running));
+    await closeSessionsInGoneChat({ larkAppId: APP, chatId: GONE, reason, activeSessions: active });
+    expect(closedIds()).toEqual(closed);
+  });
+
   it('drops the session-group registration of the gone chat', async () => {
     h.rows = [row('s1')];
     h.entry = { ownerOpenId: 'ou_owner', lastSessionId: 's1', createdAt: 1, lastActiveAt: 1 };

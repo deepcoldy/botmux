@@ -18,6 +18,24 @@ const MAX_THREADS_PER_CHAT = 16;
 const MAX_TRACKED_THREADS_PER_OWNER = 64;
 const THREAD_TTL_MS = 7 * 24 * 60 * 60_000;
 const MAX_THREAD_SETTLED_IDS = 100;
+/** Oldest question a user-token poller still answers. It covers a restart or a
+ * short outage plus the time a busy account needs to find a topic reply, but a
+ * chat that comes (back) under polling never gets its history answered. */
+const NATIVE_CATCH_UP_MS = 30 * 60_000;
+
+/** Where reading resumes: everything older is handled, or history by now. */
+export function nativeReadPositionMs(watermarkMs: number, now: number): number {
+  return Math.max(watermarkMs, now - NATIVE_CATCH_UP_MS);
+}
+
+/** Messages are paged oldest first. Once a whole page lies before the read
+ * position, so does everything up to it: start over there instead of paging
+ * through it, or new questions expire behind a long outage's backlog. Compared
+ * in seconds like start_time, so that the new query always gets further. */
+export function nativePageIsBehind(items: readonly unknown[], watermarkMs: number, now: number): boolean {
+  const newestAtMs = Math.max(...items.map(item => Number((item as { create_time?: unknown } | null)?.create_time)));
+  return items.length > 0 && Math.floor(newestAtMs / 1_000) < Math.floor(nativeReadPositionMs(watermarkMs, now) / 1_000);
+}
 
 export type NativeP2pThread = {
   chatId: string;
