@@ -43,6 +43,14 @@ export interface PrivateChatMenuCommand {
    * CLI); reply with this i18n key instead of dispatching.
    */
   readonly activeSessionGuideKey?: string;
+  /**
+   * CLIs where the menu item is meaningful even though `command-schema.ts`
+   * names only the daemon handler's CLI. For `/btw` the daemon handler is
+   * Codex App only, while Claude Code, Codex and Antigravity reach their own
+   * native side-question flow through passthrough. Replaces the schema CLI
+   * gate for this menu click when present.
+   */
+  readonly supportedCliIds?: readonly string[];
 }
 
 export interface PrivateChatMenuGroup {
@@ -98,6 +106,7 @@ export const PRIVATE_CHAT_MENU_GROUPS: readonly PrivateChatMenuGroup[] = [
         command: '/btw',
         label: { zh: '侧问（/btw）', en: 'Side question (/btw)' },
         guideKey: 'daemon.codex_app_btw_usage',
+        supportedCliIds: ['codex-app', 'claude-code', 'codex', 'antigravity'],
       },
       { command: '/retry', label: { zh: '重试上一步', en: 'Retry last step' } },
       { command: '/rewind', label: { zh: '回退检查点', en: 'Rewind checkpoint' } },

@@ -260,7 +260,8 @@ export async function handleBotMenuClick(event: BotMenuClickEvent, runtime: BotM
   const reply = (content: string) => runtime.reply({ openId: event.operatorOpenId, chat, content });
 
   const cliId = runtime.effectiveCliId(chat);
-  if (spec.cliId !== undefined && !commandCliIdMatches(spec.cliId, cliId)) {
+  const supportedCliIds = item.supportedCliIds ?? spec.cliId;
+  if (supportedCliIds !== undefined && !commandCliIdMatches(supportedCliIds, cliId)) {
     await reply(t('private_chat_menu.cli_unsupported', {
       cli: runtime.cliDisplayName(cliId),
       cmd: command,
