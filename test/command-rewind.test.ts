@@ -443,11 +443,31 @@ describe('/rewind command', () => {
     expect(suspendWorker).not.toHaveBeenCalled();
   });
 
-  it('未预览直接 confirm 只给预览，不截断', async () => {
+  it('没有 cliSessionId 的历史会话仍按 sessionId 解析 transcript', async () => {
+    rewindState.jsonl = transcript();
+    const ds = makeDs();
+    delete (ds.session as { cliSessionId?: string }).cliSessionId;
+    const deps = makeDeps(ds);
+    await run(deps, '/rewind');
+    expect(lastReply(deps)).toContain('1.');
+  });
+
+  it('未预览直接 confirm 只给预览卡，不截断', async () => {
     rewindState.jsonl = transcript();
     const deps = makeDeps(makeDs());
     await run(deps, '/rewind 1 confirm');
-    expect(lastReply(deps)).toContain('回复 `/rewind 1 confirm` 执行');
+    const card = JSON.parse(lastReply(deps));
+    const actionRow = card.elements.find((element: any) => element.tag === 'action');
+    expect(actionRow.actions.map((button: any) => button.value.action)).toEqual(['rewind_confirm', 'rewind_cancel']);
+    expect(actionRow.actions[0].value).toMatchObject({
+      root_id: ROOT_ID,
+      session_id: 'sess-rw',
+      index: '1',
+      kind: 'manual',
+      invoker_open_id: 'ou_sender',
+      target_uuid: 'uC',
+    });
+    expect(JSON.stringify(card)).toContain('C');
     expect(remainingUserTexts(rewindState.jsonl)).toEqual(['A', 'B', 'C']);
     expect(suspendWorker).not.toHaveBeenCalled();
   });
@@ -482,6 +502,35 @@ describe('/rewind command', () => {
     await run(deps, '/rewind 1 confirm');
     expect(lastReply(deps)).toContain('找不到原来选中的那一轮');
     expect(remainingUserTexts(rewindState.jsonl)).toEqual(['A', 'B', 'C', 'D']);
+  });
+
+  it('卡片取消后，文字 /rewind 2 confirm 不会按旧预览执行', async () => {
+    rewindState.jsonl = transcript();
+    const deps = makeDeps(makeDs());
+    await run(deps, '/rewind 2');
+    const previewCard = JSON.parse(lastReply(deps));
+    const cancelValue = previewCard.elements.find((element: any) => element.tag === 'action').actions[1].value;
+    const { handleRewindConfirmCardAction } = await import('../src/im/lark/rewind-confirm-card.js');
+    const cancelled = await handleRewindConfirmCardAction({
+      larkAppId: LARK_APP_ID,
+      operatorOpenId: 'ou_sender',
+      cardMessageId: 'om_card',
+      value: cancelValue,
+      activeSessions: deps.activeSessions,
+      canOperate: () => true,
+      updateCard: vi.fn(async () => {}),
+      reply: vi.fn(async () => {}),
+      dataDir: config.session.dataDir,
+      locale: 'zh',
+    });
+    expect(JSON.stringify(cancelled)).toContain('已取消');
+
+    await run(deps, '/rewind 2 confirm');
+    expect(remainingUserTexts(rewindState.jsonl)).toEqual(['A', 'B', 'C']);
+    expect(suspendWorker).not.toHaveBeenCalled();
+    // The typed confirm falls back to a fresh preview card instead of cutting.
+    const refreshed = JSON.parse(lastReply(deps));
+    expect(refreshed.elements.some((element: any) => element.tag === 'action')).toBe(true);
   });
 
   it('停 CLI 期间又落了一轮：锁内重扫发现序号漂移，拒绝（moved）', async () => {
@@ -875,7 +924,10 @@ describe('/rewind command', () => {
     await run(deps, '/rewind 15');
     expect(lastReply(deps)).toContain('1–10');
     await run(deps, '/rewind 10');
-    expect(lastReply(deps)).toContain('回复 `/rewind 10 confirm` 执行');
+    const previewCard = JSON.parse(lastReply(deps));
+    const actionRow = previewCard.elements.find((element: any) => element.tag === 'action');
+    expect(actionRow.actions.map((button: any) => button.value.action)).toEqual(['rewind_confirm', 'rewind_cancel']);
+    expect(actionRow.actions[0].value).toMatchObject({ index: '10', target_uuid: 'uT6' });
   });
 
   describe('回退备份的保留（#3572）', () => {

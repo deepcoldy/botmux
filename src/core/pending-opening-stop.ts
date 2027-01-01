@@ -400,6 +400,71 @@ function clearBufferedPendingOpeningFields(
  * Legitimately queued turns in `ds.session.queuedActivationTail` are never
  * removed or modified.
  */
+/**
+ * Cancel a pre-worker pinned-working-dir opening (pendingRepo=false) before its
+ * fork helper runs. Mirrors {@link commitPendingOpeningCancellation} for the
+ * initialStartPending path: persist the turn tombstone, clear the buffered
+ * opening, and leave a marker the fork helper consumes to skip spawning.
+ */
+export function commitInitialStartOpeningCancellation(
+  ds: DaemonSession,
+  opts?: { expectedTurnId?: string },
+): { cancelled: boolean; turnId?: string } {
+  if (ds.session.status !== 'active' || ds.pendingRepo || (ds.worker && !ds.worker.killed)) {
+    return { cancelled: false };
+  }
+  const activeTurnId = pendingOpeningTurnId(ds);
+  if (!activeTurnId) return { cancelled: false };
+  if (opts?.expectedTurnId !== undefined && activeTurnId !== opts.expectedTurnId) {
+    return { cancelled: false };
+  }
+  const hasOpening = ds.initialStartPending === true
+    || (ds.pendingPrompt?.trim().length ?? 0) > 0
+    || (ds.pendingRawInput?.trim().length ?? 0) > 0
+    || (ds.pendingAttachments?.length ?? 0) > 0
+    || (ds.pendingFollowUps?.length ?? 0) > 0;
+  if (!hasOpening) return { cancelled: false };
+
+  const priorCancelled = ds.session.cancelledActivationTurnIds
+    ? [...ds.session.cancelledActivationTurnIds]
+    : undefined;
+  const priorPreparation = ds.session.cancelledPreparationTurnIds
+    ? [...ds.session.cancelledPreparationTurnIds]
+    : undefined;
+  const priorSetup = ds.session.pendingRepoSetup;
+  ds.session.cancelledActivationTurnIds = [
+    ...new Set([...(ds.session.cancelledActivationTurnIds ?? []), activeTurnId]),
+  ];
+  recordCancelledPreparationTurn(ds.session, activeTurnId);
+  if (priorSetup?.turnId === activeTurnId) ds.session.pendingRepoSetup = undefined;
+  try {
+    sessionStore.updateSession(ds.session);
+  } catch {
+    ds.session.cancelledActivationTurnIds = priorCancelled;
+    ds.session.cancelledPreparationTurnIds = priorPreparation;
+    ds.session.pendingRepoSetup = priorSetup;
+    return { cancelled: false };
+  }
+
+  clearBufferedPendingOpeningFields(ds, activeTurnId);
+  retireCancelledOpeningTurnArtifacts(ds, [activeTurnId]);
+  ds.initialStartPending = false;
+  ds.cancelledInitialOpeningTurnId = activeTurnId;
+  return { cancelled: true, turnId: activeTurnId };
+}
+
+/** Fork helpers call this before spawning: consume the cancellation marker so
+ *  a recalled opening never starts a worker. Returns the cancelled turn id. */
+export function consumeCancelledInitialOpening(ds: DaemonSession): string | undefined {
+  const cancelled = ds.cancelledInitialOpeningTurnId;
+  if (!cancelled) return undefined;
+  ds.cancelledInitialOpeningTurnId = undefined;
+  if (ds.pendingTurnId === cancelled) ds.pendingTurnId = undefined;
+  if (ds.pendingRawTurnId === cancelled) ds.pendingRawTurnId = undefined;
+  ds.initialStartPending = false;
+  return cancelled;
+}
+
 export function commitPendingOpeningCancellation(
   ds: DaemonSession,
   opts?: { expectedTurnId?: string },

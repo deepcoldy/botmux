@@ -517,6 +517,10 @@ export interface DaemonSession {
    *  inbound event: restoring a session must never recover per-turn authority
    *  from an older persisted quote target. */
   pendingTurnId?: string;
+  /** Pinned-working-dir initial opening cancelled before its fork helper could
+   *  start a worker (e.g. the opening message was recalled). Consumed by the
+   *  fork helper so the cancelled turn never reaches the CLI. In-memory only. */
+  cancelledInitialOpeningTurnId?: string;
   /** Clean Codex App text/context retained alongside pendingPrompt while repo
    * selection delays the first turn. The legacy enriched prompt remains the
    * compatibility source for every other CLI. */

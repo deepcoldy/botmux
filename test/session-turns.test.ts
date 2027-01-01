@@ -9,6 +9,7 @@ import {
   projectLarkTurnInbound,
   readSessionTurns,
   readSessionTurn,
+  readSessionTurnInbound,
   reconcileClosedSessionTurns,
   recordSessionTurnInput,
   recordSessionTurnReplies,
@@ -103,6 +104,14 @@ describe('structured session turns', () => {
     expect(readSessionTurn(dataDir, sessionId, 'message-old')?.inbound.map(i => i.text)).toEqual(['旧轮次：读取发布流水线']);
     expect(readSessionTurn(dataDir, 'another-session', 'message-old')).toBeUndefined();
     expect(readSessionTurn(dataDir, sessionId, 'missing-turn')).toBeUndefined();
+  });
+  it('reads inbound from pending staging before input consumption and from events afterwards', () => {
+    stage('message-staged', undefined, 'staged text');
+    expect(readSessionTurnInbound(dataDir, sessionId, 'message-staged').map(i => i.messageId)).toEqual(['message-staged']);
+    expect(readSessionTurn(dataDir, sessionId, 'message-staged')).toBeUndefined();
+    recordSessionTurnInput({ dataDir, sessionId, turnId: 'message-staged', input: 'staged text', cliId: 'claude-code' });
+    expect(readSessionTurnInbound(dataDir, sessionId, 'message-staged').map(i => i.messageId)).toEqual(['message-staged']);
+    expect(readSessionTurnInbound(dataDir, sessionId, 'missing-turn')).toEqual([]);
   });
 
   it('groups queued chat inputs and records a late final across database reopens', () => {

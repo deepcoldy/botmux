@@ -3876,6 +3876,123 @@ describe('Lark event dispatcher — durable primary processor', () => {
     }
   });
 
+  it('invokes onMessageRecalled for durable primary recall and survives hook failures', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    setGroupContextSettingsResolver(() => ({ enabled: false, maxContextChars: 4000 }));
+    const onMessageRecalled = vi.fn(async () => { throw new Error('rewind hook failed'); });
+    const runtime = createLarkEventDispatcherRuntime(
+      MY_APP_ID,
+      'secret',
+      makeHandlers(),
+      'feishu',
+      undefined,
+      { onMessageRecalled },
+    );
+    runtime.connect();
+    const data = {
+      event_id: 'evt_primary_recall_hook',
+      message_id: 'om_primary_recall_hook',
+      chat_id: 'chat-primary',
+      recall_time: '1700000009000',
+      recall_type: 'message_owner',
+    };
+    await expect(runtime.processDurableMessage({
+      eventType: 'lark.im.message.recalled_v1',
+      eventId: `im.message.recalled_v1:${MY_APP_ID}:evt_primary_recall_hook`,
+      partitionKey: `lark-message-routing:${MY_APP_ID}:chat-primary`,
+      larkAppId: MY_APP_ID,
+      messageId: 'om_primary_recall_hook',
+      attempts: 1,
+      data,
+    }, {
+      claim: {
+        event: {
+          eventId: `im.message.recalled_v1:${MY_APP_ID}:evt_primary_recall_hook`,
+          partitionKey: `lark-message-routing:${MY_APP_ID}:chat-primary`,
+          payload: {}, visibleAt: 1, createdAt: 1,
+        },
+        workerId: 'primary-worker', claimEpoch: 1, claimUntil: 60_000, attempts: 1,
+      },
+      signal: new AbortController().signal,
+      queuePostAdmissionOutput: () => undefined,
+    })).resolves.toEqual({
+      kind: 'ignored',
+      reason: 'durable primary group-context recall committed',
+    });
+    expect(onMessageRecalled).toHaveBeenCalledWith({
+      larkAppId: MY_APP_ID,
+      chatId: 'chat-primary',
+      messageId: 'om_primary_recall_hook',
+      recallType: 'message_owner',
+      recallTime: 1700000009000,
+    });
+    runtime.close();
+  });
+
+  it('fires onMessageRecalled for direct recall events without waiting on the hook', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    setGroupContextSettingsResolver(() => ({ enabled: false, maxContextChars: 4000 }));
+    let release!: () => void;
+    const onMessageRecalled = vi.fn(() => new Promise<void>(resolve => { release = resolve; }));
+    const runtime = createLarkEventDispatcherRuntime(
+      MY_APP_ID,
+      'secret',
+      makeHandlers(),
+      'feishu',
+      undefined,
+      { onMessageRecalled },
+    );
+    runtime.connect();
+    await capturedHandlers['im.message.recalled_v1']({
+      event_id: 'evt_direct_recall_hook',
+      message_id: 'om_direct_recall_hook',
+      chat_id: 'chat-direct',
+      recall_time: '1700000009000',
+      recall_type: 'message_owner',
+    });
+    expect(onMessageRecalled).not.toHaveBeenCalled();
+    await flushEventWork();
+    expect(onMessageRecalled).toHaveBeenCalledWith({
+      larkAppId: MY_APP_ID,
+      chatId: 'chat-direct',
+      messageId: 'om_direct_recall_hook',
+      recallType: 'message_owner',
+      recallTime: 1700000009000,
+    });
+    release();
+    runtime.close();
+  });
+
+  it('wires onMessageRecalled through the eager startLarkEventDispatcher path', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    setGroupContextSettingsResolver(() => ({ enabled: false, maxContextChars: 4000 }));
+    const onMessageRecalled = vi.fn(async () => undefined);
+    startLarkEventDispatcher(
+      MY_APP_ID,
+      'secret',
+      makeHandlers(),
+      'feishu',
+      undefined,
+      undefined,
+      { onMessageRecalled },
+    );
+    await capturedHandlers['im.message.recalled_v1']({
+      event_id: 'evt_eager_recall_hook',
+      message_id: 'om_eager_recall_hook',
+      chat_id: 'chat-eager',
+      recall_time: '1700000009000',
+      recall_type: 'message_owner',
+    });
+    await flushEventWork();
+    expect(onMessageRecalled).toHaveBeenCalledWith({
+      larkAppId: MY_APP_ID,
+      chatId: 'chat-eager',
+      messageId: 'om_eager_recall_hook',
+      recallType: 'message_owner',
+      recallTime: 1700000009000,
+    });
+  });
+
   it.each(['none', 'matching', 'mismatched'] as const)(
     'routes without opening WS and returns the admitted canonical Session (event attempt=%s)',
     async attemptKind => {

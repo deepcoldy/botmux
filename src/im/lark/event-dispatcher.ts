@@ -10021,6 +10021,16 @@ export interface LarkEventDispatcherRuntimeOptions {
     larkAppId: string;
     chatId: string;
   }) => Promise<Array<{ messageId: string; deletedAt: number }>>;
+  /** Optional hook after an authoritative recall tombstone is recorded, used
+   *  to cancel/roll back the recalled message's session turn. Best-effort and
+   *  isolated: failures never affect recall handling itself. */
+  onMessageRecalled?: (input: {
+    larkAppId: string;
+    chatId: string;
+    messageId: string;
+    recallType?: string;
+    recallTime?: number;
+  }) => Promise<void> | void;
   /** ACK 前的同步权限/生命周期预检；consumer 仍会在副作用前再次验证。 */
   authorizePrimaryControl?: (data: unknown) => boolean | Promise<boolean>;
   /** Read a quickly completed busy-close result before the synchronous ACK so
@@ -15406,8 +15416,9 @@ export function createLarkEventDispatcherRuntime(
     // 消息编辑（修改已发送消息）。只在编辑后补 @ 了本 bot 且该消息从未触发过任务时
     // 当作延迟首次 @ 处理，见 processMessageUpdatedEvent。投递层用 event_id 去重，
     // 刻意不走 message_id claim（原消息已 claim 过同 id）。
-    // 消息撤回：只给群聊上下文共享记录写 tombstone（group-context-ingest 自带开关与
-    // 错误隔离），不影响任何会话 / 任务状态。recall 幂等，无需 message_id claim。
+    // 消息撤回：给群聊上下文共享记录写 tombstone（group-context-ingest 自带开关与
+    // 错误隔离），并在后台通知会话侧取消排队轮次/回退最后一轮。recall 幂等，无需
+    // message_id claim；会话侧钩子 fire-and-forget，不阻塞 WS ACK。
     'im.message.recalled_v1': async (data: any) => {
       const ev = data?.event ?? data;
       const chatId = ev?.chat_id ?? ev?.message?.chat_id;
@@ -15436,6 +15447,27 @@ export function createLarkEventDispatcherRuntime(
       }
       threadPositionCache.markMessageRecalled(larkAppId, messageId);
       ingestGroupContextRecall(larkAppId, { chatId, messageId, recallTime });
+      if (typeof chatId === 'string' && chatId && typeof messageId === 'string' && messageId
+        && runtimeOptions.onMessageRecalled) {
+        const recallType = typeof ev?.recall_type === 'string' ? ev.recall_type : undefined;
+        const recallTimeMs = Number(recallTime);
+        const hookKey = `im.message.recalled_v1:hook:${larkAppId}:${eventIdForKey(data) ?? messageId}`;
+        scheduleAckSafeEvent(hookKey, async () => {
+          try {
+            await runtimeOptions.onMessageRecalled?.({
+              larkAppId,
+              chatId,
+              messageId,
+              ...(recallType ? { recallType } : {}),
+              ...(Number.isFinite(recallTimeMs) && recallTimeMs > 0 ? { recallTime: recallTimeMs } : {}),
+            });
+          } catch (err) {
+            logger.warn(
+              `[message-recalled:${larkAppId}] session recall hook failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }, 'message recall hook');
+      }
     },
     'im.message.updated_v1': async (data: any) => {
       const eventMessage = data?.message ?? data?.event?.message;
@@ -15921,6 +15953,23 @@ export function createLarkEventDispatcherRuntime(
               });
               ingestGroupContextRecall(larkAppId, { chatId, messageId, recallTime: deletedAt });
             }
+            if (runtimeOptions.onMessageRecalled) {
+              const recallType = typeof ev?.recall_type === 'string' ? ev.recall_type : undefined;
+              try {
+                await runtimeOptions.onMessageRecalled({
+                  larkAppId,
+                  chatId,
+                  messageId,
+                  ...(recallType ? { recallType } : {}),
+                  recallTime: deletedAt,
+                });
+              } catch (err) {
+                logger.warn(
+                  `[message-recalled:${larkAppId}] session recall hook failed for msg=${messageId.substring(0, 12)}: `
+                  + `${err instanceof Error ? err.message : String(err)}`,
+                );
+              }
+            }
             return {
               kind: 'ignored' as const,
               reason: 'durable primary group-context recall committed',
@@ -16110,6 +16159,7 @@ export function startLarkEventDispatcher(
   brand: Brand = 'feishu',
   durableInboxShadow?: DurableInboxStore,
   clientAssertion?: LarkClientAssertionConfig,
+  runtimeOptions?: LarkEventDispatcherRuntimeOptions,
 ): LarkConnection {
   return createLarkEventDispatcherRuntime(
     larkAppId,
@@ -16117,6 +16167,6 @@ export function startLarkEventDispatcher(
     handlers,
     brand,
     durableInboxShadow,
-    { clientAssertion },
+    { ...runtimeOptions, clientAssertion },
   ).connect();
 }

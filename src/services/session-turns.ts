@@ -698,6 +698,42 @@ export function readSessionTurn(dataDir: string, sessionId: string, turnId: stri
   });
 }
 
+/** Read a turn's inbound messages from both the committed event log and the
+ *  pre-input staging row, so callers can attribute a message before the worker
+ *  has consumed it. */
+export function readSessionTurnInbound(
+  dataDir: string,
+  sessionId: string,
+  turnId: string,
+): SessionTurnInbound[] {
+  if (!existsSync(databasePath(dataDir))) return [];
+  return accessTurns(dataDir, false, db => {
+    const messages = new Map<string, SessionTurnInbound>();
+    const add = (message: SessionTurnInbound | undefined) => {
+      if (message && typeof message.messageId === 'string' && message.messageId) {
+        messages.set(message.messageId, message);
+      }
+    };
+    const rows = db.prepare(`SELECT payload FROM events WHERE session_id=? AND turn_id=? AND event_key LIKE 'input:%' ORDER BY seq`)
+      .all(sessionId, turnId) as { payload: string }[];
+    for (const row of rows) {
+      try {
+        const event = JSON.parse(row.payload) as { inbound?: SessionTurnInbound };
+        add(event?.inbound);
+      } catch { /* corrupt row: skip */ }
+    }
+    const pending = db.prepare('SELECT payload FROM pending_inbound WHERE session_id=? AND turn_id=?')
+      .get(sessionId, turnId) as { payload: string } | undefined;
+    if (pending) {
+      try {
+        const list = JSON.parse(pending.payload) as unknown;
+        if (Array.isArray(list)) for (const item of list) add(item as SessionTurnInbound);
+      } catch { /* corrupt row: skip */ }
+    }
+    return [...messages.values()];
+  });
+}
+
 export function readSessionTurns(dataDir: string, sessionId: string, since: number, limit: number) {
   const turns: SessionTurn[] = [];
   if (limit > 0 && existsSync(databasePath(dataDir))) accessTurns(dataDir, false, db => {

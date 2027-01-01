@@ -459,6 +459,8 @@ import {
   setDurableConfigCoordinator,
 } from './services/durable-config-mutation.js';
 import { closeResidualClause, closeResidualIsLocal, describeCloseResidual } from './core/close-residual.js';
+import { handleRecalledMessageForRewind, type RecallRewindInput } from './core/recall-rewind.js';
+import { cancelDaemonQueuedTurnForRecall } from './core/recall-queued-cancel.js';
 import { createSessionRuntimeSweeper } from './core/session-runtime-sweep.js';
 import {
   durableDirectSessionControlEvent,
@@ -473,9 +475,13 @@ import {
 } from './core/quota-fallback-switch-cancel.js';
 import {
   clearPendingOpeningStopOnReplacement,
+  commitInitialStartOpeningCancellation,
+  commitPendingOpeningCancellation,
+  consumeCancelledInitialOpening,
   hasPendingQueuedActivationTail,
   canMarkPendingOpeningStopBeforeAdmission,
   markPendingOpeningStopBeforeAdmission,
+  pendingOpeningTurnId,
   transferPendingOpeningStopReceipt,
 } from './core/pending-opening-stop.js';
 import { handleCodexCapacityRetry, settleCodexCapacityFallback } from './core/codex-capacity-fallback.js';
@@ -519,13 +525,12 @@ import { trackBudgetSpend, formatBudgetAlert } from './services/budget-tracker.j
 import { resolvePricingConfig } from './services/model-pricing.js';
 import { createImgNumberer, extractPostAtParticipants, isPlaceholderOnlyText, messageMentionsBot, parseApiMessage, parseEventMessage, resolveNonsupportMessage, resolveMentions, steerDirectiveMentionNames, stripBotMentions, stripCommandLaneMentions, stripLeadingMentions, type ImgNumberer, type MessageResource } from './im/lark/message-parser.js';
 import { buildHistoryMentionNames } from './im/lark/history-mention-names.js';
-import { getGroupContextSettings, groupContextReadPolicy, listEnabledGroupContextChatIds } from './services/group-context-settings-store.js';
+import { getGroupContextSettings, groupContextReadPolicy } from './services/group-context-settings-store.js';
 import { setGroupContextSettingsResolver } from './services/group-context-ingest.js';
 import { prepareGroupContextForTurn } from './services/group-context-runtime.js';
 import { groupContextConversationForTurn } from './services/group-context-location.js';
 import { groupContextQuery } from './services/group-context.js';
 import { groupContextEpoch } from './services/group-context-prompt.js';
-import { resolveRecallReconcile } from './services/group-context-recall-gate.js';
 import { confirmNativeGroupContextTurn, confirmNativeGroupContextInput } from './services/group-context-native.js';
 import { resolveInboundAudio } from './im/lark/audio-transcribe.js';
 import { expandMergeForward } from './im/lark/merge-forward.js';
@@ -31909,6 +31914,14 @@ function forkReservedInitialSession(
   trustedCaller?: TrustedCaller,
   forkOptions: ForkWorkerOptions = {},
 ): boolean {
+  const cancelledOpening = consumeCancelledInitialOpening(ds);
+  if (cancelledOpening) {
+    if (!ds.pendingTurnId && !ds.pendingRawTurnId && !ds.pendingPrompt && !ds.pendingRawInput) {
+      clearInitialStartBuffers(ds);
+    }
+    logger.info(`[${tag(ds)}] skipped cancelled opening turn ${cancelledOpening.substring(0, 12)}`);
+    return false;
+  }
   trustedCaller ??= ds.pendingTrustedCaller;
   const userPrompt = ds.pendingPrompt ?? '';
   const input = buildReservedInitialInput(ds, availableBots);
@@ -33859,6 +33872,12 @@ function forkReservedIdleSession(ds: DaemonSession): void {
  * on that same raw_input IPC; a separate worker message could overtake the
  * command's text→Enter beat. */
 function forkReservedInitialRawSession(ds: DaemonSession, availableBots: AvailableBot[]): void {
+  const cancelledOpening = consumeCancelledInitialOpening(ds);
+  if (cancelledOpening) {
+    if (!ds.pendingPrompt && !ds.pendingRawInput) clearInitialStartBuffers(ds);
+    logger.info(`[${tag(ds)}] skipped cancelled raw opening turn ${cancelledOpening.substring(0, 12)}`);
+    return;
+  }
   const hasBufferedInput =
     (ds.pendingPrompt?.trim().length ?? 0) > 0
     || (ds.pendingAttachments?.length ?? 0) > 0
@@ -45352,6 +45371,25 @@ async function waitForManagedActivationCommit(index: number, appId: string): Pro
   }
 }
 
+async function onMessageRecalledForSessionRewind(input: RecallRewindInput): Promise<void> {
+  await handleRecalledMessageForRewind(input, {
+    activeSessions,
+    dataDir: config.session.dataDir,
+    canOperate: (larkAppId, chatId, openId) => canOperate(larkAppId, chatId, openId),
+    sendNotice: (ds, text) => sessionReply(sessionAnchorId(ds), text, 'text', ds.larkAppId),
+    sendRewindConfirmCard: (ds, card) => sessionReply(sessionAnchorId(ds), card, 'interactive', ds.larkAppId),
+    cancelQueuedTurn: (ds, turnId) => cancelQueuedWorkerTurn(ds, turnId),
+    cancelDaemonQueuedTurn: async (ds, turnId) => cancelDaemonQueuedTurnForRecall(ds, turnId, {
+      updateSession: session => sessionStore.updateSession(session),
+      clearTombstonedActivationHeadForRelease: target => clearTombstonedActivationHeadForRelease(target),
+      promoteQueuedActivationTail: target => promoteQueuedActivationTail(target),
+      commitPendingOpeningCancellation: (target, opts) => commitPendingOpeningCancellation(target, opts),
+      commitInitialStartOpeningCancellation: (target, opts) => commitInitialStartOpeningCancellation(target, opts),
+      pendingOpeningTurnId: target => pendingOpeningTurnId(target),
+    }),
+  });
+}
+
 export async function startDaemon(botIndex?: number): Promise<void> {
   // Fresh and strict even if an earlier module read warmed a valid TTL cache.
   readGlobalConfig({ strict: true });
@@ -48086,26 +48124,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       ensureMessageUpdatedEventSubscribed(cfg.larkAppId).catch(err => {
         logger.debug(`[${cfg.larkAppId}] message-updated event subscription check failed: ${err?.message ?? err}`);
       });
-      // Reconcile the optional im.message.recalled_v1 subscription only for an
-      // app that is actually a member of an enabled group. Membership is the
-      // authoritative, app-scoped signal: a legacy group-wide entry applies to
-      // every app without its own setting, but the event subscription is a
-      // per-app platform write. It also recovers legacy sessionless enablement.
-      // Fire-and-forget so membership queries never block boot; an inconclusive
-      // membership check falls back to this app's bound session evidence.
-      void resolveRecallReconcile({
-        appId: cfg.larkAppId,
-        enabledChatIds: listEnabledGroupContextChatIds(cfg.larkAppId),
-        sessions: sessionStore.listSessions(),
-        isChatEnabled: chatId => getGroupContextSettings(cfg.larkAppId, chatId).enabled,
-        isMember: chatId => botInChat(cfg.larkAppId, chatId),
-      }).then(shouldReconcile => {
-        if (!shouldReconcile) return;
-        void ensureMessageRecalledEventSubscribed(cfg.larkAppId).catch(err => {
-          logger.debug(`[${cfg.larkAppId}] message-recalled event subscription check failed: ${err?.message ?? err}`);
-        });
-      }).catch(err => {
-        logger.debug(`[${cfg.larkAppId}] recall reconcile gate failed: ${err instanceof Error ? err.message : String(err)}`);
+      // Ensure im.message.recalled_v1 is subscribed so recalled messages can
+      // write group-context tombstones and cancel/rewind the matching session
+      // turn. Check-first best-effort (cached web session, incremental add);
+      // never blocks boot.
+      ensureMessageRecalledEventSubscribed(cfg.larkAppId).catch(err => {
+        logger.debug(`[${cfg.larkAppId}] message-recalled event subscription check failed: ${err?.message ?? err}`);
       });
       ensureChatDisbandedEventSubscribed(cfg.larkAppId).catch(err => {
         logger.debug(`[${cfg.larkAppId}] chat-disbanded event subscription check failed: ${err?.message ?? err}`);
@@ -48971,6 +48995,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
               store: durableCoordinationRuntime.store,
               ...input,
             }),
+            onMessageRecalled: onMessageRecalledForSessionRewind,
             authorizePrimaryControl: async data =>
               await primaryControlRuntime?.authorizeBeforeAck(data) === true,
             busyCloseToastPrimaryControl: (operationId, waitMs) =>
@@ -49386,6 +49411,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             normalizeBrand(cfg.brand),
             durableCoordinationRuntime?.store,
             cfg.clientAssertion,
+            { onMessageRecalled: onMessageRecalledForSessionRewind },
           ));
         }
       }
