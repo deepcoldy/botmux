@@ -11,6 +11,8 @@ import { oncallAuthorizationDiagnostics } from '../src/services/oncall-improveme
 import { createOncallImprovementRuntime, improvementDashboardUrl } from '../src/services/oncall-improvement/runtime.js';
 import { LarkApiError, LARK_CODE_USER_OUT_OF_AVAILABILITY } from '../src/im/lark/lark-errors.js';
 import { ImprovementStore, type ImprovementProposal, type ImprovementResultNotice } from '../src/services/oncall-improvement/store.js';
+import { projectLarkTurnInbound, recordSessionTurnInput, recordSessionTurnReplies, stageSessionTurnInbound } from '../src/services/session-turns.js';
+import type { Session } from '../src/types.js';
 
 const appId = 'cli_fixture';
 const owner = 'ou_owner';
@@ -39,7 +41,7 @@ async function waitForRunToSettle(runtime: ReturnType<typeof createOncallImprove
   }, { timeout: 15_000 });
 }
 
-function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark, runtimeRoot?: string, liveTraeHomes?: ReadonlyMap<string, string>) {
+function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark, runtimeRoot?: string, liveTraeHomes?: ReadonlyMap<string, string>, sessionList: Session[] = []) {
   const root = runtimeRoot ?? realpathSync(mkdtempSync(join(tmpdir(), 'oncall-runtime-')));
   const dataDir = runtimeRoot ? join(root, 'state', 'data') : root;
   if (runtimeRoot) mkdirSync(dataDir, { recursive: true });
@@ -78,7 +80,7 @@ function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark, runtimeRoot
   };
   const bot = { larkAppId: appId, defaultOncall: { enabled: true, workingDir: dataDir, since: now }, oncallSelfImprovement: config } as BotConfig;
   const create = () => createOncallImprovementRuntime(appId, dataDir, {
-    bot: () => bot, owner: () => currentOwner, groups: () => ['oc_fixture'], sessions: () => [], now: () => now,
+    bot: () => bot, owner: () => currentOwner, groups: () => ['oc_fixture'], sessions: () => sessionList, now: () => now,
     ...(liveTraeHomes ? { traeHomes: () => liveTraeHomes } : {}),
     diagnostics: (bot, draft, source, options) => oncallAuthorizationDiagnostics(bot, draft, source, {
       ...options, readConsole: async () => undefined,
@@ -940,6 +942,40 @@ it('forwards one live TraeX home snapshot into an evidence collection run', asyn
     await claimRun(f.runtime, 'live-traex-home-snapshot');
     await waitForRunToSettle(f.runtime);
     expect(f.collectionHomes).toEqual([homes]);
+  } finally { f.dispose(); }
+});
+
+it.each([
+  { replyCount: 10, truncated: false },
+  { replyCount: 11, truncated: true },
+])('wires the extra persisted reply into overflow coverage (count=$replyCount)', async ({ replyCount, truncated }) => {
+  const sessionId = `session-reply-overflow-${replyCount}`;
+  const turnId = `turn-reply-overflow-${replyCount}`;
+  const evidenceCounts: number[] = [];
+  const analyze = vi.fn(async (_system: string, payload: string) => {
+    evidenceCounts.push(JSON.parse(payload).evidence.length);
+    return '{"edits":[]}';
+  });
+  const read: ReadLark = async () => ({ code: 0, data: { items: [], has_more: false } });
+  const sessions = [{
+    sessionId, larkAppId: appId, chatType: 'p2p', ownerOpenId: owner,
+    cliId: 'claude-code', workingDir: '/tmp/project', createdAt: new Date(day).toISOString(),
+  }] as Session[];
+  const f = fixture(() => ({ analyze }), read, undefined, undefined, sessions);
+  try {
+    stageSessionTurnInbound(f.dataDir, sessionId, turnId, projectLarkTurnInbound({
+      messageId: turnId, rootId: turnId, parentId: 'fixture-parent', senderId: owner,
+      senderType: 'user', createTime: String(day), msgType: 'text', content: 'investigate', mentions: [],
+    }, [], turnId, 'Owner'));
+    recordSessionTurnInput({ dataDir: f.dataDir, sessionId, turnId, input: 'investigate', cliId: 'claude-code', at: day + 4 * 60_000 });
+    recordSessionTurnReplies(f.dataDir, sessionId, turnId, Array.from({ length: replyCount }, (_, index) => ({
+      messageId: `om_final_${index}`, responseKind: 'final' as const,
+      at: day + 5 * 60_000 + index, text: `Conclusion ${index}`,
+    })));
+    await claimRun(f.runtime, `reply-overflow-${replyCount}`);
+    await waitForRunToSettle(f.runtime);
+    expect(evidenceCounts).toEqual([replyCount - (truncated ? 1 : 0)]);
+    expect(f.store.read().run).toMatchObject({ state: 'done', coverage: { sessionsRead: 1, truncated } });
   } finally { f.dispose(); }
 });
 

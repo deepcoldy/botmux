@@ -516,6 +516,22 @@ describe('structured session turns', () => {
     expect(readRecentSessionTurnReplies(dataDir, sessionId, 0, 10_000, 0)).toEqual([]);
   });
 
+  it('cleans whitespace and attachment markup across candidate pages before applying the reply limit', () => {
+    stage('turn-cleanup');
+    recordSessionTurnInput({ dataDir, sessionId, turnId: 'turn-cleanup', input: 'investigate', cliId: 'claude-code', at: 1000 });
+    const substantive = { messageId: 'om_substantive', responseKind: 'final' as const, at: 2000, text: 'Root cause: config mismatch' };
+    recordSessionTurnReplies(dataDir, sessionId, 'turn-cleanup', [
+      substantive,
+      // Equal timestamps exercise both page ordering and cleanup beyond page one.
+      ...Array.from({ length: 60 }, (_, index) => ({
+        messageId: `om_empty_${index}`, responseKind: 'final' as const, at: 3000,
+        text: index % 2 === 0 ? '\n' : `<attachments><attachment id="${index}" /></attachments>`,
+      })),
+    ]);
+    expect(readRecentSessionTurnReplies(dataDir, sessionId, 1500, 7500)).toEqual([substantive]);
+    expect(readRecentSessionTurnRepliesPage(dataDir, sessionId, 1500, 7500)).toEqual({ replies: [substantive], truncated: false });
+  });
+
   it('reports overflow metadata when more eligible final replies exist than the read limit', () => {
     stage('turn-overflow');
     recordSessionTurnInput({ dataDir, sessionId, turnId: 'turn-overflow', input: 'investigate', cliId: 'claude-code', at: 1000 });

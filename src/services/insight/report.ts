@@ -1091,11 +1091,11 @@ function selectTurnAwareMessages(all: InsightConversationMessage[], limit: numbe
       return [...errors.slice(0, head), ...errors.slice(-(TURN_AWARE_ERROR_CAP - head))];
     })();
     const tailEvents = events.slice(-TURN_AWARE_TAIL_EVENTS);
-    // Keep one signal event (first error, else a tail event) immediately after
+    // Keep one signal event (first error, else the latest event) immediately after
     // the turn prompt so turns with prompt + narration cannot consume the
     // round-robin depth budget before any error/tail event is reached.
     if (nonEvents[0]) push(nonEvents[0]);
-    const priorityEvent = selectedErrors[0] ?? tailEvents[0];
+    const priorityEvent = selectedErrors[0] ?? events[events.length - 1];
     if (priorityEvent) push(priorityEvent);
     for (const message of nonEvents.slice(1)) push(message);
     for (const message of selectedErrors) push(message);
