@@ -12,6 +12,7 @@ import {
   AskArgsError,
   findMissingAskEnv,
   normalizeAskDispatch,
+  parseAskInto,
   parseAskMention,
   parseAskOptions,
   parseAskTimeoutSeconds,
@@ -167,6 +168,37 @@ describe('parseAskMention', () => {
     expect(() => parseAskMention('on_6741d98b6423c1b46e1ef7a5e6dd'))
       .toThrowError(/ou_/);
     expect(() => parseAskMention('not-an-open-id')).toThrowError(/ou_/);
+  });
+});
+
+describe('parseAskInto', () => {
+  it('returns undefined when flag absent', () => {
+    expect(parseAskInto(undefined)).toBeUndefined();
+  });
+
+  it('accepts valid om_ topic root message ids and trims surrounding spaces', () => {
+    expect(parseAskInto('om_topicRoot001')).toBe('om_topicRoot001');
+    expect(parseAskInto('  om_abc-123_XYZ  ')).toBe('om_abc-123_XYZ');
+  });
+
+  it.each([
+    '',
+    '   ',
+    'oc_chatId001',
+    'omt_threadId001',
+    'ou_openId001',
+    'om_',
+    'om_bad space',
+    'om_bad<tag>',
+    `om_${'a'.repeat(129)}`,
+  ])('rejects invalid --into value %j with into_invalid code', (raw) => {
+    try {
+      parseAskInto(raw);
+      throw new Error('expected throw');
+    } catch (err) {
+      expect(err).toBeInstanceOf(AskArgsError);
+      expect((err as AskArgsError).code).toBe('into_invalid');
+    }
   });
 });
 
