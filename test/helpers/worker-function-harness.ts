@@ -2,6 +2,8 @@ import { hasDutyPublishPermission, isDutyTurn } from '../../src/utils/duty-turn.
 import { matchesSteerScope, codexAppRootCanReceiveSteer, codexAppSteerFields } from '../../src/utils/codex-app-steerable.js';
 import { normalizeBackendType } from '../../src/core/backend-type.js';
 import { createSubmitFailureChainController } from '../../src/services/submit-failure-chain.js';
+import { resolveStructuredBridgeReplyRuntime } from '../../src/services/codex-bridge-queue.js';
+import { readLatestPiRuntime } from '../../src/services/pi-transcript.js';
 import { CodexRunnerFreshnessInputQueue } from '../../src/services/codex-runner-freshness.js';
 import { readClaudeCapacityObservationPrefix, readClaudeCapacityObservationAppend, selectClaudeCapacityObservationReplay } from '../../src/services/claude-capacity-observation.js';
 import { ActiveTurnAuthority, hasQueuedOtherSenderAhead, waitsBehindOtherSender } from '../../src/core/active-turn-authority.js';
@@ -427,6 +429,8 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'assertExecutionCapacityObservationIdentity') return assertExecutionCapacityObservationIdentity;
   if (key === 'assertExecutionCapacityObservationMutationAllowed') return assertExecutionCapacityObservationMutationAllowed;
   if (key === 'normalizeBackendType') return normalizeBackendType;
+  if (key === 'resolveStructuredBridgeReplyRuntime') return resolveStructuredBridgeReplyRuntime;
+  if (key === 'readLatestPiRuntime') return readLatestPiRuntime;
   if (key === 'submitFailureChains') return (scope.submitFailureChains ??= createSubmitFailureChainController());
   if (key === 'argvDurableInitialPromptCompletion') return (scope.argvDurableInitialPromptCompletion ??= undefined);
   if (key === 'spawnArgvTurnStartCancelled') return (scope.spawnArgvTurnStartCancelled ??= false);
