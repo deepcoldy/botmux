@@ -1268,15 +1268,13 @@ export class PersonalSubstituteNativeP2pPoller {
       if (!chat?.peerOpenId || chat.isExternal || blocked.has(thread.chatId)
           || (this.chatRetries.get(key)?.retryAt ?? 0) > this.now()) continue;
       remaining--;
+      let complete = false;
       try {
         const read = await this.readThread(active, auth, chat, thread, baselineAtMs, signal, quoteDetailBudget);
         if (read > 0) this.lookback.noteRead(thread.chatId);
         activity += read;
-        if (!signal.aborted) {
-          // Only a complete successful read makes this topic recyclable as dormant.
-          thread.unread = false;
-          this.chatRetries.delete(key);
-        }
+        complete = true;
+        if (!signal.aborted) this.chatRetries.delete(key);
       } catch (error) {
         if (signal.aborted) throw error;
         if (!thread.threadId && error instanceof NativeP2pChatFailure) {
@@ -1289,7 +1287,7 @@ export class PersonalSubstituteNativeP2pPoller {
         this.noteChatFailure(key);
       }
       // A global stop or throttle must leave this turn at the front on restart.
-      if (!signal.aborted) this.store.updateThread(this.options.larkAppId, active.owner.openId, active.epoch, thread, 'rotate');
+      if (!signal.aborted) this.store.updateThread(this.options.larkAppId, active.owner.openId, active.epoch, thread, complete ? 'read' : 'rotate');
     }
     return activity;
   }
@@ -1305,7 +1303,11 @@ export class PersonalSubstituteNativeP2pPoller {
     const ownerId = active.owner.openId;
     const startedAtMs = this.now();
     const outOfTime = () => signal.aborted || this.now() - startedAtMs >= LOOKBACK_TIME_LIMIT_MS;
-    const { baselineAtMs, chats, trackedThreadIds } = this.store.snapshot(appId, ownerId);
+    const { baselineAtMs, chats, trackedThreadIds, threadRoom } = this.store.snapshot(appId, ownerId, startedAtMs);
+    // Topics that do not fit yet stay queued here instead of pushing out others
+    // whose replies nobody has read.
+    let room = threadRoom;
+    const hasRoom = () => room > 0;
     const readable = (chatId: string): { chat: NativeP2pChat; watermarkMs: number } | undefined => {
       const known = blocked.has(chatId) ? undefined : chats.get(chatId);
       if (!known?.chat.peerOpenId || known.chat.isExternal) return undefined;
@@ -1318,7 +1320,7 @@ export class PersonalSubstituteNativeP2pPoller {
       || nativeP2pChatConflict(error) || (error instanceof NativeP2pRetryable && error.kind !== 'rate_limited'));
     this.lookback.retain(chatId => !!readable(chatId));
     const due = this.lookback.takeDueChats(startedAtMs, MAX_LOOKBACKS_PER_ITERATION,
-      chatId => (this.chatRetries.get(chatId)?.retryAt ?? 0) <= startedAtMs, () => true);
+      chatId => (this.chatRetries.get(chatId)?.retryAt ?? 0) <= startedAtMs, hasRoom);
     for (const chatId of due) {
       if (outOfTime()) break;
       const known = readable(chatId);
@@ -1346,7 +1348,7 @@ export class PersonalSubstituteNativeP2pPoller {
     let found = 0;
     let probes = 0;
     for (; probes < MAX_LOOKBACK_PROBES_PER_ITERATION && !outOfTime(); probes += 1) {
-      const probe = this.lookback.takeProbe(startedAtMs, () => true);
+      const probe = this.lookback.takeProbe(startedAtMs, hasRoom);
       if (!probe) break;
       const { chatId, threadId, rootMessageId } = probe;
       const known = readable(chatId);
@@ -1360,9 +1362,9 @@ export class PersonalSubstituteNativeP2pPoller {
         const lastActivityMs = Math.max(0, ...replies.map(reply => reply.createdAtMs));
         const unseen = replies.some(reply => !this.persistedOutcome(chatId, reply.messageId))
           && this.store.trackThread(appId, ownerId, active.epoch, {
-            chatId, rootMessageId, threadId, lastActivityMs, unread: true,
+            chatId, rootMessageId, threadId, lastActivityMs,
           }, startedAtMs);
-        if (unseen) found += 1;
+        if (unseen) { found += 1; room -= 1; }
         this.lookback.noteProbed(probe, {
           now: startedAtMs, watermarkMs: known.watermarkMs, newestAtMs: lastActivityMs, found: unseen,
           // The topic read does not go beyond the newest page either.
@@ -1479,7 +1481,7 @@ export class PersonalSubstituteNativeP2pPoller {
     };
     let transportFailed = false;
     // Before any read of this round moves a chat's position.
-    const positions = this.store.snapshot(this.options.larkAppId, active.owner.openId).chats;
+    const positions = this.store.snapshot(this.options.larkAppId, active.owner.openId, this.now()).chats;
     this.lookback.observe(activeWindow.map(chat => chat.chatId), chatId => positions.get(chatId)?.watermarkMs);
     for (const chat of selected) {
       if (signal.aborted) break;

@@ -2081,6 +2081,7 @@ describe('断线、重试、关闭与在途补收交叠', () => {
     cleanups.push(() => mergeGlobalConfig({ personalSubstitute: null }));
     await online(bot);
     net.chats.set(bot.appId, [{ chatId }]);
+    net.chatInfo.set(chatId, { userCount: 1, botCount: 1 });
     disconnect(bot, T0 + 30_000);
     const topic = { rootId: 'om_gap_old_root', threadId: 'omt_gap_old' };
     net.history.set(chatId, [
@@ -2088,12 +2089,36 @@ describe('断线、重试、关闭与在途补收交叠', () => {
       row({ id: 'om_gap_old_topic', chatId, at: T0 + 20 * MIN + 1_000, mentions: [owner], text: '/ai 话题旧问题', topic }),
       row({ id: 'om_gap_combined_old', chatId, at: T0 + 20 * MIN + 2_000, mentions: [bot.openId, owner], text: '/ai 双提及旧问题', topic }),
       row({ id: 'om_gap_old_direct', chatId, at: T0 + 20 * MIN + 3_000, mentions: [bot.openId], text: '普通 @Bot 续聊', topic }),
+      row({ id: 'om_gap_old_follow_up', chatId, at: T0 + 20 * MIN + 4_000, text: '免 @ 续聊', topic }),
       row({ id: 'om_gap_recent_anchor', chatId, at: T0 + 50 * MIN, mentions: [owner], text: '/ai 近期对照' }),
     ]);
     await reconnect(bot, T0 + HOUR);
     await vi.waitFor(() => expect(turnIds(bot)).toContain('om_gap_recent_anchor'));
     await drain();
-    expect(turnIds(bot)).toEqual(['om_gap_old_direct', 'om_gap_recent_anchor']);
+    expect(turnIds(bot)).toEqual(['om_gap_old_direct', 'om_gap_old_follow_up', 'om_gap_recent_anchor']);
+  });
+
+  it.each([
+    ['插件收件', { inboundTransport: 'auto', requireMention: false }, '/ai 问本 bot 的'],
+    ['机主口令', { ownerBangChats: ['all-internal'] }, '! 问本 bot 的'],
+    ['同事的免 @ 免前缀', { targets: [{ openId: 'ou_gap_twin_owner' }], requireMention: false, triggerPrefixes: [] }, '问本 bot 的'],
+  ])('只 @ 本 bot 的提问按普通会话回答，不受 30 分钟限制（%s）', async (_name, patch, text) => {
+    const chatId = 'oc_gap_twin_direct';
+    const bot = newBot();
+    mergeGlobalConfig({ personalSubstitute: {
+      enabled: true, targetBotAppId: bot.appId, transport: 'platform', targets: [{ openId: USER }],
+      enableGroup: true, triggerPrefixes: ['/ai'], ...patch,
+    } as any });
+    cleanups.push(() => mergeGlobalConfig({ personalSubstitute: null }));
+    net.chats.set(bot.appId, [{ chatId }]);
+    await online(bot);
+    disconnect(bot, T0 + 30_000);
+    net.history.set(chatId, [
+      row({ id: 'om_gap_direct_old', chatId, at: T0 + 10 * MIN, mentions: [bot.openId], text }),
+    ]);
+    await reconnect(bot, T0 + HOUR);
+    await vi.waitFor(() => expect(turnIds(bot)).toEqual(['om_gap_direct_old']));
+    expect(bot.turns[0]!.ctx.substituteTrigger).toBeUndefined();
   });
 
   it.each(['auto', 'platform'] as const)('Bot 在群时，%s 分身补收不会被原生轮询的让路规则丢掉', async inboundTransport => {

@@ -3195,7 +3195,7 @@ describe('native DM thread discovery', () => {
 
   it.each([10, 64])('reads a newly opened topic ahead of %i idle topics, then rotates it', async count => {
     const store = setup();
-    for (let i = 0; i <= count; i++) store.trackThread(...ids, 0, { ...seed(i, NOW), unread: i === count }, NOW);
+    for (let i = 0; i <= count; i++) store.trackThread(...ids, 0, seed(i, NOW), NOW);
     const reads: string[] = [];
     const deliver = vi.fn();
     await round(store, async path => {
@@ -3211,31 +3211,6 @@ describe('native DM thread discovery', () => {
     const after = store.trackedThreads(...ids).map(({ thread }) => thread.threadId);
     expect(after).toHaveLength(Math.min(count + 1, 64));
     expect(after.slice(-reads.length)).toEqual(reads);
-  });
-
-  it('defers new registrations at 64 unread topics and frees capacity only after successful reads', async () => {
-    const store = setup();
-    for (let i = 0; i < 64; i++) expect(store.trackThread(...ids, 0, seed(i), NOW)).toBe(true);
-    expect(store.trackThread(...ids, 0, seed(64), NOW)).toBe(false);
-    expect(store.trackedThreads(...ids)).toHaveLength(64);
-    expect(store.trackedThreads(...ids).some(({ thread }) => thread.threadId === 'omt_0')).toBe(true);
-
-    const reads: string[] = [];
-    await round(store, async path => {
-      const url = new URL(path);
-      if (url.pathname.endsWith('/chats')) return ok([directChat]);
-      const id = url.searchParams.get('container_id')!;
-      if (id.startsWith('omt_')) reads.push(id);
-      return ok([]);
-    }, vi.fn());
-    expect(reads).toHaveLength(4);
-    expect(store.trackThread(...ids, 0, seed(64), NOW)).toBe(true);
-    const retained = new Set(store.trackedThreads(...ids).map(({ thread }) => thread.threadId));
-    expect(retained.size).toBe(64);
-    expect(retained).toContain('omt_64');
-    for (let i = 0; i < 64; i++) {
-      if (!reads.includes(`omt_${i}`)) expect(retained).toContain(`omt_${i}`);
-    }
   });
 
   it('resumes at the throttled topic before the rest of the queue', async () => {
@@ -3379,10 +3354,7 @@ describe('native DM thread discovery', () => {
     expect(threads()).toHaveLength(64);
     expect(threads().map(t => t.threadId)).toContain('omt_1');
     expect(threads().map(t => t.threadId)).not.toContain('omt_0');
-    // Drain four existing topics before re-registering the archived id; a full
-    // unread set deliberately refuses new registrations instead of evicting work.
-    await round(store, get, deliver, patch);
-    expect(store.trackThread(...ids, 0, seed(0, NOW + 200), NOW)).toBe(true);
+    store.trackThread(...ids, 0, seed(0, NOW + 200), NOW);
     for (let i = 0; i < 64 && !threads().find(t => t.threadId === 'omt_0')?.settled.length; i++) await round(store, get, deliver, patch);
     expect(threads().find(t => t.threadId === 'omt_0')!.settled).toContain('om_child_0');
     expect(deliver).toHaveBeenCalledTimes(2);
@@ -3987,6 +3959,69 @@ describe('native DM topics on older messages', () => {
     expect(world.answered()).toEqual(['om_ask']);
     expect(world.store.trackedThreads(...ids).map(({ thread }) => thread.rootMessageId)).toContain('om_oc_direct_3');
     expect(world.store.trackedThreads(...ids).length).toBeLessThan(10);
+  });
+
+  it('does not let newly found topics push out tracked ones whose replies nobody could read yet', async () => {
+    const world = lark(['oc_direct', 'oc_other']);
+    const poller = world.poller();
+    await world.pass(poller, MINUTE);
+    for (let index = 0; index < 64; index += 1) world.say('oc_direct', `om_${index}`, 'old');
+    for (let index = 0; index < 20; index += 1) world.say('oc_other', `om_other_${index}`, 'old');
+    world.clock.now += 45 * MINUTE;
+    world.say('oc_other', 'om_newer', 'newer');
+    await world.pass(poller, MINUTE);
+    const tracked = Array.from({ length: 64 }, (_, index) => `om_ask_${index}`);
+    for (let index = 0; index < 64; index += 1) {
+      world.reply('oc_direct', `om_${index}`, tracked[index]!, '/ai question');
+      world.denied.add(`omt_om_${index}`);
+      world.store.trackThread(...ids, 0, {
+        chatId: 'oc_direct', rootMessageId: `om_${index}`, threadId: `omt_om_${index}`, lastActivityMs: world.clock.now,
+      }, world.clock.now);
+    }
+    const found = Array.from({ length: 20 }, (_, index) => `om_ask_other_${index}`);
+    for (let index = 0; index < 20; index += 1) world.reply('oc_other', `om_other_${index}`, found[index]!, '/ai question');
+    await world.pass(poller, 3 * MINUTE);
+    expect(world.answered()).toEqual([]);
+    // Nothing can find the tracked topics again once their messages left the newest page.
+    for (let index = 0; index < 50; index += 1) world.say('oc_direct', `om_later_${index}`, 'later');
+    world.denied.clear();
+    await world.pass(poller, 10 * MINUTE);
+    expect(world.answered().toSorted()).toEqual([...tracked, ...found].toSorted());
+  });
+
+  it('answers a new question that already has a topic while no tracked topic can be read', async () => {
+    const world = lark(['oc_direct', 'oc_other']);
+    const poller = world.poller();
+    await world.pass(poller, MINUTE);
+    for (let index = 0; index < 64; index += 1) {
+      world.denied.add(`omt_gone_${index}`);
+      world.store.trackThread(...ids, 0, {
+        chatId: 'oc_direct', rootMessageId: `om_gone_${index}`, threadId: `omt_gone_${index}`, lastActivityMs: world.clock.now,
+      }, world.clock.now);
+    }
+    world.say('oc_other', 'om_ask_root', '/ai question');
+    world.reply('oc_other', 'om_ask_root', 'om_aside', 'somebody adds a remark');
+    await world.pass(poller, 5 * MINUTE);
+    expect(world.answered()).toEqual(['om_ask_root']);
+  });
+
+  it('makes room for new topics once unread ones are too old to answer', async () => {
+    const world = lark(['oc_direct', 'oc_other']);
+    const poller = world.poller();
+    await world.pass(poller, MINUTE);
+    world.say('oc_other', 'om_root', 'old');
+    for (let index = 0; index < 64; index += 1) {
+      world.denied.add(`omt_gone_${index}`);
+      world.store.trackThread(...ids, 0, {
+        chatId: 'oc_direct', rootMessageId: `om_gone_${index}`, threadId: `omt_gone_${index}`, lastActivityMs: world.clock.now,
+      }, world.clock.now);
+    }
+    world.clock.now += 45 * MINUTE;
+    world.say('oc_other', 'om_newer', 'newer');
+    await world.pass(poller, MINUTE);
+    world.reply('oc_other', 'om_root', 'om_ask', '/ai question');
+    await world.pass(poller, 5 * MINUTE);
+    expect(world.answered()).toEqual(['om_ask']);
   });
 
   it('answers a reply to a particular message of the topic and passes that message along', async () => {

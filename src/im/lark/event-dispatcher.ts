@@ -20,7 +20,7 @@ import { startLarkConnection, type LarkConnection } from './transport/connection
 import { getLarkConnectionHealth } from './transport/connection-health.js';
 import {
   INGRESS_GAP_FAILURE_NARROW_THRESHOLD, INGRESS_GAP_FLUSH_MS, INGRESS_GAP_NARROW_WINDOW_MS, INGRESS_GAP_THRESHOLD_MS, LARK_LAST_REPUSH_MS, IngressGapRecoveryTimeoutError, capIngressGapWindow, classifyIngressGapMessages, isIngressGapWindowOverflowError, narrowIngressGapWindowOnFailure, planIngressGapWindow, primaryIngressRecoveryWatchdogStage, quarantineIngressGapCheckpoint,
-  readIngressGapCheckpoint, restartOutageFrom, writeIngressGapCheckpoint, type IngressGapCheckpoint, type IngressGapDecision, type IngressGapRecoveryActiveStage, type IngressGapScanAudit,
+  readIngressGapCheckpoint, restartOutageFrom, writeIngressGapCheckpoint, type IngressGapCheckpoint, type IngressGapDecision, type IngressGapRecoveryActiveStage, type IngressGapScanAudit, type IngressGapSubstituteQuestion,
   type IngressGapVerdict, type IngressGapWindow,
 } from './ingress-gap-recovery.js';
 import {
@@ -3688,6 +3688,31 @@ function resolveSubstituteMention(
   return undefined;
 }
 
+/** 没有 @ 替身对象也会按分身提问处理的群消息：机主口令，或同时关掉“必须 @”和前缀后的任意消息。
+ * 同时直接 @ 了本 bot 时，这两种都按普通提问处理。 */
+function mentionlessSubstituteCandidates(
+  cfg: EffectiveSubstituteMode | undefined, message: any, chatId: string, sender: any,
+): { ownerBang: boolean; unprefixed: boolean } {
+  const personal = cfg?.personalSubstitute;
+  if (!personal || message?.chat_type !== 'group' || !SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)
+      || resolveSubstituteMention(cfg, message)) return { ownerBang: false, unprefixed: false };
+  return {
+    ownerBang: !!personal.ownerBangChats?.length && !!matchOwnerBang(
+      cfg, chatId, { senderType: sender?.sender_type, openId: sender?.sender_id?.open_id }, personalGateText(message)),
+    // Explicitly disabling both @mention and prefix requirements makes every
+    // supported group message an intent candidate. Mentionless routing always
+    // uses the canonical human target: app-only target lists cannot synthesize a
+    // turn and must not silence normal Bot.
+    unprefixed: cfg.targets.some(target => !target.appId && !!(target.openId || target.userId || target.unionId))
+      && isUnprefixedMentionlessCandidate(personal),
+  };
+}
+
+/** 群里给分身的提问由插件接收，Bot 长连接入口让路。 */
+function pluginReadsSubstituteGroups(personal: NonNullable<EffectiveSubstituteMode['personalSubstitute']> | undefined): boolean {
+  return personal?.transport === 'platform' && personalSubstituteInboundRoute(personal, 'group') === 'plugin';
+}
+
 function isSubstituteExcludedChat(cfg: { excludedChats?: string[] } | undefined, chatId: string): boolean {
   return cfg?.excludedChats?.includes(chatId) ?? false;
 }
@@ -7234,17 +7259,18 @@ export async function recoverIngressGapOnce(input: {
     }
     return false;
   };
-  // 给 AI 分身的提问 @ 的是机主而不是本 bot。和机主身份一样只补近期消息；
-  // 超窗候选还必须在普通话题续聊豁免之前被识别，不能换一条路得到回答。
-  const substituteRecoveryEligibility = (event: any): 'eligible' | 'expired' | undefined => {
+  // 与原入口同一套判定：哪些群消息会按分身提问处理。和机主身份的轮询一样，只补答近期的。
+  const substituteQuestion = (event: any): IngressGapSubstituteQuestion | undefined => {
+    const { message, sender } = event ?? {};
     const mode = resolveEffectiveSubstituteMode(larkAppId);
-    const createdAtMs = Number(event.message?.create_time);
-    if (!mode?.personalSubstitute || event?.sender?.sender_type !== 'user' || !Number.isFinite(createdAtMs)
-        || resolveSubstituteTrigger(larkAppId, event.message, mode, event.sender) === undefined) return undefined;
-    return createdAtMs >= nativeReadPositionMs(0, Date.now()) ? 'eligible' : 'expired';
+    if (!mode?.personalSubstitute || sender?.sender_type !== 'user'
+        || !resolveSubstituteTrigger(larkAppId, message, mode, sender)) return undefined;
+    if (messageMentionsBot(message, larkAppId, getBot(larkAppId).botOpenId) && !resolveSubstituteMention(mode, message)) {
+      const { ownerBang, unprefixed } = mentionlessSubstituteCandidates(mode, message, message.chat_id, sender);
+      if (ownerBang || unprefixed || pluginReadsSubstituteGroups(mode.personalSubstitute)) return undefined;
+    }
+    return Number(message.create_time) >= nativeReadPositionMs(0, Date.now()) ? 'answerable' : 'expired';
   };
-  const mayTriggerSubstitute = (event: any): boolean => substituteRecoveryEligibility(event) === 'eligible';
-  const isExpiredSubstitute = (event: any): boolean => substituteRecoveryEligibility(event) === 'expired';
   const buffers = new Map<string, any[]>();
   const rawBotMessages = new Map<string, Map<string, any>>();
   const truncatedChats: string[] = [];
@@ -7350,8 +7376,7 @@ export async function recoverIngressGapOnce(input: {
         mayContinueWithoutMention,
         mayDispatchBotMessage,
         messageForControlCommand: recoveryMessageView,
-        mayTriggerSubstitute,
-        isExpiredSubstitute,
+        substituteQuestion,
       });
       let classified = classify();
       // 历史接口的真人发送者没有 union_id，长连接事件有；按 union 授权的真人缺了它会被准入误拒。
@@ -12792,10 +12817,8 @@ export function createLarkEventDispatcherRuntime(
       // A mentionless explicit prefix is an addressed personal-substitute request,
       // including when per-chat/chat-mode gates prevent trigger resolution below.
       // Ordinary prefix-free chat must retain its normal Bot route.
-      const ownerBangCandidate = chatType === 'group' && !substituteMention
-        && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)
-        && !!substituteCfg?.personalSubstitute?.ownerBangChats?.length
-        && !!matchOwnerBang(substituteCfg, chatId, { senderType: sender?.sender_type, openId: senderOpenId }, personalGateText(message));
+      const { ownerBang: ownerBangCandidate, unprefixed: personalMentionlessUnprefixedCandidate } =
+        mentionlessSubstituteCandidates(substituteCfg, message, chatId, sender);
       const personalMentionlessPrefixCandidate = chatType === 'group'
         && substituteCfg?.personalSubstitute?.requireMention === false
         && substituteCfg.personalSubstitute.enableGroup !== false
@@ -12805,18 +12828,6 @@ export function createLarkEventDispatcherRuntime(
           personalGateText(message),
           effectivePersonalSubstituteSceneTriggerPrefixes(substituteCfg.personalSubstitute, 'group'),
         );
-      // Explicitly disabling both @mention and prefix requirements makes every
-      // supported group message an intent candidate. Gate rejection must stay
-      // hard-silent like the prefix candidate above, rather than fall through
-      // to ordinary Bot routing (keywords/pause/scope must remain effective).
-      const personalMentionlessUnprefixedCandidate = chatType === 'group'
-        && substituteCfg?.personalSubstitute !== undefined
-        && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)
-        && !substituteMention
-        // Mentionless routing always uses the canonical human target. App-only
-        // target lists cannot synthesize a turn and must not silence normal Bot.
-        && substituteCfg.targets.some(target => !target.appId && !!(target.openId || target.userId || target.unionId))
-        && isUnprefixedMentionlessCandidate(substituteCfg.personalSubstitute);
       const personalEmptyPrefixGroupRoute = chatType === 'group'
         && !!substituteCfg?.personalSubstitute
         && effectivePersonalSubstituteSceneTriggerPrefixes(substituteCfg.personalSubstitute, 'group').length === 0
@@ -12927,7 +12938,7 @@ export function createLarkEventDispatcherRuntime(
       // its ordinary identity route; @Bot + @target remains an intentional
       // substitute hand-off. Clear before creating the personal dedup claim.
       const personal = substituteCfg?.personalSubstitute;
-      const unified = personal?.transport === 'platform' && personalSubstituteInboundRoute(personal, 'group') === 'plugin';
+      const unified = pluginReadsSubstituteGroups(personal);
       if (explicitlyMentionedThisBot && !substituteMention
           && (ownerBangCandidate || unified || personalMentionlessUnprefixedCandidate)) {
         substituteTrigger = undefined;
