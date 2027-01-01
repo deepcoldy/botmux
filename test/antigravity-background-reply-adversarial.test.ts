@@ -17,6 +17,7 @@ import {
 import { drainAntigravityTranscript, hasAntigravityPendingTasks, clearAntigravityTranscriptTurnState } from '../src/services/antigravity-transcript.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { createAntigravityAdapter, isAntigravityInterruptedScreen, parseAntigravityFooterCounts, parseAntigravityFooterEvidence, parseAntigravityFooterSubagents } from '../src/adapters/cli/antigravity.js';
+import { withoutReplySecrets } from '../src/core/guest-guard/secret-redaction.js';
 import { shouldDeferAntigravityQuietFinalForProgramStatus } from '../src/core/program-status-gate.js';
 import { STALE_PROGRAM_STATUS_QUIET_MS } from '../src/utils/stale-program-status.js';
 import {
@@ -219,7 +220,7 @@ function daemonRig(h: ReturnType<typeof rig>, provider = new Map<string, string>
     isAntigravityBackgroundReply, isAntigravityOrdinaryProgress,
     managedAuxUiSuppressed: () => false, localeForBot: () => 'en',
     ABSORBED_REPLY_MAX_CHARS: 10000,
-    repairReplyMarkdown: (s: string) => s,
+    repairReplyMarkdown: (s: string) => s, withoutReplySecrets,
     buildCanonicalFinalReplyCard: ({ markdown }: any) => markdown,
     daemonCardLocalHomeLinkMode: () => undefined,
     isMeetingDrivenTurn: () => false,

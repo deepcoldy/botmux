@@ -18,8 +18,12 @@ import { TurnSendLedger } from '../services/turn-send-ledger.js';
 import { privateReplyEnabled } from './private-reply.js';
 import { parseHintTurnId } from './decision-board/hint-turn-id.js';
 import { parseReplyMessageTarget } from './reply-message.js';
-import { replyTargetKey } from './reply-target.js';
-import { sameChatReplyDestination, samePrivateReplySender } from './turn-absorption.js';
+import { chatSessionAnsweredRootAtTopLevel, replyTargetKey } from './reply-target.js';
+import {
+  resolveTurnDeliverySink,
+  sameChatReplyDestination,
+  samePrivateReplySender,
+} from './turn-absorption.js';
 import { isHttpVirtualSession, type DaemonSession } from './types.js';
 
 const ROTATION_SUPERSEDED_ERROR_CODES: ReadonlySet<string> = new Set([
@@ -53,6 +57,17 @@ export function isNonImFailureCardTurnId(turnId: string | undefined): boolean {
 }
 
 type CrossChatOrigin = NonNullable<CodexAppDispatchLedgerEntry['crossChatOrigin']>;
+
+type ConversationSinkDs = Pick<
+  DaemonSession,
+  | 'scope'
+  | 'chatId'
+  | 'session'
+  | 'pendingWaitPromises'
+  | 'asyncTriggerResults'
+  | 'settledHttpTerminalTurns'
+  | 'suppressedFinalOutputTurns'
+>;
 
 function turnCrossChatOrigin(
   ds: Pick<DaemonSession, 'session'>,
@@ -95,19 +110,92 @@ function isChatScopedSession(
   return scope === 'chat' && !isHttpVirtualSession(ds.chatId ?? ds.session?.chatId);
 }
 
+/** Whether a follow-up reply (`threadTarget`) directly replied to an earlier
+ *  top-level message (`plainTurnId`) in the same chat, promoting that plain
+ *  message into the root of a Feishu thread.
+ *
+ *  Direction is deliberately one-way: replies inside `thread(om_A)` attach
+ *  directly to `om_A` and therefore cover `plain(om_A)`, whereas a later
+ *  top-level `plain` message does NOT land inside an existing `thread(om_A)`. */
+function isPlainRootPromotedToThread(
+  ds: ConversationSinkDs,
+  plainTurnId: string,
+  coveringTurnId: string,
+  plainTarget: FrozenSessionReplyTarget | undefined,
+  threadTarget: FrozenSessionReplyTarget | undefined,
+  dispatchAttempt?: number,
+  plainDispatchAttempt?: number,
+): boolean {
+  if (!plainTarget || !threadTarget) return false;
+  if (plainTarget.mode !== 'plain' || threadTarget.mode !== 'thread') return false;
+  // Promotion is a public-Lark relation. Unknown durable sink evidence fails
+  // closed after restart; program-only sinks (HTTP/async/suppressed/doc comments)
+  // cannot cover a public IM turn.
+  if (resolveTurnDeliverySink(ds, plainTurnId, plainDispatchAttempt) !== 'lark') return false;
+  if (resolveTurnDeliverySink(ds, coveringTurnId, dispatchAttempt) !== 'lark') return false;
+  // `mode: 'plain'` also covers native-topic seeds whose opening message carries
+  // thread_id but no root_id. Only an explicit top-level record (`inThread === false`)
+  // is the promoted root; missing/legacy evidence stays fail-closed.
+  if (!chatSessionAnsweredRootAtTopLevel(
+    {
+      scope: ds.scope ?? ds.session?.scope,
+      turnReplyContexts: ds.session.turnReplyContexts,
+    },
+    plainTurnId,
+  )) {
+    return false;
+  }
+  const sessionChatId = ds.chatId ?? ds.session?.chatId;
+  if (!sessionChatId || plainTarget.chatId !== sessionChatId) return false;
+  const plainSourceId = ds.session.turnReplyContexts?.[plainTurnId]?.sourceMessageId
+    ?? (plainTurnId.startsWith('om_') ? plainTurnId : undefined);
+  return !!plainSourceId && threadTarget.rootMessageId === plainSourceId;
+}
+
+function chatReplyDestinationCoversTurn(
+  ds: ConversationSinkDs,
+  coveredTurnId: string,
+  coveringTurnId: string,
+  dispatchAttempt?: number,
+): boolean {
+  if (sameChatReplyDestination(ds, coveredTurnId, coveringTurnId, {
+    memberDispatchAttempt: dispatchAttempt,
+  })) return true;
+  const coveredTarget = parseReplyMessageTarget(ds.session.turnReplyContexts?.[coveredTurnId]?.target);
+  const coveringTarget = parseReplyMessageTarget(ds.session.turnReplyContexts?.[coveringTurnId]?.target);
+  return isPlainRootPromotedToThread(
+    ds,
+    coveredTurnId,
+    coveringTurnId,
+    coveredTarget,
+    coveringTarget,
+    dispatchAttempt,
+  );
+}
+
 /** Whether two distinct non-local turns address the exact same user-facing
- *  conversation (same topic/target in chat-scope, same cross-chat thread if any,
- *  and same private-reply recipient when privateReply is enabled). Fails closed
- *  when required destination or recipient metadata is missing. */
+ *  conversation (same topic/target in chat-scope — including when `turnB`
+ *  directly replies to a top-level `plain` `turnA`, promoting `turnA` into
+ *  its own thread root — same cross-chat thread if any, and same private-reply
+ *  recipient when privateReply is enabled). Fails closed when required
+ *  destination or recipient metadata is missing. */
 export function sameTurnConversation(
-  ds: Pick<DaemonSession, 'scope' | 'chatId' | 'session'>,
+  ds: ConversationSinkDs,
   turnA: string | undefined,
   turnB: string | undefined,
+  options: { allowPlainRootPromotion?: boolean; dispatchAttempt?: number } = {},
 ): boolean {
   if (!turnA || !turnB || turnA === turnB) return false;
   if (isLocalOrMaintenanceTurnId(turnA) || isLocalOrMaintenanceTurnId(turnB)) return false;
   if (!sameCrossChatOrigin(ds, turnA, turnB)) return false;
-  if (isChatScopedSession(ds) && !sameChatReplyDestination(ds, turnA, turnB)) return false;
+  if (isChatScopedSession(ds)) {
+    // Promotion proves interruption/follow-up coverage, not that a final sent
+    // to the original top-level destination was delivered into the new thread.
+    const sameDestination = options.allowPlainRootPromotion === false
+      ? sameChatReplyDestination(ds, turnA, turnB)
+      : chatReplyDestinationCoversTurn(ds, turnA, turnB, options.dispatchAttempt);
+    if (!sameDestination) return false;
+  }
   if (privateReplyEnabled(ds.session) && !samePrivateReplySender(ds, turnA, turnB)) return false;
   return true;
 }
@@ -135,7 +223,9 @@ export function isSupersededFinalDeliveryEligible(
   if (input.hasOwnFinal) return true;
   if (turnHasCrossChatOrigin(ds, input.turnId)) return false;
   if (input.supersededFinalSourceTurnId && input.supersededFinalSourceTurnId !== input.turnId) {
-    return sameTurnConversation(ds, input.supersededFinalSourceTurnId, input.turnId);
+    return sameTurnConversation(ds, input.supersededFinalSourceTurnId, input.turnId, {
+      allowPlainRootPromotion: false,
+    });
   }
   // Without an explicit source turnId, only a single-destination session without
   // private-reply splitting can safely assume the predecessor addressed the same user.
@@ -376,7 +466,9 @@ export function hasSupersededSameConversationFollowUp(
   // 1. Explicit successor reported by the worker: evaluate it directly (fail closed).
   if (opts.successorTurnId !== undefined) {
     const succ = opts.successorTurnId;
-    if (!sameTurnConversation(ds, turnId, succ)) return false;
+    if (!sameTurnConversation(ds, turnId, succ, {
+      dispatchAttempt: opts.successorDispatchAttempt,
+    })) return false;
     if (isRejectedOrFailed(succ)) return false;
     if (opts.successorObservedInTranscript === true) return true;
     if (isRotationCode) return true;
@@ -554,7 +646,8 @@ export function scopeCodexAppSteerPolicyForSession(
 
 /** Daemon-side defense-in-depth for `disposition: 'steer_superseded'`:
  *  a Lark head may only be silently superseded when the immediate ledger
- *  successor addresses the exact same conversation. */
+ *  successor addresses the exact same conversation (or directly replies to a
+ *  top-level `plain` head, promoting it into the successor's thread root). */
 export function codexAppSupersededHeadMatchesSuccessor(
   ds: Pick<DaemonSession, 'scope' | 'chatId' | 'session'>,
   settledHead: CodexAppDispatchLedgerEntry,
@@ -562,7 +655,31 @@ export function codexAppSupersededHeadMatchesSuccessor(
 ): boolean {
   if (!nextSuccessor) return false;
   if ((settledHead.deliverySink ?? 'lark') !== 'lark') return true;
-  return codexAppLedgerEntriesShareConversation(ds, settledHead, nextSuccessor);
+  if (codexAppLedgerEntriesShareConversation(ds, settledHead, nextSuccessor)) return true;
+  if ((nextSuccessor.deliverySink ?? 'lark') !== 'lark' || !isChatScopedSession(ds)) return false;
+  if (!sameCrossChatOriginValue(
+    settledHead.crossChatOrigin ?? turnCrossChatOrigin(ds, settledHead.turnId),
+    nextSuccessor.crossChatOrigin ?? turnCrossChatOrigin(ds, nextSuccessor.turnId),
+  )) {
+    return false;
+  }
+  const headTarget = resolveEntryReplyTarget(ds, settledHead);
+  const nextTarget = resolveEntryReplyTarget(ds, nextSuccessor);
+  if (!isPlainRootPromotedToThread(
+    ds,
+    settledHead.turnId,
+    nextSuccessor.turnId,
+    headTarget,
+    nextTarget,
+    nextSuccessor.dispatchAttempt,
+    settledHead.dispatchAttempt,
+  )) return false;
+  if (privateReplyEnabled(ds.session)) {
+    const headSender = resolveEntrySenderOpenId(ds, settledHead);
+    const nextSender = resolveEntrySenderOpenId(ds, nextSuccessor);
+    if (!headSender || !nextSender || headSender !== nextSender) return false;
+  }
+  return true;
 }
 
 /** Check whether this exact turn already has its own durable final answer

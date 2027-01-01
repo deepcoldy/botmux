@@ -20,7 +20,7 @@ const mocks = vi.hoisted(() => ({
   sendUserMessage: vi.fn(),
   getDocSubscription: vi.fn(),
   putDocSubscription: vi.fn(),
-  removeDocSubscription: vi.fn(),
+  settleDocAutoSubscription: vi.fn(),
   settleDocCommentWsDelivery: vi.fn(),
   recordDocWatchActivity: vi.fn(),
   handleDocComment: vi.fn(),
@@ -54,7 +54,7 @@ vi.mock('../src/services/doc-subs-store.js', async importOriginal => ({
   ...(await importOriginal<Record<string, unknown>>()),
   getDocSubscription: mocks.getDocSubscription,
   putDocSubscription: mocks.putDocSubscription,
-  removeDocSubscription: mocks.removeDocSubscription,
+  settleDocAutoSubscription: mocks.settleDocAutoSubscription,
   settleDocCommentWsDelivery: mocks.settleDocCommentWsDelivery,
   recordDocWatchActivity: mocks.recordDocWatchActivity,
 }));
@@ -364,8 +364,10 @@ describe('processCommentEvent：丢弃点的失败标记、auto-sub 回滚与投
       mocks.getDocComment.mockResolvedValue(comment());
       await dispatch({ isMentioned, operator });
       expect(mocks.addCommentReactionChecked).not.toHaveBeenCalled();
-      expect(mocks.removeDocSubscription).toHaveBeenCalledTimes(1);
-      expect(mocks.removeDocSubscription).toHaveBeenCalledWith(expect.any(String), APP, FILE.fileToken);
+      expect(mocks.settleDocAutoSubscription).toHaveBeenCalledTimes(1);
+      const registration = mocks.putDocSubscription.mock.calls[0]![2];
+      expect(registration).toMatchObject({ fileToken: FILE.fileToken, autoSubRollbackId: expect.any(String) });
+      expect(mocks.settleDocAutoSubscription).toHaveBeenCalledWith(expect.any(String), APP, registration, 'rollback');
       expect(outcomes()).toEqual([exit]);
     },
   );
@@ -381,7 +383,7 @@ describe('processCommentEvent：丢弃点的失败标记、auto-sub 回滚与投
       await dispatch({ isMentioned, operator });
     }
     expect(mocks.handleDocComment).not.toHaveBeenCalled();
-    expect(mocks.removeDocSubscription).not.toHaveBeenCalled();
+    expect(mocks.settleDocAutoSubscription).not.toHaveBeenCalled();
     expect(outcomes()).toEqual([exit]);
   });
 

@@ -705,4 +705,64 @@ describe('worker CoT accumulated cap', () => {
     const seg1Send = w.send.mock.calls.filter(([m]: any[]) => m.type === 'thinking_update' && m.cotSegment === 1).at(-1)?.[0];
     expect(seg1Send.entries).toEqual([{ kind: 'text', text: 'b'.repeat(50) }]);
   });
+
+  it('does not charge hidden thinking entries against the cap when cotShowThinking is false', () => {
+    const w = worker(true);
+    w.lastInitConfig = { cliId: 'antigravity', cotShowThinking: false };
+    const turn = { turnId: 'om_hidden_thinking' };
+    // Hidden thinking exceeds the cap many times over, but must not consume display budget
+    // while still reporting model_output activity.
+    w.observeCotEntries([{ kind: 'thinking', text: 't'.repeat(CAP * 5) }], turn);
+    expect(w.thinkingTotalChars).toBe(0);
+    expect(w.thinkingCapNoted).toBe(false);
+    expect(w.thinkingEntries).toEqual([]);
+    expect(w.send).toHaveBeenCalledWith({ type: 'turn_progress', ...turn, stage: 'model_output' });
+
+    const call: CotEntry = { kind: 'tool_call', id: 'c1', name: 'Bash', args: '12345' };
+    const note: CotEntry = { kind: 'text', text: 'visible progress' };
+    w.observeCotEntries([call, note], turn);
+    expect(w.thinkingEntries).toEqual([call, note]);
+    expect(w.thinkingCapNoted).toBe(false);
+
+    // Once visible entries hit the cap, the terminal ellipsis is emitted as visible text
+    // and late tool_result completion still pairs cleanly before the ellipsis.
+    w.observeCotEntries([{ kind: 'text', text: 'v'.repeat(CAP + 20) }], turn);
+    expect(w.thinkingCapNoted).toBe(true);
+    expect(w.thinkingEntries.at(-1)).toEqual({ kind: 'text', text: '…' });
+
+    w.observeCotEntries([{ kind: 'tool_result', id: 'c1', result: 'done' }], turn);
+    w.flushThinkingUpdate();
+    const update = w.send.mock.lastCall![0];
+    expect(update.entries.slice(-2)).toEqual([
+      { kind: 'tool_result', id: 'c1', result: '' },
+      { kind: 'text', text: '…' },
+    ]);
+  });
+
+  it('coexists cleanly when both cotShowThinking=false and cotMaxSegments>1 are configured', () => {
+    const w = worker(true);
+    w.thinkingSegment = 0;
+    w.thinkingPendingRollover = false;
+    w.thinkingRolloverQueue = [];
+    w.lastInitConfig = { cliId: 'antigravity', cotShowThinking: false, cotMaxSegments: 2 };
+    const turn = { turnId: 'om_hidden_thinking_rollover' };
+
+    // Hidden thinking must neither consume budget nor trigger premature rollover.
+    w.observeCotEntries([{ kind: 'thinking', text: 't'.repeat(CAP * 4) }], turn);
+    expect(w.thinkingSegment).toBe(0);
+    expect(w.thinkingTotalChars).toBe(0);
+
+    // Visible entries crossing CAP on segment 0 roll over to segment 1 with visible rollover notice.
+    w.observeCotEntries([{ kind: 'text', text: 'a'.repeat(80) }], turn);
+    w.observeCotEntries([{ kind: 'text', text: 'b'.repeat(70) }], turn);
+    expect(w.thinkingSegment).toBe(1);
+    const seg0Send = w.send.mock.calls.find(([m]: any[]) => m.type === 'thinking_update' && m.cotSegment === undefined)?.[0];
+    expect(seg0Send.entries.at(-1)).toEqual({ kind: 'text', text: '⤵ 过程较长，继续在下一条思考中展示…' });
+
+    // On final segment 1, crossing CAP emits visible text ellipsis (not hidden thinking ellipsis).
+    w.observeCotEntries([{ kind: 'text', text: 'c'.repeat(80) }], turn);
+    expect(w.thinkingSegment).toBe(1);
+    expect(w.thinkingCapNoted).toBe(true);
+    expect(w.thinkingEntries.at(-1)).toEqual({ kind: 'text', text: '…' });
+  });
 });

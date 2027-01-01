@@ -33,7 +33,7 @@ export interface InternalTaskWireProvider {
   requiresArtifact?(wire: string, chatId: string): boolean;
   /** Must verify the exact root and never fall back to chat top-level. */
   write(input: InternalTaskWireWrite): Promise<string>;
-  upload?(appId: string, type: 'image' | 'file', bytes: Buffer, name: string): Promise<string>;
+  upload?(appId: string, type: 'image' | 'file', bytes: Buffer, name: string, isCurrent?: () => boolean): Promise<string>;
   download?(input: { appId: string; chatId: string; rootId: string; messageId: string; key: string; type: 'image' | 'file'; savePath: string }): Promise<void>;
 }
 export interface InternalTaskArtifact { messageId: string; key: string; type: 'image' | 'file'; name: string }
@@ -234,7 +234,10 @@ export class InternalTaskTransport {
       return row?.resource_key;
     });
     if (!resourceKey) {
-      const uploaded = await this.provider.upload(this.config.appId, input.type, input.bytes, input.name);
+      const uploaded = options.isCurrent
+        ? await this.provider.upload(this.config.appId, input.type, input.bytes, input.name, options.isCurrent)
+        : await this.provider.upload(this.config.appId, input.type, input.bytes, input.name);
+      if (options.isCurrent && !options.isCurrent()) throw new Error('internal_artifact_cancelled');
       if (!validId(uploaded)) throw new Error('invalid internal artifact receipt');
       resourceKey = this.store.transaction(db => {
         db.prepare('INSERT OR IGNORE INTO uploads(id,digest,resource_key) VALUES(?,?,?)').run(id, digest, uploaded);
@@ -274,8 +277,9 @@ export function createLarkInternalTaskProvider(presentation: 'text' | 'card' = '
     async write(input) {
       const { getBotClient } = await import('../bot-registry.js');
       const { executeWithLarkGate } = await import('../im/lark/api-gate.js');
+      const { LarkOutboundCancelledError } = await import('../im/lark/outbound-cancel.js');
+      const expectedClient = getBotClient(input.appId);
       return executeWithLarkGate(input.appId, 'internal-task-write', async () => {
-        const client = getBotClient(input.appId);
         const card = presentation === 'card' && input.messageType === 'text' ? renderInternalTaskCard(input.content, input.topicSpec) : undefined;
         // Pre-upgrade inline deliveries cannot change fingerprint on retry.
         const msg_type = card && turnReplyCardRequestBytes(card, input.chatId, input.uuid) <= TURN_REPLY_CARD_MAX_BYTES
@@ -283,7 +287,11 @@ export function createLarkInternalTaskProvider(presentation: 'text' | 'card' = '
         const content = msg_type === 'interactive' ? card!
           : msg_type === 'text' ? JSON.stringify({ text: input.content }) : input.content;
         if (input.rootId) await verify(input.appId, input.chatId, input.rootId, input.rootId);
-        if(input.isCurrent&&!input.isCurrent())throw new Error('internal_envelope_cancelled_at_send');
+        if (input.isCurrent && !input.isCurrent()) throw new Error('internal_envelope_cancelled_at_send');
+        const client = getBotClient(input.appId);
+        if (client !== expectedClient) {
+          throw new LarkOutboundCancelledError('client_replaced', `Lark client for ${input.appId} changed before internal-task-write`);
+        }
         const response = input.rootId
           ? await client.im.v1.message.reply({ path: { message_id: input.rootId }, data: { msg_type, content, reply_in_thread: true, uuid: input.uuid } })
           : await client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: input.chatId, msg_type, content, uuid: input.uuid } });
@@ -291,9 +299,14 @@ export function createLarkInternalTaskProvider(presentation: 'text' | 'card' = '
         return response.data.message_id;
       }, { singleAttempt: true });
     },
-    async upload(appId, type, bytes, name) {
+    async upload(appId, type, bytes, name, isCurrent) {
       const { uploadImage, uploadFile } = await import('../im/lark/client.js');
-      return type === 'image' ? uploadImage(appId, bytes, { sensitive: true }) : uploadFile(appId, { name, bytes }, { sensitive: true });
+      const beforeWrite = isCurrent
+        ? () => { if (!isCurrent()) throw new Error('internal_artifact_cancelled'); }
+        : undefined;
+      return type === 'image'
+        ? uploadImage(appId, bytes, { sensitive: true, ...(beforeWrite ? { beforeWrite } : {}) })
+        : uploadFile(appId, { name, bytes }, { sensitive: true, ...(beforeWrite ? { beforeWrite } : {}) });
     },
     async download(input) {
       const item = await verify(input.appId, input.chatId, input.messageId, input.rootId);

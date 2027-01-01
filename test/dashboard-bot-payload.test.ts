@@ -148,6 +148,16 @@ describe('dashboard bot payload helpers', () => {
     expect(botDefaultsPayload({ larkAppId: 'app' }, {}).silentTurnReceipt).toBe(true);
   });
 
+  it('preserves explicit silentTurnRecheck true in offline sparse recovery and defaults off', () => {
+    const explicitOn = sparseOverridesFromRawBotConfig({ silentTurnRecheck: true });
+    expect(explicitOn.silentTurnRecheck).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, explicitOn).silentTurnRecheck).toBe(true);
+
+    expect(sparseOverridesFromRawBotConfig({ silentTurnRecheck: false }).silentTurnRecheck).toBe(false);
+    expect(sparseOverridesFromRawBotConfig({}).silentTurnRecheck).toBeUndefined();
+    expect(botDefaultsPayload({ larkAppId: 'app' }, {}).silentTurnRecheck).toBe(false);
+  });
+
   it('exposes folded layout as default-on and preserves explicit classic layout', () => {
     expect(botDefaultsPayload({ larkAppId: 'app' }, {}).streamingCardFoldedLayout).toBe(true);
     expect(botDefaultsPayload({ larkAppId: 'app' }, { streamingCardFoldedLayout: false }).streamingCardFoldedLayout).toBe(false);
@@ -248,7 +258,7 @@ describe('dashboard bot payload helpers', () => {
       'groupJoinCommandEnabled', 'groupJoinCommand',
       'autoStartOnNewTopic', 'topicStartConfirm',
       'summaryRange', 'summaryMemory', 'summaryMemoryPath',
-      'regularGroupReplyMode', 'regularGroupMentionMode', 'docSubscribeDefaultMode',
+      'regularGroupReplyMode', 'regularGroupMentionMode', 'docSubscribeDefaultMode', 'docCommentDefaultChatId',
       'substituteMode', 'feedback', 'replyStyle', 'askOptionLayout',
       'restrictGrantCommands', 'autoGrantRequestCards', 'p2pOpen', 'scheduleCreateByTalkers', 'workflowAutoApproveHumanGates', 'autoApprovePermissionRequests', 'grantRequestToOwnerDm',
       'grantDefaultDurationMs', 'messageQuotaDefaultLimit', 'p2pMode',
@@ -606,6 +616,14 @@ describe('dashboard bot payload helpers', () => {
     expect(botDefaultsPayload(daemon, { launchShell: ['zsh'] as any })).toMatchObject({
       launchShell: '',
     });
+  });
+
+  it('preserves the default doc comment group online and offline', () => {
+    const bot = { larkAppId: 'app' };
+    const raw = { docCommentDefaultChatId: 'oc_team' };
+    expect(botDefaultsPayload(bot, raw).docCommentDefaultChatId).toBe('oc_team');
+    expect(botDefaultsPayload(bot, sparseOverridesFromRawBotConfig(raw)).docCommentDefaultChatId).toBe('oc_team');
+    expect(botDefaultsPayload(bot, { docCommentDefaultChatId: 'om_topic' }).docCommentDefaultChatId).toBe('');
   });
 
   it('projects docSubscribeDefaultMode so the dashboard preserves it after refresh', () => {

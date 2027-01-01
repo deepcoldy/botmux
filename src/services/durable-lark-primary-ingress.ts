@@ -44,6 +44,8 @@ export interface DurableLarkPrimaryIngress {
     data: unknown;
     /** Only for an edit: the key its message's receive row carries. */
     orderingKey?: string;
+    /** The pre-ACK detail lookup proved this update recalled; safe to skip a second lookup. */
+    authoritativeRecall?: true;
   }): Promise<Exclude<DurableInsertResult, { kind: 'conflict' }>>;
   /**
    * Persist a realtime event received by any member of the Lark SDK connection
@@ -58,6 +60,8 @@ export interface DurableLarkPrimaryIngress {
     data: unknown;
     /** Only for an edit: the key its message's receive row carries. */
     orderingKey?: string;
+    /** The pre-ACK detail lookup proved this update recalled; safe to skip a second lookup. */
+    authoritativeRecall?: true;
   }): Promise<Exclude<DurableInsertResult, { kind: 'conflict' }>>;
   enqueueControlBeforeAck(input: {
     eventId: string;
@@ -497,6 +501,7 @@ export function startDurableLarkPrimaryIngress(
       partitionKey,
       data: input.data,
       ...(orderingKey ? { orderingKey } : {}),
+      ...(input.authoritativeRecall ? { authoritativeRecall: true as const } : {}),
       now: createdAt,
     });
     lastCreatedAt = createdAt;

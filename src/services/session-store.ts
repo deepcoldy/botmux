@@ -61,9 +61,13 @@ import type {
   SessionEntryAgentHit,
   SubstituteTrigger,
 } from '../types.js';
-import { freezeSubstituteSessionPolicy } from '../core/substitute-mode-policy.js';
+import {
+  freezeSubstituteSessionPolicy,
+  type SubstituteReadOnlyTurnPolicy,
+} from '../core/substitute-mode-policy.js';
 import { nativeP2pAdmissionWrite } from '../core/personal-substitute-native-p2p-admission.js';
 import { botReadOnlyTurnDecision, freezeBotReadOnlySessionPolicy } from '../core/bot-read-only-admission.js';
+import { isGuestRestrictingPolicy } from '../core/guest-tool-policy.js';
 import { getStrictOwnerOpenId } from '../bot-registry.js';
 import { effectiveReadOnlyToolOptions } from '../core/read-only-tool-options.js';
 import {
@@ -3011,6 +3015,9 @@ function persistRowInner(session: Session, options: {
 interface SessionCreationIntent {
   source?: SessionCreationSource;
   inherit?: Session;
+  /** The session this one takes over from in place (a directory switch). It keeps
+   * serving the same people, so only who it is for carries over. */
+  replaces?: Session;
   messageListenerRun?: Session['messageListenerRun'];
   messageListenerExecution?: Session['messageListenerExecution'];
   cliLaunchSnapshot?: Session['cliLaunchSnapshot'];
@@ -3040,9 +3047,19 @@ export interface SessionBirthIntent extends SessionCreationIntent {
   triggerEnvDigest?: string;
   /** Substitute launch/delivery authority frozen in the same transaction as the
    * initial row; a later updateSession is not part of the safety boundary. */
-  substituteTrigger?: Pick<SubstituteTrigger, 'readOnly' | 'replyAsOwner' | 'ownerPolicy'>;
+  substituteTrigger?: Pick<
+    SubstituteTrigger,
+    | 'readOnly'
+    | 'replyAsOwner'
+    | 'ownerPolicy'
+    | 'personalSubstitute'
+    | 'sessionLane'
+    | 'personalEvidence'
+  >;
   /** Authenticated personal-substitute lane selected before session birth. */
   personalSubstituteSessionLane?: import('../core/personal-substitute-session-lane.js').PersonalSubstituteSessionLane;
+  /** Trust evidence for a bare personal-lane command without a trigger. */
+  personalSubstituteTrust?: import('../core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy;
   /** Generic Bot read-only launch authority. Missing while sandbox=readonly
    * deliberately means restricted, so an unannotated cold start cannot run unrestricted. */
   botReadOnly?: import('../core/bot-read-only-admission.js').BotReadOnlyTurnDecision;
@@ -3233,6 +3250,24 @@ export function readOwnedExecutionCreatorBirth(reference: import('../workflows/v
   return birth;
 }
 
+/** Trust authority frozen alongside a Bot read-only decision at birth. The
+ * im-user-bridge evidence is authenticated per inbound turn and is the only
+ * proof a worker may trust for a human chat the Bot is not a member of; without
+ * it the worker would re-probe via Bot OpenAPI and fail closed to unknown. */
+function birthReadOnlyTurnTrust(
+  intent: SessionBirthIntent,
+): SubstituteReadOnlyTurnPolicy | undefined {
+  const bridge = intent.substituteTrigger?.personalEvidence?.bridge;
+  if (!bridge) return intent.personalSubstituteTrust;
+  const provided = intent.personalSubstituteTrust;
+  const bridgeExternal = bridge.external === true;
+  return {
+    external: provided?.external ?? bridgeExternal,
+    trust: provided?.trust ?? (bridgeExternal ? 'external' : 'internal'),
+    source: provided?.source ?? 'im-user-bridge',
+  };
+}
+
 function buildNewSession(
   chatId: string,
   rootMessageId: string,
@@ -3315,40 +3350,94 @@ function buildNewSession(
     const models = resolveGroupDefaultModels?.(chatId);
     if (models && Object.keys(models).length) session.groupDefaultModels = structuredClone(models);
   }
-  const inheritedReadOnlyLane = intent.inherit?.readOnlySessionLane;
-  if (inheritedReadOnlyLane !== undefined || intent.inherit?.substituteReadOnly) {
+  const laneSource = intent.inherit ?? intent.replaces;
+  const inheritedReadOnlyLane = laneSource?.readOnlySessionLane;
+  if (inheritedReadOnlyLane !== undefined || laneSource?.substituteReadOnly || laneSource?.guestGuard) {
     // Legacy personal-substitute rows can carry only the marker. Persist the
     // complete restricted policy in the FIRST row write; a later launch-config
     // copy is too late if the process crashes between the two writes.
-    session.readOnlySessionLane = inheritedReadOnlyLane ?? 'read-only';
-    session.substituteReadOnly = intent.inherit!.substituteReadOnly
-      ? structuredClone(intent.inherit!.substituteReadOnly) : undefined;
-    session.readOnlyTools = intent.inherit!.readOnlyTools
-      ? structuredClone(intent.inherit!.readOnlyTools) : undefined;
-    session.readOnlyExtensions = intent.inherit!.readOnlyExtensions
-      ? structuredClone(intent.inherit!.readOnlyExtensions) : undefined;
-    session.substituteTranscriptDelivery = intent.inherit!.substituteTranscriptDelivery;
+    if (inheritedReadOnlyLane !== undefined) {
+      session.readOnlySessionLane = inheritedReadOnlyLane;
+    } else if (laneSource?.substituteReadOnly && !laneSource.personalSubstituteSessionLane) {
+      // Marker-only legacy rows imply the Bot read-only lane. Explicit-policy
+      // personal rows carry their privilege in personalSubstituteSessionLane.
+      session.readOnlySessionLane = 'read-only';
+    }
+    session.substituteReadOnly = laneSource!.substituteReadOnly
+      ? structuredClone(laneSource!.substituteReadOnly) : undefined;
+    session.guestGuard = laneSource!.guestGuard ? structuredClone(laneSource!.guestGuard) : undefined;
+    session.readOnlyTools = laneSource!.readOnlyTools
+      ? structuredClone(laneSource!.readOnlyTools) : undefined;
+    session.readOnlyExtensions = laneSource!.readOnlyExtensions
+      ? structuredClone(laneSource!.readOnlyExtensions) : undefined;
+    session.substituteTranscriptDelivery = laneSource!.substituteTranscriptDelivery;
   } else {
-    const personalLane = intent.personalSubstituteSessionLane;
+    // Personal-substitute lanes arrive on the bare-command intent field, on the
+    // trigger for normal inbound /bot turns (the daemon leaves the top-level
+    // field unset on that path), or on the inherit row for fork/failed-turn
+    // recovery births (those intents carry only `inherit`). Read all three so
+    // the Bot policy below cannot miss the lane and stamp the legacy sandbox
+    // floor on an owner session the daemon admitted as unrestricted.
+    const personalLane = intent.personalSubstituteSessionLane
+      ?? (intent.substituteTrigger?.personalSubstitute === true
+        ? intent.substituteTrigger.sessionLane
+        : undefined)
+      ?? laneSource?.personalSubstituteSessionLane;
     if (personalLane) session.personalSubstituteSessionLane = personalLane;
     const ordinaryGuestPolicyRestricted = !intent.substituteTrigger && !personalLane
-      && (bot?.guestToolPolicy === 'readonly' || bot?.guestToolPolicy === 'tiered');
+      && isGuestRestrictingPolicy(bot?.guestToolPolicy);
     const personalReadOnly = personalLane === 'read-only';
-    // Explicit Bot policy owns personal lanes. Ordinary traffic always keeps
-    // the legacy floor; personal lanes keep it only until that explicit policy exists.
+    // Explicit Bot policy owns personal lanes: daemon.resolveDaemonBotReadOnly
+    // returns no Bot decision for them, and the trigger's readOnly trust marker
+    // carries the restriction. Legacy configs without guestToolPolicy keep the
+    // old sandbox floor until that explicit policy exists.
+    const explicitPolicyOwnsPersonalLane = bot?.guestToolPolicy !== undefined
+      && (intent.substituteTrigger?.personalSubstitute === true || personalLane !== undefined);
     const legacyReadOnlyFloor = bot?.sandbox === 'readonly'
       && (!personalLane || bot?.guestToolPolicy === undefined);
     const botReadOnly = intent.botReadOnly
-      ?? (personalReadOnly
-        ? { active: true as const, readOnly: true, lane: 'read-only' as const }
-        : ((legacyReadOnlyFloor || ordinaryGuestPolicyRestricted)
+      ?? (explicitPolicyOwnsPersonalLane
+        ? undefined
+        : (personalReadOnly
           ? { active: true as const, readOnly: true, lane: 'read-only' as const }
-          : undefined));
-    freezeBotReadOnlySessionPolicy(session, botReadOnly);
-    if (botReadOnly || intent.substituteTrigger?.readOnly) {
+          : ((legacyReadOnlyFloor || ordinaryGuestPolicyRestricted)
+            ? botReadOnlyTurnDecision({ sandbox: bot?.sandbox, guestToolPolicy: bot?.guestToolPolicy, restricted: true })
+            : undefined)));
+    freezeBotReadOnlySessionPolicy(session, botReadOnly, birthReadOnlyTurnTrust(intent));
+    if ((botReadOnly && botReadOnly.lane !== 'guarded') || intent.substituteTrigger?.readOnly) {
       session.readOnlyTools = effectiveReadOnlyToolOptions(bot?.readOnlyTools);
       session.readOnlyExtensions = structuredClone(bot?.readOnlyExtensions ?? []);
     }
+    // Explicit guestToolPolicy suppresses the Bot lane decision, but a bare
+    // personal-lane command has no substituteTrigger to carry the marker. Freeze
+    // the authenticated bare-command trust (fail closed to unknown when evidence
+    // is absent) so worker launch still applies the read-only grants and the
+    // dequeue trust gate has an authority to check. The personal lane stays the
+    // routing anchor; readOnlySessionLane is intentionally left unset. Trigger
+    // births rely on the admission-frozen trigger.readOnly and deliberately do
+    // not synthesize a marker here.
+    if (!intent.substituteTrigger
+      && explicitPolicyOwnsPersonalLane
+      && personalReadOnly
+      && !session.substituteReadOnly) {
+      const trust = birthReadOnlyTurnTrust(intent)
+        ?? { external: true, trust: 'unknown' as const };
+      session.substituteReadOnly = { schemaVersion: 1, ...trust };
+      session.substituteTranscriptDelivery = true;
+      session.readOnlyTools = effectiveReadOnlyToolOptions(bot?.readOnlyTools);
+      session.readOnlyExtensions = structuredClone(bot?.readOnlyExtensions ?? []);
+    }
+    if (!intent.substituteTrigger && personalLane === 'guarded' && !session.guestGuard) {
+      session.guestGuard = {
+        schemaVersion: 1,
+        ...(birthReadOnlyTurnTrust(intent) ?? { external: true, trust: 'unknown' as const }),
+      };
+    }
+  }
+  // Fork/recovery children must keep the personal lane even when the row has no
+  // Bot read-only lane/marker (explicit guestToolPolicy owns that shape).
+  if (laneSource?.personalSubstituteSessionLane) {
+    session.personalSubstituteSessionLane = laneSource.personalSubstituteSessionLane;
   }
   freezeSubstituteSessionPolicy(session, intent.substituteTrigger);
   return session;
@@ -3517,10 +3606,8 @@ export function createDispatchLaunchSession(input: {
   createdAt: string;
   expiresAt: string;
 }): Session {
-  if (input.sandbox === 'readonly'
-      || input.guestToolPolicy === 'readonly'
-      || input.guestToolPolicy === 'tiered') {
-    throw new Error('dispatch launch does not support readonly or tiered guest tool policy sessions');
+  if (input.sandbox === 'readonly' || isGuestRestrictingPolicy(input.guestToolPolicy)) {
+    throw new Error('dispatch launch does not support readonly or guarded guest tool policy sessions');
   }
   loadForWrite();
   const session: Session = {
@@ -4165,6 +4252,7 @@ export function reactivateClosedSession(
   next.lastMessageAt = new Date().toISOString();
   next.codexAppDispatchLedger = undefined;
   next.codexAppGenerationCommits = undefined;
+  next.codexAppCotCompletions = undefined;
   next.queued = undefined;
   next.queuedPrompt = undefined;
   next.queuedCodexAppText = undefined;
@@ -6117,24 +6205,31 @@ function principalLaneReadOnlyDecision(source: Session, targetOpenId: string | u
   });
 }
 
+type PrincipalLanePolicy = Pick<Session,
+  'readOnlySessionLane' | 'substituteReadOnly' | 'guestGuard' | 'substituteTranscriptDelivery'>;
+
 /** A shadow belongs to its target principal, not to the source owner's lane.
  * Tool snapshots may be copied, but owner exemption and bridge provenance must
  * be derived or preserved explicitly. */
+function principalLanePolicy(source: Session, targetOpenId: string | undefined): PrincipalLanePolicy {
+  const marker = source.substituteReadOnly ?? source.guestGuard;
+  const inherited = (): PrincipalLanePolicy => source.guestGuard && !source.substituteReadOnly
+    ? { readOnlySessionLane: 'guarded', guestGuard: structuredClone(source.guestGuard) }
+    : {
+        readOnlySessionLane: 'read-only',
+        substituteReadOnly: structuredClone(source.substituteReadOnly),
+        substituteTranscriptDelivery: source.substituteTranscriptDelivery,
+      };
+  if (marker?.external) return inherited();
+  const decision = principalLaneReadOnlyDecision(source, targetOpenId);
+  if (!decision) return marker ? inherited() : {};
+  const policy: PrincipalLanePolicy = {};
+  freezeBotReadOnlySessionPolicy(policy, decision);
+  return policy;
+}
+
 function applyPrincipalLaneReadOnlyPolicy(source: Session, target: Session, targetOpenId: string | undefined): void {
-  const sourceMarker = source.substituteReadOnly;
-  if (sourceMarker?.external) {
-    target.readOnlySessionLane = 'read-only';
-    target.substituteReadOnly = structuredClone(sourceMarker);
-    target.substituteTranscriptDelivery = source.substituteTranscriptDelivery;
-  } else {
-    const decision = principalLaneReadOnlyDecision(source, targetOpenId);
-    if (decision) freezeBotReadOnlySessionPolicy(target, decision);
-    else if (sourceMarker) {
-      target.readOnlySessionLane = 'read-only';
-      target.substituteReadOnly = structuredClone(sourceMarker);
-      target.substituteTranscriptDelivery = source.substituteTranscriptDelivery;
-    }
-  }
+  Object.assign(target, principalLanePolicy(source, targetOpenId));
   if (target.substituteReadOnly) {
     target.readOnlyTools ??= effectiveReadOnlyToolOptions(undefined);
     target.readOnlyExtensions ??= [];
@@ -6142,25 +6237,22 @@ function applyPrincipalLaneReadOnlyPolicy(source: Session, target: Session, targ
 }
 
 function principalLaneReadOnlyPolicyMatches(source: Session, child: Session, targetOpenId: string | undefined): boolean {
-  const sourceMarker = source.substituteReadOnly;
-  if (sourceMarker?.external) {
-    return child.readOnlySessionLane === 'read-only'
-      && child.substituteReadOnly?.external === true
-      && child.substituteReadOnly.trust === sourceMarker.trust
-      && child.substituteReadOnly.source === sourceMarker.source;
+  const marker = source.substituteReadOnly ?? source.guestGuard;
+  const decision = marker?.external ? undefined : principalLaneReadOnlyDecision(source, targetOpenId);
+  if (!marker && !decision) {
+    return (child.readOnlySessionLane ?? 'unrestricted') === 'unrestricted'
+      && !child.substituteReadOnly && !child.guestGuard;
   }
-  const decision = principalLaneReadOnlyDecision(source, targetOpenId);
-  if (decision) {
-    return child.readOnlySessionLane === decision.lane
-      && (decision.readOnly ? !!child.substituteReadOnly : !child.substituteReadOnly);
-  }
-  if (sourceMarker) {
-    return child.readOnlySessionLane === 'read-only'
-      && child.substituteReadOnly?.external === sourceMarker.external
-      && child.substituteReadOnly.trust === sourceMarker.trust
-      && child.substituteReadOnly.source === sourceMarker.source;
-  }
-  return child.readOnlySessionLane !== 'read-only' && !child.substituteReadOnly;
+  const expected = principalLanePolicy(source, targetOpenId);
+  // A marker copied from the source must still be that marker. One derived from
+  // the target's own lane may since have been cropped by the worker's trust check.
+  const matches = (key: 'substituteReadOnly' | 'guestGuard'): boolean => decision
+    ? !child[key] === !expected[key]
+    : child[key]?.external === expected[key]?.external
+      && child[key]?.trust === expected[key]?.trust
+      && child[key]?.source === expected[key]?.source;
+  return child.readOnlySessionLane === expected.readOnlySessionLane
+    && matches('substituteReadOnly') && matches('guestGuard');
 }
 
 function buildShadowPrincipalSession(args: {

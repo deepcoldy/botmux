@@ -23,6 +23,26 @@ export interface CardClickBoundSession {
   live: unknown;
 }
 
+export type CardClickTurnQuotaResult =
+  | { outcome: 'allowed' }
+  | { outcome: 'denied' }
+  | { outcome: 'handled' };
+
+/** Adapt the shared boolean quota gate without losing a completed hook handoff.
+ * Once handled is observed, even a later adapter failure must not make the card
+ * retryable: the external recipient may already own the message. */
+export async function resolveCardClickTurnQuota(
+  admit: (onHandled: () => void) => Promise<boolean>,
+): Promise<CardClickTurnQuotaResult> {
+  let handled = false;
+  try {
+    const allowed = await admit(() => { handled = true; });
+    return { outcome: allowed ? 'allowed' : handled ? 'handled' : 'denied' };
+  } catch {
+    return { outcome: handled ? 'handled' : 'denied' };
+  }
+}
+
 export interface CardClickTurnRuntimeDeps {
   now(): number;
   secret(): string;
@@ -37,7 +57,7 @@ export interface CardClickTurnRuntimeDeps {
   ): { allowed: boolean; reason?: string };
   canOperate(larkAppId: string, chatId: string, openId: string, unionId?: string): boolean;
   grantCommandRestriction(larkAppId: string, chatId: string, openId: string, chatType?: 'group' | 'p2p'): { blocked: boolean };
-  findSession(larkAppId: string, claims: CardClickTurnClaims): CardClickBoundSession | undefined;
+  findSession(larkAppId: string, claims: CardClickTurnClaims, operatorOpenId: string): CardClickBoundSession | undefined;
   createSession(
     larkAppId: string,
     claims: CardClickTurnClaims,
@@ -49,7 +69,7 @@ export interface CardClickTurnRuntimeDeps {
   workingDirReady(dir: string): boolean;
   setWorkingDir(session: CardClickBoundSession, dir: string): void;
   /** `principal_lane` wins over `cross_principal` when both apply. */
-  sessionBlockedShape?(session: CardClickBoundSession | undefined): 'ok' | 'principal_lane' | 'cross_principal';
+  sessionBlockedShape?(session: CardClickBoundSession | undefined, operatorOpenId: string): 'ok' | 'principal_lane' | 'cross_principal' | 'owner_session';
   nextStepCurrent?(session: CardClickBoundSession, turnId: string): boolean;
   /** 个人助理模式不允许多人群时：这个群现在能不能干活（恰好只有主人一个真人）。没注入 = 不限。 */
   assistantGroupAdmitted?(larkAppId: string, chatId: string, chatType: 'group' | 'p2p'): Promise<boolean>;
@@ -64,6 +84,9 @@ export interface CardClickTurnRuntimeDeps {
    * (`beginCharge` returns `done`). The persisted grant counter is not refunded,
    * matching the ordinary message path. The mark is process-local like the
    * rest of quota dedupe.
+   * A denial releases the nonce for a retry. An explicit handled denial instead
+   * keeps the nonce consumed: the external recipient owns the turn now, so a
+   * second click must not forward it again.
    */
   enforceTalkQuota?(input: {
     larkAppId: string;
@@ -74,7 +97,7 @@ export interface CardClickTurnRuntimeDeps {
     chatType: 'p2p';
     messageId: string;
     prompt: string;
-  }): Promise<boolean>;
+  }): Promise<CardClickTurnQuotaResult>;
   startTurn(
     session: CardClickBoundSession,
     args: { senderOpenId: string; memberUnionId?: string; prompt: string; responseToTurnId?: string },
@@ -103,9 +126,11 @@ export type CardClickTurnFailure =
   | 'app_mismatch'
   | 'chat_mismatch'
   | 'quota_denied'
+  | 'handled'
   | 'delivery_unknown'
   | 'principal_lane'
   | 'cross_principal'
+  | 'owner_session'
   | 'assistant_group';
 
 function memberUnionId(unionId: string | undefined): string | undefined {
@@ -142,7 +167,7 @@ export async function acceptCardClickTurn(
   if (!openId) return { ok: false, reason: 'no_identity' };
   if (deps.isBotOrApp(input.larkAppId, openId, input.operatorUnionId)) return { ok: false, reason: 'bot_or_app' };
 
-  let session = deps.findSession(input.larkAppId, claims);
+  let session = deps.findSession(input.larkAppId, claims, openId);
   if (claims.sessionId && !session) return { ok: false, reason: 'session_not_found' };
   if (session && claims.chatType && claims.chatType !== session.chatType) {
     return { ok: false, reason: 'chat_type_mismatch' };
@@ -194,7 +219,7 @@ export async function acceptCardClickTurn(
   if (session && claims.workingDir && session.workingDir && pathsDiffer(claims.workingDir, session.workingDir)) {
     return { ok: false, reason: 'working_dir_mismatch' };
   }
-  const blockedShape = deps.sessionBlockedShape?.(session) ?? 'ok';
+  const blockedShape = deps.sessionBlockedShape?.(session, openId) ?? 'ok';
   if (blockedShape !== 'ok') return { ok: false, reason: blockedShape };
   // 已有会话和新建会话都要过：群变成多人、或主人已不在群里时，不能再借卡片进主人的会话。
   if (chatType === 'group' && deps.assistantGroupAdmitted) {
@@ -233,10 +258,10 @@ export async function acceptCardClickTurn(
   // charge leaves the `done` dedupe mark in place across a later *definitive*
   // delivery failure, making the same token's retry idempotent (no extra unit).
   if (p2pNextStep) {
-    let quotaAllowed = false;
+    let quota: CardClickTurnQuotaResult = { outcome: 'denied' };
     if (deps.enforceTalkQuota) {
       try {
-        quotaAllowed = await deps.enforceTalkQuota({
+        quota = await deps.enforceTalkQuota({
           larkAppId: input.larkAppId,
           chatId,
           anchor: session?.anchorId ?? chatId,
@@ -247,10 +272,13 @@ export async function acceptCardClickTurn(
           prompt,
         });
       } catch {
-        quotaAllowed = false;
+        quota = { outcome: 'denied' };
       }
     }
-    if (!quotaAllowed) {
+    // A completed external handoff owns the message now. Keep the nonce spent
+    // so a second click is a replay, and do not misreport it as a quota denial.
+    if (quota.outcome === 'handled') return { ok: false, reason: 'handled' };
+    if (quota.outcome === 'denied') {
       try { deps.nonces.release?.(claims.nonce); } catch { /* the button stays used */ }
       return { ok: false, reason: 'quota_denied' };
     }

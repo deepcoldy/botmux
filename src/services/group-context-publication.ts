@@ -47,7 +47,7 @@ export async function patchPublishedGroupCard(
   appId: string, chatId: string, messageId: string, content: string, rootId?: string,
   groupContextAuthorOrigin?: GroupContextDeliveryBinding,
   beforeWrite?: (topicMessageLookup?: TopicMessageLookup) => void | Promise<void>,
-  options?: { maxRateLimitRetries?: number },
+  options?: { maxRateLimitRetries?: number; signal?: AbortSignal; onPossibleCommit?: () => void },
 ): Promise<void> {
   // Carry the caller's ownership fence through the composite option so it runs
   // at the same post-lookup position as the pre-sharing write guard, while the
@@ -56,6 +56,8 @@ export async function patchPublishedGroupCard(
     returnAcknowledgement: true,
     ...(beforeWrite ? { beforeWrite } : {}),
     ...(options?.maxRateLimitRetries !== undefined ? { maxRateLimitRetries: options.maxRateLimitRetries } : {}),
+    ...(options?.signal ? { signal: options.signal } : {}),
+    ...(options?.onPossibleCommit ? { onPossibleCommit: options.onPossibleCommit } : {}),
   });
   const sharing = getGroupContextSettings(appId, chatId);
   if (!sharing.enabled || sharing.mode === 'progress') return;

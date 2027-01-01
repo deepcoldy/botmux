@@ -11,7 +11,9 @@ import {
   filterMatches,
   emitHookEvent,
   emitHookEventLocal,
+  evaluateOutboundGate,
   evaluatePromptGate,
+  hasOutboundHook,
   forwardEmitToDaemon,
   loadHookConfigs,
   parseHookCommand,
@@ -617,6 +619,62 @@ describe('sync gate hooks', () => {
     expect(decision.reason).toBe('not on the allowlist');
   });
 
+  it('carries handled:true from an explicit deny verdict', async () => {
+    gateHooks([{
+      event: 'prompt.submit',
+      mode: 'sync',
+      command: writeHook('handled.js', `
+        console.log(JSON.stringify({ decision: 'deny', handled: true, reason: 'forwarded' }));
+      `),
+    }]);
+    const decision = await evaluatePromptGate('prompt.submit', { content: 'hi' });
+    expect(decision).toMatchObject({ allowed: false, handled: true, reason: 'forwarded', matched: true });
+  });
+
+  it('never treats a broken hook, an allow, or a non-boolean flag as handled', async () => {
+    const cases: Array<[string, string, Record<string, unknown>, boolean]> = [
+      ['allow', `console.log(JSON.stringify({ decision: 'allow', handled: true }));`, {}, true],
+      ['string', `console.log(JSON.stringify({ decision: 'deny', handled: 'true' }));`, {}, false],
+      ['number', `console.log(JSON.stringify({ decision: 'deny', handled: 1 }));`, {}, false],
+      ['exit-code', `console.error('handled'); process.exit(1);`, {}, false],
+      ['timeout', `setTimeout(() => {}, 5000);`, { timeoutMs: 50, onError: 'deny' }, false],
+    ];
+    for (const [name, body, extra, allowed] of cases) {
+      gateHooks([{ event: 'prompt.submit', mode: 'sync', command: writeHook(`not-handled-${name}.js`, body), ...extra }]);
+      const decision = await evaluatePromptGate('prompt.submit', { content: 'hi' });
+      expect(decision.allowed, name).toBe(allowed);
+      expect(decision.handled, name).toBeUndefined();
+    }
+  });
+
+  it('keeps JSON precedence for handled on an ordinary non-zero exit', async () => {
+    gateHooks([{
+      event: 'prompt.submit',
+      mode: 'sync',
+      command: writeHook('handled-nonzero.js', `
+        console.log(JSON.stringify({ decision: 'deny', handled: true, reason: 'forwarded' }));
+        process.exit(1);
+      `),
+    }]);
+    const decision = await evaluatePromptGate('prompt.submit', { content: 'hi' });
+    expect(decision).toMatchObject({ allowed: false, handled: true, reason: 'forwarded', matched: true });
+  });
+
+  it('drops handled when a deny verdict is followed by timeout or signal termination', async () => {
+    const verdict = JSON.stringify({ decision: 'deny', handled: true, reason: 'forwarded' });
+    const cases: Array<[string, string, Record<string, unknown>]> = [
+      ['timeout', `console.log(${JSON.stringify(verdict)}); setTimeout(() => {}, 5000);`, { timeoutMs: 1000, onError: 'deny' }],
+      ['signal', `process.stdout.write(${JSON.stringify(`${verdict}\n`)}, () => process.kill(process.pid, 'SIGKILL'));`, { onError: 'deny' }],
+    ];
+    for (const [name, body, extra] of cases) {
+      gateHooks([{ event: 'prompt.submit', mode: 'sync', command: writeHook(`handled-then-${name}.js`, body), ...extra }]);
+      const decision = await evaluatePromptGate('prompt.submit', { content: 'hi' });
+      expect(decision, name).toMatchObject({ allowed: false, reason: 'forwarded', matched: true });
+      expect(decision.handled, name).toBeUndefined();
+      expect(decision.fromError, name).toBeUndefined();
+    }
+  });
+
   it('allows on a JSON allow verdict', async () => {
     gateHooks([{
       event: 'prompt.submit',
@@ -1022,6 +1080,93 @@ describe('sync gate hooks', () => {
       (logger as any).warn = original;
     }
     expect(warnings.some(w => /timeoutMs:0/.test(w))).toBe(false);
+  });
+
+  describe('outbound.submit', () => {
+    const body = { outputKind: 'final' as const, content: 'one', larkAppId: 'cli_a', sessionId: 'sid', chatId: 'oc_a', turnId: 'om_a' };
+    const append = (word: string) => writeHook(`append-${word}.js`, `
+      let raw = ''; process.stdin.on('data', d => raw += d).on('end', () =>
+        console.log(JSON.stringify({ decision: 'allow', content: JSON.parse(raw).content + ' ${word}' })));
+    `);
+
+    it('hands each replacement to the next hook and stops at the first deny', async () => {
+      const hooks: HookConfig[] = [append('two'), append('three')].map(command => ({ event: 'outbound.submit', mode: 'sync', command }));
+      gateHooks(hooks);
+      expect(await evaluateOutboundGate(body)).toEqual({ allowed: true, content: 'one two three' });
+
+      const marker = join(tmpDir, 'after-deny');
+      gateHooks([
+        { ...hooks[0], command: writeHook('deny-out.js', `console.log(JSON.stringify({ decision: 'deny' }));`) },
+        { ...hooks[0], command: writeHook('after.js', `require('fs').writeFileSync(${JSON.stringify(marker)}, '');`) },
+      ]);
+      expect(await evaluateOutboundGate(body)).toEqual({ allowed: false });
+      expect(existsSync(marker)).toBe(false);
+    });
+
+    it('returns a replacement larger than the ordinary verdict limit intact', async () => {
+      gateHooks([{ event: 'outbound.submit', mode: 'sync',
+        command: writeHook('long.js', `console.log(JSON.stringify({ decision: 'allow', content: '长'.repeat(300_000) }));`) }]);
+      expect(await evaluateOutboundGate(body)).toEqual({ allowed: true, content: '长'.repeat(300_000) });
+    });
+
+    it('accepts a maximally JSON-escaped 8 MiB replacement intact', async () => {
+      const content = '\0'.repeat(8 * 1024 * 1024);
+      gateHooks([{ event: 'outbound.submit', mode: 'sync', timeoutMs: 14_000, onError: 'deny',
+        command: writeHook('largest.js', `
+          let raw = ''; process.stdin.on('data', d => raw += d).on('end', () => {
+            const body = JSON.parse(raw);
+            process.stdout.write(JSON.stringify({ decision: 'allow', content: body.content }));
+          });
+        `) }]);
+      const decision = await evaluateOutboundGate({ ...body, content });
+      expect(decision.allowed).toBe(true);
+      if (decision.allowed) expect(decision.content === content).toBe(true);
+    }, 20_000);
+
+    it.each([
+      ['allow', 'deny', { allowed: false }],
+      ['deny', 'allow', { allowed: true, content: 'one' }],
+    ] as const)('applies onError when a %s verdict is left in a timed-out hook', async (decision, onError, expected) => {
+      gateHooks([{ event: 'outbound.submit', mode: 'sync', timeoutMs: 100, onError,
+        command: writeHook(`timeout-${decision}.js`, `
+          console.log(JSON.stringify({ decision: ${JSON.stringify(decision)}, content: 'partial replacement' }));
+          setTimeout(() => {}, 60_000);
+        `) }]);
+      expect(await evaluateOutboundGate(body)).toEqual(expected);
+    });
+
+    it('spends one time budget across all hooks', async () => {
+      const hang = (name: string) => ({ event: 'outbound.submit' as const, mode: 'sync' as const, timeoutMs: 12_000,
+        command: writeHook(name, `setTimeout(() => {}, 60_000);`) });
+      gateHooks([hang('hang-1.js'), hang('hang-2.js'), { ...hang('hang-3.js'), onError: 'deny' }]);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      try {
+        const decision = vi.fn();
+        void evaluateOutboundGate(body).then(decision);
+        await vi.advanceTimersByTimeAsync(20_000); // the graceful-shutdown wait for a reply being sent
+        expect(decision).toHaveBeenCalledExactlyOnceWith({ allowed: false }); // the hook that got no time follows onError
+      } finally { vi.useRealTimers(); }
+    });
+
+    it('keeps the stderr of a failing notification hook out of the log', async () => {
+      const lines: string[] = [];
+      vi.spyOn(logger, 'warn').mockImplementation(line => { lines.push(String(line)); });
+      try {
+        gateHooks([{ event: 'outbound.submit', command: writeHook('noisy.js', `console.error('quoted-body'); process.exit(3);`, observerDir()) }]);
+        await evaluateOutboundGate(body);
+        await vi.waitFor(() => expect(lines.join()).toContain('exit code 3'), { timeout: 5_000 });
+        expect(lines.join()).not.toContain('quoted-body');
+      } finally { vi.restoreAllMocks(); }
+    });
+
+    it('still notifies async hooks when nothing gates the event', async () => {
+      const dir = observerDir();
+      const seen = join(dir, 'seen');
+      gateHooks([{ event: 'outbound.submit', command: writeHook('observe.js', `require('fs').writeFileSync(${JSON.stringify(seen)}, 'x');`, dir) }]);
+      expect(hasOutboundHook(body)).toBe(true);
+      expect(await evaluateOutboundGate(body)).toEqual({ allowed: true, content: 'one' });
+      expect(await waitForFile(seen)).toBe(true);
+    });
   });
 
   it('captures stdout only for sync hooks', async () => {

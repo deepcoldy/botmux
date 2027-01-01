@@ -1,7 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   admitPersonalSubstituteInboundMessage,
   createPersonalSubstituteInboundDelivery,
@@ -17,7 +14,6 @@ import {
 import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
 import type { ImUserBridgeInboundMessage } from '../src/core/plugins/im-user-bridge/protocol.js';
 import type { ImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gateway.js';
-import { notePersonalSubstituteOwnerSpoke } from '../src/services/personal-substitute-state-store.js';
 
 const NOW = Date.parse('2026-12-20T08:00:00.000Z');
 const LEGACY = {
@@ -73,19 +69,13 @@ function makeAdmit(
       dedup: new PersonalSubstituteMessageDedupLedger(),
       now: () => NOW,
       isKnownOwnerEcho: () => false,
-      isPaused: () => false,
-      ownerSpokeAt: () => undefined,
-      noteOwnerSpoke: vi.fn(),
-      setPaused: vi.fn(),
       ...deps,
     },
   });
 }
 
 describe('personal substitute inbound identity & privilege hardening', () => {
-  it('refuses owner exemption, presence recording, and pause/resume when sender.isSelf contradicts configured target IDs', () => {
-    const noteOwnerSpoke = vi.fn();
-    const setPaused = vi.fn();
+  it('refuses owner exemption when sender.isSelf contradicts configured target IDs', () => {
     const spoofedSender = {
       openId: 'ou_attacker',
       userId: 'attacker-user',
@@ -97,31 +87,21 @@ describe('personal substitute inbound identity & privilege hardening', () => {
     const admitted = makeAdmit(
       makeMessage({ eventId: 'spoof-read-only', sender: spoofedSender }),
       { readOnlyTools: true },
-      { noteOwnerSpoke, setPaused },
     );
     expect(admitted).toMatchObject({ ok: true, readOnly: true });
-    expect(noteOwnerSpoke).not.toHaveBeenCalled();
 
-    const pauseAttempt = makeAdmit(
-      makeMessage({ eventId: 'spoof-pause', sender: spoofedSender, text: '@Owner /ai-pause' }),
-      { pauseCommand: '/ai-pause', resumeCommand: '/ai-resume', triggerPrefixes: [] },
-      { noteOwnerSpoke, setPaused },
-    );
-    expect(pauseAttempt.ok === false && pauseAttempt.reason).not.toBe('paused');
-    expect(setPaused).not.toHaveBeenCalled();
-    expect(noteOwnerSpoke).not.toHaveBeenCalled();
-
-    // Partial match with a conflicting secondary stable ID must also fail closed.
+    // Partial match with a conflicting secondary stable ID is rejected as a
+    // sender identity rather than promoted to owner or admitted as a guest.
     const partialConflict = makeAdmit(
       makeMessage({
         eventId: 'spoof-partial',
         sender: { openId: 'ou_owner', userId: 'wrong-user', name: 'Owner', senderType: 'user', isSelf: true },
       }),
       { readOnlyTools: true },
-      { noteOwnerSpoke },
     );
-    expect(partialConflict).toMatchObject({ ok: true, readOnly: true });
-    expect(noteOwnerSpoke).not.toHaveBeenCalled();
+    // Conflicting secondary stable ID fails closed (#6997 identity hardening),
+    // even when openId matches; it is not admitted as a read-only guest.
+    expect(partialConflict).toMatchObject({ ok: false, reason: 'sender_ignored' });
   });
 
   it('rejects non-user senderType even when isSelf is true or target openId matches', () => {
@@ -129,16 +109,10 @@ describe('personal substitute inbound identity & privilege hardening', () => {
       { openId: 'ou_owner', userId: 'owner-user', name: 'Owner', senderType: 'app', isSelf: true },
       { name: 'Owner', senderType: 'bot', isSelf: true },
     ]) {
-      const noteOwnerSpoke = vi.fn();
-      const setPaused = vi.fn();
       const result = makeAdmit(
-        makeMessage({ eventId: `non-user-${sender.senderType}`, sender, text: '/ai-pause' }),
-        { pauseCommand: '/ai-pause', triggerPrefixes: [] },
-        { noteOwnerSpoke, setPaused },
+        makeMessage({ eventId: `non-user-${sender.senderType}`, sender, text: '/botmux hello' }),
       );
       expect(result).toMatchObject({ ok: false, reason: 'sender_ignored' });
-      expect(noteOwnerSpoke).not.toHaveBeenCalled();
-      expect(setPaused).not.toHaveBeenCalled();
     }
   });
 
@@ -170,8 +144,6 @@ describe('personal substitute inbound identity & privilege hardening', () => {
         dedup: new PersonalSubstituteMessageDedupLedger(),
         now: () => NOW,
         isKnownOwnerEcho: () => false,
-        isPaused: () => false,
-        ownerSpokeAt: () => undefined,
       },
     });
     await deliver(makeMessage({
@@ -191,11 +163,9 @@ describe('personal substitute inbound identity & privilege hardening', () => {
     const handleNewTopic = vi.fn(async (_data: any, ctx: any) => {
       ctx.ingressAdmission!.admitted = true;
     });
-    const noteOwnerSpoke = vi.fn();
-    const setPaused = vi.fn();
     const deliver = createPersonalSubstituteInboundDelivery({
       larkAppId: 'cli_target',
-      resolveMode: () => makeMode({ pauseCommand: '/ai-pause' }),
+      resolveMode: () => makeMode(),
       ownsSession: () => false,
       handleThreadReply: vi.fn(async () => {}),
       handleNewTopic,
@@ -203,148 +173,17 @@ describe('personal substitute inbound identity & privilege hardening', () => {
         dedup,
         now: () => NOW,
         isKnownOwnerEcho: () => false,
-        isPaused: () => false,
-        ownerSpokeAt: () => undefined,
-        noteOwnerSpoke,
-        setPaused,
       },
     });
 
     const msg = makeMessage({ eventId: 'wrong-bridge-self', providerMessageId: '88001', openMessageId: 'om_88001' });
     await deliver(msg, { pluginId: 'bridge', self: { userId: 'different-user', openId: 'ou_different' } });
     expect(handleNewTopic).not.toHaveBeenCalled();
-    expect(noteOwnerSpoke).not.toHaveBeenCalled();
-    expect(setPaused).not.toHaveBeenCalled();
 
     // Because the rejected wrong-account delivery did not poison dedup, a genuine
     // delivery for the configured account with the same message still succeeds.
     await deliver(msg, { pluginId: 'bridge', self: { userId: 'owner-user' } });
     expect(handleNewTopic).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe('owner presence across aliases, scope guards, and pause/resume normalization', () => {
-  let stateDir: string;
-  beforeEach(() => {
-    stateDir = mkdtempSync(join(tmpdir(), 'botmux-ps-inbound-hardening-'));
-    vi.stubEnv('SESSION_DATA_DIR', stateDir);
-  });
-  afterEach(() => {
-    vi.unstubAllEnvs();
-    rmSync(stateDir, { recursive: true, force: true });
-  });
-
-  it('uses the latest ownerSpokeAt across all chat aliases instead of the first non-undefined alias', () => {
-    // Earlier alias (openChatId) holds an expired timestamp (20 min ago);
-    // later alias (providerChatId) holds a fresh timestamp (1 min ago).
-    notePersonalSubstituteOwnerSpoke('cli_target', 'oc_group', NOW - 20 * 60_000, NOW);
-    notePersonalSubstituteOwnerSpoke('cli_target', '70001', NOW - 60_000, NOW);
-
-    const result = admitPersonalSubstituteInboundMessage({
-      larkAppId: 'cli_target',
-      message: makeMessage({
-        eventId: 'alias-presence-skew',
-        text: '@Owner hi',
-      }),
-      mode: makeMode({
-        triggerPrefixes: [],
-        ownerPresencePauseMinutes: 10,
-      }),
-      deps: {
-        dedup: new PersonalSubstituteMessageDedupLedger(),
-        now: () => NOW,
-        isKnownOwnerEcho: () => false,
-        isPaused: () => false,
-      },
-    });
-    expect(result).toMatchObject({ ok: false, reason: 'owner_presence_pause' });
-  });
-
-  it('prevents owner presence writes and pause/resume mutations when mode is disabled or chat/scene is out of scope', () => {
-    const ownerMsg = (eventId: string) => makeMessage({
-      eventId,
-      sender: { openId: 'ou_owner', userId: 'owner-user', name: 'Owner', senderType: 'user', isSelf: true },
-      text: '/ai-pause',
-    });
-
-    const cases: Array<{ label: string; modePatch: Partial<PersonalSubstituteGlobalConfig>; expectedReason: string }> = [
-      { label: 'disabled mode', modePatch: { enabled: false }, expectedReason: 'disabled' },
-      { label: 'disabled group scene', modePatch: { enableGroup: false }, expectedReason: 'scene_disabled' },
-      { label: 'blocklisted chat', modePatch: { chatScope: 'blocklist', excludedChats: ['oc_group'] }, expectedReason: 'chat_blocked' },
-      { label: 'non-allowlisted chat', modePatch: { chatScope: 'allowlist', chats: ['oc_other'] }, expectedReason: 'chat_not_allowed' },
-    ];
-
-    for (const testCase of cases) {
-      const dedup = new PersonalSubstituteMessageDedupLedger();
-      const noteOwnerSpoke = vi.fn();
-      const setPaused = vi.fn();
-      const mode = testCase.modePatch.enabled === false
-        ? { ...makeMode({ pauseCommand: '/ai-pause' }), personalSubstitute: { ...makeMode({ pauseCommand: '/ai-pause' }).personalSubstitute, enabled: false } }
-        : makeMode({ pauseCommand: '/ai-pause', ...testCase.modePatch });
-      const msg = ownerMsg(`scope-${testCase.label}`);
-      const result = admitPersonalSubstituteInboundMessage({
-        larkAppId: 'cli_target',
-        message: msg,
-        mode,
-        deps: {
-          dedup,
-          now: () => NOW,
-          isKnownOwnerEcho: () => false,
-          isPaused: () => false,
-          ownerSpokeAt: () => undefined,
-          noteOwnerSpoke,
-          setPaused,
-        },
-      });
-      expect(result, testCase.label).toMatchObject({ ok: false, reason: testCase.expectedReason });
-      expect(noteOwnerSpoke, testCase.label).not.toHaveBeenCalled();
-      expect(setPaused, testCase.label).not.toHaveBeenCalled();
-
-      // Out-of-scope rejection must settle as ignored so ordinary Bot WS can still route.
-      const wsClaim = dedup.claimOrdinaryWithLease({
-        larkAppId: 'cli_target',
-        source: 'bot-ws',
-        chatId: 'oc_group',
-        senderId: 'ou_owner',
-        text: '/ai-pause',
-        createdAtMs: NOW,
-        eventId: msg.eventId,
-        messageIds: [msg.openMessageId, msg.providerMessageId],
-      }, NOW);
-      expect(wsClaim.claimed, testCase.label).toBe(true);
-    }
-  });
-
-  it('normalizes mixed-case and whitespace-padded pauseCommand and resumeCommand tokens', () => {
-    const setPaused = vi.fn();
-    const ownerSender = { openId: 'ou_owner', userId: 'owner-user', name: 'Owner', senderType: 'user', isSelf: true };
-    const cfg = { pauseCommand: '  /AI-Pause  ', resumeCommand: ' /AI-Resume ' };
-
-    const paused = makeAdmit(
-      makeMessage({ eventId: 'mixed-pause', sender: ownerSender, text: '@Owner   /ai-pause  ' }),
-      cfg,
-      { setPaused },
-    );
-    expect(paused).toMatchObject({ ok: false, reason: 'paused' });
-    expect(setPaused).toHaveBeenLastCalledWith(['oc_group', '70001'], true);
-
-    const resumed = makeAdmit(
-      makeMessage({ eventId: 'mixed-resume', sender: ownerSender, text: '@Owner /AI-RESUME' }),
-      cfg,
-      { setPaused, isPaused: () => true },
-    );
-    expect(resumed).toMatchObject({ ok: false, reason: 'resumed' });
-    expect(setPaused).toHaveBeenLastCalledWith(['oc_group', '70001'], false);
-
-    // Whitespace-only command config must never match empty prompt text.
-    const blankSetPaused = vi.fn();
-    const blankCmd = makeAdmit(
-      makeMessage({ eventId: 'blank-pause-cmd', sender: ownerSender, text: '@Owner   ' }),
-      { pauseCommand: '   ' },
-      { setPaused: blankSetPaused },
-    );
-    expect(blankCmd.ok === false && blankCmd.reason).not.toBe('paused');
-    expect(blankSetPaused).not.toHaveBeenCalled();
   });
 });
 
@@ -364,8 +203,6 @@ describe('empty/whitespace ID isolation and fail-closed validation', () => {
         dedup: new PersonalSubstituteMessageDedupLedger(),
         now: () => NOW,
         isKnownOwnerEcho: () => false,
-        isPaused: () => false,
-        ownerSpokeAt: () => undefined,
       },
     });
 
@@ -968,8 +805,6 @@ describe('missing human target dedup settlement and mention stripping bounds', (
         dedup,
         now: () => NOW,
         isKnownOwnerEcho: () => false,
-        isPaused: () => false,
-        ownerSpokeAt: () => undefined,
       },
     });
 

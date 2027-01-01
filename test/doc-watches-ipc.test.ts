@@ -239,6 +239,74 @@ describe('DELETE /api/doc-watches/:fileToken', () => {
 });
 
 describe('POST /api/doc-watches（登记）', () => {
+  it.each(['POST', 'PUT'].flatMap(method =>
+    [undefined, 'oc_team'].map(defaultChat => ({ method, defaultChat })),
+  ))('$method 保存使在途事件失去回滚权限，保留原监听与登记来源（默认群 $defaultChat）', async ({ method, defaultChat }) => {
+    const base = await server({ docCommentDefaultChatId: defaultChat });
+    const provisional = sub({
+      ...docSubsStore.docWatchRoute(TOKEN, defaultChat),
+      autoCreated: true, autoCreatedAt: 10, autoSubRollbackId: 'first-event',
+    });
+    putDocSubscription(dir, APP, provisional);
+    vi.spyOn(docComment, 'resolveDocFile').mockResolvedValue({ fileToken: TOKEN, fileType: 'docx' });
+    vi.spyOn(docComment, 'fetchDocTitle').mockResolvedValue(undefined);
+    const post = method === 'POST';
+    const result = await fetch(`${base}/api/doc-watches${post ? '' : '/' + TOKEN}`, {
+      method, headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(post ? { docRef: TOKEN, workingDir: dir } : { commentTriggerMode: 'mention-only' }),
+    });
+    expect(result.status).toBe(200);
+    docSubsStore.settleDocAutoSubscription(dir, APP, provisional, 'rollback');
+    const saved = getDocSubscription(dir, APP, TOKEN);
+    expect(saved).toMatchObject({ sessionAnchor: defaultChat ?? docWatchAnchor(TOKEN), autoCreated: true, autoCreatedAt: 10 });
+    expect(saved?.routeKind).toBe(defaultChat ? 'default-chat' : undefined);
+    if (post) expect(saved?.workingDir).toBe(dir);
+  });
+
+  it('取标题期间人工绑定话题，默认群不覆盖新绑定', async () => {
+    const base = await server({ docCommentDefaultChatId: 'oc_default' });
+    const manual = { scope: 'thread' as const, sessionAnchor: 'om_manual', chatId: 'oc_prior', sessionId: 's1' };
+    vi.spyOn(docComment, 'resolveDocFile').mockResolvedValue({ fileToken: TOKEN, fileType: 'docx' });
+    vi.spyOn(docComment, 'fetchDocTitle').mockImplementation(async () => {
+      putDocSubscription(dir, APP, sub(manual));
+      return 'Demo';
+    });
+    const result = await fetch(`${base}/api/doc-watches`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ docRef: TOKEN }),
+    });
+    expect(result.status).toBe(200);
+    expect(getDocSubscription(dir, APP, TOKEN)).toMatchObject(manual);
+  });
+
+  it('默认群可保存、回读和清空，非法 ID 不改配置，旧订阅不随之迁移', async () => {
+    const base = await server();
+    const save = (docCommentDefaultChatId: unknown) => fetch(`${base}/api/bot-card-prefs`, {
+      method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ docCommentDefaultChatId }),
+    });
+    const defaults = async () => (await (await fetch(`${base}/api/bot-default-oncall`)).json()).docCommentDefaultChatId;
+    vi.spyOn(docComment, 'resolveDocFile').mockImplementation(async (_, fileToken) => ({ fileToken, fileType: 'docx' }));
+    vi.spyOn(docComment, 'fetchDocTitle').mockResolvedValue(undefined);
+    const watch = (docRef: string) => fetch(`${base}/api/doc-watches`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ docRef }),
+    });
+    putDocSubscription(dir, APP, sub());
+    expect((await (await save(' oc_team ')).json()).docCommentDefaultChatId).toBe('oc_team');
+    expect((await save('om_thread')).status).toBe(400);
+    expect((await save(null)).status).toBe(400);
+    expect(await defaults()).toBe('oc_team');
+    expect(loadBotConfigs()[0].docCommentDefaultChatId).toBe('oc_team');
+    expect((await watch(TOKEN)).status).toBe(200);
+    expect(getDocSubscription(dir, APP, TOKEN)?.sessionAnchor).toBe(docWatchAnchor(TOKEN));
+    expect((await watch(OTHER)).status).toBe(200);
+    expect(getDocSubscription(dir, APP, OTHER)).toMatchObject({ routeKind: 'default-chat', chatId: 'oc_team', sessionAnchor: 'oc_team' });
+    expect((await save('')).status).toBe(200);
+    expect(await defaults()).toBe('');
+    expect(loadBotConfigs()[0].docCommentDefaultChatId).toBeUndefined();
+    expect(getDocSubscription(dir, APP, OTHER)?.sessionAnchor).toBe('oc_team');
+  });
+
   it('解析 + 抓标题 + 落盘，无会话用 doc:<token>:watch 虚拟 anchor', async () => {
     const base = await server();
     vi.spyOn(docComment, 'resolveDocFile').mockResolvedValue({ fileToken: TOKEN, fileType: 'docx' });

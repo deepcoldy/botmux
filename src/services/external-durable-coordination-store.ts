@@ -646,9 +646,9 @@ export class ExternalDurableCoordinationStore implements DurableCoordinationStor
     return await this.call('retryInboxClaim', input) as unknown as InboxClaimMutationResult;
   }
 
-  async readInboxOrderingKey(eventId: string): Promise<{ orderingKey: string | null } | undefined> {
+  async readInboxOrderingKey(eventId: string): Promise<{ orderingKey: string | null; partitionKey?: string } | undefined> {
     const result = await this.call('readInboxOrderingKey', eventId);
-    return result === null ? undefined : result as unknown as { orderingKey: string | null };
+    return result === null ? undefined : result as unknown as { orderingKey: string | null; partitionKey?: string };
   }
 
   readInboxStatus?: (eventId: string) => Promise<DurableInboxStatus | undefined>;

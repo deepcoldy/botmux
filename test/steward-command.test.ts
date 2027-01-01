@@ -142,11 +142,49 @@ describe('botmux steward CLI', () => {
     });
   });
 
+  it('parses snapshot filters and maps digest to the same action with defaults', async () => {
+    const f = fixture({ body: { ok: true } });
+    expect(await runStewardCommand([
+      'snapshot', '--view', 'waiting', '--stale-hours=24', '--all-machines', '--include-pr',
+      '--message-preview-chars', '80', '--json',
+    ], f.deps)).toBe(0);
+    expect(f.post.mock.calls[0]![2]).toEqual({
+      action: 'snapshot', view: 'waiting', staleHours: 24, allMachines: true, includePr: true, messagePreviewChars: 80,
+    });
+
+    const alias = fixture({ body: { ok: true } });
+    expect(await runStewardCommand(['digest', '--json'], alias.deps)).toBe(0);
+    expect(alias.post.mock.calls[0]![2]).toEqual({
+      action: 'snapshot', view: 'all', staleHours: 72, allMachines: false, includePr: false, messagePreviewChars: 160,
+    });
+  });
+
+  it('renders a compact bounded snapshot and keeps degradation visible without duplicate warnings', async () => {
+    const f = fixture({ body: {
+      ok: true, kind: 'steward_task_snapshot', schemaVersion: 1, generatedAt: 0,
+      view: 'all', staleHours: 72, scope: 'all-machines', partial: true, degraded: 'platform_endpoint_unsupported',
+      overview: { total: 1, decide: 0, accept: 0, active: 1, waiting: 0, pendingDecisions: 0, overdueChecks: 0, staleItems: 1 },
+      items: [{
+        seq: 2, title: '调研\n报告', state: 'active', overdue: false, stale: true, idleHours: 80, pendingDecisions: 0,
+        sessions: [{ sessionId: 'sess_research', botName: 'Research', turnState: 'idle', messagePreview: {
+          messageId: 'om_1', text: '结论已交付', truncated: false,
+        } }],
+      }],
+      truncated: { items: 0, sessions: 0, messagePreviews: 0, prLookups: 0 },
+    } });
+    expect(await runStewardCommand(['snapshot'], f.deps)).toBe(0);
+    expect(f.stdout()).toContain('#2 [active] 调研 报告');
+    expect(f.stdout()).toContain('最新: 结论已交付');
+    expect(f.stdout()).toContain('已降级为本机');
+    expect(f.stderr()).toBe('');
+  });
   it('rejects malformed arguments before resolving a session', async () => {
     for (const argv of [
       ['unknown'], ['sessions', '--all-machines', '--machine', 'm'], ['send-as-owner', '--text', 'a', '--content-file', 'f'],
       ['session-messages', '--limit', '10'], ['send-as-owner', '--chat-id', 'oc_a', '--wat'],
       ['send-as-owner', '--chat-id', 'oc_a', '--text', 'a', '--plain=yes'], ['sessions', '--plain'],
+      ['snapshot', '--view', 'done'], ['snapshot', '--stale-hours', '-1'], ['snapshot', '--stale-hours', '1.5'],
+      ['snapshot', '--message-preview-chars', '2001'], ['snapshot', '--include-pr=true'], ['sessions', '--include-pr'],
     ]) {
       const f = fixture();
       expect(await runStewardCommand(argv, f.deps)).toBe(2);
@@ -234,6 +272,8 @@ describe('botmux steward CLI', () => {
     const f = fixture();
     expect(await runStewardCommand(['--help'], f.deps)).toBe(0);
     expect(f.stdout()).toContain('send-as-owner');
+    expect(f.stdout()).toContain('steward snapshot');
+    expect(f.stdout()).toContain('--include-pr');
     expect(f.stdout()).toContain('user_id');
     expect(f.stdout()).toContain('union_id');
     expect(f.stdout()).toContain('open_id');

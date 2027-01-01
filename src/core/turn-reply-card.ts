@@ -520,6 +520,8 @@ export async function updateTurnReplyCard(
       const taskProgress = keepProgress ? undefined : readRenderableSessionTaskProgress({
         larkAppId: ds.larkAppId,
         sessionId: ds.session.sessionId,
+        chatId: ds.session.chatId ?? ds.chatId,
+        rootMessageId: ds.session.rootMessageId,
         cliId: cli,
         cliSessionId: ds.session.cliSessionId,
         cwd: ds.workingDir ?? ds.session.workingDir,
@@ -565,8 +567,7 @@ export async function updateTurnReplyCard(
       text = sanitizeLocalAddressText(text, localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir));
       const file = join(store.directory, `${store.id(key)}-reply.md`);
       atomicWriteFileSync(file, text, { mode: 0o600, followTargetSymlink: false });
-      const fileKey = await uploadFile(ds.larkAppId, file);
-      beforeEffect();
+      const fileKey = await uploadFile(ds.larkAppId, file, { beforeWrite: beforeEffect });
       beforeEffect();
       const content = JSON.stringify({ file_key: fileKey });
       const messageId = await send(content, 'file', uuid, beforeEffect);
@@ -1382,7 +1383,7 @@ async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: im
       const file = join(store.directory, `${store.id(record)}-reply.md`);
       atomicWriteFileSync(file, text, { mode: 0o600, followTargetSymlink: false });
       beforeEffect();
-      const fileKey = await uploadFile(record.larkAppId, file);
+      const fileKey = await uploadFile(record.larkAppId, file, { beforeWrite: beforeEffect });
       beforeEffect();
       const content = JSON.stringify({ file_key: fileKey });
       return record.rootId?.startsWith('om_') && record.rootId !== record.chatId
@@ -1404,6 +1405,10 @@ async function settleDisconnectedReplyCard(store: TurnReplyCardStore, record: im
       const taskProgress = keepProgress ? undefined : readRenderableSessionTaskProgress({
         larkAppId: record.larkAppId,
         sessionId: record.sessionId,
+        // Recovery PATCHes the persisted card destination. A later session
+        // transfer must not move the ticket query to the new router home.
+        chatId: record.chatId,
+        rootMessageId: record.rootId,
         cliId: sess?.cliLaunchSnapshot?.cliId ?? sess?.cliId ?? botCfg.cliId,
         cliSessionId: sess?.cliSessionId,
         cwd: sess?.workingDir,

@@ -58,6 +58,7 @@ macOS 上用 Codex / Codex App 时，如果 PATH 里找不到 `codex`，botmux �
 | `atomcode` | AtomCode（通过 `atomcode acp` 常驻 runner 接入） | `atomcode` | 本地进程 | ✅ |
 | `codebuddy` | CodeBuddy Code（npm `@tencent-ai/codebuddy-code`） | `codebuddy` | 本地进程 | ✅ |
 | `onlyloops` | [OnlyLoops](https://github.com/onlyloops/onlyloops) | `onlyloops` | 本地进程（ACP v1） | ✅ |
+| `arkloop` | ArkLoop CLI（`@byted/arkloop`，通过 `arkloop acp` 常驻 runner 接入） | `arkloop` | 本地进程（ACP v1） | ✅ |
 | `pi` | Pi | `pi` | 本地进程 | ✅ |
 | `oh-my-pi` | Oh My Pi（Pi 的分支） | `omp` | 本地进程 | ✅ |
 | `aiden` | Aiden（原生 agent） | `aiden` | 本地进程 | |

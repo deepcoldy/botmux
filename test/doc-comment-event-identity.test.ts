@@ -1,11 +1,17 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { config } from '../src/config.js';
+import * as atomic from '../src/utils/atomic-write.js';
+import { putDocSubscription, setCommentTriggerMode } from '../src/services/doc-subs-store.js';
 
 const mocks = vi.hoisted(() => ({
+  defaultChat: undefined as string | undefined,
   events: {} as Record<string, (data: unknown) => void>,
   getDocComment: vi.fn(),
   sendUserMessage: vi.fn(),
   putDocSubscription: vi.fn(),
-  removeDocSubscription: vi.fn(),
   settleDocCommentWsDelivery: vi.fn(),
   addCommentReactionChecked: vi.fn(),
   getDocSubscription: vi.fn(),
@@ -27,7 +33,7 @@ vi.mock('../src/bot-registry.js', async importOriginal => ({
   ...(await importOriginal<Record<string, unknown>>()),
   getBot: vi.fn(() => ({
     botOpenId: 'ou_comment_bot',
-    config: { larkAppId: 'app-comment-identity', lang: 'zh' },
+    config: { larkAppId: 'app-comment-identity', lang: 'zh', docCommentDefaultChatId: mocks.defaultChat },
   })),
   getOwnerOpenId: vi.fn(() => 'ou_comment_owner'),
 }));
@@ -44,7 +50,6 @@ vi.mock('../src/services/doc-subs-store.js', async importOriginal => ({
   ...(await importOriginal<Record<string, unknown>>()),
   getDocSubscription: mocks.getDocSubscription,
   putDocSubscription: mocks.putDocSubscription,
-  removeDocSubscription: mocks.removeDocSubscription,
   settleDocCommentWsDelivery: mocks.settleDocCommentWsDelivery,
 }));
 vi.mock('../src/utils/logger.js', () => ({
@@ -94,6 +99,7 @@ async function dispatch(payload: unknown) {
 }
 
 beforeEach(() => {
+  mocks.defaultChat = undefined;
   vi.useFakeTimers();
   vi.clearAllMocks();
   __resetEventClaimsForTest();
@@ -115,7 +121,142 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+async function useWatchStore(defaultChat?: string) {
+  const store = await vi.importActual<typeof import('../src/services/doc-subs-store.js')>('../src/services/doc-subs-store.js');
+  const previous = config.session.dataDir;
+  const dir = mkdtempSync(join(tmpdir(), 'doc-watch-'));
+  config.session.dataDir = dir;
+  mocks.defaultChat = defaultChat;
+  mocks.getDocSubscription.mockImplementation(store.getDocSubscription);
+  mocks.putDocSubscription.mockImplementation(store.putDocSubscription);
+  mocks.settleDocCommentWsDelivery.mockImplementation(store.settleDocCommentWsDelivery);
+  onTestFinished(() => {
+    config.session.dataDir = previous;
+    mocks.putDocSubscription.mockReset();
+    mocks.settleDocCommentWsDelivery.mockReset();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return () => store.getDocSubscription(dir, APP, FILE);
+}
+
 describe('document comment event identity', () => {
+  it.each([undefined, 'oc_team'])('cleans a rejected placeholder after rollback writes recover (default chat %s)', async defaultChat => {
+    const read = await useWatchStore(defaultChat);
+    mocks.getDocComment.mockResolvedValueOnce(comment(OWNER, 'other', [OTHER]));
+    const write = atomic.atomicWriteFileSync;
+    let failures = 0;
+    const interrupted = vi.spyOn(atomic, 'atomicWriteFileSync').mockImplementation((path, data, options) => {
+      // Keep the initial registration and diagnostic writes, fail only removal.
+      if (path.endsWith(`doc-subscriptions-${APP}.json`) && !JSON.parse(String(data))[FILE]) {
+        failures++;
+        throw new Error('storage unavailable during rollback');
+      }
+      return write(path, data, options);
+    });
+    try {
+      await dispatch(event());
+      expect(failures).toBe(2);
+      expect(read()?.autoSubRollbackId).toBeTruthy();
+    } finally {
+      interrupted.mockRestore();
+    }
+
+    const second = comment(OWNER, 'also unrelated', [OTHER]);
+    second.replies[0]!.replyId = 'next';
+    mocks.getDocComment.mockResolvedValueOnce(second);
+    await dispatch({ ...event(), reply_id: 'next' });
+    expect(mocks.handleDocComment).not.toHaveBeenCalled();
+    expect(read()).toBeNull();
+  });
+
+  it('delivers a valid doc-native mention after a transient confirmation failure', async () => {
+    const read = await useWatchStore();
+    const first = Promise.withResolvers<ReturnType<typeof comment>>();
+    mocks.getDocComment.mockReturnValueOnce(first.promise);
+    await dispatch(event({ from_user_id: { open_id: OWNER } }));
+    expect(read()?.autoSubRollbackId).toBeTruthy();
+
+    const write = vi.spyOn(atomic, 'atomicWriteFileSync').mockImplementationOnce(() => {
+      throw new Error('transient confirmation failure');
+    });
+    try {
+      first.resolve(comment());
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mocks.handleDocComment).toHaveBeenCalledOnce();
+      expect(read()?.dispatchCount).toBe(1);
+      expect(read()?.autoSubRollbackId).toBeUndefined();
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it.each(['directory', 'binding', 'mode'])('preserves a doc-native watch saved during a slow read (%s)', async change => {
+    const read = await useWatchStore();
+    const first = Promise.withResolvers<ReturnType<typeof comment>>();
+    mocks.getDocComment.mockReturnValueOnce(first.promise);
+    await dispatch(event({ from_user_id: { open_id: OWNER } }));
+    const provisional = read()!;
+    expect(provisional.sessionAnchor).toBe(`doc:${FILE}:watch`);
+
+    const dir = config.session.dataDir;
+    const saved = change === 'directory' ? { workingDir: dir }
+      : change === 'binding' ? { scope: 'thread' as const, sessionAnchor: 'om_manual', chatId: 'oc_manual', sessionId: 'manual' }
+      : { commentTriggerMode: 'all' as const };
+    if (change === 'mode') {
+      setCommentTriggerMode(dir, APP, FILE, 'all');
+    } else {
+      putDocSubscription(dir, APP, { ...provisional, ...saved }, { inheritRuntime: true });
+    }
+    expect(read()).toMatchObject(saved);
+    first.resolve(comment(OWNER, 'other', [OTHER]));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.handleDocComment).not.toHaveBeenCalled();
+    expect(read()).toMatchObject(saved);
+    expect(read()?.autoSubRollbackId).toBeUndefined();
+  });
+
+  it.each(['read', 'audit', 'in-flight', 'pending', 'both rejected'].flatMap(stage =>
+    [undefined, 'oc_team'].map(defaultChat => ({ stage, defaultChat })),
+  ))(
+    'only rolls back an unclaimed watch ($stage, default chat $defaultChat)', async ({ stage, defaultChat }) => {
+      const read = await useWatchStore(defaultChat);
+      const first = Promise.withResolvers<ReturnType<typeof comment>>();
+      mocks.getDocComment.mockReturnValueOnce(first.promise);
+      await dispatch(event({ from_user_id: { open_id: OWNER } }));
+      expect(read()?.sessionAnchor).toBe(defaultChat ?? `doc:${FILE}:watch`);
+
+      const second = Promise.withResolvers<ReturnType<typeof comment>>();
+      const audit = Promise.withResolvers<string>();
+      const admission = Promise.withResolvers<boolean>();
+      const next = comment(OTHER, 'next', stage === 'both rejected' ? [OTHER] : [BOT]);
+      next.replies[0]!.replyId = 'next';
+      const reading = stage === 'read' || stage === 'both rejected';
+      mocks.getDocComment.mockReturnValueOnce(reading ? second.promise : Promise.resolve(next));
+      if (stage === 'audit') mocks.sendUserMessage.mockReturnValueOnce(audit.promise);
+      mocks.handleDocComment.mockReturnValueOnce(stage === 'in-flight' ? admission.promise : Promise.resolve(false));
+      await dispatch({ ...event({ from_user_id: { open_id: OTHER } }), reply_id: 'next' });
+      expect(mocks.handleDocComment).toHaveBeenCalledTimes(reading || stage === 'audit' ? 0 : 1);
+
+      first.resolve(comment(OWNER, 'other', [OTHER]));
+      await vi.advanceTimersByTimeAsync(1);
+      second.resolve(next);
+      audit.resolve('om_notice');
+      admission.resolve(false);
+      await vi.advanceTimersByTimeAsync(1);
+      if (stage === 'both rejected') expect(read()).toBeNull();
+      else expect(read()?.pendingDocCommentDeliveries?.map(item => item.replyId)).toEqual(['next']);
+    },
+  );
+
+  it('binds a first mention to the default group without pinning a session', async () => {
+    mocks.defaultChat = 'oc_team';
+    mocks.getDocSubscription.mockReturnValue(null);
+    await dispatch(event({ from_user_id: { open_id: OWNER } }));
+    const route = expect.objectContaining({ routeKind: 'default-chat', chatId: 'oc_team', sessionAnchor: 'oc_team', scope: 'chat', sessionId: undefined });
+    expect(mocks.putDocSubscription).toHaveBeenCalledWith(expect.any(String), APP, route);
+    expect(mocks.handleDocComment).toHaveBeenCalledWith(expect.objectContaining({ sub: route }));
+  });
+
   it.each([
     { stringify: false, wrapped: false },
     { stringify: true, wrapped: false },
@@ -230,12 +371,13 @@ describe('document comment event identity', () => {
   });
 
   it('非 owner 通知失败时拒绝投递并回滚新订阅', async () => {
-    mocks.getDocSubscription.mockReturnValue(undefined);
+    const read = await useWatchStore();
     mocks.getDocComment.mockResolvedValue(comment(OTHER));
     mocks.sendUserMessage.mockRejectedValue(new Error('DM unavailable'));
     await dispatch(event({ from_user_id: { open_id: OTHER } }));
     expect(mocks.handleDocComment).not.toHaveBeenCalled();
-    expect(mocks.removeDocSubscription).toHaveBeenCalledWith(expect.any(String), APP, FILE);
+    expect(mocks.putDocSubscription).toHaveBeenCalledOnce();
+    expect(read()).toBeNull();
   });
 
   it('未 @ 本 bot 的评论不发通知或投递', async () => {

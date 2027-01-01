@@ -21,7 +21,7 @@ import {
   readProcessStartTime, traexLiveTitle, readLoadedExecutableBasename,
 } from './session-discovery.js';
 import { readClaudeSessionMeta } from '../services/claude-transcript.js';
-import { findCodexRolloutByPid } from '../services/codex-transcript.js';
+import { readCodexLiveSessionId } from '../services/codex-transcript.js';
 import { findCocoSessionByPid } from '../services/coco-transcript.js';
 import { findTraexRolloutByPid } from '../services/traex-transcript.js';
 import { findServerPid, ZellijBackend } from '../adapters/backend/zellij-backend.js';
@@ -299,8 +299,7 @@ function resolveSessionId(cliId: CliId, pid: number): { sessionId?: string; titl
     return { sessionId: meta?.sessionId, startedAt: meta?.startedAt };
   }
   if (cliId === 'codex') {
-    const rollout = findCodexRolloutByPid(pid);
-    return { sessionId: rollout?.cliSessionId };
+    return { sessionId: readCodexLiveSessionId(pid) };
   }
   if (cliId === 'coco') {
     const coco = findCocoSessionByPid(pid);

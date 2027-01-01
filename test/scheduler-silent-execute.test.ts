@@ -56,10 +56,17 @@ vi.mock('../src/services/session-store.js', () => ({
   cleanupSessionBridgeSendMarkers: vi.fn(),
   cleanupSessionBridgeSendMarkersNow: vi.fn(),
   createSession: vi.fn((chatId: string, rootMessageId: string, title: string, chatType?: 'group' | 'p2p'): Session => {
+    const groupDefaultModels = chatType === 'p2p'
+      ? undefined : (BOT.config as any).groupDefaultModels?.[chatId];
     const s: Session = {
       sessionId: `sess-${++sessionSeq}`,
       chatId, rootMessageId, title, chatType,
+      cliId: (BOT.config as any).cliId,
       status: 'active', createdAt: new Date('2026-01-01T00:00:00Z').toISOString(),
+      // Mirrors buildNewSession's source stamp; Codex defaultTasks routing
+      // only applies to ordinary-feishu/schedule sessions.
+      creationSource: 'schedule',
+      ...(groupDefaultModels ? { groupDefaultModels: structuredClone(groupDefaultModels) } : {}),
     };
     store.set(s.sessionId, s);
     return s;
@@ -245,6 +252,7 @@ vi.mock('../src/services/whiteboard-store.js', () => ({
 vi.mock('../src/adapters/hook-installer.js', () => ({
   hasInstalledPromptHookCached: vi.fn(() => true),
   hasInstalledSessionRulesHookCached: vi.fn(() => false),
+  ANTIGRAVITY_HOOK_INSTALL: { configPath: '~/.gemini/config/hooks.json', format: 'antigravity-hooks' },
 }));
 
 import { executeScheduledTask, rememberLastCliInput, restoreActiveSessions } from '../src/core/session-manager.js';
@@ -645,6 +653,7 @@ describe('executeScheduledTask — silent thread fire', () => {
     const firstTurnId = forkedTurnId();
     expect(ds.session.turnReplyContexts?.[firstTurnId]).toEqual({
       target: { mode: 'thread', rootMessageId: ROOT },
+      deliverySink: 'lark',
     });
     expect(store.get(ds.session.sessionId)?.turnReplyContexts?.[firstTurnId]).toEqual(
       ds.session.turnReplyContexts?.[firstTurnId],
@@ -656,6 +665,7 @@ describe('executeScheduledTask — silent thread fire', () => {
     expect(secondTurnId).not.toBe(firstTurnId);
     expect(ds.session.turnReplyContexts?.[secondTurnId]).toEqual({
       target: { mode: 'thread', rootMessageId: ROOT },
+      deliverySink: 'lark',
     });
     expect(store.get(ds.session.sessionId)?.turnReplyContexts?.[secondTurnId]).toEqual(
       ds.session.turnReplyContexts?.[secondTurnId],
@@ -2343,9 +2353,26 @@ describe('executeScheduledTask — per-task model / reasoning effort', () => {
   // ScheduledTask.model is fresh-spawn only: it can only be applied by a fire
   // that starts a CLI process, because that is when the flag is passed.
   const cliOf = (id: string) => { (BOT.config as { cliId: string }).cliId = id; };
+  const botConfig = BOT.config as any;
 
-  beforeEach(() => { cliOf('codex'); });
-  afterEach(() => { cliOf('claude-code'); });
+  beforeEach(() => {
+    cliOf('codex');
+    delete botConfig.model;
+    delete botConfig.groupDefaultModels;
+    delete botConfig.codexModelRoute;
+    delete botConfig.codexRpcInput;
+    delete botConfig.customModelsOnly;
+    delete botConfig.customModels;
+  });
+  afterEach(() => {
+    cliOf('claude-code');
+    delete botConfig.model;
+    delete botConfig.groupDefaultModels;
+    delete botConfig.codexModelRoute;
+    delete botConfig.codexRpcInput;
+    delete botConfig.customModelsOnly;
+    delete botConfig.customModels;
+  });
 
   it('a fresh session carries the task model as an in-memory spawn override', async () => {
     const active = new Map<string, DaemonSession>();
@@ -2386,6 +2413,131 @@ describe('executeScheduledTask — per-task model / reasoning effort', () => {
     expect(ds.session.reasoningEffort).toBeUndefined();
     // Degraded, never skipped.
     expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('validates an effort-only override against the actual thread group default', async () => {
+    cliOf('antigravity');
+    botConfig.model = 'gemini-3-pro';
+    botConfig.groupDefaultModels = { [CHAT]: { antigravity: 'gemini-helium-low' } };
+    const active = new Map<string, DaemonSession>();
+
+    await executeScheduledTask(
+      baseTask({ rootMessageId: ROOT, scope: 'thread', reasoningEffort: 'high' }),
+      active, refreshCliVersion,
+    );
+
+    const ds = active.get(sessionKey(ROOT, APP))!;
+    expect(ds.session.reasoningEffort).toBeUndefined();
+    expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps an effort accepted by the group base model when the bot model encodes a tier', async () => {
+    cliOf('antigravity');
+    botConfig.model = 'gemini-helium-low';
+    botConfig.groupDefaultModels = { [CHAT]: { antigravity: 'gemini-3-pro' } };
+    const active = new Map<string, DaemonSession>();
+
+    await executeScheduledTask(
+      baseTask({ rootMessageId: ROOT, scope: 'thread', reasoningEffort: 'high' }),
+      active, refreshCliVersion,
+    );
+
+    expect(active.get(sessionKey(ROOT, APP))?.session.reasoningEffort).toBe('high');
+  });
+
+  it('uses the group default for a loud new-topic seed but not for a silent deferred session', async () => {
+    cliOf('antigravity');
+    botConfig.model = 'gemini-3-pro';
+    botConfig.groupDefaultModels = { [CHAT]: { antigravity: 'gemini-helium-low' } };
+
+    const loud = new Map<string, DaemonSession>();
+    await executeScheduledTask(
+      baseTask({ executionPosition: 'new-topic', silent: false, reasoningEffort: 'high' }),
+      loud, refreshCliVersion,
+    );
+    const loudDs = loud.get(sessionKey('om_banner_123', APP))!;
+    expect(loudDs.scope).toBe('thread');
+    expect(loudDs.session.reasoningEffort).toBeUndefined();
+
+    const silent = new Map<string, DaemonSession>();
+    await executeScheduledTask(
+      baseTask({ executionPosition: 'new-topic', silent: true, reasoningEffort: 'high' }),
+      silent, refreshCliVersion,
+    );
+    const silentDs = [...silent.values()][0]!;
+    expect(silentDs.scope).toBe('chat');
+    expect(silentDs.session.reasoningEffort).toBe('high');
+  });
+
+  it.each([
+    { initial: 'gemini-3-pro', changed: 'gemini-helium-low', expected: undefined },
+    { initial: 'gemini-helium-low', changed: 'gemini-3-pro', expected: 'high' },
+  ])('settles effort from the post-lock session snapshot: $initial -> $changed', async ({ initial, changed, expected }) => {
+    cliOf('antigravity');
+    botConfig.model = 'gemini-3-pro';
+    botConfig.groupDefaultModels = { [CHAT]: { antigravity: initial } };
+    vi.mocked(withActiveSessionKeyLock).mockImplementationOnce(async (_map, _key, action) => {
+      botConfig.groupDefaultModels = { [CHAT]: { antigravity: changed } };
+      return action();
+    });
+    const active = new Map<string, DaemonSession>();
+
+    await executeScheduledTask(
+      baseTask({ rootMessageId: ROOT, scope: 'thread', reasoningEffort: 'high' }),
+      active, refreshCliVersion,
+    );
+
+    const ds = active.get(sessionKey(ROOT, APP))!;
+    expect(ds.session.groupDefaultModels).toEqual({ antigravity: changed });
+    expect(ds.session.reasoningEffort).toBe(expected);
+  });
+
+  it('validates effort against the Codex defaultTasks routed backup model', async () => {
+    cliOf('codex');
+    botConfig.model = 'gpt-6.2-sol';
+    botConfig.codexRpcInput = false;
+    botConfig.customModelsOnly = true;
+    botConfig.customModels = ['gpt-6.2-sol', 'gpt-5.6-sol'];
+    botConfig.codexModelRoute = {
+      model: 'gpt-5.5', defaultTasks: ['task0001'], excludeChats: [], excludeKeywords: [],
+    };
+    botConfig.groupDefaultModels = { [CHAT]: { codex: 'gpt-5.6-sol' } };
+    const active = new Map<string, DaemonSession>();
+
+    await executeScheduledTask(
+      baseTask({ rootMessageId: ROOT, scope: 'thread', reasoningEffort: 'ultra' }),
+      active, refreshCliVersion,
+    );
+
+    const ds = active.get(sessionKey(ROOT, APP))!;
+    expect(ds.session.codexRouteTaskId).toBe('task0001');
+    // Group model gpt-5.6-sol accepts ultra, but the launch route rewrites to
+    // gpt-5.5, which does not: the schedule intent is dropped with a warning.
+    expect(ds.session.reasoningEffort).toBeUndefined();
+    expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps effort supported by the routed backup even when the group model lacks it', async () => {
+    cliOf('codex');
+    botConfig.model = 'gpt-6.2-sol';
+    botConfig.codexRpcInput = false;
+    botConfig.customModelsOnly = true;
+    // The backup alternate must stay outside the custom-model allowlist.
+    botConfig.customModels = ['gpt-5.5'];
+    botConfig.codexModelRoute = {
+      model: 'gpt-5.6-sol', defaultTasks: ['task0001'], excludeChats: [], excludeKeywords: [],
+    };
+    botConfig.groupDefaultModels = { [CHAT]: { codex: 'gpt-5.5' } };
+    const active = new Map<string, DaemonSession>();
+
+    await executeScheduledTask(
+      baseTask({ rootMessageId: ROOT, scope: 'thread', reasoningEffort: 'ultra' }),
+      active, refreshCliVersion,
+    );
+
+    const ds = active.get(sessionKey(ROOT, APP))!;
+    expect(ds.session.codexRouteTaskId).toBe('task0001');
+    expect(ds.session.reasoningEffort).toBe('ultra');
   });
 
   it('drops both when the bot now runs a CLI without the override contract', async () => {

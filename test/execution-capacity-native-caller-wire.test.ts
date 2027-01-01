@@ -28,7 +28,9 @@ vi.mock('../src/bot-registry.js', async original => ({
   getBotClient: () => ({ im: { v1: { message: { reply: external.reply, create: external.create } } } }),
 }));
 import { registerBot, getBot } from '../src/bot-registry.js';
-import { canTalk } from '../src/im/lark/event-dispatcher.js';
+import { trustedCallerFromInbound } from '../src/core/inbound-trusted-caller.js';
+import { canTalk, evaluateBotTalk } from '../src/im/lark/event-dispatcher.js';
+import { applyPlatformTeamSync } from '../src/services/platform-team-store.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
 import { __testOnly_resetLarkGate } from '../src/im/lark/api-gate.js';
 import * as store from '../src/services/session-store.js';
@@ -203,6 +205,80 @@ describe('native caller permission at the real SQL and native init boundary', ()
       it(`NATIVE-CALLER-WIRE-${kind.toUpperCase()}-${mode}: caller permission remains distinct from immutable creator`, () => scenario(kind, mode));
     for (const mode of ['canonical-allowed', 'canonical-revoked'] as const)
       it(`NATIVE-CALLER-CANONICAL-${kind.toUpperCase()}-${mode}: reopened canonical-only caller survives launch-map loss through native init`, () => scenario(kind, mode));
+  }
+});
+
+describe('app-only and openId-only bot caller recovery', () => {
+  for (const kind of ['fork', 'adopt'] as const) {
+    for (const appOnly of [true, false] as const) {
+      it(`${appOnly ? 'app-only' : 'openId-only'} team-group bot remains admissible after SQL reopen (${kind})`, async () => {
+        const adopt = kind === 'adopt';
+        registerBot({
+          larkAppId: APP, larkAppSecret: '', apiOnly: false, cliId: 'codex',
+          allowedUsers: ['ou_native-caller_immutable_creator', 'ou_admin_only'],
+          executionConcurrency: { enabled: true, totalPerBot: 1, defaultPerInitiator: 1, maxWaitMs: 600000 },
+        });
+        const owner = make(`bot-owner-${kind}-${appOnly}`, adopt);
+        const waiting = make(`bot-waiting-${kind}-${appOnly}`, adopt);
+        applyPlatformTeamSync(dataDir, {
+          rev: `team-group-${kind}-${appOnly}`,
+          teams: [{
+            teamId: 'team', teamName: 'Team', groupChatIds: [waiting.chatId],
+            bots: [{ appId: APP, unionId: 'on_receiver' }], memberUnionIds: [],
+          }],
+        });
+        const caller = await trustedCallerFromInbound({
+          larkAppId: APP,
+          ...(appOnly
+            ? { senderAppId: 'cli_team_bot' }
+            : { senderOpenId: 'ou_team_bot' }),
+          senderIsBot: true,
+          daemonCommandOperate: { botSender: true },
+        }, { resolveMessageSenderUnionId: async () => null });
+        expect(caller).toBeDefined();
+        const turnId = `team-bot-${kind}-${appOnly}`;
+        const input = `exact-${turnId}-input`;
+
+        // The live bot predicate admits both identities through the team group;
+        // the human predicate used by the old drain rejects them on a restricted bot.
+        expect(evaluateBotTalk(APP, waiting.chatId, caller!.requestUserOpenId,
+          caller!.requestUserUnionId, caller!.senderAppId).allowed).toBe(true);
+        expect(canTalk(APP, waiting.chatId, caller!.requestUserOpenId,
+          undefined, caller!.requestUserUnionId, 'group')).toBe(false);
+        expect(forkWorker(owner, 'holding-startup', `${turnId}-holding`, {
+          requestLarkAppId: APP, requestUserOpenId: 'ou_admin_only', senderType: 'user',
+        } as any)).toBe(true);
+        if (adopt) {
+          expect(forkAdoptWorker(waiting, { prompt: input, turnId, trustedCaller: caller })).toBe('accepted');
+        } else {
+          expect(forkWorker(waiting, input, { resume: false, turnId, trustedCaller: caller })).toBe(true);
+        }
+        await microtasks();
+        expect(external.spawned).toHaveBeenCalledTimes(1);
+        expect(record(waiting).phase).toBe('waiting_for_capacity');
+
+        // Reopen real SQLite and drop all in-memory launch-option maps, exactly
+        // as a daemon restart would. The bot caller must survive the drain.
+        store.init(APP);
+        attachPool();
+        expect(__testOnly_executionCapacityRuntimeMetadata().waiterOptionIds).toEqual([]);
+        expect(__testOnly_executionCapacityRuntimeMetadata().adoptWaiterIds).toEqual([]);
+        resumeExecutionCapacityQueue();
+        getBot(APP).config.executionConcurrency = { enabled: true, totalPerBot: 2, defaultPerInitiator: 2, maxWaitMs: 600000 };
+        drainExecutionCapacityQueue();
+        await microtasks();
+
+        expect(external.spawned).toHaveBeenCalledTimes(2);
+        expect(snapshot(waiting).token).toBeDefined();
+        expect(snapshot(waiting).reason).not.toBe('permission_revoked');
+        const worker = waiting.worker as ExternalWorker;
+        expect(worker).not.toBeNull();
+        worker.emit('message', { type: 'worker_ipc_ready' });
+        await microtasks();
+        const init = worker.messages.find(message => message.type === 'init');
+        expect(init).toMatchObject({ prompt: input, turnId, trustedCaller: caller });
+      });
+    }
   }
 });
 

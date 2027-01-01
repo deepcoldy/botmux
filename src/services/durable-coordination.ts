@@ -521,9 +521,10 @@ export interface DurableInboxStore {
   completeInboxClaim(claim: InboxClaim): Promise<InboxClaimMutationResult>;
   retryInboxClaim(input: RetryInboxClaimInput): Promise<InboxClaimMutationResult>;
   /** The ordering key a stored row was enqueued with (`null` for a barrier row),
-   *  or `undefined` when there is no such row. Optional: a store without it
-   *  leaves every row that needs it a barrier. */
-  readInboxOrderingKey?(eventId: string): Promise<{ orderingKey: string | null } | undefined>;
+   *  or `undefined` when there is no such row. `partitionKey` optionally exposes
+   *  the receive partition for chatless recall routing; legacy providers may omit it.
+   *  Optional: a store without it leaves every row that needs it a barrier. */
+  readInboxOrderingKey?(eventId: string): Promise<{ orderingKey: string | null; partitionKey?: string } | undefined>;
   /**
    * Optional read-only status probe for an Inbox row, used by admission-evidence
    * TTL GC to verify that the corresponding Inbox event is terminal (`completed`)

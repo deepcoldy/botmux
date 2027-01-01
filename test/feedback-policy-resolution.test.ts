@@ -221,4 +221,33 @@ describe('feedback policy layered resolution', () => {
       expect(trace.effective && 'buttonAlign' in trace.effective).toBe(false);
     });
   });
+
+  describe('buttonPlacement layering', () => {
+    it('lets a later layer override an earlier one, including back to standalone', () => {
+      expect(resolveEffectiveFeedbackPolicy({ team: enabled, bot: { buttonPlacement: 'footer' } })?.buttonPlacement).toBe('footer');
+      expect(resolveEffectiveFeedbackPolicy({ team: { ...enabled, buttonPlacement: 'standalone' }, bot: { buttonPlacement: 'footer' } })?.buttonPlacement).toBe('footer');
+      const chatStandalone = resolveEffectiveFeedbackPolicy({ team: enabled, bot: { buttonPlacement: 'footer' }, chat: { buttonPlacement: 'standalone' } })!;
+      expect(chatStandalone.buttonPlacement).toBeUndefined();
+      expect('buttonPlacement' in chatStandalone).toBe(false);
+    });
+
+    it('inherits the earlier layer when a later layer does not set it', () => {
+      expect(resolveEffectiveFeedbackPolicy({ team: { ...enabled, buttonPlacement: 'footer' }, bot: { allowReselect: true }, chat: {} })?.buttonPlacement).toBe('footer');
+    });
+
+    it('validates a layer without filling defaults and rejects invalid values', () => {
+      expect(normalizeFeedbackPolicyLayer({ buttonPlacement: 'footer' })).toEqual({ buttonPlacement: 'footer' });
+      expect(() => normalizeFeedbackPolicyLayer({ buttonPlacement: 'inline' })).toThrow('feedback.buttonPlacement must be standalone or footer');
+    });
+
+    it('reports which layer supplied the placement', () => {
+      const dataDir = mkdtempSync(join(tmpdir(), 'botmux-feedback-placement-'));
+      const trace = traceFeedbackPolicyForDelivery({
+        dataDir, larkAppId: 'app', chatId: 'chat',
+        bot: { feedback: { enabled: true, buttonPlacement: 'footer' }, chatFeedbackPolicies: { chat: { buttonPlacement: 'standalone' } } },
+      });
+      expect(trace.sources.buttonPlacement).toBe('chat');
+      expect(trace.effective && 'buttonPlacement' in trace.effective).toBe(false);
+    });
+  });
 });

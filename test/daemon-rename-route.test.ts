@@ -109,6 +109,8 @@ const mocks = vi.hoisted(() => {
     }),
     persistStreamCardState: vi.fn((impl: (...args: any[]) => any, ...args: any[]) => impl(...args)),
     consumeQuota: vi.fn(async () => ({ tracked: true, allow: true, exhausted: false, used: 1, limit: 100 })),
+    personalLanePolicyEnabled: false,
+    resolveSubstituteChatTrust: vi.fn(async () => ({ external: false, trust: 'internal' as const })),
   };
 });
 
@@ -241,6 +243,30 @@ vi.mock('../src/im/lark/identity-cache.js', async () => {
 vi.mock('../src/services/grant-store.js', async () => {
   const actual = await vi.importActual<any>('../src/services/grant-store.js');
   return { ...actual, consumeQuota: mocks.consumeQuota };
+});
+
+vi.mock('../src/services/substitute-chat-trust.js', async () => {
+  const actual = await vi.importActual<any>('../src/services/substitute-chat-trust.js');
+  return { ...actual, resolveSubstituteChatTrust: mocks.resolveSubstituteChatTrust };
+});
+
+vi.mock('../src/core/personal-substitute-runtime.js', async () => {
+  const actual = await vi.importActual<any>('../src/core/personal-substitute-runtime.js');
+  return {
+    ...actual,
+    resolveEffectiveSubstituteMode: (appId: string) => {
+      if (appId !== APP || !mocks.personalLanePolicyEnabled) return actual.resolveEffectiveSubstituteMode(appId);
+      const targets = [{ openId: OWNER, name: 'Owner' }];
+      return {
+        enabled: true,
+        targets,
+        readOnlyTools: false,
+        personalSubstitute: {
+          enabled: true, targetBotAppId: APP, targets, readOnlyTools: false, allowExternal: false,
+        },
+      };
+    },
+  };
 });
 
 import { __testOnly_resetBotRegistry, getBot, loadBotConfigs, registerBot } from '../src/bot-registry.js';
@@ -779,6 +805,7 @@ function seedConfiguredSiblingIdentity(): void {
 
 function resetRouteTestState(): void {
   vi.clearAllMocks();
+  mocks.personalLanePolicyEnabled = false;
   mocks.replyMessage.mockResolvedValue('om_reply');
   mocks.sendMessage.mockResolvedValue('om_top');
   mocks.getChatMode.mockResolvedValue('group');
@@ -2784,6 +2811,7 @@ describe('/rename production routing — must not pre-create a session (review P
 
   it('command precreate keeps a selected runtime lane when no active session exists', async () => {
     mkdirSync(mocks.dataDir, { recursive: true });
+    mocks.personalLanePolicyEnabled = true;
     const topicRoot = 'om_personal_lane_precreate_topic';
     const messageId = 'om_personal_lane_precreate_command';
     const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(topicRoot, 'unrestricted');
@@ -2794,11 +2822,14 @@ describe('/rename production routing — must not pre-create a session (review P
       ...makeCtx(topicRoot, messageId),
       runtimeRoutingAnchor,
       personalSubstituteSessionLane: 'unrestricted',
+      personalSubstituteTrust: { external: false, trust: 'internal' },
+      botReadOnlySender: { openId: OWNER, senderType: 'user' },
       replyRootId: topicRoot,
     });
 
     const created = activeSessions.get(sessionKey(runtimeRoutingAnchor, APP));
     expect(created).toBeDefined();
+    expect(mocks.resolveSubstituteChatTrust).toHaveBeenCalledWith(APP, CHAT, { forceRefresh: true });
     expect(created?.session.personalSubstituteSessionLane).toBe('unrestricted');
     expect(activeSessions.has(sessionKey(topicRoot, APP))).toBe(false);
     expect(created?.runtimeRoutingAnchor).toBe(runtimeRoutingAnchor);
@@ -5957,6 +5988,40 @@ describe('document comment canonical ownership and single-flight delivery', () =
     removeDocSubscription(config.session.dataDir, APP, fileToken);
   });
 
+  it.each(['mention-only', 'all', 'owner-mention'] as const)('waits for the default group across restart without rebinding (%s)', async mode => {
+    const fileToken = `doc-group-${mode}`;
+    const reply = { replyId: 'r2', text: 'question', userId: OWNER, mentions: [OWNER], createdAt: 2 };
+    const list = async () => [{ commentId: 'c2', isSolved: false, replies: [reply] }];
+    const read = () => getDocSubscription(config.session.dataDir, APP, fileToken)!;
+    putDocSubscription(config.session.dataDir, APP, {
+      fileToken, fileType: 'docx', managedBy: 'watch-comment', createdAt: 1,
+      routeKind: 'default-chat', scope: 'chat', chatId: CHAT, sessionAnchor: CHAT, commentTriggerMode: mode, ownerOpenId: OWNER,
+      pollBaselineReady: true, pollCursorAt: 1, pollCursorReplyId: 'r1',
+      pendingDocCommentDeliveries: mode === 'all' ? undefined
+        : [{ commentId: 'c2', replyId: 'r2', text: reply.text, queuedAt: 2 }],
+    });
+    try {
+      await pollWatchedDocComments(APP, { list });
+      expect(mocks.createSession).not.toHaveBeenCalled();
+      expect(read().sessionAnchor).toBe(CHAT);
+      if (mode !== 'mention-only') expect(read().pollCursorReplyId).toBe('r1');
+      if (mode !== 'all') expect(read().pendingDocCommentDeliveries).toHaveLength(1);
+
+      // Drop process-local claims. Only the on-disk watch survives until the chat returns.
+      resetDocCommentClaims();
+      const chat = seedLiveChatSession();
+      await pollWatchedDocComments(APP, { list });
+      await pollWatchedDocComments(APP, { list });
+      expect(chat.session.docCommentTargets?.r2?.fileToken).toBe(fileToken);
+      expect(read().dispatchCount).toBe(1);
+      expect(read().pendingDocCommentDeliveries).toBeUndefined();
+      if (mode !== 'mention-only') expect(read().pollCursorReplyId).toBe('r2');
+      expect(read().sessionId).toBeUndefined();
+    } finally {
+      removeDocSubscription(config.session.dataDir, APP, fileToken);
+    }
+  });
+
   it('retries persisted WS delivery across rounds using the latest explicit binding', async () => {
     const fileToken = `doc-pending-ws-${Date.now()}`;
     const sub = docSub(fileToken);
@@ -6457,6 +6522,18 @@ describe('runtime passthrough cascade (PR-3)', () => {
     }
   });
 
+  // handleThreadReply hands off to a detached cascade. Even after the busy timeout,
+  // the notice and the body re-entry can both still be pending (#6941).
+  async function waitForBusyCascadeBody(ds: DaemonSession, turnId: string) {
+    return vi.waitFor(() => {
+      const bodies = (ds.worker as any).send.mock.calls.map((c: any[]) => c[0])
+        .filter((m: any) => m.type === 'message' && m.turnId === turnId);
+      expect(bodies, `cascade body for ${turnId}`).toHaveLength(1);
+      expect(ds.cascadeInFlight, `cascade still running for ${turnId}`).toBe(false);
+      return bodies[0];
+    }, { interval: 10, timeout: 3_000 });
+  }
+
   it('级联 busy-timeout 的原始正文项保留外部 bot 首过 @steer 事实', async () => {
     __testOnly_setCascadeTiming({ idleTimeoutMs: 40, busyGraceMs: 5, pollMs: 2 });
     const { ds } = seedLiveThreadSession('om_root_casc_original_steer');
@@ -6465,11 +6542,7 @@ describe('runtime passthrough cascade (PR-3)', () => {
     event.sender = { sender_id: { open_id: OWNER }, sender_type: 'app' };
 
     await handleThreadReply(event, makeCtx('om_root_casc_original_steer', 'om_casc_original_steer'));
-    await tick(140);
-
-    const sent = (ds.worker as any).send.mock.calls.map((c: any[]) => c[0])
-      .find((m: any) => m.type === 'message' && m.turnId === 'om_casc_original_steer');
-    expect(sent).toBeDefined();
+    const sent = await waitForBusyCascadeBody(ds, 'om_casc_original_steer');
     expect(sent.content).toContain('Use the new API');
     expect(sent.content).not.toContain('@steer');
     expect(sent).not.toHaveProperty('queueAfterActiveTurn');
@@ -6489,11 +6562,7 @@ describe('runtime passthrough cascade (PR-3)', () => {
           [{ tag: 'text', text: '@Claude Code @steer keep this literal' }],
         ] } }), create_time: String(Date.now()) },
     }, makeCtx('om_root_casc_body_names', id));
-    await tick(140);
-
-    const sent = (ds.worker as any).send.mock.calls.map((c: any[]) => c[0])
-      .find((m: any) => m.type === 'message' && m.turnId === id);
-    expect(sent).toBeDefined();
+    const sent = await waitForBusyCascadeBody(ds, id);
     expect(sent.content).toContain('@Claude Code @steer keep this literal');
     expect(sent).toMatchObject({ queueAfterActiveTurn: true, foreignBotInput: true });
   });

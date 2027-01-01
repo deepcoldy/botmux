@@ -16,6 +16,14 @@ export interface CodexAppTurnDispatchReservation {
   dispatchAttempt?: number;
   linkRefMode?: 'observe' | 'enabled';
   recovered?: boolean;
+  /** Set before daemon cancellation starts. Sticky on failure/timeout because
+   * the remote ledger may already have retired the attempt; only worker init
+   * from reconciled durable state clears this local fence. */
+  retiring?: boolean;
+  /** Signed submission identity retained until the final removes this queue
+   * entry, allowing retirement to tombstone a lost-ACK replay. */
+  submittedGeneration?: string;
+  submittedSeq?: number;
   /** Frozen steer authorization COPIED from the daemon-admitted head (R4-B4).
    * A `steer_superseded` settlement is only legitimate for a steerable head; the
    * worker checks this on the settled reservation before forwarding. */
@@ -109,6 +117,27 @@ export class CodexAppTurnDispatchQueue {
       prefix.push({ ...entry });
     }
     return prefix;
+  }
+
+  /** Remember which signed record released this queue entry. The entry lives
+   * until its final, so expiry/reset can still find the identity after an ACK
+   * was committed locally but lost before the runner received it. */
+  noteSubmitted(handle: number, generation: string, seq: number): boolean {
+    const entry = this.queue.find(candidate => candidate.handle === handle);
+    if (!entry) return false;
+    entry.submittedGeneration = generation;
+    entry.submittedSeq = seq;
+    return true;
+  }
+
+  /** Fence a signed submission before its daemon cancellation can race the
+   * final control ACK. Deliberately sticky: a false/timeout ACK is ambiguous,
+   * not proof that the remote dispatch is still executable. */
+  markRetiring(handle: number): boolean {
+    const entry = this.queue.find(candidate => candidate.handle === handle);
+    if (!entry) return false;
+    entry.retiring = true;
+    return true;
   }
 
   /** Remove the exact write that threw or reported submitted=false. */

@@ -10,6 +10,7 @@ import { scheduleSupportDetails, type ScheduleSupportInput } from '../core/sched
  *  - `import type { ParsedSchedule } from '../types.js'` (type-only, erasable)
  *  - `import { Cron } from 'croner'` (third-party, already a runtime dep —
  *     used purely for time math on cron expressions; no IO is invoked)
+ *  - `nextCronAfter` from `../utils/cron-time.js` (shared clock-change handling)
  *  - `import type { ... } from './card-model-types.js'`
  *
  * Forbidden: scheduler.ts (ONESHOT_GRACE, tick), schedule-store, dashboard-*.
@@ -17,6 +18,7 @@ import { scheduleSupportDetails, type ScheduleSupportInput } from '../core/sched
 
 import { Cron } from 'croner';
 import type { ParsedSchedule } from '../types.js';
+import { nextCronAfter } from '../utils/cron-time.js';
 import { scheduleTimeZone } from '../utils/timezone.js';
 import type {
   ButtonState,
@@ -409,8 +411,8 @@ export function toScheduleDetailDto(task: ScheduleCardTaskInput, ctx: RowRenderC
  * Compute the next N runs of a task, as ISO strings. Strictly increasing.
  *
  *  - `once`:  one entry if `runAt >= nowMs` AND `lastRunAt` is absent; else [].
- *  - `interval`: minutes>0 required; base = lastRunAt ?? nowMs; aligns to first
- *               future run > nowMs.
+ *  - `interval`: prefer an enabled task's future plan. Otherwise align to
+ *                the first future interval from lastRunAt ?? nowMs.
  *  - `cron`:  uses `croner` with the host's local timezone (or an injected override).
  *
  * Pure w.r.t. the clock: nowMs is injected. `timezone` is injected too; when
@@ -438,8 +440,11 @@ export function computeNextNRuns(
     if (!Number.isFinite(minutes) || minutes <= 0) return [];
     const stepMs = minutes * 60_000;
     if (!Number.isFinite(stepMs) || stepMs <= 0) return [];
+    // Creating, editing or resuming an interval schedules it from that action,
+    // independently of both the last run and the time the card is opened.
+    const plannedMs = task.enabled && typeof task.nextRunAt === 'string' ? Date.parse(task.nextRunAt) : NaN;
     const lastMs = task.lastRunAt ? Date.parse(task.lastRunAt) : NaN;
-    let next = Number.isFinite(lastMs) ? lastMs + stepMs : ctx.nowMs + stepMs;
+    let next = plannedMs > ctx.nowMs ? plannedMs : (Number.isFinite(lastMs) ? lastMs : ctx.nowMs) + stepMs;
     if (!Number.isFinite(next)) return [];
     if (next <= ctx.nowMs) {
       const skipped = Math.floor((ctx.nowMs - next) / stepMs) + 1;
@@ -461,12 +466,12 @@ export function computeNextNRuns(
     try {
       const cron = new Cron(parsed.expr, { timezone: tz });
       const out: string[] = [];
-      let prev = new Date(ctx.nowMs);
+      let cursor = ctx.nowMs;
       for (let i = 0; i < n; i++) {
-        const next = cron.nextRun(prev);
+        const next = nextCronAfter(cron, cursor);
         if (!next) break;
         out.push(next.toISOString());
-        prev = next;
+        cursor = next.getTime();
       }
       return out;
     } catch {

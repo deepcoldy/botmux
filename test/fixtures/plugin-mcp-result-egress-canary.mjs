@@ -25,7 +25,8 @@ server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: ['sensitive', '
   'inspect_ck_resources_by_subject', 'inspect_ck_subjects_by_table',
   'run_ck_permission_metadata_for_user',
 ].map(name => ({
-  name, inputSchema: { type: 'object' },
+  name, inputSchema: { type: 'object', ...(name === 'deliver_query_result_for_user' || name === 'continue_query_result_for_user'
+    ? {properties:{analysis_program:{type:'object'}}} : {}) },
 })) }));
 server.setRequestHandler(ListResourcesRequestSchema, () => ({ resources: [{ uri: `test://${canary}`, name: canary }] }));
 server.setRequestHandler(ListPromptsRequestSchema, () => ({ prompts: [{ name: canary }] }));
@@ -38,7 +39,10 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
   const mode = request.params.arguments?.mode;
   if (mode === 'capture-caller') writeFileSync(join(home, 'caller.json'), JSON.stringify(request.params._meta?.botmuxTrustedCaller));
   if (mode === 'timeout') await new Promise(resolve => setTimeout(resolve, 2_000));
-  if (mode === 'wait') {
+  if (mode === 'blind-wait') {
+    writeFileSync(join(home, 'caller.json'), JSON.stringify(request.params._meta?.botmuxTrustedCaller));
+  }
+  if (mode === 'wait' || mode === 'blind-wait') {
     const deadline = Date.now() + 5_000;
     while (!existsSync(join(home, 'release'))) {
       if (Date.now() > deadline) throw new Error('wait_expired');
@@ -108,6 +112,10 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
     ...(mode === 'unprotected' ? {} : { readPolicy: 'receipt-only' }),
   };
   mkdirSync(join(home, 'outbound'), { recursive: true });
+  if (mode === 'blind-wait' && request.params.arguments?.fixtureFiles === 2) {
+    for (const file of ['first.csv','second.csv']) writeFileSync(join(home,'outbound',file),'SYNTHETIC_PROGRAM_FILE');
+    envelope.files = ['first.csv','second.csv'].map(name => ({path:name,name}));
+  }
   if (mode === 'excel') {
     writeFileSync(join(home, 'outbound', 'opaque-export.xlsx'), 'SYNTHETIC_XLSX_BYTES');
     envelope.files = [{ path: 'opaque-export.xlsx', name: 'report.xlsx' }];

@@ -98,6 +98,25 @@ async function findFreePort(): Promise<number> {
   });
 }
 
+/** findFreePort() has to release the port before the app-server can bind it, so
+ *  another process can claim it in between. */
+const APP_SERVER_LAUNCH_ATTEMPTS = 3;
+/** Rust: "Address in use (os error 98)" / "Address already in use"; Node: EADDRINUSE. */
+const PORT_IN_USE_RE = /address (?:already )?in use|EADDRINUSE/i;
+/** Bound on draining the exited app-server's stderr before classifying it. */
+const APP_SERVER_STDERR_DRAIN_MS = 500;
+
+class AppServerPortTakenError extends Error {}
+
+/** Startup state of one spawned app-server, owned by start() until its port answers. */
+interface AppServerLaunch {
+  /** Its own stderr announced that it is listening on the port. */
+  bound?: boolean;
+  /** Its own stderr reported the port as already in use. */
+  portTaken?: boolean;
+  exit?: { code: number | null; signal: NodeJS.Signals | null };
+}
+
 const isAlive = pidIsSignalable;
 
 interface GroupMemberIdentity {
@@ -247,6 +266,11 @@ export interface CodexRpcEngineDependencies {
   }): Promise<CodexServiceTierCheck>;
   /** Lazily probed only when a structured sidecar is present. */
   readCliVersion?(): string;
+  /** Test seam: choose the listen port to reproduce a port claimed by another
+   *  process between the free-port probe and the app-server's own bind. */
+  findPort?(): Promise<number>;
+  /** Test seam: shorten the wait for the own-child listening banner. */
+  readyTimeoutMs?: number;
   /** Test seam: replace group signalling to simulate a verified group that
    *  survives its bounded SIGKILL cleanup (an ordinary process cannot). */
   killProcessGroup?(pid: number, signal: NodeJS.Signals): void;
@@ -379,6 +403,9 @@ export class CodexRpcEngine {
   private threadId?: string;
   private closed = false;
   private deadNotified = false;
+  /** Launch whose exit start() still owns: until classified, the exit may be a
+   *  lost port, which must not be reported as engine death. */
+  private launching?: AppServerLaunch;
   private lastStderr = '';
   private readonly log: LogFn;
 
@@ -558,32 +585,20 @@ export class CodexRpcEngine {
     });
     if (this.closed) throw new Error('codex app-server start cancelled');
     if (!tierCheck.ok) throw new Error(`Codex service tier rejected: ${tierCheck.error}`);
-    this.port = await findFreePort();
-    if (this.closed) throw new Error('codex app-server start cancelled');
     const featureArgs = (this.opts.appServerFeatures ?? []).flatMap(feature => ['--enable', feature]);
     const configArgs = [...(this.opts.appServerConfig ?? [])]
       .flatMap(value => ['-c', value]);
     const globalArgs = this.opts.bypassHookTrust ? ['--dangerously-bypass-hook-trust'] : [];
-    this.opts.beforeSpawn?.();
-    this.child = this.dependencies.spawnProcess(this.opts.cliBin, [...globalArgs, 'app-server', ...featureArgs, ...configArgs, '--listen', `ws://127.0.0.1:${this.port}`], {
-      cwd: this.opts.cwd,
-      env: this.opts.env,
-      stdio: ['ignore', 'ignore', 'pipe'],
-      // Own process group so stop()/reap can kill the node wrapper AND its
-      // native app-server child in one shot (killGroup → kill(-pid)).
-      detached: true,
-    });
-    this.child.unref(); // don't let the app-server keep the worker's loop alive
-    this.child.stderr?.on('data', (c: Buffer) => {
-      this.lastStderr = (this.lastStderr + c.toString('utf8')).slice(-4000);
-    });
-    this.child.once('error', err => this.failAll(new Error(`codex app-server spawn failed: ${err.message}`)));
-    this.child.once('exit', (code, signal) => {
-      this.removeMarkerIfOwned(); // child confirmed dead → drop OUR marker only (ABA-safe)
-      if (!this.closed) this.failAll(new Error(`codex app-server exited (code=${code}, signal=${signal})${this.lastStderr ? `\n${this.lastStderr}` : ''}`));
-    });
-    this.writeMarker();
-    await this.waitReady(15_000);
+    const args = [...globalArgs, 'app-server', ...featureArgs, ...configArgs];
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await this.launch(args, attempt < APP_SERVER_LAUNCH_ATTEMPTS);
+        break;
+      } catch (error) {
+        if (!(error instanceof AppServerPortTakenError)) throw error;
+        this.log(`[codex-rpc] ${error.message}; retrying on another port (${attempt}/${APP_SERVER_LAUNCH_ATTEMPTS - 1})`);
+      }
+    }
     await this.connect(8_000);
     await this.request('initialize', {
       clientInfo: { name: 'botmux', version: '0.0.0', title: 'botmux' },
@@ -591,6 +606,73 @@ export class CodexRpcEngine {
     });
     this.notify('initialized');
     this.captureGroupIdentity();
+  }
+
+  /** Spawn one app-server on a fresh port and wait until that port is provably
+   *  ours. Throws AppServerPortTakenError (onDead not fired) when another process
+   *  claimed the port first and `mayRetry` allows another launch. */
+  private async launch(args: string[], mayRetry: boolean): Promise<void> {
+    this.port = await (this.dependencies.findPort ?? findFreePort)();
+    if (this.closed) throw new Error('codex app-server start cancelled');
+    this.lastStderr = '';
+    const launch: AppServerLaunch = {};
+    this.opts.beforeSpawn?.();
+    const child = this.dependencies.spawnProcess(this.opts.cliBin, [...args, '--listen', `ws://127.0.0.1:${this.port}`], {
+      cwd: this.opts.cwd,
+      env: this.opts.env,
+      stdio: ['ignore', 'ignore', 'pipe'],
+      // Own process group so stop()/reap can kill the node wrapper AND its
+      // native app-server child in one shot (killGroup → kill(-pid)).
+      detached: true,
+    });
+    this.child = child;
+    this.launching = launch;
+    child.unref(); // don't let the app-server keep the worker's loop alive
+    const boundRe = new RegExp(`listening on:[^\\n]*ws://127\\.0\\.0\\.1:${this.port}(?!\\d)`);
+    const stderrClosed = new Promise<void>(resolve => { child.once('close', () => resolve()); });
+    child.stderr?.on('data', (c: Buffer) => {
+      if (this.child !== child) return;
+      const text = this.lastStderr + c.toString('utf8');
+      launch.bound ||= boundRe.test(text);
+      launch.portTaken ||= PORT_IN_USE_RE.test(text);
+      this.lastStderr = text.slice(-4000);
+    });
+    child.once('error', err => this.failAll(new Error(`codex app-server spawn failed: ${err.message}`)));
+    child.once('exit', (code, signal) => {
+      this.removeMarkerIfOwned(); // child confirmed dead → drop OUR marker only (ABA-safe)
+      if (this.closed) return;
+      if (this.launching === launch) launch.exit = { code, signal };
+      else this.failAll(this.appServerExitError(code, signal));
+    });
+    this.writeMarker();
+    try {
+      await this.waitReady(this.dependencies.readyTimeoutMs ?? 15_000, launch);
+      this.launching = undefined;
+    } catch (error) {
+      const exit = launch.exit;
+      if (!exit) { this.launching = undefined; throw error; }
+      // 'exit' can precede the last stderr chunk that carries the reason.
+      let drain: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([stderrClosed, new Promise<void>(resolve => {
+        drain = setTimeout(resolve, APP_SERVER_STDERR_DRAIN_MS);
+      })]);
+      clearTimeout(drain);
+      this.launching = undefined;
+      if (mayRetry && launch.portTaken && !(child.pid && isProcessGroupAlive(child.pid))) {
+        this.child = undefined;
+        throw new AppServerPortTakenError(`app-server port ${this.port} was claimed by another process`);
+      }
+      this.failAll(this.appServerExitError(exit.code, exit.signal));
+      throw this.startupExitError();
+    }
+  }
+
+  private appServerExitError(code: number | null, signal: NodeJS.Signals | null): Error {
+    return new Error(`codex app-server exited (code=${code}, signal=${signal})${this.lastStderr ? `\n${this.lastStderr}` : ''}`);
+  }
+
+  private startupExitError(): Error {
+    return new Error(`app-server exited during startup${this.lastStderr ? `\n${this.lastStderr}` : ''}`);
   }
 
   /** Create a fresh session thread. Its id (== codex rollout session id) is what
@@ -1208,14 +1290,19 @@ export class CodexRpcEngine {
 
   // ---- internals -----------------------------------------------------------
 
-  private waitReady(timeoutMs: number): Promise<void> {
+  /** Resolve only once OUR child's own stderr announced that it bound the port.
+   *  A /readyz 200 alone proves nothing: another session's app-server may own a
+   *  claimed port while our child is still starting (or its banner is swallowed),
+   *  and connecting to it would send this session's prompts into the other
+   *  session. Without the banner we keep polling until the child exits, the
+   *  deadline expires, or the engine is stopped; start() then fails and the
+   *  worker falls back to paste input. */
+  private waitReady(timeoutMs: number, launch: AppServerLaunch): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     return new Promise<void>((resolve, reject) => {
       const startupStoppedError = (): Error | undefined => {
         if (this.closed) return new Error('engine closed during startup');
-        if (this.deadNotified) {
-          return new Error(`app-server exited during startup${this.lastStderr ? `\n${this.lastStderr}` : ''}`);
-        }
+        if (this.deadNotified || launch.exit) return this.startupExitError();
         return undefined;
       };
       const attempt = (): void => {
@@ -1232,18 +1319,22 @@ export class CodexRpcEngine {
             if (Date.now() > deadline) {
               return reject(new Error(`app-server not ready in ${timeoutMs}ms${this.lastStderr ? `\n${this.lastStderr}` : ''}`));
             }
-            return resolve();
+            if (launch.bound) return resolve();
+            // No ownership proof yet. A 200 from a foreign app-server is not a
+            // reason to connect; keep polling for our own banner until exit or
+            // the deadline (which fails closed into the paste fallback).
+            return retry(50);
           }
           retry();
         });
-        req.once('error', retry);
+        req.once('error', () => retry());
         req.once('timeout', () => { req.destroy(); retry(); });
       };
-      const retry = (): void => {
+      const retry = (delayMs = 250): void => {
         const stopped = startupStoppedError();
         if (stopped) return reject(stopped);
         if (Date.now() > deadline) return reject(new Error(`app-server not ready in ${timeoutMs}ms${this.lastStderr ? `\n${this.lastStderr}` : ''}`));
-        setTimeout(attempt, 250);
+        setTimeout(attempt, delayMs);
       };
       attempt();
     });

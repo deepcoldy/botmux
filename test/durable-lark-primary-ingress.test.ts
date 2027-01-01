@@ -338,13 +338,14 @@ describe('durable Lark primary ingress', () => {
       eventType: 'lark.im.message.updated_v1',
       eventId: 'im.message.updated_v1:cli_test:evt_edit_1',
       partitionKey: 'lark-message-routing:cli_test:oc_chat',
+      authoritativeRecall: true,
       data: { event_id: 'evt_edit_1', message: { message_id: 'om_1', chat_id: 'oc_chat' } },
     })).resolves.toEqual({ kind: 'inserted' });
     expect(store.enqueueInboxWithLease).toHaveBeenCalledWith(expect.objectContaining({
       lease: expect.objectContaining({ epoch: 1 }),
       event: expect.objectContaining({
         eventId: 'im.message.updated_v1:cli_test:evt_edit_1',
-        payload: expect.objectContaining({ type: 'lark.im.message.updated_v1' }),
+        payload: expect.objectContaining({ type: 'lark.im.message.updated_v1', authoritativeRecall: true }),
       }),
     }));
     await ingress.stop();

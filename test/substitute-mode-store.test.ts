@@ -15,6 +15,9 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 
 import * as registry from '../src/bot-registry.js';
 import * as store from '../src/services/substitute-mode-store.js';
+import { migratePersonalSubstitute } from '../src/services/personal-substitute-migration.js';
+import { composeEffectiveSubstituteMode } from '../src/core/personal-substitute-runtime.js';
+import { readGlobalConfig, writePersonalSubstituteConfig } from '../src/global-config.js';
 
 async function freshModules() {
   registry.__testOnly_resetBotRegistry();
@@ -371,6 +374,74 @@ describe('substitute-mode store', () => {
     expect(readConfig()).not.toHaveProperty('substituteTopicSessions');
     expect(reloaded.registry.getBot('app_default').config.substituteIntentPlugin).toBeUndefined();
     expect(reloaded.registry.getBot('app_default').config.substituteTopicSessions).toBeUndefined();
+  });
+
+  it('preserves omitted legacy fields from the latest locked block and still allows explicit store cleanup', async () => {
+    writeConfig({
+      substituteMode: {
+        enabled: true, targets: [{ openId: 'ou_owner' }],
+        replyAsOwner: true, readOnlyTools: true, ownerSendSignature: '— legacy',
+      },
+    });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    const saved = await store.updateBotSubstituteMode('app_default', {
+      enabled: true, targets: [{ openId: 'ou_owner' }], keywords: ['after'],
+    });
+    expect(saved).toMatchObject({ ok: true, substituteMode: {
+      replyAsOwner: true, readOnlyTools: true, ownerSendSignature: '— legacy', keywords: ['after'],
+    } });
+    expect(readConfig().substituteMode).toMatchObject({
+      replyAsOwner: true, readOnlyTools: true, ownerSendSignature: '— legacy',
+    });
+
+    const cleared = await store.updateBotSubstituteMode('app_default', {
+      enabled: true, targets: [{ openId: 'ou_owner' }],
+      replyAsOwner: false, readOnlyTools: false, ownerSendSignature: '',
+    });
+    expect(cleared.ok).toBe(true);
+    for (const key of ['replyAsOwner', 'readOnlyTools', 'ownerSendSignature']) {
+      expect(readConfig().substituteMode).not.toHaveProperty(key);
+      expect(registry.getBot('app_default').config.substituteMode).not.toHaveProperty(key);
+    }
+  });
+
+  it('does not resurrect owner delivery when an old editor saves after migration and global disable', async () => {
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', `${configPath}.global.json`);
+    writeConfig({
+      larkAppId: 'cli_default',
+      substituteMode: {
+        enabled: true, targets: [{ openId: 'ou_owner' }],
+        replyAsOwner: true, readOnlyTools: true, ownerSendSignature: '— legacy',
+      },
+    });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    const migrated = await migratePersonalSubstitute({ targetBotAppId: 'cli_default' });
+    expect(migrated.failed).toEqual([]);
+    expect(readConfig().substituteMode).not.toHaveProperty('replyAsOwner');
+
+    // The new editor omits read-only legacy fields. The locked store must read
+    // the post-migration state rather than any props captured before migration.
+    const saved = await store.updateBotSubstituteMode('cli_default', {
+      enabled: true, targets: [{ openId: 'ou_owner' }], keywords: ['after-migration'],
+    });
+    expect(saved.ok).toBe(true);
+    expect(readConfig().substituteMode).toMatchObject({
+      keywords: ['after-migration'], readOnlyTools: true, ownerSendSignature: '— legacy',
+    });
+    expect(readConfig().substituteMode).not.toHaveProperty('replyAsOwner');
+
+    writePersonalSubstituteConfig({ ...migrated.config, enabled: false });
+    const effective = composeEffectiveSubstituteMode(
+      'cli_default', readConfig().substituteMode,
+      readGlobalConfig({ fresh: true }).personalSubstitute,
+      registry.getBot('cli_default').config,
+    );
+    expect(effective?.replyAsOwner).not.toBe(true);
+    expect(effective?.keywords).toEqual(['after-migration']);
   });
 
   it('rejects a forged intent plugin id instead of persisting it', async () => {

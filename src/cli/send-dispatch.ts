@@ -8,7 +8,14 @@ import {
 export { normalizeInteractiveCardInput, type NormalizedInteractiveCardResult } from '../core/interactive-card-input.js';
 import type { ManagedHookOrigin } from '../services/hook-runner.js';
 import type { OutboundMessageOptions, UploadFileOptions } from '../im/lark/client.js';
+import { getLarkGatePriorAttemptErrors } from '../im/lark/api-gate.js';
+import {
+  isLarkOutboundCancelledError,
+  isLarkTransportDisabledError,
+  wireRejectionMayHaveCommitted,
+} from '../im/lark/outbound-cancel.js';
 import type { GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
+import type { ReplyAttachmentOutcome } from '../services/reply-delivery-store.js';
 
 export type SendMessageFn = (
   larkAppId: string,
@@ -101,16 +108,32 @@ export function validateSlashSend(raw: string): SlashSendValidation {
   return { ok: true, command };
 }
 
+export type AttachmentDispatchMeta = {
+  uuid?: string;
+  onPossibleCommit: () => void;
+  /** Optional hook allowing primaryDispatch (e.g. TurnSendLedger) to report the
+   *  authoritative wire UUID actually sent on the wire. */
+  reportUuid?: (uuid: string) => void;
+};
+
+function attachmentDispatchMayHaveCommitted(err: unknown, possibleCommitSignaled: boolean): boolean {
+  if (possibleCommitSignaled) return true;
+  return getLarkGatePriorAttemptErrors(err).some(wireRejectionMayHaveCommitted);
+}
+
 export type SendFileAttachmentsDeps = {
   uploadFile: (appId: string, path: string, opts?: UploadFileOptions) => Promise<string>;
-  dispatch: (content: string, msgType: string) => Promise<string>;
+  dispatch: (content: string, msgType: string, meta?: AttachmentDispatchMeta) => Promise<string>;
   beforeEffect?: () => void | Promise<void>;
-  onResult?: (index: number, outcome: { messageId: string } | { failed: true }) => void | Promise<void>;
+  uuidForIndex?: (index: number) => string | undefined;
+  trackDispatchCommit?: boolean;
+  onResult?: (index: number, outcome: ReplyAttachmentOutcome) => void | Promise<void>;
 };
 
 export type SendFileAttachmentsResult = {
-  sent: string[];                              // message ids of delivered attachments
-  failed: { path: string; error: string }[];  // attachments that failed to upload/send
+  sent: string[];                                                      // message ids of delivered attachments
+  failed: { path: string; error: string; notAttempted?: true }[];      // attachments definitely NOT sent
+  uncertain?: { path: string; error: string; uuid?: string }[];        // wire POST may have committed; do NOT blindly resend
   trackingErrors?: { index: number; error: string }[];
 };
 
@@ -128,25 +151,68 @@ export async function sendFileAttachments(
   files: readonly string[],
 ): Promise<SendFileAttachmentsResult> {
   const sent: string[] = [];
-  const failed: { path: string; error: string }[] = [];
+  const failed: { path: string; error: string; notAttempted?: true }[] = [];
+  const uncertain: { path: string; error: string; uuid?: string }[] = [];
   const trackingErrors: { index: number; error: string }[] = [];
+  const uploadOpts: UploadFileOptions = deps.beforeEffect
+    ? { msgType: 'file', beforeWrite: deps.beforeEffect }
+    : { msgType: 'file' };
+  const passMeta = deps.trackDispatchCommit === true || deps.uuidForIndex !== undefined;
+  let cancelledError: string | undefined;
   for (const [index, fp] of files.entries()) {
-    let outcome: { messageId: string } | { failed: true };
+    if (cancelledError !== undefined) {
+      failed.push({ path: fp, error: cancelledError, notAttempted: true });
+      try { await deps.onResult?.(index, { failed: true }); }
+      catch (error) { trackingErrors.push({ index, error: error instanceof Error ? error.message : String(error) }); }
+      continue;
+    }
+    let outcome: ReplyAttachmentOutcome;
+    let uploadStarted = false;
+    let dispatchStarted = false;
+    let itemMayHaveCommitted = false;
+    const itemUuid = deps.uuidForIndex?.(index);
     try {
       await deps.beforeEffect?.();
-      const fileKey = await deps.uploadFile(appId, fp, { msgType: 'file' });
+      uploadStarted = true;
+      const fileKey = await deps.uploadFile(appId, fp, uploadOpts);
       await deps.beforeEffect?.();
-      const messageId = await deps.dispatch(JSON.stringify({ file_key: fileKey }), 'file');
+      const content = JSON.stringify({ file_key: fileKey });
+      dispatchStarted = true;
+      const messageId = passMeta
+        ? await deps.dispatch(content, 'file', {
+            ...(itemUuid ? { uuid: itemUuid } : {}),
+            onPossibleCommit: () => { itemMayHaveCommitted = true; },
+          })
+        : await deps.dispatch(content, 'file');
       sent.push(messageId);
       outcome = { messageId };
     } catch (err: unknown) {
-      failed.push({ path: fp, error: describeSendFailure(err) });
-      outcome = { failed: true };
+      const errorText = describeSendFailure(err);
+      const isCancelled = isLarkOutboundCancelledError(err) || isLarkTransportDisabledError(err);
+      if (dispatchStarted && attachmentDispatchMayHaveCommitted(err, itemMayHaveCommitted)) {
+        uncertain.push({ path: fp, error: errorText, ...(itemUuid ? { uuid: itemUuid } : {}) });
+        outcome = { unknown: true, ...(itemUuid ? { uuid: itemUuid } : {}) };
+      } else {
+        failed.push({
+          path: fp,
+          error: errorText,
+          ...(!uploadStarted && isCancelled ? { notAttempted: true as const } : {}),
+        });
+        outcome = { failed: true };
+      }
+      if (isCancelled) {
+        cancelledError = errorText;
+      }
     }
     try { await deps.onResult?.(index, outcome); }
     catch (error) { trackingErrors.push({ index, error: error instanceof Error ? error.message : String(error) }); }
   }
-  return { sent, failed, ...(trackingErrors.length ? { trackingErrors } : {}) };
+  return {
+    sent,
+    failed,
+    ...(uncertain.length ? { uncertain } : {}),
+    ...(trackingErrors.length ? { trackingErrors } : {}),
+  };
 }
 
 const VIDEO_EXTENSIONS = new Set(['.mp4']);
@@ -262,26 +328,33 @@ export function validateVideoAttachments(
 
 export type SendVideoAttachmentsDeps = {
   uploadFile: (appId: string, path: string, opts?: UploadFileOptions) => Promise<string>;
-  uploadImage: (appId: string, path: string) => Promise<string>;
-  dispatch: (content: string, msgType: string) => Promise<string>;
+  uploadImage: (
+    appId: string,
+    path: string,
+    opts?: { sensitive?: boolean; signal?: AbortSignal; beforeWrite?: () => void | Promise<void> },
+  ) => Promise<string>;
+  dispatch: (content: string, msgType: string, meta?: AttachmentDispatchMeta) => Promise<string>;
   // Optional: dispatch used for the FIRST successfully-sent video only. A
   // pure-video send (no text/card primary) has no other message to carry the
   // quote/reply chain, so its first media message must go through the primary
   // dispatch (which applies the chat-scope quoteTargetId) to stay consistent
   // with card/file/image sends. Later videos remain best-effort via `dispatch`.
   // Omitted for secondary sends (card is already the primary) → all use `dispatch`.
-  primaryDispatch?: (content: string, msgType: string) => Promise<string>;
+  primaryDispatch?: (content: string, msgType: string, meta?: AttachmentDispatchMeta) => Promise<string>;
   /** Optional hard cap checked before any upload/dispatch. Managed VC pure-video
    * replies set this to one because only the primary media message has a durable
    * action/provider identity; later bare media sends would duplicate on replay. */
   maxMessages?: number;
   beforeEffect?: () => void | Promise<void>;
-  onResult?: (index: number, outcome: { messageId: string } | { failed: true }) => void | Promise<void>;
+  uuidForIndex?: (index: number) => string | undefined;
+  trackDispatchCommit?: boolean;
+  onResult?: (index: number, outcome: ReplyAttachmentOutcome) => void | Promise<void>;
 };
 
 export type SendVideoAttachmentsResult = {
   sent: string[];
-  failed: { path: string; coverPath: string; error: string }[];
+  failed: { path: string; coverPath: string; error: string; notAttempted?: true }[];
+  uncertain?: { path: string; coverPath: string; error: string; uuid?: string }[];
   trackingErrors?: { index: number; error: string }[];
 };
 
@@ -296,42 +369,102 @@ export async function sendVideoAttachments(
     );
   }
   const sent: string[] = [];
-  const failed: { path: string; coverPath: string; error: string }[] = [];
+  const failed: { path: string; coverPath: string; error: string; notAttempted?: true }[] = [];
+  const uncertain: { path: string; coverPath: string; error: string; uuid?: string }[] = [];
   const trackingErrors: { index: number; error: string }[] = [];
   // The first video that actually goes out uses `primaryDispatch` (quote chain);
-  // every later one uses plain `dispatch`. Tracked on success only, so if the
-  // first video's upload fails the next one inherits the primary slot.
+  // every later one uses plain `dispatch`. Tracked on success (or commit-unknown
+  // primary dispatch), so if the first video's upload fails the next one inherits
+  // the primary slot, while an uncertain primary never duplicates the primary slot.
   let primaryUsed = false;
+  const videoUploadOpts: UploadFileOptions = deps.beforeEffect
+    ? { msgType: 'media', beforeWrite: deps.beforeEffect }
+    : { msgType: 'media' };
+  const passMeta = deps.trackDispatchCommit === true || deps.uuidForIndex !== undefined;
+  let cancelledError: string | undefined;
   for (const [index, video] of videos.entries()) {
-    let outcome: { messageId: string } | { failed: true };
+    if (cancelledError !== undefined) {
+      failed.push({
+        path: video.videoPath,
+        coverPath: video.coverPath,
+        error: cancelledError,
+        notAttempted: true,
+      });
+      try { await deps.onResult?.(index, { failed: true }); }
+      catch (error) { trackingErrors.push({ index, error: error instanceof Error ? error.message : String(error) }); }
+      continue;
+    }
+    let outcome: ReplyAttachmentOutcome;
+    let uploadStarted = false;
+    let dispatchStarted = false;
+    let itemMayHaveCommitted = false;
+    const usePrimary = !primaryUsed && Boolean(deps.primaryDispatch);
+    let effectiveUuid = usePrimary ? undefined : deps.uuidForIndex?.(index);
     try {
       await deps.beforeEffect?.();
-      const fileKey = await deps.uploadFile(appId, video.videoPath, { msgType: 'media' });
+      uploadStarted = true;
+      const fileKey = await deps.uploadFile(appId, video.videoPath, videoUploadOpts);
       await deps.beforeEffect?.();
-      const imageKey = await deps.uploadImage(appId, video.coverPath);
+      const imageKey = deps.beforeEffect
+        ? await deps.uploadImage(appId, video.coverPath, { beforeWrite: deps.beforeEffect })
+        : await deps.uploadImage(appId, video.coverPath);
       const content = JSON.stringify({
         file_key: fileKey,
         image_key: imageKey,
         duration: video.durationMs,
       });
-      const send = (!primaryUsed && deps.primaryDispatch) ? deps.primaryDispatch : deps.dispatch;
+      const send = usePrimary ? deps.primaryDispatch! : deps.dispatch;
       await deps.beforeEffect?.();
-      const messageId = await send(content, 'media');
+      dispatchStarted = true;
+      const messageId = passMeta
+        ? await send(content, 'media', {
+            ...(effectiveUuid ? { uuid: effectiveUuid } : {}),
+            onPossibleCommit: () => { itemMayHaveCommitted = true; },
+            reportUuid: reported => { if (reported) effectiveUuid = reported; },
+          })
+        : await send(content, 'media');
       primaryUsed = true;
       sent.push(messageId);
       outcome = { messageId };
     } catch (err: unknown) {
-      failed.push({
-        path: video.videoPath,
-        coverPath: video.coverPath,
-        error: describeSendFailure(err),
-      });
-      outcome = { failed: true };
+      const errorText = describeSendFailure(err);
+      const isCancelled = isLarkOutboundCancelledError(err) || isLarkTransportDisabledError(err);
+      if (dispatchStarted && attachmentDispatchMayHaveCommitted(err, itemMayHaveCommitted)) {
+        if (usePrimary) {
+          primaryUsed = true;
+          // Primary video outcome is unknown on the wire: stop immediately so a
+          // later secondary video can never be promoted to primary messageId.
+          cancelledError = errorText;
+        }
+        uncertain.push({
+          path: video.videoPath,
+          coverPath: video.coverPath,
+          error: errorText,
+          ...(effectiveUuid ? { uuid: effectiveUuid } : {}),
+        });
+        outcome = { unknown: true, ...(effectiveUuid ? { uuid: effectiveUuid } : {}) };
+      } else {
+        failed.push({
+          path: video.videoPath,
+          coverPath: video.coverPath,
+          error: errorText,
+          ...(!uploadStarted && isCancelled ? { notAttempted: true as const } : {}),
+        });
+        outcome = { failed: true };
+      }
+      if (isCancelled) {
+        cancelledError = errorText;
+      }
     }
     try { await deps.onResult?.(index, outcome); }
     catch (error) { trackingErrors.push({ index, error: error instanceof Error ? error.message : String(error) }); }
   }
-  return { sent, failed, ...(trackingErrors.length ? { trackingErrors } : {}) };
+  return {
+    sent,
+    failed,
+    ...(uncertain.length ? { uncertain } : {}),
+    ...(trackingErrors.length ? { trackingErrors } : {}),
+  };
 }
 
 export type DispatchPrimaryOptions = {
@@ -356,6 +489,8 @@ export type DispatchPrimaryOptions = {
   beforeQuoteFallback?: () => void | Promise<void>;
   /** Passed into the transport gate, including its queued retries. */
   beforeWrite?: () => void | Promise<void>;
+  /** Invoked when a wire message POST succeeds or ends in a commit-unknown outcome. */
+  onPossibleCommit?: () => void;
   /** Revalidate managed authority immediately before each provider call. */
   beforeEffect?: () => void | Promise<void>;
   onQuoteWithdrawn?: (messageId: string) => void;
@@ -380,7 +515,7 @@ export async function dispatchPrimaryMessage(
     };
   }
 
-  const hookOptions: OutboundMessageOptions | undefined = opts.suppressHook || opts.beforeHook || opts.groupContextAuthorOrigin || opts.beforeWrite
+  const hookOptions: OutboundMessageOptions | undefined = opts.suppressHook || opts.beforeHook || opts.groupContextAuthorOrigin || opts.beforeWrite || opts.onPossibleCommit
     ? {
         ...(opts.suppressHook ? { suppressHook: true } : opts.beforeHook ? {
           beforeHook: opts.beforeHook,
@@ -388,6 +523,7 @@ export async function dispatchPrimaryMessage(
         } : {}),
         ...(opts.groupContextAuthorOrigin ? { groupContextAuthorOrigin: opts.groupContextAuthorOrigin } : {}),
         ...(opts.beforeWrite ? { beforeWrite: opts.beforeWrite } : {}),
+        ...(opts.onPossibleCommit ? { onPossibleCommit: opts.onPossibleCommit } : {}),
       }
     : undefined;
   try {

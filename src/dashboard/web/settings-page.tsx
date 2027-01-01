@@ -2004,17 +2004,52 @@ function focusSettingsTarget(sectionId: string, fieldTitle: string | null): void
   // 必须让导航锁定该区块，避免同屏其他列在长收敛后抢走高亮。
   window.dispatchEvent(new CustomEvent(SETTINGS_NAV_INTENT_EVENT, { detail: sectionId }));
   let target: HTMLElement = section;
+  let title: HTMLElement | undefined;
   if (fieldTitle) {
-    const title = [...section.querySelectorAll<HTMLElement>('.ui-field-title-text')]
+    title = [...section.querySelectorAll<HTMLElement>('.ui-field-title-text')]
       .find(el => el.textContent?.trim() === fieldTitle);
     const row = title?.closest<HTMLElement>('.toggle-row, .settings-field-row, .settings-subfield') ?? title;
     if (row) target = row;
   }
-  target.scrollIntoView({ behavior: 'smooth', block: target === section ? 'start' : 'center' });
+  // 字段可能收在默认关闭的模态弹窗里（如 AI 分身高级设置）：DOM 里能查到标题，
+  // 但 closed <dialog> 不渲染，直接滚动/闪烁用户看不到。先点关联的打开按钮，等弹窗
+  // 真正 showModal 后再定位。
+  const dialog = title?.closest<HTMLDialogElement>('dialog');
+  if (dialog && !dialog.open) {
+    const opener = dialog.id
+      ? section.querySelector<HTMLButtonElement>(`button[aria-controls="${dialog.id}"]`)
+      : null;
+    if (opener) {
+      opener.click();
+      revealRowAfterDialogOpen(dialog, target);
+      return;
+    }
+  }
+  flashSettingsTarget(target, target === section ? 'start' : 'center');
+}
+
+function flashSettingsTarget(target: HTMLElement, block: ScrollLogicalPosition): void {
+  target.scrollIntoView({ behavior: 'smooth', block });
   target.classList.remove('palette-target-flash');
   void target.offsetWidth;
   target.classList.add('palette-target-flash');
   window.setTimeout(() => target.classList.remove('palette-target-flash'), 2_400);
+}
+
+/** 等待受控 <dialog> 完成 showModal（React effect 可能晚一帧），再滚动闪烁目标行。 */
+function revealRowAfterDialogOpen(dialog: HTMLDialogElement, target: HTMLElement): void {
+  let attempts = 0;
+  const tick = (): void => {
+    if (dialog.open) {
+      window.requestAnimationFrame(() => flashSettingsTarget(target, 'center'));
+      return;
+    }
+    // 按钮被禁用（保存/迁移进行中）或打开失败时不再无限轮询。
+    attempts += 1;
+    if (attempts >= 100) return;
+    window.setTimeout(tick, 50);
+  };
+  tick();
 }
 
 /**

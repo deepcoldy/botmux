@@ -214,6 +214,19 @@ export function createInputCaptureRuntime(options: InputCaptureOptions) {
       if (bindings.length > 1) throw terminalCaptureRejection('input_capture_anchor_conflict');
       return bindings[0]?.anchor;
     },
+    /** Read-only check for whether any active binding in this chat could accept a message from this sender. */
+    hasActiveBindingForSender(chatId: string, senderOpenId: string, sentAt?: number): boolean {
+      if (!chatId || !valid(senderOpenId)) return false;
+      const { state } = store.readIndexed();
+      return state.bindings.some(binding => {
+        if (!binding.active || binding.chatId !== chatId || binding.ownerOpenId !== senderOpenId) return false;
+        const registeredAt = Date.parse(binding.createdAt);
+        if (sentAt !== undefined && Number.isFinite(sentAt)
+          && Number.isFinite(registeredAt)
+          && sentAt + INPUT_CAPTURE_CLOCK_SKEW_MS < registeredAt) return false;
+        return true;
+      });
+    },
     capture(event: { messageId: string; chatId: string; anchor: string; senderOpenId: string; threadId?: string;
       memberUnionId?: string; text: string; attachments?: CaptureAttachment[]; botSender: boolean;
       /** 消息的发送时间（毫秒）。补收和重推会把旧消息送到登记之后。 */

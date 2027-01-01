@@ -246,6 +246,61 @@ export function verifyTerminalWakeProof(
   return provided.length === wanted.length && timingSafeEqual(provided, wanted);
 }
 
+export const TERMINAL_OWNER_DM_PROOF_HEADER = 'x-botmux-owner-dm-proof';
+const OWNER_DM_PROOF_DOMAIN = 'botmux-terminal-owner-dm-v1\0';
+const OWNER_DM_PROOF_TTL_MS = 60_000;
+
+function ownerDmMac(secret: string, sessionId: string, turnId: string, ownerUnionId: string,
+  capability: 'controlled' | 'owner' | 'readonly', issuedAt: string): string {
+  return createHmac('sha256', secret)
+    .update(OWNER_DM_PROOF_DOMAIN)
+    .update(sessionId)
+    .update('\0')
+    .update(turnId)
+    .update('\0')
+    .update(ownerUnionId)
+    .update('\0')
+    .update(capability)
+    .update('\0')
+    .update(issuedAt)
+    .digest('base64url');
+}
+
+/** First-replica proof for a token-free personal owner-DM terminal link. The
+ * peer re-mints its own loopback grant only after validating this exact tuple. */
+export function signPersonalOwnerDmProof(
+  secret: string,
+  input: { sessionId: string; turnId: string; ownerUnionId: string; capability: 'controlled' | 'owner' | 'readonly' },
+  now = Date.now(),
+): string | null {
+  const { sessionId, turnId, ownerUnionId, capability } = input;
+  if (!secret || !sessionId || sessionId.length > 512 || !turnId || turnId.length > 512
+    || !ownerUnionId.startsWith('on_') || ownerUnionId.length > 512 || /[\r\n\0]/.test(`${sessionId}${turnId}${ownerUnionId}`)
+    || !Number.isSafeInteger(now) || now < 0) return null;
+  const issuedAt = String(now);
+  return `${issuedAt}.${ownerDmMac(secret, sessionId, turnId, ownerUnionId, capability, issuedAt)}`;
+}
+
+export function verifyPersonalOwnerDmProof(
+  secret: string,
+  input: { sessionId: string; turnId: string; ownerUnionId: string; capability?: 'controlled' | 'owner' | 'readonly' },
+  proof: string | string[] | undefined,
+  now = Date.now(),
+): 'controlled' | 'owner' | 'readonly' | false {
+  if (!secret || typeof proof !== 'string' || proof.length > 128) return false;
+  const match = /^(\d{1,16})\.([A-Za-z0-9_-]{43})$/.exec(proof);
+  if (!match || !input.sessionId || !input.turnId || !input.ownerUnionId) return false;
+  const issuedAt = Number(match[1]);
+  if (!Number.isSafeInteger(issuedAt) || Math.abs(now - issuedAt) > OWNER_DM_PROOF_TTL_MS) return false;
+  const provided = Buffer.from(match[2], 'utf8');
+  for (const capability of input.capability ? [input.capability] : ['owner', 'readonly', 'controlled'] as const) {
+    const expected = ownerDmMac(secret, input.sessionId, input.turnId, input.ownerUnionId, capability, match[1]);
+    const wanted = Buffer.from(expected, 'utf8');
+    if (provided.length === wanted.length && timingSafeEqual(provided, wanted) && provided.equals(wanted)) return capability;
+  }
+  return false;
+}
+
 export function verifyTerminalControlGrant(
   secret: string,
   token: string | string[] | undefined,

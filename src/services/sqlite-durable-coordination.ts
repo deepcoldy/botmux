@@ -1084,13 +1084,16 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
     });
   }
 
-  async readInboxOrderingKey(eventId: string): Promise<{ orderingKey: string | null } | undefined> {
+  async readInboxOrderingKey(eventId: string): Promise<{ orderingKey: string | null; partitionKey?: string } | undefined> {
     nonempty(eventId, 'eventId');
     const row = this.db.prepare(
-      `SELECT NULLIF(json_extract(payload_json, '$.orderingKey'), '') AS ordering_key
+      `SELECT NULLIF(json_extract(payload_json, '$.orderingKey'), '') AS ordering_key, partition_key
          FROM durable_inbox WHERE event_id = ?`,
-    ).get(eventId) as { ordering_key: string | null } | undefined;
-    return row ? { orderingKey: typeof row.ordering_key === 'string' ? row.ordering_key : null } : undefined;
+    ).get(eventId) as { ordering_key: string | null; partition_key: string } | undefined;
+    return row ? {
+      orderingKey: typeof row.ordering_key === 'string' ? row.ordering_key : null,
+      partitionKey: row.partition_key,
+    } : undefined;
   }
 
   async readInboxStatus(eventId: string): Promise<DurableInboxStatus | undefined> {

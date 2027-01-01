@@ -1839,7 +1839,8 @@ export function SchedulesPage() {
     botAppId: '',
     sort: 'next_run',
   });
-  const [pending, setPending] = useState<string | null>(null);
+  const actionsInFlight = useRef(new Set<string>());
+  const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
   const [feedback, setFeedback] = useState<Record<string, ActionFeedback>>({});
   const feedbackTimers = useRef(new Map<string, number>());
   const [formOpen, setFormOpen] = useState(false);
@@ -1976,6 +1977,24 @@ export function SchedulesPage() {
   }
 
   async function runAction(s: ScheduleRow, op: ScheduleAction): Promise<void> {
+    // Claim before a confirmation or render. Starting a different row must
+    // not let a second click dispatch this one while its receipt is in flight.
+    const key = `${s.id}:${op}`;
+    if (actionsInFlight.current.has(key) || (op === 'run' && batchInFlightRef.current)) return;
+    actionsInFlight.current.add(key);
+    try {
+      await submitAction(s, op, key);
+    } finally {
+      actionsInFlight.current.delete(key);
+      setPending(current => {
+        const next = new Set(current);
+        next.delete(key);
+        return next;
+      });
+    }
+  }
+
+  async function submitAction(s: ScheduleRow, op: ScheduleAction, key: string): Promise<void> {
     let confirmRunId: string | undefined;
     if (s.wecom && op === 'run' && s.lastError === 'wecom_schedule_delivery_uncertain') {
       if (!s.wecom.lastRunId) {
@@ -1995,10 +2014,9 @@ export function SchedulesPage() {
       // refreshed while the dialog was open.
       confirmRunId = s.wecom.lastRunId;
     }
-    const key = `${s.id}:${op}`;
     const startedAt = performance.now();
     let nextFeedback: ActionFeedback = 'success';
-    setPending(key);
+    setPending(current => new Set(current).add(key));
     try {
       const r = await changeSchedule(s, op, confirmRunId);
       const receipt = await readScheduleMutationReceipt(r);
@@ -2020,7 +2038,6 @@ export function SchedulesPage() {
         if (remaining > 0) await delay(remaining);
       }
       showFeedback(key, nextFeedback);
-      setPending(cur => cur === key ? null : cur);
     }
   }
 
@@ -2077,6 +2094,8 @@ export function SchedulesPage() {
     let skippedRunCount = 0;
     if (op === 'run') {
       const { runnable, skipped } = filterBatchRunnableSchedules(selectedRows);
+      // Don't silently drop part of the user's batch or repeat a manual run.
+      if (runnable.some(s => actionsInFlight.current.has(`${s.id}:run`))) return;
       targets = runnable;
       skippedRunCount = skipped.length;
     } else if (op === 'resume') {
@@ -2229,8 +2248,6 @@ export function SchedulesPage() {
       confirmLabel: tr('schedules.delete'),
     });
     if (!ok) return;
-    const key = `${s.id}:delete`;
-    setPending(key);
     try {
       const r = await changeSchedule(s, 'delete');
       const receipt = await readScheduleMutationReceipt(r);
@@ -2247,7 +2264,6 @@ export function SchedulesPage() {
       toast(tr('schedules.mutationUnconfirmed'), { kind: 'warning' });
     } finally {
       if (s.wecom) void wecom.refresh();
-      setPending(cur => cur === key ? null : cur);
     }
   }
 
@@ -2569,7 +2585,8 @@ export function SchedulesPage() {
                 type="button"
                 className="schedule-action-button"
                 data-batch-op="run"
-                disabled={batchBusy || selectedRunnableCount === 0}
+                disabled={batchBusy || selectedRunnableCount === 0
+                  || selectedRunnablePartition.runnable.some(s => pending.has(`${s.id}:run`))}
                 onClick={() => void handleBatchAction('run')}
               >
                 {uxCopy.batchRun(selectedRunnableCount)}
@@ -2629,8 +2646,8 @@ export function SchedulesPage() {
                     schedule={s}
                     scheduleTimeZone={s.wecom?.timeZone ?? scheduleTimeZone}
                     resolveLabel={scheduleLabelResolver}
-                    runPending={pending === runKey}
-                    togglePending={pending === toggleKey}
+                    runPending={pending.has(runKey)}
+                    togglePending={pending.has(toggleKey)}
                     runFeedback={feedback[runKey] ?? null}
                     toggleFeedback={feedback[toggleKey] ?? null}
                     selected={selectedIds.has(selectionKey(s))}

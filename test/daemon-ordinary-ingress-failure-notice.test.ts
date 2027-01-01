@@ -1729,7 +1729,7 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
     }
   });
 
-  it('creates an independent bot task without addressing the proposer bot in the child root', async () => {
+  it.each(['请另开任务处理', '请更新任务 t8ed2 的进展。'])('creates an independent bot task while busy without addressing the proposer: %s', async body => {
     const previousXpi = process.env.BOTMUX_XPI_ENABLED;
     process.env.BOTMUX_XPI_ENABLED = 'true';
     const anchor = 'om_thread_xpi_bot_independent';
@@ -1750,7 +1750,7 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
       await handleThreadReply(
         makeBotEventData(
           'om_bot_independent_choice',
-          '请另开任务处理\n[botmux-as:v1:independent]',
+          `${body}\n[botmux-as:v1:independent]`,
           anchor,
         ),
         makeCtx(anchor, 'om_bot_independent_choice'),

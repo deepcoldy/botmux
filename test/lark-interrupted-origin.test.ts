@@ -21,6 +21,7 @@ import {
   initWorkerPool,
   setActiveSessionsRegistry,
   forkWorker,
+  latestUnsettledAcceptedInput,
   sendWorkerInput,
   resumeTurnNotices,
   __testOnly_resetTurnTerminalReportingClis,
@@ -30,10 +31,12 @@ import { pendingStartingCardPublication } from '../src/core/starting-card-public
 import {
   codexAppSupersededHeadMatchesSuccessor,
   hasSupersededSameConversationFollowUpWithStores,
+  isSupersededFinalDeliveryEligible,
   sameTurnConversation,
   scopeCodexAppSteerPolicyForSession,
 } from '../src/core/superseded-turn-origin.js';
-import { samePrivateReplySender } from '../src/core/turn-absorption.js';
+import { samePrivateReplySender, syncTurnDeliverySinkFromLedger } from '../src/core/turn-absorption.js';
+import { inheritTriggerReplyAnchor } from '../src/core/trigger-final-suppression.js';
 import { replyCardKey, updateTurnReplyCard } from '../src/core/turn-reply-card.js';
 import { TurnReplyCardStore, type ReplyCardPhase } from '../src/services/turn-reply-card.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
@@ -93,7 +96,12 @@ let cotRequests: Array<{
   method: string;
   url: string;
   params?: Record<string, unknown>;
-  data?: { events?: Array<{ event_type: string; content: string }>; status?: string };
+  data?: {
+    cot_id?: string;
+    message_id?: string;
+    events?: Array<{ event_type: string; content: string }>;
+    status?: string;
+  };
 }>;
 let patchedCards: Array<{ messageId: string; content: string }>;
 
@@ -132,6 +140,18 @@ async function waitForCardPhase(ds: DaemonSession, turnId: string, phase: ReplyC
 async function waitForStartupReply(turnId: string) {
   await vi.waitFor(() => {
     expect(postedReplies.some(r => r.turnId === turnId && r.msgType === 'interactive'), turnId).toBe(true);
+  }, { timeout: 3_000, interval: 20 });
+}
+
+// A follow-up can have its own bubble. Match the terminal request to the
+// bubble that actually published RUN_STARTED for the interrupted turn.
+async function waitForCotStart(turnId: string) {
+  return vi.waitFor(() => {
+    const start = cotRequests.find(req => req.data?.events?.some(
+      ev => ev.event_type === 'RUN_STARTED' && JSON.parse(ev.content).runId === turnId,
+    ))?.data;
+    if (!start?.cot_id || !start.message_id) throw new Error(`Missing RUN_STARTED bubble for ${turnId}`);
+    return { cotId: start.cot_id, messageId: start.message_id };
   }, { timeout: 3_000, interval: 20 });
 }
 
@@ -514,7 +534,8 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       turnId: 'om_codex_a',
       entries: [{ kind: 'tool_call', id: 'tc1', name: 'read', args: '{}' }],
     }, 'unified');
-    await drainAsync();
+    await waitForStartupReply('om_codex_a');
+    const bubble = await waitForCotStart('om_codex_a');
     postedReplies = [];
 
     // Real CodexBridgeQueue drops Topic A when a local terminal turn interrupts it.
@@ -539,20 +560,21 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       ...(emittedSuperseded[0].meta?.successorTurnId ? { successorTurnId: emittedSuperseded[0].meta.successorTurnId } : {}),
       ...(emittedSuperseded[0].meta?.successorIsLocal ? { successorIsLocal: true } : {}),
     } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
-    await drainAsync();
+    await waitForCardPhase(ds, 'om_codex_a', 'ambiguous');
 
     // CoT MUST NOT emit RUN_FINISHED status=done; it must complete with reason=error.
+    await vi.waitFor(() => {
+      const completions = cotRequests.filter(req => req.url === `/open-apis/im/v1/message_cot/complete/${bubble.cotId}`);
+      expect(completions, `error completion for ${bubble.cotId}`).toMatchObject([{
+        method: 'POST', params: { message_id: bubble.messageId, reason: 'error' },
+      }]);
+    }, { timeout: 3_000, interval: 20 });
     const runFinishedEvents = cotRequests
       .flatMap(req => req.data?.events ?? [])
       .filter(ev => ev.event_type === 'RUN_FINISHED');
     expect(runFinishedEvents).toHaveLength(0);
-    expect(cotRequests.some(req => String(req.url).includes('/complete/') && req.params?.reason === 'error')).toBe(true);
 
     // Reply card for Topic A must settle as ambiguous at Topic A's origin.
-    const store = new TurnReplyCardStore(dataDir);
-    const rec = store.read(replyCardKey(ds, 'om_codex_a'));
-    expect(rec?.phase).toBe('ambiguous');
-    expect(rec?.messageId).toBeDefined();
     const postsAfterThinking = postedReplies.filter(r => r.turnId === 'om_codex_a');
     expect(postsAfterThinking).toHaveLength(1);
     expect(postsAfterThinking[0]?.target).toEqual({ mode: 'thread', rootMessageId: 'om_root_a' });
@@ -563,6 +585,7 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       turnId: 'om_codex_a',
       reason: 'bridge_head_of_line_dropped',
     } satisfies Extract<WorkerToDaemon, { type: 'turn_input_superseded' }>);
+    // The duplicate drop has no distinct terminal phase to wait for.
     await drainAsync();
 
     expect(postedReplies.filter(r => r.turnId === 'om_codex_a')).toHaveLength(1);
@@ -581,14 +604,17 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       turnId: 'om_codex_a1',
       entries: [{ kind: 'tool_call', id: 'tc1', name: 'read', args: '{}' }],
     }, 'unified');
-    await drainAsync();
+    await waitForStartupReply('om_codex_a1');
+    const bubble = await waitForCotStart('om_codex_a1');
+    postedReplies = [];
 
     freezeTopicTurn(ds, 'om_codex_a2', 'om_root_a', 'ou_user_a');
     expect(sendWorkerInput(ds, 'same topic follow-up', 'om_codex_a2')).toBe(true);
     worker.emit('message', { type: 'turn_input_received', turnId: 'om_codex_a2' });
     worker.emit('message', { type: 'turn_input_committed', turnId: 'om_codex_a2' });
-    await drainAsync();
-    postedReplies = [];
+    await vi.waitFor(() => {
+      expect(latestUnsettledAcceptedInput(ds)?.turnId).toBe('om_codex_a2');
+    }, { timeout: 3_000, interval: 20 });
 
     worker.emit('message', {
       type: 'thinking_superseded',
@@ -596,12 +622,16 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       turnId: 'om_codex_a1',
       successorTurnId: 'om_codex_a2',
     } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
-    await drainAsync();
+    await waitForCardPhase(ds, 'om_codex_a1', 'superseded');
 
-    const runFinishedEvents = cotRequests
-      .flatMap(req => req.data?.events ?? [])
-      .filter(ev => ev.event_type === 'RUN_FINISHED');
-    expect(runFinishedEvents.length).toBeGreaterThan(0);
+    await vi.waitFor(() => {
+      const finishes = cotRequests
+        .filter(req => req.data?.cot_id === bubble.cotId && req.data.message_id === bubble.messageId)
+        .flatMap(req => req.data?.events ?? [])
+        .filter(ev => ev.event_type === 'RUN_FINISHED')
+        .map(ev => JSON.parse(ev.content));
+      expect(finishes).toEqual([expect.objectContaining({ runId: 'om_codex_a1', status: 'done' })]);
+    }, { timeout: 3_000, interval: 20 });
     expect(postedReplies.filter(r => r.turnId === 'om_codex_a1')).toHaveLength(0);
   });
 
@@ -1214,6 +1244,190 @@ describe('shared-session interrupted origin closure (reproduction & regression)'
       errorCode: 'grok_turn_cancelled',
     } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
     await waitForCardPhase(dsFailedFollowUp, 'om_fu_a1', 'ambiguous');
+  });
+
+  it('legacy chat-scope: two target-less webhook trigger turns superseded in the same native turn do NOT post a structured_turn_aborted failure card', async () => {
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'codex', scope: 'chat', chatId: 'oc_webhook_close' });
+    const worker = bootSession(ds, 'trg_a', 'codex');
+    await drainAsync();
+    postedReplies.length = 0;
+    // trg_b is the second webhook trigger admitted into the same session.
+    ds.acceptedInputTurns ??= new Map();
+    ds.acceptedInputTurns.set('trg_b\0', {
+      workerGeneration: 1, turnId: 'trg_b', phase: 'native-submit', at: Date.now(),
+    });
+
+    expect(sameTurnConversation(ds, 'trg_a', 'trg_b')).toBe(true);
+    expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, 'trg_a', {
+      successorTurnId: 'trg_b',
+      successorObservedInTranscript: true,
+    })).toBe(true);
+
+    worker.emit('message', {
+      type: 'thinking_superseded',
+      sessionId: ds.session.sessionId,
+      turnId: 'trg_a',
+      successorTurnId: 'trg_b',
+    } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
+    await drainAsync();
+
+    expect(postedReplies.filter(r => r.turnId === 'trg_a' && r.msgType === 'interactive')).toHaveLength(0);
+  });
+
+  it('replyTargets-only topic anchors (inheritTriggerReplyAnchor) keep failure card across topics', async () => {
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'codex', scope: 'chat', chatId: 'oc_webhook_topics' });
+    const worker = bootSession(ds, 'trg_a', 'codex');
+    await drainAsync();
+    postedReplies.length = 0;
+    ds.currentReplyTarget = { mode: 'thread', rootMessageId: 'om_topic_a', turnId: 'om_seed_a' } as any;
+    inheritTriggerReplyAnchor(ds as any, 'trg_a');
+    ds.currentReplyTarget = { mode: 'thread', rootMessageId: 'om_topic_b', turnId: 'om_seed_b' } as any;
+    inheritTriggerReplyAnchor(ds as any, 'trg_b');
+    expect(ds.session.turnReplyContexts?.trg_a).toBeUndefined();
+    expect(ds.session.turnReplyContexts?.trg_b).toBeUndefined();
+    expect(sameTurnConversation(ds, 'trg_a', 'trg_b')).toBe(false);
+
+    worker.emit('message', {
+      type: 'thinking_superseded', sessionId: ds.session.sessionId, turnId: 'trg_a', successorTurnId: 'trg_b',
+    } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
+    await drainAsync();
+
+    expect(postedReplies.filter(r => r.turnId === 'trg_a' && r.msgType === 'interactive')).toHaveLength(1);
+  });
+
+  it('HTTP wait successor is program-only and cannot swallow the public group failure card', async () => {
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'codex', scope: 'chat', chatId: 'oc_public_http' });
+    const worker = bootSession(ds, 'trg_public', 'codex');
+    await drainAsync();
+    postedReplies.length = 0;
+    const waiterSettled: string[] = [];
+    ds.pendingWaitPromises = new Map([
+      ['trg_http', { resolve: (content: string) => waiterSettled.push(content), reject: () => {} }],
+    ]) as any;
+
+    expect(sameTurnConversation(ds, 'trg_public', 'trg_http')).toBe(false);
+    worker.emit('message', {
+      type: 'thinking_superseded', sessionId: ds.session.sessionId, turnId: 'trg_public', successorTurnId: 'trg_http',
+    } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
+    await drainAsync();
+
+    expect(postedReplies.filter(r => r.turnId === 'trg_public' && r.msgType === 'interactive')).toHaveLength(1);
+    // The HTTP waiter is untouched by the group-card decision and still owns its answer.
+    expect(waiterSettled).toEqual([]);
+  });
+
+  it('different-topic trigger targets stay distinct after eviction while the live turn is pinned', async () => {
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'codex', scope: 'chat', chatId: 'oc_evicted_topics' });
+    const worker = bootSession(ds, 'trg_a', 'codex');
+    await drainAsync();
+    postedReplies.length = 0;
+    const t0 = Date.now();
+    beginReplyTargetTurn(ds, 'om_topic_a', 'trg_a', new Date(t0).toISOString(), {
+      senderOpenId: 'ou_user', inThread: true, sourceMessageId: 'trg_a',
+    } as any);
+    beginReplyTargetTurn(ds, 'om_topic_b', 'trg_b', new Date(t0 + 1).toISOString(), {
+      senderOpenId: 'ou_user', inThread: true, sourceMessageId: 'trg_b',
+    } as any);
+    // Fill both bounded maps past their windows (32 reply targets / 256 contexts).
+    for (let i = 0; i < 260; i++) {
+      beginReplyTargetTurn(ds, `om_filler_${i}`, `trg_fill_${i}`, new Date(t0 + 1000 + i).toISOString(), {
+        senderOpenId: 'ou_user', inThread: true, sourceMessageId: `trg_fill_${i}`,
+      } as any);
+    }
+    // The context projection still hard-caps at 256, but the live accepted
+    // host's pinnable replyTargets entry survives the 32-entry target window;
+    // the non-live successor's target is pruned with an eviction trace.
+    expect(ds.session.turnReplyContexts?.trg_a).toBeUndefined();
+    expect(ds.session.replyTargets?.trg_a?.rootMessageId).toBe('om_topic_a');
+    expect(ds.session.replyTargets?.trg_b).toBeUndefined();
+    expect(ds.session.replyTargetsEvictedAt?.trg_b).toBeTruthy();
+    expect(sameTurnConversation(ds, 'trg_a', 'trg_b')).toBe(false);
+
+    worker.emit('message', {
+      type: 'thinking_superseded', sessionId: ds.session.sessionId, turnId: 'trg_a', successorTurnId: 'trg_b',
+    } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
+    await drainAsync();
+
+    expect(postedReplies.filter(r => r.turnId === 'trg_a' && r.msgType === 'interactive')).toHaveLength(1);
+  });
+
+  it('full eviction-trace rotation (600 turns) still cannot merge cross-topic live triggers', async () => {
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'codex', scope: 'chat', chatId: 'oc_rotated_topics' });
+    const worker = bootSession(ds, 'trg_a', 'codex');
+    await drainAsync();
+    postedReplies.length = 0;
+    const t0 = Date.now();
+    beginReplyTargetTurn(ds, 'om_topic_a', 'trg_a', new Date(t0).toISOString(), {
+      senderOpenId: 'ou_user', inThread: true, sourceMessageId: 'trg_a',
+    } as any);
+    beginReplyTargetTurn(ds, 'om_topic_b', 'trg_b', new Date(t0 + 1).toISOString(), {
+      senderOpenId: 'ou_user', inThread: true, sourceMessageId: 'trg_b',
+    } as any);
+    for (let i = 0; i < 600; i++) {
+      beginReplyTargetTurn(ds, `om_filler_${i}`, `trg_fill_${i}`, new Date(t0 + 1000 + i).toISOString(), {
+        senderOpenId: 'ou_user', inThread: true, sourceMessageId: `trg_fill_${i}`,
+      } as any);
+    }
+    // Context and eviction traces for the non-live successor have rotated away,
+    // but the live host's pinned replyTargets destination remains authoritative.
+    expect(ds.session.turnReplyContexts?.trg_a).toBeUndefined();
+    expect(ds.session.replyTargets?.trg_a?.rootMessageId).toBe('om_topic_a');
+    expect(ds.session.replyTargetsEvictedAt?.trg_b).toBeUndefined();
+    expect(sameTurnConversation(ds, 'trg_a', 'trg_b')).toBe(false);
+
+    worker.emit('message', {
+      type: 'thinking_superseded', sessionId: ds.session.sessionId, turnId: 'trg_a', successorTurnId: 'trg_b',
+    } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
+    await drainAsync();
+
+    expect(postedReplies.filter(r => r.turnId === 'trg_a' && r.msgType === 'interactive')).toHaveLength(1);
+  });
+
+  it('duty private successor without an HTTP waiter cannot swallow the public failure card', async () => {
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'codex', scope: 'chat', chatId: 'oc_duty_succ' });
+    const worker = bootSession(ds, 'trg_public', 'codex');
+    await drainAsync();
+    postedReplies.length = 0;
+
+    expect(sameTurnConversation(ds, 'trg_public', 'trg_duty_restart_late')).toBe(false);
+    worker.emit('message', {
+      type: 'thinking_superseded', sessionId: ds.session.sessionId, turnId: 'trg_public', successorTurnId: 'trg_duty_restart_late',
+    } satisfies Extract<WorkerToDaemon, { type: 'thinking_superseded' }>);
+    await drainAsync();
+
+    expect(postedReplies.filter(r => r.turnId === 'trg_public' && r.msgType === 'interactive')).toHaveLength(1);
+  });
+
+  it('post-generation historical replay with no live/routing evidence keeps the failure card', async () => {
+    const ds = createSharedChatSession({ larkAppId: APP_LEGACY, cliId: 'grok', scope: 'chat', chatId: 'oc_hist_replay' });
+    const worker = bootSession(ds, 'trg_a', 'grok', { commitFirstTurn: false });
+    await drainAsync();
+    postedReplies.length = 0;
+    // The successor durably delivered, but the worker generation ended:
+    // admission maps and every bounded routing/eviction trace are gone.
+    ds.session.lastTurn = { turnId: 'trg_b', outcome: 'delivered' } as any;
+    ds.acceptedInputTurns = undefined;
+    ds.settledInputTurns = undefined;
+    ds.session.turnReplyContexts = {};
+    ds.session.replyTargets = {};
+    delete ds.session.replyTargetsEvictedAt;
+
+    expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, 'trg_a', {
+      successorTurnId: 'trg_b',
+      historical: true,
+    })).toBe(false);
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'trg_a',
+      status: 'ambiguous',
+      errorCode: 'grok_turn_cancelled',
+      supersededByTurnId: 'trg_b',
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+    await drainAsync();
+
+    expect(postedReplies.filter(r => r.turnId === 'trg_a' && r.msgType === 'interactive')).toHaveLength(1);
   });
 });
 
@@ -4372,5 +4586,613 @@ describe('crash-safe pre-send WAL & restart idempotency for legacy interruption 
     const otherTopicPosts = posted.filter(p => p.turnId === 'om_r6521_3_a_other');
     expect(otherTopicPosts).toHaveLength(1);
     expect(otherTopicPosts[0]?.target).toEqual({ mode: 'thread', rootMessageId: 'om_r6521_3_root_a' });
+  });
+
+  it('chat-scope plain message promoted into a thread root by a direct reply counts as same-conversation follow-up without firing a bogus structured_turn_aborted card', async () => {
+    const ds = createSharedChatSession({
+      larkAppId: APP_AGY_LEGACY,
+      cliId: 'antigravity',
+      scope: 'chat',
+      chatId: 'oc_p2p_promote',
+      rootMessageId: 'om_session_root',
+    });
+    // Turn A: top-level plain message (e.g. uploaded Excel file in P2P/group chat).
+    beginReplyTargetTurn(ds, undefined, 'om_plain_file', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: false,
+      sourceMessageId: 'om_plain_file',
+    });
+    // Turn B: user replies directly to Turn A, promoting om_plain_file into a thread root.
+    beginReplyTargetTurn(ds, 'om_plain_file', 'om_thread_followup', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_thread_followup',
+    });
+    // Turn C: unrelated thread in the same chat.
+    beginReplyTargetTurn(ds, 'om_unrelated_root', 'om_unrelated_thread', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_unrelated_thread',
+    });
+    // Turn D: native-topic seed. Its target is plain because the seed has
+    // thread_id but no root_id; it must not be treated as a top-level message.
+    beginReplyTargetTurn(ds, undefined, 'om_native_seed', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_native_seed',
+    });
+    beginReplyTargetTurn(ds, 'om_native_seed', 'om_native_reply', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_native_reply',
+    });
+    // Legacy rows predate `inThread`; unknown evidence fails closed.
+    ds.session.turnReplyContexts = {
+      ...ds.session.turnReplyContexts,
+      om_legacy_plain: {
+        target: { mode: 'plain', chatId: 'oc_p2p_promote' },
+        sourceMessageId: 'om_legacy_plain',
+        requesterOpenId: 'ou_user_a',
+      },
+      om_legacy_thread: {
+        target: { mode: 'thread', rootMessageId: 'om_legacy_plain' },
+        sourceMessageId: 'om_legacy_thread',
+        requesterOpenId: 'ou_user_a',
+      },
+      om_final_same_a: {
+        target: { mode: 'thread', rootMessageId: 'om_final_root' },
+        sourceMessageId: 'om_final_same_a',
+        requesterOpenId: 'ou_user_a',
+      },
+      om_final_same_b: {
+        target: { mode: 'thread', rootMessageId: 'om_final_root' },
+        sourceMessageId: 'om_final_same_b',
+        requesterOpenId: 'ou_user_a',
+      },
+      om_http_thread: {
+        target: { mode: 'thread', rootMessageId: 'om_plain_file' },
+        sourceMessageId: 'om_http_thread',
+        requesterOpenId: 'ou_user_a',
+      },
+      om_async_thread: {
+        target: { mode: 'thread', rootMessageId: 'om_plain_file' },
+        sourceMessageId: 'om_async_thread',
+        requesterOpenId: 'ou_user_a',
+      },
+    };
+    ds.pendingWaitPromises = new Map([
+      ['om_http_thread', { resolve: () => undefined }],
+    ]);
+    ds.asyncTriggerResults = new Map([
+      ['om_async_thread', { status: 'pending' as const, createdAt: Date.now() }],
+    ]);
+    // Turn E: plain message belonging to a different chatId (cross-chat mismatch).
+    ds.session.turnReplyContexts = {
+      ...ds.session.turnReplyContexts,
+      om_foreign_plain: {
+        target: { mode: 'plain', chatId: 'oc_other_chat' },
+        sourceMessageId: 'om_foreign_plain',
+        requesterOpenId: 'ou_user_a',
+      },
+      om_foreign_thread: {
+        target: { mode: 'thread', rootMessageId: 'om_foreign_plain' },
+        sourceMessageId: 'om_foreign_thread',
+        requesterOpenId: 'ou_user_a',
+      },
+    };
+    sessionStore.updateSession(ds.session);
+
+    // 1. One-way promotion: plain(om_plain_file) -> thread(root=om_plain_file) is same conversation.
+    expect(sameTurnConversation(ds, 'om_plain_file', 'om_thread_followup')).toBe(true);
+    // Reverse direction (thread -> plain) MUST remain false.
+    expect(sameTurnConversation(ds, 'om_thread_followup', 'om_plain_file')).toBe(false);
+    // Unrelated thread root MUST remain false.
+    expect(sameTurnConversation(ds, 'om_plain_file', 'om_unrelated_thread')).toBe(false);
+    // Native-topic seeds and legacy rows without explicit top-level evidence stay false.
+    expect(sameTurnConversation(ds, 'om_native_seed', 'om_native_reply')).toBe(false);
+    expect(sameTurnConversation(ds, 'om_legacy_plain', 'om_legacy_thread')).toBe(false);
+    // HTTP wait/async program sinks never cover a public Lark turn, even when
+    // their frozen destination is the promoted thread root.
+    expect(sameTurnConversation(ds, 'om_plain_file', 'om_http_thread')).toBe(false);
+    expect(sameTurnConversation(ds, 'om_plain_file', 'om_async_thread')).toBe(false);
+    // Mismatched plain chatId MUST remain false.
+    expect(sameTurnConversation(ds, 'om_foreign_plain', 'om_foreign_thread')).toBe(false);
+
+    // 2. Antigravity legacy runtime path: thinking_superseded & bridge_head_of_line_dropped
+    //    must NOT post a bogus structured_turn_aborted failure card when om_thread_followup is live.
+    const worker = bootSession(ds, 'om_plain_file', 'antigravity');
+    expect(sendWorkerInput(ds, 'follow-up instructions on file', 'om_thread_followup')).toBe(true);
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_thread_followup' });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_thread_followup' });
+    await drainAsync();
+    postedReplies = [];
+
+    worker.emit('message', {
+      type: 'thinking_superseded',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_plain_file',
+      successorTurnId: 'om_thread_followup',
+    } as WorkerToDaemon);
+    await drainAsync();
+    expect(postedReplies.filter(r => r.turnId === 'om_plain_file' && r.msgType === 'interactive')).toHaveLength(0);
+
+    // Unrelated thread superseding another plain turn MUST still emit the legacy failure card.
+    beginReplyTargetTurn(ds, undefined, 'om_plain_other', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: false,
+      sourceMessageId: 'om_plain_other',
+    });
+    sessionStore.updateSession(ds.session);
+    expect(sendWorkerInput(ds, 'other plain msg', 'om_plain_other')).toBe(true);
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_plain_other' });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_plain_other' });
+    expect(sendWorkerInput(ds, 'unrelated topic msg', 'om_unrelated_thread')).toBe(true);
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_unrelated_thread' });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_unrelated_thread' });
+    await drainAsync();
+    postedReplies = [];
+
+    worker.emit('message', {
+      type: 'thinking_superseded',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_plain_other',
+      successorTurnId: 'om_unrelated_thread',
+    } as WorkerToDaemon);
+    await drainAsync();
+    expect(postedReplies.filter(r => r.turnId === 'om_plain_other' && r.msgType === 'interactive')).toHaveLength(1);
+
+    // 3. Codex App superseded head accepts plain -> own thread root, while steer policy stays serial.
+    const headEntry = {
+      dispatchId: 'd_head',
+      turnId: 'om_plain_file',
+      replyTarget: { mode: 'plain' as const, chatId: 'oc_p2p_promote' },
+      requesterOpenId: 'ou_user_a',
+    } as any;
+    const threadFollowUpEntry = {
+      dispatchId: 'd_next',
+      turnId: 'om_thread_followup',
+      replyTarget: { mode: 'thread' as const, rootMessageId: 'om_plain_file' },
+      requesterOpenId: 'ou_user_a',
+    } as any;
+    expect(codexAppSupersededHeadMatchesSuccessor(ds, headEntry, threadFollowUpEntry)).toBe(true);
+    expect(codexAppSupersededHeadMatchesSuccessor(ds, threadFollowUpEntry, headEntry)).toBe(false);
+    const nativeSeedEntry = {
+      ...headEntry,
+      turnId: 'om_native_seed',
+    };
+    const nativeReplyEntry = {
+      ...threadFollowUpEntry,
+      turnId: 'om_native_reply',
+      replyTarget: { mode: 'thread' as const, rootMessageId: 'om_native_seed' },
+    };
+    const legacyPlainEntry = {
+      ...headEntry,
+      turnId: 'om_legacy_plain',
+    };
+    const legacyThreadEntry = {
+      ...threadFollowUpEntry,
+      turnId: 'om_legacy_thread',
+      replyTarget: { mode: 'thread' as const, rootMessageId: 'om_legacy_plain' },
+    };
+    expect(codexAppSupersededHeadMatchesSuccessor(ds, nativeSeedEntry, nativeReplyEntry)).toBe(false);
+    expect(codexAppSupersededHeadMatchesSuccessor(ds, legacyPlainEntry, legacyThreadEntry)).toBe(false);
+    ds.session.codexAppDispatchLedger = [headEntry];
+    expect(scopeCodexAppSteerPolicyForSession(ds, { codexAppSteerable: true }, threadFollowUpEntry))
+      .toEqual({ codexAppReceiveSteer: true });
+
+    // 4. Final borrowing requires exact destination. A promoted plain->thread
+    //    conversation proves follow-up coverage, but not that the predecessor's
+    //    final was delivered into the new thread. Exact same-thread pairs still pass.
+    expect(isSupersededFinalDeliveryEligible(ds, {
+      turnId: 'om_thread_followup',
+      supersededFinalDelivered: true,
+      supersededFinalSourceTurnId: 'om_plain_file',
+      status: 'completed',
+      hasOwnFinal: false,
+      requiresReplyUnanswered: false,
+      hasOwnFinalCard: false,
+    })).toBe(false);
+    expect(isSupersededFinalDeliveryEligible(ds, {
+      turnId: 'om_plain_file',
+      supersededFinalDelivered: true,
+      supersededFinalSourceTurnId: 'om_thread_followup',
+      status: 'completed',
+      hasOwnFinal: false,
+      requiresReplyUnanswered: false,
+      hasOwnFinalCard: false,
+    })).toBe(false);
+    expect(isSupersededFinalDeliveryEligible(ds, {
+      turnId: 'om_final_same_b',
+      supersededFinalDelivered: true,
+      supersededFinalSourceTurnId: 'om_final_same_a',
+      status: 'completed',
+      hasOwnFinal: false,
+      requiresReplyUnanswered: false,
+      hasOwnFinalCard: false,
+    })).toBe(true);
+    expect(isSupersededFinalDeliveryEligible(ds, {
+      turnId: 'om_plain_file',
+      supersededFinalDelivered: true,
+      supersededFinalSourceTurnId: 'om_unrelated_thread',
+      status: 'completed',
+      hasOwnFinal: false,
+      requiresReplyUnanswered: false,
+      hasOwnFinalCard: false,
+    })).toBe(false);
+
+    ds.session.turnReplyContexts = {
+      ...ds.session.turnReplyContexts,
+      om_thread_cross_chat: {
+        target: { mode: 'thread', rootMessageId: 'om_plain_file' },
+        sourceMessageId: 'om_thread_cross_chat',
+        requesterOpenId: 'ou_user_a',
+        crossChatOrigin: {
+          sourceChatId: 'oc_source_group',
+          followedChatId: 'oc_p2p_promote',
+          followedRootMessageId: 'om_plain_file',
+        },
+      },
+    };
+    sessionStore.updateSession(ds.session);
+    expect(sameTurnConversation(ds, 'om_plain_file', 'om_thread_cross_chat')).toBe(false);
+    expect(codexAppSupersededHeadMatchesSuccessor(ds, headEntry, {
+      ...threadFollowUpEntry,
+      turnId: 'om_thread_cross_chat',
+    })).toBe(false);
+  });
+
+  it('native-topic seed recorded as plain with inThread=true keeps the legacy interruption card', async () => {
+    const ds = createSharedChatSession({
+      larkAppId: APP_AGY_LEGACY,
+      cliId: 'antigravity',
+      scope: 'chat',
+      chatId: 'oc_native_seed',
+    });
+    beginReplyTargetTurn(ds, undefined, 'om_native_seed', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_native_seed',
+    });
+    const worker = bootSession(ds, 'om_native_seed', 'antigravity');
+    beginReplyTargetTurn(ds, 'om_native_seed', 'om_native_reply', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_native_reply',
+    });
+    sessionStore.updateSession(ds.session);
+    expect(sendWorkerInput(ds, 'reply inside native topic', 'om_native_reply')).toBe(true);
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_native_reply' });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_native_reply' });
+    await drainAsync();
+    postedReplies = [];
+
+    worker.emit('message', {
+      type: 'thinking_superseded',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_native_seed',
+      successorTurnId: 'om_native_reply',
+    } as WorkerToDaemon);
+    await drainAsync();
+    expect(postedReplies.filter(r => r.turnId === 'om_native_seed' && r.msgType === 'interactive')).toHaveLength(1);
+  });
+
+  it('program-only HTTP successor cannot suppress the public turn interruption card', async () => {
+    const ds = createSharedChatSession({
+      larkAppId: APP_AGY_LEGACY,
+      cliId: 'antigravity',
+      scope: 'chat',
+      chatId: 'oc_http_sink_promote',
+    });
+    beginReplyTargetTurn(ds, undefined, 'om_public_plain', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: false,
+      sourceMessageId: 'om_public_plain',
+    });
+    const worker = bootSession(ds, 'om_public_plain', 'antigravity');
+    beginReplyTargetTurn(ds, 'om_public_plain', 'om_http_wait_thread', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_http_wait_thread',
+    });
+    ds.pendingWaitPromises = new Map([
+      ['om_http_wait_thread', { resolve: () => undefined }],
+    ]);
+    sessionStore.updateSession(ds.session);
+
+    worker.emit('message', {
+      type: 'thinking_superseded',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_public_plain',
+      successorTurnId: 'om_http_wait_thread',
+    } as WorkerToDaemon);
+    await drainAsync();
+    expect(postedReplies.filter(r => r.turnId === 'om_public_plain' && r.msgType === 'interactive')).toHaveLength(1);
+  });
+
+  it('historical replay uses durable non-Lark ledger sinks after HTTP memory maps are gone', () => {
+    for (const sink of ['http_wait', 'http_async'] as const) {
+      const ds = createSharedChatSession({
+        larkAppId: APP_AGY_LEGACY,
+        cliId: 'antigravity',
+        scope: 'chat',
+        chatId: `oc_ledger_sink_${sink}`,
+      });
+      const plainTurnId = `om_ledger_plain_${sink}`;
+      const threadTurnId = `om_ledger_thread_${sink}`;
+      beginReplyTargetTurn(ds, undefined, plainTurnId, new Date().toISOString(), {
+        senderOpenId: 'ou_user_a',
+        inThread: false,
+        sourceMessageId: plainTurnId,
+      });
+      beginReplyTargetTurn(ds, plainTurnId, threadTurnId, new Date().toISOString(), {
+        senderOpenId: 'ou_user_a',
+        inThread: true,
+        sourceMessageId: threadTurnId,
+      });
+      ds.session.codexAppDispatchLedger = [{
+        dispatchId: `d_${sink}`,
+        turnId: threadTurnId,
+        state: 'accepted',
+        content: 'HTTP-only successor',
+        deliverySink: sink,
+      }] as any;
+      sessionStore.updateSession(ds.session);
+
+      expect(ds.pendingWaitPromises?.size ?? 0).toBe(0);
+      expect(ds.asyncTriggerResults?.size ?? 0).toBe(0);
+      expect(sameTurnConversation(ds, plainTurnId, threadTurnId)).toBe(false);
+      expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, plainTurnId, {
+        successorTurnId: threadTurnId,
+        successorObservedInTranscript: true,
+        historical: true,
+      })).toBe(false);
+    }
+  });
+
+  it('settled HTTP successor remains non-public after ledger and memory maps are gone', () => {
+    for (const sink of ['http_wait', 'http_async'] as const) {
+      const ds = createSharedChatSession({
+        larkAppId: APP_AGY_LEGACY,
+        cliId: 'antigravity',
+        scope: 'chat',
+        chatId: `oc_settled_sink_${sink}`,
+      });
+      const plainTurnId = `om_settled_plain_${sink}`;
+      const threadTurnId = `om_settled_thread_${sink}`;
+      beginReplyTargetTurn(ds, undefined, plainTurnId, new Date().toISOString(), {
+        senderOpenId: 'ou_user_a',
+        inThread: false,
+        sourceMessageId: plainTurnId,
+      });
+      if (sink === 'http_wait') {
+        ds.pendingWaitPromises = new Map([[threadTurnId, { resolve: () => undefined }]]);
+      } else {
+        ds.asyncTriggerResults = new Map([[threadTurnId, { status: 'pending' as const, createdAt: Date.now() }]]);
+      }
+      beginReplyTargetTurn(ds, plainTurnId, threadTurnId, new Date().toISOString(), {
+        senderOpenId: 'ou_user_a',
+        inThread: true,
+        sourceMessageId: threadTurnId,
+      });
+
+      ds.pendingWaitPromises?.clear();
+      ds.asyncTriggerResults?.clear();
+      ds.session.codexAppDispatchLedger = [];
+      sessionStore.updateSession(ds.session);
+
+      expect(ds.session.turnReplyContexts?.[threadTurnId]?.deliverySink).toBe(sink);
+      expect(sameTurnConversation(ds, plainTurnId, threadTurnId)).toBe(false);
+      expect(hasSupersededSameConversationFollowUpWithStores(ds, dataDir, plainTurnId, {
+        successorTurnId: threadTurnId,
+        successorObservedInTranscript: true,
+        historical: true,
+      })).toBe(false);
+    }
+  });
+
+  it('uses the selected/latest ledger attempt sink rather than an older suppressed attempt', () => {
+    const ds = createSharedChatSession({
+      larkAppId: APP_CODEX_APP,
+      cliId: 'codex-app',
+      scope: 'chat',
+      chatId: 'oc_attempt_sink',
+    });
+    const plainTurnId = 'om_attempt_plain';
+    const threadTurnId = 'om_attempt_thread';
+    beginReplyTargetTurn(ds, undefined, plainTurnId, new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: false,
+      sourceMessageId: plainTurnId,
+    });
+    beginReplyTargetTurn(ds, plainTurnId, threadTurnId, new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: threadTurnId,
+    });
+    ds.session.codexAppDispatchLedger = [
+      {
+        dispatchId: 'd_attempt_1',
+        turnId: threadTurnId,
+        state: 'accepted',
+        content: 'older suppressed attempt',
+        deliverySink: 'suppressed',
+        dispatchAttempt: 1,
+      },
+      {
+        dispatchId: 'd_attempt_2',
+        turnId: threadTurnId,
+        state: 'accepted',
+        content: 'newer Lark attempt',
+        deliverySink: 'lark',
+        dispatchAttempt: 2,
+      },
+    ] as any;
+    sessionStore.updateSession(ds.session);
+
+    expect(sameTurnConversation(ds, plainTurnId, threadTurnId, { dispatchAttempt: 2 })).toBe(true);
+    expect(sameTurnConversation(ds, plainTurnId, threadTurnId)).toBe(true);
+    expect(sameTurnConversation(ds, plainTurnId, threadTurnId, { dispatchAttempt: 1 })).toBe(false);
+
+    // After ledger cleanup, the turn-level context only proves attempt 2.
+    ds.session.codexAppDispatchLedger = [];
+    const context = ds.session.turnReplyContexts?.[threadTurnId];
+    if (context) {
+      context.deliverySink = 'lark';
+      context.deliverySinkAttempt = 2;
+    }
+    expect(sameTurnConversation(ds, plainTurnId, threadTurnId, { dispatchAttempt: 2 })).toBe(true);
+    expect(sameTurnConversation(ds, plainTurnId, threadTurnId)).toBe(true);
+    expect(sameTurnConversation(ds, plainTurnId, threadTurnId, { dispatchAttempt: 1 })).toBe(false);
+  });
+
+  it('does not let an old suppressed attempt pass through the exact-destination fast path', () => {
+    const ds = createSharedChatSession({
+      larkAppId: APP_UNIFIED,
+      cliId: 'codex',
+      scope: 'chat',
+      chatId: 'oc_exact_attempt_sink',
+    });
+    beginReplyTargetTurn(ds, 'om_exact_root', 'om_exact_a', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_exact_a',
+    });
+    beginReplyTargetTurn(ds, 'om_exact_root', 'om_exact_b', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_exact_b',
+    });
+    ds.session.codexAppDispatchLedger = [
+      { dispatchId: 'd1', turnId: 'om_exact_b', state: 'accepted', content: 'suppressed', deliverySink: 'suppressed', dispatchAttempt: 1 },
+      { dispatchId: 'd2', turnId: 'om_exact_b', state: 'accepted', content: 'lark', deliverySink: 'lark', dispatchAttempt: 2 },
+    ] as any;
+
+    expect(sameTurnConversation(ds, 'om_exact_a', 'om_exact_b', { dispatchAttempt: 1 })).toBe(false);
+    expect(sameTurnConversation(ds, 'om_exact_a', 'om_exact_b', { dispatchAttempt: 2 })).toBe(true);
+
+    ds.session.codexAppDispatchLedger = [];
+    const exactContext = ds.session.turnReplyContexts?.['om_exact_b'];
+    if (exactContext) {
+      exactContext.deliverySink = 'lark';
+      exactContext.deliverySinkAttempt = 2;
+    }
+    expect(sameTurnConversation(ds, 'om_exact_a', 'om_exact_b', { dispatchAttempt: 1 })).toBe(false);
+    expect(sameTurnConversation(ds, 'om_exact_a', 'om_exact_b', { dispatchAttempt: 2 })).toBe(true);
+  });
+
+  it('reads attempt-scoped suppression for non-Codex CLIs', () => {
+    const ds = createSharedChatSession({
+      larkAppId: APP_AGY_LEGACY,
+      cliId: 'antigravity',
+      scope: 'chat',
+      chatId: 'oc_agy_suppressed',
+    });
+    beginReplyTargetTurn(ds, undefined, 'om_supp_plain', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: false,
+      sourceMessageId: 'om_supp_plain',
+    });
+    beginReplyTargetTurn(ds, 'om_supp_plain', 'om_supp_thread', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_supp_thread',
+    });
+    ds.suppressedFinalOutputTurns = new Map([['om_supp_thread', 1]]);
+
+    expect(sameTurnConversation(ds, 'om_supp_plain', 'om_supp_thread', { dispatchAttempt: 1 })).toBe(false);
+  });
+
+  it('does not treat doc-comment and HTTP-wait sinks as the same destination', () => {
+    const ds = createSharedChatSession({
+      larkAppId: APP_CODEX_APP,
+      cliId: 'codex-app',
+      scope: 'chat',
+      chatId: 'oc_consumer_sinks',
+    });
+    beginReplyTargetTurn(ds, 'om_shared_root', 'om_doc_turn', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_doc_turn',
+    });
+    beginReplyTargetTurn(ds, 'om_shared_root', 'om_http_turn', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_http_turn',
+    });
+    ds.session.codexAppDispatchLedger = [{
+      dispatchId: 'd_doc',
+      turnId: 'om_doc_turn',
+      state: 'accepted',
+      content: 'doc comment',
+      deliverySink: 'doc_comment',
+    }] as any;
+    ds.pendingWaitPromises = new Map([['om_http_turn', { resolve: () => undefined }]]);
+
+    expect(sameTurnConversation(ds, 'om_doc_turn', 'om_http_turn')).toBe(false);
+  });
+
+  it('clears durable context sink when ledger rollback removes the only attempt', () => {
+    const ds = createSharedChatSession({
+      larkAppId: APP_CODEX_APP,
+      cliId: 'codex-app',
+      scope: 'chat',
+      chatId: 'oc_rollback_sink',
+    });
+    beginReplyTargetTurn(ds, undefined, 'om_rollback_turn', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: false,
+      sourceMessageId: 'om_rollback_turn',
+    });
+    const context = ds.session.turnReplyContexts?.['om_rollback_turn'];
+    if (context) {
+      context.deliverySink = 'suppressed';
+      context.deliverySinkAttempt = 1;
+    }
+    ds.session.codexAppDispatchLedger = [];
+
+    syncTurnDeliverySinkFromLedger(ds, 'om_rollback_turn', { dispatchAttempt: 1 });
+
+    expect(context?.deliverySink).toBeUndefined();
+    expect(context?.deliverySinkAttempt).toBeUndefined();
+  });
+
+  it('top-level predecessor final is not marked as externalFinal for a promoted thread successor', async () => {
+    const ds = createSharedChatSession({
+      larkAppId: APP_UNIFIED,
+      cliId: 'codex',
+      scope: 'chat',
+      chatId: 'oc_final_promote',
+    });
+    beginReplyTargetTurn(ds, undefined, 'om_plain_final', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: false,
+      sourceMessageId: 'om_plain_final',
+    });
+    const worker = bootSession(ds, 'om_plain_final', 'codex');
+    beginReplyTargetTurn(ds, 'om_plain_final', 'om_thread_final', new Date().toISOString(), {
+      senderOpenId: 'ou_user_a',
+      inThread: true,
+      sourceMessageId: 'om_thread_final',
+    });
+    sessionStore.updateSession(ds.session);
+    expect(sendWorkerInput(ds, 'follow-up in promoted thread', 'om_thread_final')).toBe(true);
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_thread_final' });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_thread_final' });
+
+    const store = new TurnReplyCardStore(dataDir);
+    await updateTurnReplyCard(ds, 'om_thread_final', { kind: 'start' }, async () => 'om_card_thread_final');
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_thread_final',
+      status: 'completed',
+      supersededFinalDelivered: true,
+      supersededFinalSourceTurnId: 'om_plain_final',
+    } satisfies Extract<WorkerToDaemon, { type: 'turn_terminal' }>);
+
+    await waitForCardPhase(ds, 'om_thread_final', 'completed');
+    const record = store.read(replyCardKey(ds, 'om_thread_final'));
+    expect(record?.externalFinal).toBeFalsy();
   });
 });

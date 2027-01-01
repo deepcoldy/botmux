@@ -122,4 +122,6 @@ export const CLI_MODEL_CHOICES: Readonly<Record<CliId, readonly string[] | undef
   onlyloops: ['auto'],
   // Cloud, local, peer, and hybrid models are discovered on demand via `linbo chat models --json`.
   linbo: undefined,
+  // Agent Plan models are discovered on demand via `arkloop models --json`.
+  arkloop: undefined,
 };

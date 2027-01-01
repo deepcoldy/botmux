@@ -131,6 +131,10 @@ export function noteReforkTurnStarted(
   ds.silentIdleTurnId = undefined;
   ds.completedIdleTurnId = undefined;
   ds.failedIdleTurnId = undefined;
+  // The owner-DM terminal delivery is turn-scoped too; it was baked into the
+  // frozen card by parkStreamCard before this bookkeeping ran. Leaving it would
+  // let a stale turnId drive the new live card's render status.
+  ds.personalOwnerDmDelivery = undefined;
   ds.currentTurnId = turnId;
   // The previous turn's「下一步」row stops being the last card's; otherwise it
   // stays clickable and this turn's own row is refused as an older turn's.

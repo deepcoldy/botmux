@@ -177,6 +177,8 @@ Keys in the interactive list:
 
 Every `suspend` form accepts `--dry-run` to preview which sessions would be affected.
 
+Use `botmux delete --help` to see the usage. Each invocation of `delete`, `del`, or `rm` accepts one target. Extra targets and unsupported options such as `--dry-run` or `--bot` cause the command to fail without closing any sessions. Older versions may ignore arguments after the target and close sessions immediately. Avoid testing on live sessions.
+
 `delete` has the same effect as sending `/close` in Lark. When the daemon is online, it does the cleanup; if the daemon refuses or can't be reached, the command fails instead of killing processes locally. Local cleanup happens only once the daemon is confirmed offline.
 
 ### Suspend long-idle sessions in bulk
@@ -386,6 +388,7 @@ These commands only read state; they change nothing.
 | `botmux goal run <goal>` | Run one goal headless from the command line; `--json` prints the result | [Workflow](/en/workflow) |
 | `botmux create-group --bot <name> [--bot ...]` | Create a Lark group with one or more bots | [Multi-bot](/en/multi-bot) |
 | `botmux board ...` | Decision board (steward bot sessions only) | [Decision Board](/en/decision-board) |
+| `botmux steward snapshot\|digest [--view ...] [--all-machines] [--include-pr] [--json]` | Read-only, 0-Token task completion snapshot; `steward sessions` / `session-messages` expose the same allowlisted session reads | [Decision Board](/en/decision-board) |
 | `botmux owner-board boards\|list\|show\|decide --bot <appId>` | Let other local tools read a steward's decision board and submit decisions for you (JSON) | [Decision Board](/en/decision-board) |
 | `botmux whiteboard ...` | Local project whiteboard | [Whiteboard](/en/whiteboard) |
 

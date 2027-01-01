@@ -23,6 +23,7 @@ import {
   InvalidSessionHistoryCursorError,
   type ChatBotMember,
   type LarkMessageReactionItem,
+  type LarkMessageReactionList,
 } from '../im/lark/client.js';
 import {
   cardContentHasUpgradeFallback,
@@ -108,6 +109,12 @@ export interface HistoryReaction {
   operators?: HistoryReactionOperator[];
 }
 
+export interface HistoryReactionSnapshot {
+  reactions: HistoryReaction[];
+  /** False covers truncation and fetch failures; true means a complete empty list too. */
+  reactionsComplete: boolean;
+}
+
 export interface HistoryCardHeader {
   title: string;
   subtitle?: string;
@@ -178,6 +185,8 @@ export interface StructuredHistoryMessage extends HistoryMessage {
   updated?: boolean;
   updateTime?: number;
   reactions?: HistoryReaction[];
+  /** Completeness of the whole message reaction snapshot, including an empty one. */
+  reactionsComplete?: boolean;
   card?: HistoryCardData;
   children?: StructuredHistoryMessage[];
   /**
@@ -1550,15 +1559,15 @@ export function aggregateMessageReactions(items: readonly LarkMessageReactionIte
 
 export async function fetchReactionsBatch(
   messageIds: readonly string[],
-  fetcher: (messageId: string, signal?: AbortSignal) => Promise<LarkMessageReactionItem[]>,
+  fetcher: (messageId: string, signal?: AbortSignal) => Promise<LarkMessageReactionList>,
   options: {
     concurrency?: number;
     perRequestTimeoutMs?: number;
     totalBudgetMs?: number;
   } = {},
-): Promise<Map<string, HistoryReaction[]>> {
+): Promise<Map<string, HistoryReactionSnapshot>> {
   const uniqueIds = [...new Set(messageIds.filter(id => MESSAGE_ID_RE.test(id)))];
-  const results = new Map<string, HistoryReaction[]>();
+  const results = new Map<string, HistoryReactionSnapshot>();
   if (uniqueIds.length === 0) return results;
 
   const concurrency = Math.max(1, Math.min(options.concurrency ?? REACTION_CONCURRENCY, uniqueIds.length));
@@ -1575,11 +1584,14 @@ export async function fetchReactionsBatch(
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), Math.min(perRequestTimeoutMs, remaining));
       try {
-        const raw = await fetcher(messageId, controller.signal);
-        results.set(messageId, aggregateMessageReactions(raw));
+        const result = await fetcher(messageId, controller.signal);
+        results.set(messageId, {
+          reactions: aggregateMessageReactions(result.items),
+          reactionsComplete: result.reactionsComplete,
+        });
       } catch {
-        // Degrade gracefully: missing scope, recalled message, rate limit, or timeout -> empty list.
-        results.set(messageId, []);
+        // Errors and timeouts are unknown, never authoritative empty snapshots.
+        results.set(messageId, { reactions: [], reactionsComplete: false });
       } finally {
         clearTimeout(timeout);
       }
@@ -2409,13 +2421,18 @@ export async function handleSessionHistoryGet(
             parts: [{ type: 'text', text: PROTECTED_RESULT_PLACEHOLDER }],
           }, decision.fence);
         }
-        return { ...canonical, reactions: [] };
+        return { ...canonical, reactions: [], reactionsComplete: false };
       }
       const row = enrichedById.get(mid) ?? structured.find(m => m.messageId === mid)!;
-      if (reactionWithheldIds.has(mid)) return { ...row, reactions: [] };
+      if (reactionWithheldIds.has(mid)) return { ...row, reactions: [], reactionsComplete: false };
       if (reactionMap) {
-        // Explicit includeReactions=1: an absent map entry is a confirmed empty set.
-        return { ...row, reactions: reactionMap.get(mid) ?? [] };
+        // A missing/budget-skipped entry is unknown, not an authoritative empty set.
+        const snapshot = reactionMap.get(mid);
+        return {
+          ...row,
+          reactions: snapshot?.reactions ?? [],
+          reactionsComplete: snapshot?.reactionsComplete ?? false,
+        };
       }
       // Reactions were not requested: preserve `reactions === undefined` so the
       // browser's on-demand hydration still fires (do not fabricate an empty array).
@@ -2547,10 +2564,12 @@ export async function handleSessionHistoryReactionsGet(
     (mid, signal) => fetchReactions(appId, mid, signal ? { signal } : undefined),
   );
   const reactionsByMessageId: Record<string, HistoryReaction[]> = {};
-  for (const [mid, list] of map) {
-    reactionsByMessageId[mid] = list;
+  const reactionsCompleteByMessageId: Record<string, boolean> = {};
+  for (const [mid, snapshot] of map) {
+    reactionsByMessageId[mid] = snapshot.reactions;
+    reactionsCompleteByMessageId[mid] = snapshot.reactionsComplete;
   }
-  sendJson(res, 200, { ok: true, reactionsByMessageId });
+  sendJson(res, 200, { ok: true, reactionsByMessageId, reactionsCompleteByMessageId });
 }
 
 /**

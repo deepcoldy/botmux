@@ -31,6 +31,14 @@ function fixture(cliId = 'dsh', dshRuntime?: string) {
 }
 
 describe('worker DSH engine attestation', () => {
+  it('advertises the ownerless native-wake fence with the exact process attestation', () => {
+    const { scope, ready } = fixture();
+    ready();
+    expect(scope.send.mock.calls.at(-1)[0]).toMatchObject({
+      type: 'local_process_attestation', nativeWakeOwnerlessFence: true,
+    });
+  });
+
   it('publishes a kernel-proven engine before the current-turn snapshot', () => {
     const { scope, ready } = fixture();
     scope.publishSandboxRelayCapability.mockImplementation(() => {

@@ -12,8 +12,7 @@ import { normalizePersonalSubstituteConfig } from '../core/personal-substitute-c
 import { checkPersonalSubstituteRevision } from '../core/personal-substitute-revision.js';
 import { validatePersonalSubstituteTargetBot } from '../core/personal-substitute-target-policy.js';
 import { isActivePersonalSubstitute } from '../core/personal-substitute-runtime.js';
-import { guestToolPolicyChangeRequiresConfirmation, resolveGuestToolPolicy, type GuestToolPolicy } from '../core/guest-tool-policy.js';
-import { widensPersonalSubstituteAudience } from '../core/guest-governance/capabilities.js';
+import { guestToolPolicyChangeRequiresConfirmation, resolveGuestToolPolicy, widensPersonalSubstituteAudience, type GuestToolPolicy } from '../core/guest-tool-policy.js';
 import { rmwBotEntry } from './config-store.js';
 import { stripRetiredSubstituteModeFields } from './substitute-mode-normalize.js';
 import { logger } from '../utils/logger.js';
@@ -49,13 +48,10 @@ function legacyToGlobal(bot: BotConfig): PersonalSubstituteGlobalConfig {
     targetBotAppId: bot.larkAppId,
     enableGroup: true,
     enableDm: false,
-    ...(legacy?.chats?.length ? { chatScope: 'allowlist' as const, chats: [...legacy.chats] } : {}),
-    ...(legacy?.excludedChats?.length ? { excludedChats: [...legacy.excludedChats] } : {}),
     allowExternal: false,
     ...(legacy?.targets?.length ? { targets: structuredClone(legacy.targets) } : {}),
     ...(legacy?.replyMode ? { replyMode: legacy.replyMode } : {}),
     ...(legacy?.disableControlCard !== undefined ? { disableControlCard: legacy.disableControlCard } : {}),
-    ...(legacy?.keywords?.length ? { keywords: [...legacy.keywords] } : {}),
     ...(legacy?.ignoredSenderOpenIds?.length ? { ignoredSenderOpenIds: [...legacy.ignoredSenderOpenIds] } : {}),
     ...(legacy?.ignoreMentionsBetweenTargets !== undefined
       ? { ignoreMentionsBetweenTargets: legacy.ignoreMentionsBetweenTargets } : {}),
@@ -119,6 +115,11 @@ export async function migratePersonalSubstitute(
     // A migration retry from an older form must not reset the selected Bot's format.
     ...(current?.targetBotAppId === target.larkAppId && current.replyFormat ? { replyFormat: current.replyFormat } : {}),
     ...candidate,
+    // Browser forms intentionally omit hidden migration authority. Carry the
+    // current locked semantics, or the selected legacy Bot's equivalent marker.
+    ...(current?.legacyUniqueOwnerRequired !== undefined
+      ? { legacyUniqueOwnerRequired: current.legacyUniqueOwnerRequired }
+      : target.legacyUniqueOwnerRequired === true ? { legacyUniqueOwnerRequired: true } : {}),
     enabled: true,
     targetBotAppId: input.targetBotAppId,
     ...((candidate.targets === undefined || candidate.targets.length === 0)
@@ -139,8 +140,9 @@ export async function migratePersonalSubstitute(
     ? resolveGuestToolPolicy(target, current!).mode
     : target.substituteMode?.readOnlyTools === true ? 'readonly' : 'off';
   const afterMode = resolveGuestToolPolicy(target, normalized).mode;
-  const toolExpansion = afterMode === 'readonly' ? false
-    : !beforeActive || guestToolPolicyChangeRequiresConfirmation(beforeMode, afterMode);
+  const toolExpansion = beforeActive
+    ? guestToolPolicyChangeRequiresConfirmation(beforeMode, afterMode)
+    : afterMode === 'off';
   const beforeAudience: PersonalSubstituteGlobalConfig = currentActive && current ? current : {
     enabled: legacyActive,
     targetBotAppId: target.larkAppId,

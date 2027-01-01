@@ -5,7 +5,6 @@
  *  - CLI no-progress notice timer & generation fencing
  */
 import { EventEmitter } from 'node:events';
-import { personalSubstituteReminders } from '../src/core/substitute-owner-reply.js';
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -127,7 +126,7 @@ import {
   __testOnly_setupWorkerHandlers,
   getDaemonStreamingCardUsageSnapshot as detailsSnapshot,
   setActiveSessionsRegistry,
-  refreshStreamingCardUsage,
+  refreshElapsedCards, refreshStreamingCardUsage,
   scheduleCardPatch,
   postTurnStartingCard,
   initWorkerPool,
@@ -136,6 +135,8 @@ import {
   streamCardLabel,
 } from '../src/core/worker-pool.js';
 import { beginDelivery } from '../src/core/message-delivery.js';
+import { attestSessionProcessLoopbackPeer } from '../src/core/current-actor-attestation.js';
+import { logger } from '../src/utils/logger.js';
 import { createWorkflowNodeDaemon, type WorkflowNodeDaemonDeps } from '../src/core/workflow-node-daemon.js';
 import { createWorkflowHandoffBinding, recordWorkflowHandoffBinding, revokeWorkflowHandoff } from '../src/core/workflow-handoff-binding.js';
 import { updateSession } from '../src/services/session-store.js';
@@ -145,6 +146,7 @@ import { getBotClient } from '../src/bot-registry.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { trackStartingCardPublication } from '../src/core/starting-card-publication.js';
 import { openCodexAppDetails } from '../src/im/lark/cot-message.js';
+import { sessionExecutionActivity } from '../src/core/session-execution-activity.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 import type { WorkflowNodeSessionMarker } from '../src/types.js';
 
@@ -407,34 +409,6 @@ describe('CLI progress timer at actual worker IPC seam', () => {
   beforeEach(() => { vi.useFakeTimers({ now: 1_000_000 }); vi.clearAllMocks(); policy.enabled = true; policy.cliEnabled = true; asks.length = 0; });
   afterEach(() => { progressConfig.cotEnabled = true; vi.clearAllTimers(); vi.useRealTimers(); });
 
-  it.each(['codex-app', 'claude-code'])('binds personal progress to the active %s execution, excluding pending asks and terminal events', async cli => {
-    const { ds, worker, start, reply } = setup('p2p', cli);
-    const ownerPolicy = { personal: true, transport: 'platform' };
-    ds.session.substitutePersonalBridge = true;
-    ds.session.replyTargets = { om_turn: { substituteOwnerPolicy: ownerPolicy } } as any;
-    const begin = vi.spyOn(personalSubstituteReminders, 'begin').mockImplementation(() => {});
-    const end = vi.spyOn(personalSubstituteReminders, 'end');
-    try {
-      start();
-      await advance(1);
-      const [execution] = begin.mock.calls[0];
-      expect(execution).toMatchObject({ turnId: 'om_turn', ownerPolicy, sessionId: ds.session.sessionId });
-      expect(execution.current()).toBe(true);
-      asks.push({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId });
-      expect(execution.current()).toBe(false);
-      asks.length = 0;
-      expect(execution.current()).toBe(true);
-      worker.emit('message', { type: 'turn_terminal', sessionId: 'sid-notice', turnId: 'om_turn', status: 'cancelled' });
-      await advance(1);
-      expect(end).toHaveBeenCalledWith(ds.larkAppId, ds.chatId, 'om_turn');
-      expect(execution.current()).toBe(false);
-      expect(reply).not.toHaveBeenCalled();
-    } finally {
-      begin.mockRestore();
-      end.mockRestore();
-    }
-  });
-
   it('projects a rejected steer on the matching live card without an extra chat reply', async () => {
     const { ds, worker, reply } = setup('p2p', 'codex-app', false, false, {
       streamCardReplyTargetKey: 'thread:om_original',
@@ -587,6 +561,134 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     if (cli === 'traex' || cli === 'claude-code' || cli === 'seed' || cli === 'relay' || cli === 'genius') {
       h.worker.emit('message', { type: 'codex_commentary', turnId: 'om_turn', text: '已确认复现路径' });
       expect(snapshot().commentary).toEqual(['已确认复现路径']);
+    }
+  });
+
+  function restoredApp(cardId?: string) {
+    const entry = { dispatchId: 'd', state: 'prepared' as const, turnId: 'om_turn', dispatchAttempt: 2, content: 'never replay' };
+    const h = setup('group', 'codex-app', true, false, { workerGeneration: 3, suppressRecoveryCard: true,
+      streamCardId: cardId, streamCardNonce: 'nonce', streamingCardForced: true });
+    h.ds.session.workerGeneration = h.ds.workerGeneration;
+    h.ds.session.codexAppDispatchLedger = [entry];
+    h.ds.initConfig = { codexAppRecoveredDispatches: [{ ...entry }] } as any;
+    const emit = (msg: object) => h.worker.emit('message', { turnId: entry.turnId, dispatchAttempt: 2, ...msg });
+    const bind = (over = {}) => emit({ type: 'codex_app_progress_binding', dispatchId: 'd', startedAtMs: 900_000, ...over });
+    const note = (text: string) => emit({ type: 'codex_commentary', text });
+    const snapshot = () => getDaemonStreamingCardUsageSnapshot(h.ds, 'codex-app');
+    return { ...h, bind, note, emit, snapshot };
+  }
+
+  it('patches the existing App card after restart without input, duplicate notes or a new reminder', async () => {
+    const h = restoredApp('om_surviving');
+    h.bind();
+    h.note('new progress');
+    h.bind();
+    h.note('new progress');
+    await advance(5_000);
+    expect(h.snapshot().commentary).toEqual(['new progress']);
+    expect(updateMessage).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(vi.mocked(updateMessage).mock.calls[0])).toContain('om_surviving');
+    expect(JSON.stringify(vi.mocked(buildStreamingCard).mock.calls.at(-1))).toContain('new progress');
+    h.emit({ type: 'turn_progress', stage: 'tool_started', toolActivity: 'ci' });
+    expect(h.snapshot().toolActivity).toBe('ci');
+    expect(sessionExecutionActivity(h.ds)).toMatchObject({ elapsedSeconds: 105, phase: 'tool', progressAgeSeconds: 0 });
+    await advance(915_000);
+    expect(h.reply).not.toHaveBeenCalled();
+    expect(h.worker.send).not.toHaveBeenCalled();
+    expect(h.ds.replyExecutionStarts?.size ?? 0).toBe(0);
+    expect(h.ds.suppressRecoveryCard).toBe(true);
+  });
+
+  it('repaints only the surviving App card on bounded quiet ticks', async () => {
+    const h = restoredApp('om_surviving');
+    const sessions = new Map([['session', h.ds]]);
+    h.bind();
+    h.note('new progress');
+    await advance(60_000);
+    expect(updateMessage).toHaveBeenCalledTimes(1);
+    expect(refreshElapsedCards(sessions)).toBe(1);
+    await advance(500);
+    expect(updateMessage).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(updateMessage).mock.calls[1][1]).toBe('om_surviving');
+    expect(JSON.stringify(vi.mocked(buildStreamingCard).mock.calls.at(-1))).toContain('"elapsedSeconds":160');
+    expect(refreshElapsedCards(sessions)).toBe(0);
+    h.ds.session.codexAppDispatchLedger = [];
+    await advance(60_000);
+    expect(refreshElapsedCards(sessions)).toBe(0);
+    expect(h.reply).not.toHaveBeenCalled();
+  });
+
+  it('does not periodically repaint an unchanged old-runner card without a start clock', async () => {
+    const h = restoredApp('om_surviving');
+    h.bind({ startedAtMs: undefined });
+    h.note('still alive');
+    await advance(50);
+    expect(updateMessage).toHaveBeenCalledTimes(1);
+    const before = JSON.stringify(vi.mocked(buildStreamingCard).mock.calls.at(-1));
+    const sessions = new Map([['session', h.ds]]);
+    expect(refreshElapsedCards(sessions, Date.now() + 30_000)).toBe(0);
+    expect(refreshElapsedCards(sessions, Date.now() + 60_000)).toBe(0);
+    expect(updateMessage).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(vi.mocked(buildStreamingCard).mock.calls.at(-1))).toBe(before);
+    expect(h.reply).not.toHaveBeenCalled();
+  });
+
+  it('keeps silent recovery silent when there is no surviving App card or start timestamp', async () => {
+    const h = restoredApp();
+    h.bind({ startedAtMs: undefined });
+    h.note('still alive');
+    await advance(60_000);
+    expect(h.snapshot().commentary).toEqual(['still alive']);
+    expect(sessionExecutionActivity(h.ds)?.elapsedSeconds).toBeUndefined();
+    expect(h.reply).not.toHaveBeenCalled();
+    expect(updateMessage).not.toHaveBeenCalled();
+  });
+
+  it.each(['attempt', 'receipt', 'terminal', 'replaced', 'closed', 'successor', 'hidden', 'generation', 'settled'])(
+    'drops App progress outside its recovered reservation (%s)', async reason => {
+      const h = restoredApp('om_surviving');
+      if (reason === 'receipt') h.ds.initConfig!.codexAppRecoveredDispatches = [];
+      h.bind(reason === 'attempt' ? { dispatchAttempt: 3 } : {});
+      if (reason === 'terminal') h.ds.replyExecutionTerminals = new Map([[JSON.stringify([h.ds.workerGeneration, 'om_turn', 2]), Date.now()]]);
+      if (reason === 'replaced') h.ds.streamCardId = 'om_replacement';
+      if (reason === 'closed') h.ds.session.status = 'closed';
+      if (reason === 'successor') h.ds.currentTurnId = 'om_new';
+      if (reason === 'hidden') h.ds.session.hiddenThinkingTurns = ['om_turn'];
+      if (reason === 'generation') h.ds.workerGeneration = h.ds.workerGeneration! + 1;
+      if (reason === 'settled') h.ds.session.codexAppDispatchLedger = [];
+      h.note('stale');
+      await advance(5000);
+      expect(h.snapshot().commentary).toBeUndefined();
+      expect(updateMessage).not.toHaveBeenCalled();
+      expect(h.reply).not.toHaveBeenCalled();
+    });
+
+  it.each(['settled', 'terminal', 'hidden', 'off', 'active'])('rechecks recovered App progress on PATCH retry (%s)', async mode => {
+    const h = restoredApp('om_surviving');
+    setActiveSessionsRegistry(new Map([[activeSessionKey(h.ds), h.ds]]));
+    const writes: string[] = [];
+    try {
+      vi.mocked(updateMessage).mockImplementationOnce(async (_app, _id, _body, opts) => {
+        opts?.beforeWrite?.();
+        throw { status: 429 };
+      }).mockImplementation(async (_app, id, _body, opts) => {
+        opts?.beforeWrite?.();
+        writes.push(id);
+      });
+      h.bind();
+      h.note('new progress');
+      await advance(50);
+      expect(updateMessage).toHaveBeenCalledTimes(1);
+      if (mode === 'settled') h.ds.session.codexAppDispatchLedger = [];
+      if (mode === 'terminal') h.ds.replyExecutionTerminals = new Map([[JSON.stringify([h.ds.workerGeneration, 'om_turn', 2]), Date.now()]]);
+      if (mode === 'off') progressConfig.cotEnabled = false;
+      if (mode === 'hidden') h.ds.session.hiddenThinkingTurns = ['om_turn'];
+      await advance(61_000);
+      expect(writes).toEqual(mode === 'active' ? ['om_surviving'] : []);
+      expect(h.reply).not.toHaveBeenCalled();
+    } finally {
+      setActiveSessionsRegistry(undefined);
+      vi.mocked(updateMessage).mockImplementation(async () => {});
     }
   });
 
@@ -1471,6 +1573,28 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(h.ds.replyExecutionStarts?.get(key)).toMatchObject({ startedAtMs: 1_000_000 });
     h.worker.emit('message', { type: 'turn_terminal', sessionId: 'sid-notice', turnId: wakeTurn, status: 'completed' });
     await vi.waitFor(() => expect(h.ds.replyExecutionStarts?.get(key)).toMatchObject({ completed: true }));
+  });
+
+  it('names a CLI attestation without a start time in the log; it is no process root', () => {
+    const h = setup('p2p', 'claude-code');
+    h.worker.pid = process.pid;
+    const warn = vi.spyOn(logger, 'warn');
+    const refusal = (): string | undefined => {
+      let why: string | undefined;
+      attestSessionProcessLoopbackPeer({ sessionId: 'sid-notice', peer: { pid: 1, procStart: '1' },
+        findSession: () => h.ds, onRefusal: reason => { why = reason; } });
+      return why;
+    };
+    const attest = (cli: object) => h.worker.emit('message',
+      { type: 'local_process_attestation', backendType: 'tmux', cliSpawnGeneration: 1, ...cli });
+    try {
+      attest({ cliPid: 777, cliProcStart: '1.000001' });
+      expect(refusal()).toContain('cli pid 777 start mismatch');
+      expect(warn).not.toHaveBeenCalledWith(expect.stringContaining('without its start time'));
+      attest({ cliPid: 888 });
+      expect(refusal()).toBe('no complete cli or engine attestation');
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('names pid 888 without its start time (previous pid 777)'));
+    } finally { warn.mockRestore(); }
   });
 
   it('turn_terminal stops future alerts even without a final IM reply', async () => {

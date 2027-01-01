@@ -13,10 +13,11 @@
 // Durations come from test/shard-timings.json (seconds per file, as vitest
 // reports them). A file without a recorded duration — new, renamed, or simply
 // absent from the last measurement — is weighed at the median of the known
-// durations. A stale table can only make the shards less even; it can never
-// drop or duplicate a file, because the plan is built from the files vitest
-// actually collected, not from the table. Refresh the table with
-// scripts/update-shard-timings.mjs.
+// durations of its kind: an `.integration.` file runs real processes and takes
+// some 40 times as long as the median unit file. A stale table can only make the
+// shards less even; it can never drop or duplicate a file, because the plan is
+// built from the files vitest actually collected, not from the table. Refresh the
+// table with scripts/update-shard-timings.mjs.
 
 import { readFileSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
@@ -176,7 +177,7 @@ function median(values) {
 
 /**
  * Return the exact per-file weight used by the shard planner, including the
- * shared median fallback for new files and the configured per-file overhead.
+ * per-kind median fallback for new files and the configured per-file overhead.
  * The Bun batcher uses this same function so batching cannot drift to a second
  * interpretation of missing/stale timings.
  *
@@ -186,10 +187,17 @@ function median(values) {
  */
 export function createDurationWeigher(files, table) {
   const { perFileOverhead, files: recorded } = normalizeTimings(table);
-  const unique = [...new Set(files)];
-  const fallback = median(unique.map(file => recorded[file]).filter(isPositive));
-  return file => (recorded[file] ?? fallback) + perFileOverhead;
+  const known = [...new Set(files)].filter(file => isPositive(recorded[file]));
+  const medianOf = subset => median(subset.map(file => recorded[file]));
+  const overall = medianOf(known);
+  const [integration, unit] = [true, false].map(wanted => {
+    const kind = known.filter(file => isIntegration(file) === wanted);
+    return kind.length > 0 ? medianOf(kind) : overall;
+  });
+  return file => (recorded[file] ?? (isIntegration(file) ? integration : unit)) + perFileOverhead;
 }
+
+const isIntegration = file => file.includes('.integration.');
 
 /**
  * Split `files` into `count` shards balanced by duration.

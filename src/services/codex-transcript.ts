@@ -663,6 +663,7 @@ export const CODEX_RATE_LIMIT_ERROR_CODE = 'codex_rate_limited';
 export const CODEX_AUTH_ERROR_CODE = 'codex_auth_failed';
 export const CODEX_INVALID_REQUEST_ERROR_CODE = 'codex_invalid_request';
 export const CODEX_MODEL_UNAVAILABLE_ERROR_CODE = 'codex_model_unavailable';
+export const CODEX_MODEL_POLICY_ERROR_CODE = 'codex_model_policy_rejected';
 export const CODEX_CONNECTION_ERROR_CODE = 'codex_connection_failed';
 /** Model gateway / upstream service failure (5xx, gRPC stream cancel, …):
  *  the request reached the model service but the SERVER side failed. Distinct
@@ -970,15 +971,25 @@ export function codexTaskFailureCode(error: unknown): string {
  *  (owner notice + quotaFallbackBot handoff). Kept out of codexTaskFailureCode
  *  so TRAE / pi keep their taxonomy (TraeX continuation would otherwise start
  *  retrying an exhausted quota as a transient rate limit). */
-/** Exact native model-withdrawal codes shared by rollout and RPC. Keep this
- * ahead of structured internal_server_error promotion: an explicit model
- * rejection is not a transient transport failure. */
+/** Codex model rejections take precedence over generic internal_server_error
+ * promotion in both rollout and RPC. Withdrawal and policy have different
+ * recovery steps: a policy rejection requires choosing a permitted model. */
 export function codexModelUnavailableErrorCode(error: unknown): string | undefined {
   const leaf = codexFailureLeaf(error);
-  if (!leaf || typeof leaf !== 'object') return undefined;
-  const code = (leaf as Record<string, unknown>).code;
-  return typeof code === 'string' && /^(model_not_found|model_not_available|model_unavailable)$/.test(code)
-    ? CODEX_MODEL_UNAVAILABLE_ERROR_CODE : undefined;
+  const record = leaf && typeof leaf === 'object' ? leaf as Record<string, unknown> : undefined;
+  const code = record?.code;
+  if (typeof code === 'string' && /^(model_not_found|model_not_available|model_unavailable)$/.test(code)) {
+    return CODEX_MODEL_UNAVAILABLE_ERROR_CODE;
+  }
+  // A 409 alone is ambiguous. Only accept the gateway's explicit status line
+  // at the start of the error, never a reference in arbitrary text or metadata.
+  const message = typeof leaf === 'string' ? leaf : record?.message;
+  if (typeof message === 'string'
+    && /^\s*unexpected status 409 Conflict:\s*当前模型因隐私合规要求不可用(?:[，,。]|$)/.test(message)
+    && !codexHttpFailure(error)) {
+    return CODEX_MODEL_POLICY_ERROR_CODE;
+  }
+  return undefined;
 }
 
 /** Structured native `codex_error_info=internal_server_error` can arrive with
@@ -997,9 +1008,7 @@ export function codexStructuredInternalServerErrorCode(error: unknown, classifie
 }
 
 export function codexRolloutFailureCode(error: unknown): string {
-  // Only an exact, structured provider code is evidence of model rejection.
-  // Do not classify a transient 503, an arbitrary message, or a tool's output
-  // as a withdrawn model. Keep the shared TraeX classifier unchanged.
+  // Keep model rejection handling out of the shared TraeX classifier.
   const modelUnavailable = codexModelUnavailableErrorCode(error);
   if (modelUnavailable) return modelUnavailable;
   if (isCodexUsageLimitError(error)) return CODEX_RATE_LIMIT_ERROR_CODE;
@@ -1020,6 +1029,8 @@ function isCodexUsageLimitError(error: unknown): boolean {
  *  failure is not a limit at all. Decided on the raw error (including
  *  `codex_error_info`), never on the redacted display summary. */
 export function codexRolloutLimitKind(error: unknown): 'usage' | 'rate' | undefined {
+  // Do not treat names in the gateway's list of permitted models as limits.
+  if (codexModelUnavailableErrorCode(error) === CODEX_MODEL_POLICY_ERROR_CODE) return undefined;
   if (isCodexUsageLimitError(error)) return 'usage';
   return codexTaskFailureCode(error) === CODEX_RATE_LIMIT_ERROR_CODE ? 'rate' : undefined;
 }
@@ -2455,6 +2466,7 @@ export function drainCodexRollout(
     if (terminal) {
       const failed = p.error !== null && p.error !== undefined;
       const replyRuntime = activeTurnRuntime?.turnId === p.turn_id ? activeTurnRuntime : undefined;
+      const failureCode = failed ? codexRolloutFailureCode(p.error) : undefined;
       const failureLimitKind = failed ? codexRolloutLimitKind(p.error) : undefined;
       const terminalTurnStart = turnFullyCovered
         ? (turnStartOffset ?? start)
@@ -2475,8 +2487,9 @@ export function drainCodexRollout(
         ...(replyRuntime?.reasoningEffort ? { replyReasoningEffort: replyRuntime.reasoningEffort } : {}),
         ...(failed ? {
           terminalStatus: 'failed' as const,
-          terminalErrorCode: codexRolloutFailureCode(p.error),
-          terminalErrorSummary: safeFailureSummary(p.error),
+          terminalErrorCode: failureCode,
+          // The gateway response may enumerate private model names.
+          terminalErrorSummary: failureCode === CODEX_MODEL_POLICY_ERROR_CODE ? undefined : safeFailureSummary(p.error),
           ...(failureLimitKind ? { terminalLimitKind: failureLimitKind } : {}),
         } : {}),
         sourceTurnId: terminal.turnId,
