@@ -683,7 +683,7 @@ import {
   SESSION_ID_FILENAME_RE,
   type PidFollowResult,
 } from './services/bridge-rotation-policy.js';
-import { CodexBridgeQueue, CodexMidTurnReplyCollector, CURSOR_BUSY_REFRESH_MAX_MS, codexBridgeEventRolloutOffset, preStartAttributionLeaseRemainingMs, pruneExpiredPreStartHeadsAndEmit, selectStaleRestoredJournalTurns, wholeInputHash, type CodexCotSupersededContext, type CodexPendingTurn } from './services/codex-bridge-queue.js';
+import { CodexBridgeQueue, CodexMidTurnReplyCollector, CURSOR_BUSY_REFRESH_MAX_MS, codexBridgeEventRolloutOffset, preStartAttributionLeaseRemainingMs, pruneExpiredPreStartHeadsAndEmit, resolveStructuredBridgeReplyRuntime, selectStaleRestoredJournalTurns, wholeInputHash, type CodexCotSupersededContext, type CodexPendingTurn } from './services/codex-bridge-queue.js';
 import { uncollectedTurnsNeedingNotice } from './services/structured-uncollected-notice.js';
 import { StructuredMissingFinalWatchdog } from './services/structured-missing-final.js';
 import {
@@ -727,9 +727,11 @@ import {
   piSessionIdFromPath,
   piSessionStateFilePath,
   piSessionUsesBotmuxDir,
+  readLatestPiRuntime,
   readPiSessionStateFile,
   resetPiPendingTurnState,
   type PiActiveSessionState,
+  type PiDrainResult,
   type PiSessionPersistenceOwner,
 } from './services/pi-transcript.js';
 import { CodexServiceTierTracker, resolveCodexServiceTierSnapshot } from './services/codex-service-tier.js';
@@ -29083,6 +29085,10 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
         reasoningEffort: traex.latestReasoningEffort,
       });
     }
+    if (structuredBridgeIs('pi')) {
+      const pi = result as PiDrainResult;
+      if (pi.latestModel) publishActiveRuntime({ model: pi.latestModel });
+    }
     log(`Codex bridge split-live: ${rolloutPath} (history=${history.length}, live=${live.length}, cutoff=${cutoff}, offset=${codexBridgeOffset})`);
     if (!antigravity) maybeEmitCodexAdoptPreamble(history);
   } else if (mode === 'split-live') {
@@ -29409,6 +29415,10 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
               reasoningEffort: traex.latestReasoningEffort,
             });
           }
+          if (structuredBridgeIs('pi')) {
+            const pi = result as PiDrainResult;
+            if (pi.latestModel) publishActiveRuntime({ model: pi.latestModel });
+          }
           log(`Structured bridge baseline-existing recovered: ${rolloutPath} (history=${history.length}, live=${live.length}, cutoff=${cutoff}, offset=${codexBridgeOffset})`);
           if (typeof refreshActiveRuntimeContract === 'function') refreshActiveRuntimeContract();
         } catch (error) {
@@ -29485,6 +29495,14 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     && mode !== 'split-live'
   ) {
     publishActiveRuntime(readLatestTraexRuntime(rolloutPath));
+  }
+  if (
+    structuredBridgeIs('pi')
+    && mode !== 'fresh-empty'
+    && mode !== 'split-live'
+  ) {
+    const runtime = readLatestPiRuntime(rolloutPath);
+    if (runtime.model) publishActiveRuntime(runtime, { seeded: true });
   }
   if (mode === 'baseline-existing' && !scheduledRecoveryUsed && existsSync(rolloutPath)) {
     reconcileAntigravityDaemonStateAfterAttach(rolloutPath);
@@ -31371,6 +31389,15 @@ function codexBridgeIngest(opts: {
     maybeEmitCodexStructuredRateLimit(result.events);
     codexSubagentLimitTracker.observe(codex.spawnedSubagents, Date.now());
     maybeEmitCodexStructuredRateLimit(codexSubagentLimitTracker.poll());
+  }
+  if (structuredBridgeIs('pi')) {
+    const pi = result as PiDrainResult;
+    if (pi.latestModel) {
+      publishActiveRuntime({
+        model: pi.latestModel,
+        reasoningEffort: publishedActiveRuntime.reasoningEffort,
+      });
+    }
   }
   if (result.events.length > 0) lastStructuredBridgeActivityAtMs = Date.now();
   if (backend instanceof OrcaBackend) {
@@ -33805,9 +33832,10 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         && typeof antigravityBackgroundReplyPreview !== 'undefined'
         && antigravityBackgroundReplyPreview.isPureSilent(turn.finalText ?? ''))
     );
-    const replyRuntime = adoptMode && turn.replyModel
-      ? { replyModel: turn.replyModel, ...(turn.replyReasoningEffort ? { replyReasoningEffort: turn.replyReasoningEffort } : {}) }
-      : {};
+    const replyRuntime = resolveStructuredBridgeReplyRuntime(turn, {
+      adoptMode,
+      cliId: lastInitConfig?.cliId,
+    });
     const sourceHermesSessionId = structuredBridgeIs('hermes') ? turn.sourceSessionId : undefined;
     const nextBoundaryMs = (i + 1 < ready.length ? ready[i + 1].markTimeMs : nextPendingMarkTimeMs);
     // A confirmed native abort still has uncertain effects; change only the
