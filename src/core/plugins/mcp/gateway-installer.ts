@@ -700,10 +700,14 @@ function normalizeRootInlineMcpServers(text: string, dropNames: ReadonlySet<stri
       continue;
     }
     if (entry.segments[0] && dropNames.has(entry.segments[0])) {
-      // The owned/legacy entry itself is removed, but a comment attached to it
-      // is user content and must survive as a standalone comment.
+      // The owned/legacy entry itself is removed, but comments attached to it
+      // are user content and must survive as standalone comments. `trailing`
+      // carries the comment after the last entry's value when it has no comma
+      // (e.g. `botmux = {...} # note` before the closing brace).
       const leading = entry.leading.trim();
+      const trailing = entry.trailing.trim();
       if (leading) tableBlocks.push(leading);
+      if (trailing) tableBlocks.push(trailing);
       continue;
     }
     keptEntries += 1;

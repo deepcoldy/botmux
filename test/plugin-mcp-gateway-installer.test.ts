@@ -580,6 +580,36 @@ describe('plugin MCP Gateway installer', () => {
     expect(text).toContain('# note about the old botmux entry');
   });
 
+  it('preserves a trailing comment on the last dropped inline entry in ensure and remove', () => {
+    const path = join(home, '.codex', 'config.toml');
+    mkdirSync(dirname(path), { recursive: true });
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+    const initial = [
+      'mcp_servers = {',
+      '',
+      '  keep = { command = "keep" },',
+      '',
+      '  botmux = { command = "/old/botmux", args = ["mcp", "serve"] } # LAST_ENTRY_COMMENT',
+      '',
+      '}',
+      'model = "after"',
+      '',
+    ].join('\n');
+    writeFileSync(path, initial);
+
+    expect(ensureGatewayEntry(adapter).state).toBe('installed');
+    const ensured = readFileSync(path, 'utf8');
+    expect(() => parseToml(ensured)).not.toThrow();
+    expect(ensured).toContain('LAST_ENTRY_COMMENT');
+    expect(ensureGatewayEntry(adapter).state).toBe('unchanged');
+
+    expect(removeGatewayEntry(adapter).state).toBe('removed');
+    const removed = readFileSync(path, 'utf8');
+    expect(() => parseToml(removed)).not.toThrow();
+    expect(removed).toContain('LAST_ENTRY_COMMENT');
+    expect(parseToml(removed) as { model?: string }).toMatchObject({ model: 'after' });
+  });
+
   it('reports session delivery without creating a Claude state file', () => {
     const adapter = createClaudeCodeAdapter();
     const configured = { cliId: 'claude-code', state: 'configured' };
