@@ -1,5 +1,10 @@
 import type { CotEntry } from '../types.js';
 import { isClaudeFamilyCliId } from '../adapters/cli/types.js';
+import {
+  classifyToolDisplayCategory,
+  extractShellCommandFromArgs,
+  parseToolName,
+} from './cot-tool-display.js';
 
 export function supportsTaskSummary(cli: string | undefined): boolean {
   return cli === 'codex-app' || cli === 'codex' || cli === 'traex' || isClaudeFamilyCliId(cli);
@@ -27,22 +32,28 @@ export function toolActivityLabel(value: unknown, en: boolean): string | undefin
   return isToolActivity(value) ? labels[value][en ? 1 : 0] : undefined;
 }
 
+const MCP_PR_ACTIONS = new Set([
+  'list_prs', 'list_pull_requests', 'get_pr', 'get_pull_request', 'view_pr', 'pr_status',
+]);
+const MCP_CI_ACTIONS = new Set([
+  'list_workflow_runs', 'get_workflow_run', 'list_check_runs', 'get_check_runs', 'pr_checks',
+]);
+
 export function classifyToolActivity(call: Extract<CotEntry, { kind: 'tool_call' }>): ToolActivity | undefined {
-  if (['apply_patch', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(call.name)) return 'edit';
-  if (['Read', 'Grep', 'Glob'].includes(call.name)) return 'read';
-  if (call.name === 'web_search' || call.name === 'WebSearch') return 'search';
-  if (!['shell', 'exec_command', 'exec', 'Bash'].includes(call.name)) return;
-  let input: unknown;
-  try {
-    const args = JSON.parse(call.args);
-    input = args?.command ?? args?.cmd;
-  } catch { return; }
-  if (Array.isArray(input) && input.every(s => typeof s === 'string')) input = input.join(' ');
-  if (typeof input !== 'string') return;
+  const parsed = parseToolName(call.name);
+  const category = classifyToolDisplayCategory(call.name);
+  if (category === 'write' || category === 'edit') return 'edit';
+  if (category === 'read' || category === 'search_code' || category === 'find_files') return 'read';
+  if (category === 'web_search' || category === 'web_fetch') return 'search';
+  if (parsed.isMcp) {
+    if (MCP_PR_ACTIONS.has(parsed.canonicalName)) return 'pr';
+    if (MCP_CI_ACTIONS.has(parsed.canonicalName)) return 'ci';
+  }
+  if (category !== 'shell') return;
   // Match launchers as in compact progress. An invocation does not prove
   // subsequent chained commands ran, let alone that any check succeeded.
-  const command = input.trim().replace(/^(?:\S+\/)?(?:ba|z)?sh\s+-lc\s+['"]?/, '')
-    .replace(/^cd\s+[^;&|\n]+(?:&&|;)\s*/, '');
+  const command = extractShellCommandFromArgs(call.args);
+  if (!command) return;
   const target = /^(?:bun|npm|pnpm|yarn|cargo|go|gradle|\.\/gradlew)\s+(?:run\s+)?(\w+)/.exec(command)?.[1];
   if (target && /^(build|assemble)/.test(target)) return 'build';
   if ((target && /^(test|check)/.test(target)) || /^(?:npx\s+)?(?:pytest|vitest|jest)\b/.test(command)) return 'test';

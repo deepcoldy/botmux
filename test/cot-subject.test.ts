@@ -11,6 +11,7 @@ import {
   COT_TOOL_TITLE_SUBJECT_MAX_CHARS,
   boundSubjectForTitle,
   boundSubjectForTransport,
+  pathSubjectFromInputObject,
   recoverSubjectFromTruncatedJson,
   subjectFromArgsString,
   subjectFromInputObject,
@@ -37,6 +38,16 @@ describe('subjectFromInputObject', () => {
     expect(subjectFromInputObject({ Url: 'https://example.com' })).toBe('https://example.com');
     expect(subjectFromInputObject({ toolAction: 'Analyzing repository' })).toBe('Analyzing repository');
     expect(subjectFromInputObject({ toolSummary: 'Repo analysis' })).toBe('Repo analysis');
+  });
+  it('prefers explicit toolSummary over raw CommandLine/file_path while keeping path extraction intact', () => {
+    const input = {
+      CommandLine: 'export API_KEY=sk-1234567890abcdef && bun test',
+      file_path: '/workspace/src/app.ts',
+      toolSummary: '运行核心单测',
+    };
+    expect(subjectFromInputObject(input)).toBe('运行核心单测');
+    expect(pathSubjectFromInputObject(input)).toBe('/workspace/src/app.ts');
+    expect(subjectFromInputObject({ CommandLine: 'git status', toolSummary: '   ' })).toBe('git status');
   });
   it('picks subagent and swarm parameters (Role, name, title, Prompt, brief, action)', () => {
     expect(subjectFromInputObject({ Role: '财务视觉质检', TypeName: 'research', Prompt: '检查图片' })).toBe('财务视觉质检');
@@ -115,9 +126,25 @@ describe('bounds', () => {
     expect(boundSubjectForTitle('ls')).toEqual({ display: 'ls', full: 'ls' });
     expect(boundSubjectForTitle('')).toEqual({ display: '', full: '' });
   });
-  it('transport: truncated at 1000 with ellipsis', () => {
+  it('transport: truncated at 1000 with ellipsis and never splits surrogate pairs', () => {
     const s = 'b'.repeat(COT_SUBJECT_MAX_CHARS + 5);
     expect(boundSubjectForTransport(s)).toBe('b'.repeat(COT_SUBJECT_MAX_CHARS) + '…');
     expect(boundSubjectForTransport('short')).toBe('short');
+    const emojiBoundary = `${'x'.repeat(COT_SUBJECT_MAX_CHARS - 1)}🚀end`;
+    const cut = boundSubjectForTransport(emojiBoundary);
+    expect(cut).toBe(`${'x'.repeat(COT_SUBJECT_MAX_CHARS - 1)}…`);
+    const beforeEllipsis = cut.charCodeAt(cut.length - 2);
+    expect(beforeEllipsis >= 0xD800 && beforeEllipsis <= 0xDBFF).toBe(false);
+  });
+  it('title: redacts sensitive parameter fragments in display while keeping full intact', () => {
+    const raw = 'curl -H "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret" https://api.test/v1?token=abc123';
+    const r = boundSubjectForTitle(raw);
+    expect(r.display).toContain('Bearer [REDACTED]');
+    expect(r.display).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+    expect(r.display).not.toContain('abc123');
+    expect(r.full).toBe(raw);
+  });
+  it('title: drops raw truncated JSON skeleton fragments in display', () => {
+    expect(boundSubjectForTitle('{"command":').display).toBe('');
   });
 });
