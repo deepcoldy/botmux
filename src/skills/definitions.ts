@@ -240,10 +240,12 @@ botmux session rename "排障｜支付链路超时"
 
 const HISTORY_SKILL = `---
 name: botmux-history
-description: 当前任务的前文不足时，按需回查当前 Agent 会话的飞书和可用的 Dashboard 记录。话题会话的飞书范围是当前话题；普通群 chat-scope 会话的飞书范围是整群。在 thread 内需要 thread 外的群聊上下文时，用 --scope ambient。在 CLI 会话内自动推断 session-id。
+description: 用户询问最近更新了哪些话题或最近做过什么时，按时间列出本机话题；当前任务前文不足时，按需回查当前 Agent 会话的飞书和可用的 Dashboard 记录。话题会话的飞书范围是当前话题；普通群 chat-scope 会话的飞书范围是整群。在 thread 内需要 thread 外的群聊上下文时，用 --scope ambient。在 CLI 会话内自动推断 session-id。
 ---
 
 # botmux-history — 读取会话消息历史
+
+用户问最近有哪些话题更新、最近做过什么又没有关键词时，运行 \`botmux topic recent --format text\`，按最近的收到消息或机器人回复列出本机记录。默认 30 条，按要求用 \`--limit 50\` 等调整；用户指定时间范围时按用户所在时区计算并传入带时区的完整 ISO 时间（例如 \`--since 2026-12-29T00:00:00+08:00\`、\`--until 2027-01-01T12:00:00+08:00\`）；要求排除定时任务时加 \`--exclude-scheduled\`。群会话默认只查当前群，只有用户要求全部群时才加 \`--all-chats\`；私聊默认隐藏，只有用户要求时才加 \`--include-p2p\`。转述时带上覆盖提示，不把无记录当成没有活动。
 
 用已有上下文直接续聊。缺少能影响当前答复或工作的前文时，用本命令按需回查（默认最近 50 条，按时间正序返回，用 \`--limit\` 调节）。**话题群和普通群都支持**：默认飞书范围是当前话题或 chat-scope 整群。普通群通过 \`/t\` 或 per-bot 的普通群开话题回复配置启动时，也会是 thread 会话。
 
