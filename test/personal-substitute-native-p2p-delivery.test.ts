@@ -179,9 +179,11 @@ describe('native private-Bot P2P final delivery', () => {
     for (let i = 0; i < 2; i++) {
       const result = sendSubstituteOwnerFinal({ ...input, clientRequestId: 'request-' + i });
       if (confirmed) await expect(result).resolves.toMatchObject({ messageId: 'om_answer' });
-      else await expect(result).rejects.toMatchObject({ uncertain: true });
+      else await expect(result).rejects.toMatchObject({ code: 'lark_send_http_503' });
     }
-    expect(post).toHaveBeenCalledOnce();
+    // A receipt is final; without one only the identical request goes out again.
+    expect(post).toHaveBeenCalledTimes(confirmed ? 1 : 2);
+    expect(new Set(post.mock.calls.map(([url, body]) => JSON.stringify([url, body]))).size).toBe(1);
     expect(post.mock.calls[0][0]).toContain('/messages/om_trigger/reply');
     expect(post.mock.calls[0][1]).toMatchObject({ reply_in_thread: true });
     expect(hasNativeP2pSettlement(APP, 'oc_direct', 'om_answer', directory)).toBe(confirmed);

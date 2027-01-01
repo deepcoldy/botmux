@@ -321,8 +321,9 @@ import { effectiveReplyDelivery, resolveLegacyReplyDeliveryForSession } from './
 import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, prunedEvictedAdmittedAtMs, substituteOwnerDeliveryDecision, isPersonalSubstituteTurn, isSubstituteTurn, normalizeBackgroundTaskPins, pickTurnReplyRequester, pickTurnReplyTarget, reconcileCronTaskReplyAnchors, rehomeReplyTargetState, replyTargetKey, resolveSessionReplyTarget } from './reply-target.js';
 import { personalReplyPolicy } from './personal-substitute-signature.js';
 import { personalFinalFormat } from './personal-substitute-reply-plan.js';
+import { inertPersonalText } from './personal-substitute-sanitize.js';
 import { personalSubstituteReactions } from './personal-substitute-reactions.js';
-import { reconcileNativeThreadReceipt, sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError, type SubstituteOwnerFinalInput } from './substitute-owner-reply.js';
+import { personalOwnerDeliveryRequestId, reconcileNativeThreadReceipt, sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError, type SubstituteOwnerFinalInput, type SubstituteOwnerFinalReceipt } from './substitute-owner-reply.js';
 import { checkOutboundText, OUTBOUND_CHECK_TRANSPORT, type CheckedText } from './outbound-check.js';
 import { substituteOwnerFailureNoticeKey, terminalSubstituteOwnerSendFailure } from './substitute-owner-send-policy.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
@@ -331,6 +332,7 @@ import {
   personalSubstituteOwnerDmCardIdentityConflict,
   personalSubstituteOwnerDmFrozenCard,
   personalSubstituteOwnerDmRequired,
+  personalSubstituteOwnerNoticeRecipient,
   personalSubstituteOwnerDmTarget,
 } from './personal-substitute-owner-dm-card.js';
 import { nativeP2pAdmissionWrite } from './personal-substitute-native-p2p-admission.js';
@@ -647,7 +649,7 @@ import {
   isLarkCardContentRejectionForTextFallback,
   isNonRetryableReplyCardContentError,
 } from '../im/lark/card-text-fallback.js';
-import { isInvalidUserResourceLarkError } from '../im/lark/lark-errors.js';
+import { extractLarkBusinessCode, isInvalidUserResourceLarkError } from '../im/lark/lark-errors.js';
 import { getLarkGatePriorAttemptErrors, isRetryableLarkError } from '../im/lark/api-gate.js';
 import { estimateRemoteTokensCostUsd, resolveCardCost, resolveCardPricingConfig, resolvePricingConfig, type PricingOverrides } from '../services/model-pricing.js';
 import type { BotConfig } from '../bot-registry.js';
@@ -684,7 +686,7 @@ import { readBridgeTurnJournal } from '../services/bridge-turn-journal.js';
 import { isHumanInboundTurnId, setFinalOutputOriginRecorder } from './reply-target.js';
 import { durableImRepliesEnabled } from '../bot-registry.js';
 import { outputSnapshot } from '../services/universal-output-handoff.js';
-import { hasOutputDeliveryJournal, nativeFinalPublicationContent, outputDeliveryJournal, __testOnly_closeOutputDeliveryJournals, type OutputDeliveryJournal, type OutputDeliveryRecord, type OutputReceipt, type OutputSink } from '../services/output-delivery-journal.js';
+import { LARK_SEND_AS_USER_RETRY_WINDOW_MS, hasOutputDeliveryJournal, nativeFinalPublicationContent, outputDeliveryJournal, __testOnly_closeOutputDeliveryJournals, type OutputDeliveryJournal, type OutputDeliveryRecord, type OutputReceipt, type OutputSink } from '../services/output-delivery-journal.js';
 import { recordSubstituteRouteReply } from '../services/substitute-route-audit.js';
 import {
   botRoundTopicKey,
@@ -2945,6 +2947,7 @@ function quotaChainOwnerDm(ds: DaemonSession): ((text: string) => Promise<unknow
  * Initialise worker-pool callbacks. Must be called once before forkWorker().
  */
 export function initWorkerPool(cb: WorkerPoolCallbacks): void {
+  lateOwnerNotices.clear();
   executionCapacitySessionOwners.clear();
   executionCapacityObservations.clear();
   capacityAdministrativeStops.clear();
@@ -3327,7 +3330,7 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
         owns,
         process: async (stored, control) => {
           if (!stored.ownerSendFailure || stored.sink.kind !== 'im') return;
-          assertFrozenImDeliveryAllowed(ds, stored.sink);
+          assertFrozenImDeliveryAllowed(ds, stored.sink, stored.output);
           const receipt = await recoverOwnerFailureNotice(ds, control, stored.sink.context.target);
           // Only a live native processor may advance the FIFO and ACK.
           return stored.output.codexAppSettlement ? undefined : receipt;
@@ -3342,16 +3345,31 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
       });
       continue;
     }
+    const interrupted = output.codexAppSettlement ? undefined : interruptedOwnerReply(ds, record);
+    const resume = async (_stored: OutputDeliveryRecord, control: OutputDeliveryControl) => {
+      assertFrozenImDeliveryAllowed(ds, sink, output);
+      return resumeOwnerReply(ds, control);
+    };
+    if (interrupted && !(producer && sink.answerRequired)) {
+      await coordinator.deliver(record, {
+        owns,
+        process: resume,
+        settled: removeProducerCopy,
+        error: error => logger.warn(`[${tag(ds)}] Cold owner-reply recovery: ${String(error)}`),
+      });
+      continue;
+    }
     if (!producer || !sink.answerRequired || output.codexAppSettlement) continue;
     await coordinator.deliver(record, {
       owns,
-      process: async (stored, control) => {
+      // Nothing is sent past the resend window, so those rows need no execution proof.
+      process: interrupted && interrupted !== 'resume' ? resume : async (stored, control) => {
         if (control.record.sink.kind === 'im' && control.record.sink.recoverEmptyReply) {
           control = guardRecoveredImOutput(ds, control);
         }
         const proof = proveExecution(stored);
         if (!proof) throw new OutputDeliveryTerminalError('execution_scope_unproven');
-        assertFrozenImDeliveryAllowed(ds, sink);
+        assertFrozenImDeliveryAllowed(ds, sink, stored.output);
         if (proof.execution.cancelRequested || proof.execution.phase === 'cancelled') {
           throw new OutputDeliveryTerminalError('output_execution_cancelled');
         }
@@ -3525,7 +3543,7 @@ function guardRecoveredImOutput(ds: DaemonSession, control: OutputDeliveryContro
     if (sink.kind !== 'im' || !sink.recoverEmptyReply || !recoveryTurnIsCurrent(ds, output.turnId, output.dispatchAttempt)) {
       throw new OutputDeliveryTerminalError('im_reply_recovery_superseded');
     }
-    assertFrozenImDeliveryAllowed(ds, sink);
+    assertFrozenImDeliveryAllowed(ds, sink, output);
   };
   check();
   return { ...control, owns: () => {
@@ -3537,10 +3555,19 @@ function guardRecoveredImOutput(ds: DaemonSession, control: OutputDeliveryContro
     }, options) };
 }
 
-function assertFrozenImDeliveryAllowed(ds: DaemonSession, sink: Extract<OutputSink, { kind: 'im' }>): void {
-  if (ds.chatId !== sink.chatId || ds.chatType !== sink.chatType || privateReplyEnabled(ds.session) !== !!sink.privateReply) {
+function assertFrozenImDeliveryAllowed(
+  ds: DaemonSession, sink: Extract<OutputSink, { kind: 'im' }>, output?: OutputDeliveryRecord['output'],
+): void {
+  const owner = output && ownerBridgePolicy(ds, output);
+  // An authenticated source re-proves its own chat when the owner answer is sent.
+  if (!owner?.personalBridge?.source
+    && (ds.chatId !== sink.chatId || ds.chatType !== sink.chatType || privateReplyEnabled(ds.session) !== !!sink.privateReply)) {
     throw new OutputDeliveryTerminalError('output_original_channel_changed');
   }
+  // Talk permission bounds what the Bot itself posts. An owner answer re-proves its
+  // switches and owner when sending, and its asker is usually a colleague the Bot
+  // was never opened to, so only an explicit block withholds it.
+  const pending = (): void => { if (!owner) throw new Error('output_permission_pending'); };
   const hasRequester = Boolean(
     sink.context.requesterOpenId
     || sink.context.requesterAppId
@@ -3556,27 +3583,20 @@ function assertFrozenImDeliveryAllowed(ds: DaemonSession, sink: Extract<OutputSi
     ? sink.context.requesterIsBot === true
     : sink.context.replyTargetSenderIsBot === true;
   if (!actorOpenId && !actorAppId) {
-    if (sink.context.requesterIsBot === true) {
-      throw new Error('output_permission_pending');
-    }
-    return;
+    return sink.context.requesterIsBot === true ? pending() : undefined;
   }
   if (actorIsBot) {
-    if (sink.chatType === 'p2p') {
-      throw new Error('output_permission_pending');
-    }
+    if (sink.chatType === 'p2p') return pending();
     const talk = evaluateBotTalk(ds.larkAppId, sink.chatId, actorOpenId, actorUnionId, actorAppId);
     if (talk.allowed) return;
     if (talk.reason === 'blocked') throw new OutputDeliveryTerminalError('output_permission_revoked');
-    throw new Error('output_permission_pending');
+    return pending();
   }
-  if (!actorOpenId) {
-    throw new Error('output_permission_pending');
-  }
+  if (!actorOpenId) return pending();
   const talk = evaluateTalk(ds.larkAppId, sink.chatId, actorOpenId, undefined, undefined, sink.chatType);
   if (talk.allowed) return;
   if (talk.reason === 'blocked') throw new OutputDeliveryTerminalError('output_permission_revoked');
-  throw new Error('output_permission_pending');
+  pending();
 }
 
 function classifyFinalPublicationError(error: unknown): unknown {
@@ -37821,15 +37841,17 @@ function setupWorkerHandlers(
       if (record.receipt?.status === 'suppressed') reconcileRequiredReplyDisplayAfterOutput(record);
     };
     if (direct) {
-      // Direct/V1 owns ordinary delivery. Only resume a durable failure notice
-      // here, without entering the V2 producer ACK or generic native settlement.
-      if (!record.ownerSendFailure || record.sink.kind !== 'im') return;
+      // Direct/V1 owns ordinary delivery. Only resume an owner answer a previous
+      // daemon died sending, or a durable failure notice, without entering the V2
+      // producer ACK or generic native settlement.
+      const interrupted = !record.output.codexAppSettlement && interruptedOwnerReply(ds, record);
+      if ((!record.ownerSendFailure && !interrupted) || record.sink.kind !== 'im') return;
       await direct.coordinator.deliver(record, {
         owns: authority,
         process: async (record, control) => {
           if (record.sink.kind !== 'im') return undefined;
-          assertFrozenImDeliveryAllowed(ds, record.sink);
-          return processFinalOutput(record.output, control);
+          assertFrozenImDeliveryAllowed(ds, record.sink, record.output);
+          return interrupted ? resumeOwnerReply(ds, control) : processFinalOutput(record.output, control);
         },
         settled: reconcileSettledImOutput,
         error: error => logger.warn(`[${t}] Direct owner-failure recovery remains durable: ${String(error)}`),
@@ -37845,7 +37867,7 @@ function setupWorkerHandlers(
         }
         const sink = record.sink;
         if (record.output.dshFollowUp && sink.kind !== 'im') return { status: 'suppressed' };
-        if (sink.kind === 'im') assertFrozenImDeliveryAllowed(ds, sink);
+        if (sink.kind === 'im') assertFrozenImDeliveryAllowed(ds, sink, record.output);
         if (sink.kind === 'http') {
           if (sink.mode === 'wait' && !isHistoryInput(finalOutputPolicyTurnId(record.output))
             && !ds.pendingWaitPromises?.has(record.output.turnId) && !record.output.codexAppSettlement) {
@@ -50669,10 +50691,51 @@ function deliverFinalOutputWithShutdownDrain(
  * provider message ID; keep that distinct from an unconfirmed delivery. */
 const DIRECT_FINAL_SUPPRESSED = 'output_delivery_suppressed';
 
+/** Exact body of the first owner-authored request of an output. */
+const SUBSTITUTE_OWNER_REQUEST_TRANSPORT = 'substitute-owner-request';
+
 /** A withdrawn frozen target cannot accept this fixed auxiliary notice on any
  * later pump. Other failures remain recoverable and use the same notice UUID. */
 function isPermanentSubstituteOwnerNoticeError(error: unknown): boolean {
   return error instanceof MessageWithdrawnError;
+}
+
+// After an outage or an upgrade every unsettled answer of the last day expires in
+// the same recovery pass. One message then speaks for all of them.
+const LATE_OWNER_NOTICE_INTERVAL_MS = 10 * 60_000;
+const lateOwnerNotices = new Map<string, number>();
+
+/** The asker sees nothing when an answer is lost, so its owner has to. */
+async function sendOwnerUndeliveredReplyNotice(
+  ds: DaemonSession, turnId: string, code: string, uuid: string, late: boolean,
+): Promise<void> {
+  const recipient = personalSubstituteOwnerNoticeRecipient(ds, turnId);
+  if (!recipient) return;
+  const lateKey = `${ds.larkAppId}:${recipient.openId}`;
+  if (late && Date.now() - (lateOwnerNotices.get(lateKey) ?? -Infinity) < LATE_OWNER_NOTICE_INTERVAL_MS) return;
+  const locale = localeForBot(ds.larkAppId);
+  const { questionSummary, chatName, senderName } = recipient.context;
+  const source = [chatName, senderName].filter(Boolean).join(' · ');
+  const text = [
+    tr(substituteOwnerFailureNoticeKey(code), { code }, locale),
+    ...(questionSummary ? [tr('worker.substitute_owner_send_failed_question',
+      { question: inertPersonalText(questionSummary), source: inertPersonalText(source) || '—' }, locale)] : []),
+    ...(late ? [tr('worker.substitute_owner_send_failed_others', undefined, locale)] : []),
+  ].join('\n');
+  try {
+    await sendUserMessage(ds.larkAppId, recipient.openId, text, 'text', uuid, { timeoutMs: 10_000 }, { beforeWrite: () => {
+      if (personalSubstituteOwnerNoticeRecipient(ds, turnId)?.openId !== recipient.openId) {
+        throw new Error('owner notice recipient changed');
+      }
+    } });
+    if (late) lateOwnerNotices.set(lateKey, Date.now());
+  } catch (error) {
+    // Feishu refusing this DM (no availability, never opened the Bot) is final.
+    // Anything else, usually the same outage that lost the answer, is retried.
+    const refused = extractLarkBusinessCode(error) !== undefined && !isRetryableLarkError(error);
+    if (!refused) throw error;
+    logger.warn(`[${tag(ds)}] Owner cannot be told about an undelivered reply: ${larkErrorCode(error) ?? 'refused'}`);
+  }
 }
 
 /** The owner answer and this auxiliary Bot notice have independent idempotency
@@ -50683,19 +50746,36 @@ async function sendSubstituteOwnerFailureNotice(
   code: string,
   target: FrozenSessionReplyTarget | undefined,
   reply: WorkerPoolCallbacks['sessionReply'],
+  record?: OutputDeliveryRecord,
 ): Promise<void> {
+  const turnId = msg.replyTurnId ?? msg.turnId;
+  // A card that used up its updates is not tried again before the private message.
+  const shownOnCard = !ds.session.replyTargets?.[turnId]?.ownerDmCardSettlement?.exhausted
+    && markPersonalSubstituteOwnerDmDelivery(ds, turnId, 'failed', code);
   // No auxiliary Bot message may expose delivery state in a personal DM or in
   // a native group where this Bot is deliberately absent.
   const nativeGroup = ds.session.nativeGroupSubstitute === true
-    || ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]
-      ?.substituteOwnerPolicy?.personalBridge?.source?.nativeGroup === true;
-  if (ds.session.substitutePersonalBridge && (ds.chatType === 'p2p' || nativeGroup)) return;
+    || ds.session.replyTargets?.[turnId]?.substituteOwnerPolicy?.personalBridge?.source?.nativeGroup === true;
+  // Word about an answer from hours ago concerns nobody but the owner either.
+  const late = !!record && interruptedOwnerReply(ds, record) === 'expired';
+  let ownerOnly = late || (!!ds.session.substitutePersonalBridge && (ds.chatType === 'p2p' || nativeGroup));
+  // Elsewhere the Bot may only speak to an asker it is open to.
+  if (!ownerOnly && record?.sink.kind === 'im' && ownerBridgePolicy(ds, msg)) {
+    try { assertFrozenImDeliveryAllowed(ds, record.sink); } catch { ownerOnly = true; }
+  }
+  // One notice per question, even when two sessions failed to answer it.
+  const question = ds.session.replyTargets?.[turnId]?.substituteOwnerPolicy?.personalBridge?.source?.messageId;
   const noticeUuid = `so_${createHash('sha256')
-    .update(`substitute-owner-send:${ds.session.sessionId}:${msg.turnId}`)
+    .update(`substitute-owner-send:${question ?? `${ds.session.sessionId}:${msg.turnId}`}`)
     .digest('hex').slice(0, 47)}`;
+  if (ownerOnly) {
+    // The live owner-DM card says so by itself, but only once Feishu took the update.
+    if (!await shownOnCard) await sendOwnerUndeliveredReplyNotice(ds, turnId, code, noticeUuid, late);
+    return;
+  }
   await reply(sessionAnchorId(ds),
     tr(substituteOwnerFailureNoticeKey(code), { code }, localeForBot(ds.larkAppId)),
-    'text', ds.larkAppId, msg.replyTurnId ?? msg.turnId, {
+    'text', ds.larkAppId, turnId, {
       uuid: noticeUuid,
       responseKind: 'auxiliary',
       sourceSessionId: ds.session.sessionId,
@@ -50703,15 +50783,98 @@ async function sendSubstituteOwnerFailureNotice(
     });
 }
 
+/** Policy of a turn whose answer goes out as its owner over a channel whose journal
+ * records the exact request. A failure report is the Bot's own message, not such an
+ * answer. */
+function ownerBridgePolicy(
+  ds: DaemonSession, output: Pick<OutputDeliveryRecord['output'], 'turnId' | 'replyTurnId' | 'turnFailed'>,
+): import('../types.js').SubstituteOwnerTurnPolicy | undefined {
+  if (output.turnFailed) return undefined;
+  const entry = ds.session.replyTargets?.[output.replyTurnId ?? output.turnId];
+  const policy = entry?.substituteOwnerDelivery === true ? entry.substituteOwnerPolicy : undefined;
+  return policy?.personal === true && (policy.transport === 'platform' || policy.transport === 'private-bot')
+    ? policy : undefined;
+}
+
+// Nobody is waiting for an answer, or for word about one, after a day.
+const INTERRUPTED_OWNER_REPLY_REPORT_MS = 24 * 60 * 60_000;
+
+/** How an unsettled owner answer may still end. Its worker clears the turn before
+ * handing the final over, so after a crash its row is the only remaining copy. */
+function interruptedOwnerReply(ds: DaemonSession, record: OutputDeliveryRecord): 'resume' | 'expired' | 'stale' | undefined {
+  if (record.sink.kind !== 'im' || !ownerBridgePolicy(ds, record.output)) return undefined;
+  const age = Date.now() - record.createdAt;
+  if (age < 0) return undefined;
+  if (age < LARK_SEND_AS_USER_RETRY_WINDOW_MS) return 'resume';
+  return age < INTERRUPTED_OWNER_REPLY_REPORT_MS ? 'expired' : 'stale';
+}
+
+const OUTPUT_PERMISSION_REVOKED = 'output_permission_revoked';
+
+function ownerAnswerAskerBlocked(ds: DaemonSession, { sink, output }: OutputDeliveryRecord): boolean {
+  if (sink.kind !== 'im' || !ownerBridgePolicy(ds, output)) return false;
+  try { assertFrozenImDeliveryAllowed(ds, sink, output); }
+  catch (error) { return error instanceof Error && error.message === OUTPUT_PERMISSION_REVOKED; }
+  return false;
+}
+
+async function resumeOwnerReply(ds: DaemonSession, control: OutputDeliveryControl): Promise<OutputReceipt | undefined> {
+  const { output, sink } = control.record;
+  return deliverFinalOutputWithOutputControl(ds, { ...output, type: 'final_output' }, tag(ds), control,
+    sink.kind === 'im' ? sink.context.target : undefined,
+    { reconcileKnownFinal: true, allowSuppressedWithoutMessageId: true });
+}
+
+/** An owner answer that may no longer be sent: adopt the receipt if the turn was
+ * answered after all, otherwise tell the owner once, or nobody when `silent`. */
+async function concludeOwnerReply(
+  ds: DaemonSession, control: OutputDeliveryControl, target: FrozenSessionReplyTarget | undefined,
+  turnFinalMessageId: string | undefined, silent: boolean,
+): Promise<OutputReceipt | undefined> {
+  const { output } = control.record;
+  const policy = ownerBridgePolicy(ds, output)!;
+  const journal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+  const sink = control.record.sink;
+  // The request and its native-thread side effects belong to the frozen source
+  // chat, even if the session's live route moved while the daemon was down.
+  const sourceChatId = policy.personalBridge?.source?.chatId
+    ?? (sink.kind === 'im' ? sink.chatId : ds.chatId);
+  // The daemon may have died after Feishu's receipt, before the turn was marked
+  // answered. An earlier attempt's complete receipt answers this one too.
+  const stored = journal.deliveredOwnerFinal(journal.forTurn(ds.session.sessionId, output.turnId).map(row => row.id),
+    personalOwnerDeliveryRequestId(ds.larkAppId, policy.personalOwner?.unionId ?? '',
+      sourceChatId, policy.personalBridge?.source?.messageId ?? '', 'final'));
+  const receipt = turnFinalMessageId === undefined ? stored
+    : stored?.messageId === turnFinalMessageId ? stored : { messageId: turnFinalMessageId };
+  if (receipt) {
+    const destination = policy.personalBridge?.source?.replyTarget ?? target
+      ?? (sink.kind === 'im' ? sink.context.target : undefined);
+    if (destination) {
+      reconcileNativeThreadReceipt({
+        bot: getBot(ds.larkAppId).config, chatId: sourceChatId, target: destination, ownerPolicy: policy,
+      }, receipt);
+    }
+    return { status: 'delivered', messageId: receipt.messageId };
+  }
+  if (silent) return { status: 'suppressed', owner: 'rejected:owner_reply_outdated' };
+  control.recordOwnerSendFailure?.('delivery_uncertain');
+  return recoverOwnerFailureNotice(ds, control, target);
+}
+
 async function recoverOwnerFailureNotice(
   ds: DaemonSession, control: OutputDeliveryControl, target?: FrozenSessionReplyTarget,
 ): Promise<OutputReceipt | undefined> {
   const { output: msg, ownerSendFailure: code, ownerFailureNoticeDone } = control.record;
   if (!code || !control.owns()) return;
+  const settled: OutputReceipt = { status: 'suppressed', owner: 'rejected:substitute_owner_send_failed' };
+  if (interruptedOwnerReply(ds, control.record) === 'stale') {
+    control.finishOwnerFailureNotice?.();
+    return settled;
+  }
   if (raiseDaemonAttention(ds, 'blocked', `Owner bridge send failed: ${code}`, msg.turnId)) publishAttentionPatch(ds);
   if (!ownerFailureNoticeDone) {
     try {
-      await sendSubstituteOwnerFailureNotice(ds, msg, code, target, requireCallbacks().sessionReply);
+      await sendSubstituteOwnerFailureNotice(ds, msg, code, target, requireCallbacks().sessionReply, control.record);
     } catch (error) {
       if (!isPermanentSubstituteOwnerNoticeError(error)) {
         logger.warn(`[${tag(ds)}] Owner-send failure notice recovery deferred: ${String(error)}`);
@@ -50720,7 +50883,7 @@ async function recoverOwnerFailureNotice(
     }
     control.finishOwnerFailureNotice?.();
   }
-  return { status: 'suppressed', owner: 'rejected:substitute_owner_send_failed' };
+  return settled;
 }
 
 /** Acquire publication before the reply-card lock. Explicit CLI finals and
@@ -50778,7 +50941,26 @@ async function deliverFinalOutputWithOutputControl(
   const internalBridgeFinal = isInternalBridgeFinal(control.record.sink, msg);
   let receipt: OutputReceipt | undefined;
   const ledger = new TurnSendLedger(config.session.dataDir);
-  const publication = await ledger.execute({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt },
+  const ledgerKey = { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt };
+  const interrupted = internalBridgeFinal ? undefined : interruptedOwnerReply(ds, control.record);
+  if (interrupted) {
+    const sent = ledger.read(ledgerKey);
+    const answers = outputDeliveryJournal(config.session.dataDir, ds.larkAppId).forTurn(ds.session.sessionId, msg.turnId);
+    // A newer attempt that only has a failure report or CLI-internal text to offer
+    // does not replace this answer.
+    const superseded = answers.some(other => (other.output.dispatchAttempt ?? 0) > (msg.dispatchAttempt ?? 0)
+      && ownerBridgePolicy(ds, other.output)
+      && !isInternalBridgeFinal(other.sink, { ...other.output, type: 'final_output' }));
+    // A request that may have reached the asker is repeated even when a newer
+    // attempt has an answer: a second, different one must not appear beside it.
+    if (interrupted !== 'resume' || (superseded && !sent?.final && !sent?.publication)) {
+      ledger.close();
+      return concludeOwnerReply(ds, control, target, sent?.final?.messageId,
+        superseded || interrupted === 'stale' || answers.some(other => !!other.ownerSendFailure));
+    }
+  }
+  let answeredMessageId: string | undefined;
+  const publication = await ledger.execute(ledgerKey,
     'final', nativeFinalPublicationContent(control.record), async (uuid, execContext) => {
       control.publicationUuid = uuid;
       control.reusedPublication = execContext?.reusedPublication === true;
@@ -50810,6 +50992,13 @@ async function deliverFinalOutputWithOutputControl(
       // No provider ID is fabricated. Preserve the ledger's uncertainty
       // fence, but allow native FIFO settlement once failure is durable.
       if (control.record.ownerSendFailure) return undefined;
+      // An earlier attempt owns this turn's only request. Its receipt answers the
+      // asker; until there is one, this answer waits for as long as it may be sent.
+      if (interrupted && classifyFinalPublicationError(error) instanceof OutputDeliveryTerminalError) {
+        answeredMessageId = ledger.read(ledgerKey)?.final?.messageId;
+        if (answeredMessageId) return undefined;
+        throw new Error('output_publication_unconfirmed');
+      }
       // The ledger preserves any earlier uncertain publication as FinalPublicationUnknownError.
       if (options?.allowSuppressedWithoutMessageId && error instanceof Error && error.message === DIRECT_FINAL_SUPPRESSED) {
         return undefined;
@@ -50821,6 +51010,7 @@ async function deliverFinalOutputWithOutputControl(
     if (control.record.ownerSendFailure) {
       return control.ownerSendFailureNoticePending ? undefined : ownerFailure;
     }
+    if (answeredMessageId) return { status: 'delivered', messageId: answeredMessageId };
     return { status: 'suppressed', owner: control.rejectedReason ? `rejected:${control.rejectedReason}` : 'rejected:message_withdrawn' };
   }
   if (!receipt && options?.reconcileKnownFinal && publication.replayed) {
@@ -51803,6 +51993,8 @@ function markTurnReplyDelivered(
 type PersonalOwnerDmDelivery = NonNullable<DaemonSession['personalOwnerDmDelivery']> & {
   /** Exact terminal frame captured before a newer turn can mutate the live ds. */
   cardJson?: string;
+  /** Called once this attempt ends: true only when Feishu accepted the frame. */
+  settled?: (shown: boolean) => void;
 };
 const personalOwnerDmDeliveryAttempts = new WeakMap<DaemonSession, Map<string, PersonalOwnerDmDelivery>>();
 const personalOwnerDmDeliveryRetries = new WeakMap<DaemonSession, Map<string, { timer: ReturnType<typeof setTimeout> }>>();
@@ -51830,11 +52022,16 @@ function clearPersonalOwnerDmDeliveryAttempt(ds: DaemonSession, delivery: Person
   clearPersonalOwnerDmDeliveryRetry(ds, delivery.turnId);
   attempts.delete(delivery.turnId);
   if (attempts.size === 0) personalOwnerDmDeliveryAttempts.delete(ds);
+  delivery.settled?.(false);
 }
 
 function registerPersonalOwnerDmDeliveryAttempt(ds: DaemonSession, delivery: PersonalOwnerDmDelivery): void {
   clearPersonalOwnerDmDeliveryRetry(ds, delivery.turnId);
-  ownerDmAttempts(ds, true)!.set(delivery.turnId, delivery);
+  const attempts = ownerDmAttempts(ds, true)!;
+  const { settled } = delivery;
+  const replaced = attempts.get(delivery.turnId)?.settled;
+  if (replaced) delivery.settled = shown => { replaced(shown); settled?.(shown); };
+  attempts.set(delivery.turnId, delivery);
 }
 
 function ownerDmPublicationForTurn(ds: DaemonSession, turnId: string): import('../types.js').ReplyTargetEntry['ownerDmCardPublication'] {
@@ -51864,15 +52061,16 @@ function acknowledgePersonalOwnerDmDelivery(ds: DaemonSession, delivery: Persona
   if (ownerDmAttempts(ds)?.get(delivery.turnId) !== delivery) return;
   const entry = ds.session.replyTargets?.[delivery.turnId];
   const pending = entry?.ownerDmCardSettlement;
+  if (pending && !sameOwnerDmSettlement(pending, delivery)) {
+    // The visible frame and durable receipt must not diverge silently. Drop
+    // this attempt and let the persisted outcome become the next render.
+    clearPersonalOwnerDmDeliveryAttempt(ds, delivery);
+    const timer = setTimeout(() => restorePersonalSubstituteOwnerDmDeliverySettlement(ds), 0);
+    timer.unref?.();
+    return;
+  }
+  delivery.settled?.(true);
   if (entry && pending) {
-    if (!sameOwnerDmSettlement(pending, delivery)) {
-      // The visible frame and durable receipt must not diverge silently. Drop
-      // this attempt and let the persisted outcome become the next render.
-      clearPersonalOwnerDmDeliveryAttempt(ds, delivery);
-      const timer = setTimeout(() => restorePersonalSubstituteOwnerDmDeliverySettlement(ds), 0);
-      timer.unref?.();
-      return;
-    }
     entry.ownerDmCardSettlement = undefined;
     try { sessionStore.updateSession(ds.session); }
     catch (error) {
@@ -51973,11 +52171,13 @@ function settlePersonalOwnerDmDelivery(ds: DaemonSession, delivery: PersonalOwne
     && ds.session.status === 'active'
     && !ownerDmCardWithdrawn(ds, delivery.turnId, cardId)
     && (!activeSessionsRegistry || activeSessionsRegistry.get(activeSessionKey(ds)) === ds);
-  if (!owns()) return;
+  if (!owns()) { clearPersonalOwnerDmDeliveryAttempt(ds, delivery); return; }
   const cardJson = delivery.cardJson ?? withOwnerDmDeliveryCardJson(ds, delivery).cardJson!;
   const retry = () => {
-    if (!owns()) return;
-    if (retryIndex >= DEDUP_RECONCILE_RETRY_DELAYS_MS.length) {
+    const exhausted = retryIndex >= DEDUP_RECONCILE_RETRY_DELAYS_MS.length;
+    if (exhausted || !owns()) {
+      const pending = ds.session.replyTargets?.[delivery.turnId]?.ownerDmCardSettlement;
+      if (exhausted && pending) pending.exhausted = true;
       clearPersonalOwnerDmDeliveryAttempt(ds, delivery);
       return;
     }
@@ -52009,15 +52209,17 @@ function settlePersonalOwnerDmDelivery(ds: DaemonSession, delivery: PersonalOwne
 }
 
 /** Record only the authoritative owner-authored final delivery outcome. A late
- * result patches its own detached card and never relabels the current live one. */
+ * result patches its own detached card and never relabels the current live one.
+ * Resolves true once Feishu accepted that card, false when none shows the outcome. */
 export function markPersonalSubstituteOwnerDmDelivery(
   ds: DaemonSession,
   turnId: string,
   status: 'delivered' | 'failed',
   reason?: string,
-): void {
+): Promise<boolean> {
+  const unseen = Promise.resolve(false);
   const frozen = personalSubstituteOwnerDmFrozenCard(ds, turnId);
-  if (!frozen) return;
+  if (!frozen) return unseen;
   const safeReason = reason?.replace(/[\r\n\t]+/gu, ' ').trim().slice(0, 80) || undefined;
   const publication = ownerDmPublicationForTurn(ds, turnId);
   const cardId = publication?.withdrawn !== true
@@ -52038,9 +52240,9 @@ export function markPersonalSubstituteOwnerDmDelivery(
     // A Bot-WS personal group turn owns an ordinary source-group card, not an
     // owner-DM delivery label. If an older owner-DM publication exists, cardId
     // above still lets its exact settlement finish after an upgrade.
-    if (!personalSubstituteOwnerDmRequired(ds, turnId)) return;
+    if (!personalSubstituteOwnerDmRequired(ds, turnId)) return unseen;
     if (!ds.currentTurnId || ds.currentTurnId === turnId) ds.personalOwnerDmDelivery = base;
-    return;
+    return unseen;
   }
   const delivery = withOwnerDmDeliveryCardJson(ds, base);
   const entry = ds.session.replyTargets?.[turnId];
@@ -52063,15 +52265,17 @@ export function markPersonalSubstituteOwnerDmDelivery(
         // cannot represent. If the old timer already exhausted, resume its
         // still-authentic receipt instead of leaving it orphaned.
         if (!previousAttempt && previous) restorePersonalSubstituteOwnerDmDeliverySettlement(ds);
-        return;
+        return unseen;
       }
       // No earlier outcome exists: preserve the historical best-effort
       // in-memory retry, while restart recovery remains necessarily unavailable.
     }
   }
+  const shown = new Promise<boolean>(resolve => { delivery.settled = resolve; });
   registerPersonalOwnerDmDeliveryAttempt(ds, delivery);
   if (!ds.currentTurnId || ds.currentTurnId === turnId) ds.personalOwnerDmDelivery = delivery;
   settlePersonalOwnerDmDelivery(ds, delivery);
+  return shown;
 }
 
 /** Rehydrate every pending exact-card close after daemon restart. A receipt is
@@ -53644,9 +53848,9 @@ function deliverFinalOutput(
       const substituteOwnerTurn = substituteOwnerDecision === 'required';
       // Never post the withheld notice under a person's name; the Bot reports it.
       if (substituteOwnerTurn && outboundBlocked) throw new SubstituteOwnerSendError('outbound_check_blocked');
+      const turnOwnerPolicy = ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerPolicy;
       const ownerPolicy = substituteOwnerTurn ? personalReplyPolicy(
-        ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerPolicy,
-        renderSnapshot, msg.durationMs ?? native?.durationMs ?? recoveredDuration,
+        turnOwnerPolicy, renderSnapshot, msg.durationMs ?? native?.durationMs ?? recoveredDuration,
       ) : undefined;
       const substituteOwnerTarget = ownerPolicy?.personalBridge?.source?.replyTarget ?? (ds.scope === 'thread'
         && ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerQuote === true
@@ -53717,21 +53921,31 @@ function deliverFinalOutput(
         readLiveGlobal: () => readGlobalConfig({ fresh: true }),
         assertCurrent: () => {
           if (!ownsOpenSession() || (outputControl && !outputControl.owns())) throw new Error('substitute owner session is no longer current');
+          // The asker may be blocked while the answer is written or between two attempts.
+          if (outputControl && ownerAnswerAskerBlocked(ds, outputControl.record)) {
+            throw new SubstituteOwnerSendError(OUTPUT_PERMISSION_REVOKED);
+          }
         },
+        ...(outputControl ? { firstRequest: {
+          read: () => outputControl.readTransport?.(SUBSTITUTE_OWNER_REQUEST_TRANSPORT),
+          save: payload => { outputControl.freezeTransport(SUBSTITUTE_OWNER_REQUEST_TRANSPORT,
+            { ...payload, providerUuid: deliveryReplyOptions.uuid }); },
+        } } : {}),
       } : undefined;
       const sendOwner = (effectHooks?: import('../services/output-delivery-journal.js').OutputProviderEffectHooks) =>
         sendSubstituteOwnerFinal({
           ...ownerFinalInput!,
           ...(effectHooks ? { effectHooks } : {}),
         });
-      const substituteOwnerDelivery = substituteOwnerTurn
-        ? outputControl?.record.sink.kind === 'im' && !(ownerPolicy?.transport === 'platform' && ownerPolicy.personalBridge?.source?.replyTarget)
+      // A turn that already has its final receipt only needs its bookkeeping finished.
+      const substituteOwnerDelivery: SubstituteOwnerFinalReceipt | undefined = substituteOwnerTurn
+        ? knownFinalReceipt ?? (outputControl?.record.sink.kind === 'im' && !(ownerPolicy?.transport === 'platform' && ownerPolicy.personalBridge?.source?.replyTarget)
           ? await outputControl.effect('substitute-owner-final', hooks => sendOwner(hooks),
             ownerPolicy?.personal === true && ((ownerPolicy.transport ?? 'plugin') === 'platform'
               || ownerPolicy.transport === 'private-bot')
               ? { idempotentProvider: 'lark-send-as-user' }
               : undefined)
-          : await sendOwner()
+          : await sendOwner())
         : undefined;
       if (substituteOwnerDelivery?.messageId && ownerFinalInput) {
         // The selected provider journal has committed before this line. If local
@@ -54428,8 +54642,21 @@ function deliverFinalOutput(
         }
         return;
       }
+      if (outputControl && err instanceof SubstituteOwnerSendError && err.code === OUTPUT_PERMISSION_REVOKED) {
+        // Withheld by the owner's own block list, so nobody is told it failed.
+        outputControl.rejectedReason = err.code;
+        markPersonalSubstituteOwnerDmDelivery(ds, replyTurnId, 'failed', err.code);
+        observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason: err.code },
+          resultReceipt('failed', [], err.code));
+        settleScheduledWaitOrigin(false);
+        onComplete?.(false);
+        return;
+      }
       const next = attempt + 1;
-      if (err instanceof SubstituteOwnerSendError
+      // Another copy of this question is being answered right now. Its outcome decides
+      // this one at the next output recovery; until then nothing has failed.
+      const awaitsOther = !!outputControl && err instanceof SubstituteOwnerSendError && err.code === 'concurrent_delivery';
+      if (err instanceof SubstituteOwnerSendError && !awaitsOther
         && (next >= FINAL_OUTPUT_RETRY_BACKOFF_MS.length || err.uncertain || terminalSubstituteOwnerSendFailure(err.code))) {
         if (outputControl?.recordOwnerSendFailure) {
           try {
@@ -54441,7 +54668,6 @@ function deliverFinalOutput(
           }
         }
         const reason = 'substitute_owner_send_failed';
-        markPersonalSubstituteOwnerDmDelivery(ds, replyTurnId, 'failed', err.code);
         observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason },
           resultReceipt(partialResultMessages().length ? 'partial' : 'failed', partialResultMessages(), reason));
         settleScheduledWaitOrigin(false);
@@ -54450,7 +54676,7 @@ function deliverFinalOutput(
           reason, message: `Owner bridge send failed: ${err.code}`, turnId: msg.turnId,
         });
         try {
-          await sendSubstituteOwnerFailureNotice(ds, msg, err.code, frozenReplyTarget, cb.sessionReply);
+          await sendSubstituteOwnerFailureNotice(ds, msg, err.code, frozenReplyTarget, cb.sessionReply, outputControl?.record);
           outputControl?.finishOwnerFailureNotice?.();
         } catch (noticeError) {
           // The durable owner failure is already recorded, but its only

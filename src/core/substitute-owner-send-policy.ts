@@ -66,6 +66,15 @@ export function terminalSubstituteOwnerSendFailure(code: string): boolean {
     && (status < 500 || status > 599);
 }
 
+/** The request may already have reached Feishu, but repeating it under the same
+ * uuid cannot create a second message and may still succeed. Any other answer
+ * from the provider would come back unchanged, so it ends the delivery. */
+export function resendableOwnerSendFailure(code: string): boolean {
+  const status = larkHttpStatus(code);
+  return code === 'lark_send_network' || code === 'lark_invalid_response' || code === 'receipt_persist_failed' || isTransientLarkBusinessCode(code)
+    || (status !== undefined && !terminalSubstituteOwnerSendFailure(code));
+}
+
 export function substituteOwnerFailureNoticeKey(code: string): SubstituteOwnerFailureNoticeKey {
   if (AUTHORIZATION_NOTICE_CODES.has(code)) return 'worker.substitute_owner_send_failed_authorization';
   const status = larkHttpStatus(code);

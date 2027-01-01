@@ -420,6 +420,9 @@ export interface ReplyTargetEntry {
     cardId: string;
     cardNonce?: string;
     ownerOpenId: string;
+    /** Every bounded update of the card failed, so it cannot be relied on to
+     * tell the owner. */
+    exhausted?: true;
   };
   /** Turn-window counterparts (sender + @-mentions, self bot excluded, deduped
    *  by open_id) accumulated across every message folded into this turn,

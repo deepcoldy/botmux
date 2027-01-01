@@ -19,6 +19,7 @@ vi.mock('../src/core/owner-bot-user-send.js', async importOriginal => ({
 import {
   initWorkerPool, setActiveSessionsRegistry, getActiveSessionsRegistry,
   __testOnly_deliverFinalOutput as deliverFinalOutput,
+  __testOnly_deliverFinalOutputWithOutputControl as deliverWithControl,
 } from '../src/core/worker-pool.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 import type { OutputDeliveryControl } from '../src/services/output-delivery-coordinator.js';
@@ -28,6 +29,8 @@ import { sendSubstituteOwnerFinal } from '../src/core/substitute-owner-reply.js'
 import { PersonalSubstituteNativeP2pStore } from '../src/services/personal-substitute-native-p2p-store.js';
 import { outputDeliveryJournal, __testOnly_closeOutputDeliveryJournals } from '../src/services/output-delivery-journal.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
+import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import type { SubstituteOwnerTurnPolicy } from '../src/types.js';
 
 const app = 'cli_worker_receipt_probe';
@@ -177,5 +180,38 @@ describe('real worker native receipt reconciliation wiring', () => {
     await expect(runRealWorker(control)).resolves.toMatchObject({ owned: true, messageId: 'om_answer' });
     expect(fixture.send).toHaveBeenCalledOnce();
     expect(store.trackedThreads(app, owner.openId)).toEqual([]);
+  });
+
+  it('expired receipt adoption repairs native-thread registration without another provider call', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory);
+    store.ensureOwner(app, owner.openId, 0, Date.now());
+    const original = PersonalSubstituteNativeP2pStore.prototype.trackThread;
+    vi.spyOn(PersonalSubstituteNativeP2pStore.prototype, 'trackThread').mockImplementationOnce(() => {
+      throw new Error('injected_before_commit_track_failure');
+    }).mockImplementation(function (...args) { return original.apply(this, args); });
+    const { control } = await seedCommittedEffect();
+    expect(store.trackedThreads(app, owner.openId)).toEqual([]);
+
+    // The provider effect committed, then the process died before the outer
+    // ledger could record its final. The publication fence survives.
+    const ledger = new TurnSendLedger(directory);
+    const key = { larkAppId: app, sessionId: ds.session.sessionId, turnId: msg.turnId };
+    await expect(ledger.execute(key, 'final', 'probe', async () => {
+      throw new Error('crash_after_provider_effect');
+    }, { fenced: true, providerUuid: 'native-worker-effect' })).rejects.toThrow('crash_after_provider_effect');
+    ledger.close();
+
+    const journal = outputDeliveryJournal(directory, app);
+    const raw = openDatabaseSyncOrThrow(journal.filename);
+    raw.prepare("UPDATE outputs SET created_at=?,value=json_set(value,'$.createdAt',?) WHERE id=?")
+      .run(Date.now() - 61 * 60_000, Date.now() - 61 * 60_000, control.record.id);
+    raw.close();
+    control.record = journal.read(control.record.id)!;
+    await expect(deliverWithControl(ds, msg, 'expired-receipt-probe', control, target))
+      .resolves.toMatchObject({ status: 'delivered', messageId: 'om_answer' });
+    expect(fixture.send).toHaveBeenCalledOnce();
+    expect(store.trackedThreads(app, owner.openId)).toMatchObject([
+      { thread: { rootMessageId: 'om_trigger', threadId: 'omt_reply' } },
+    ]);
   });
 });

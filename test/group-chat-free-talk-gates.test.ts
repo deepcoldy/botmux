@@ -576,7 +576,7 @@ describe('group free-talk permission gates, precedence & security boundaries', (
       },
     );
     const initPool = loadWorkerPoolFunction<(cb: Record<string, unknown>) => void>('initWorkerPool', {
-      executionCapacitySessionOwners: new Map(),
+      lateOwnerNotices: new Map(), executionCapacitySessionOwners: new Map(),
       executionCapacityObservations: new Map(),
       capacityAdministrativeStops: new Map(),
       executionCapacityWaiterOptions: new Map(),
