@@ -147,6 +147,28 @@ describe('message-list-recovery error classification and optional timeout', () =
     expect(isAbortCancellationError(new LarkCallTimeoutError('page 2', 100), abortedController.signal)).toBe(true);
   });
 
+  it('refuses partial recovery when a timeout wraps an HTTP denial beyond the cause walk', () => {
+    let cause: Error = Object.assign(new Error('request failed'), { response: { status: 403 } });
+    for (let i = 0; i < 17; i++) cause = new Error('wrapped', { cause });
+
+    expect(isRecoverableLaterPageError(new Error('connect ETIMEDOUT', { cause }))).toBe(false);
+  });
+
+  it('refuses partial recovery when a wide aggregate hides a Lark scope error', () => {
+    const errors = Array.from({ length: 20 }, () => new Error('socket hang up'));
+    errors.push(new LarkApiError('request failed', LARK_CODE_APP_SCOPE_MISSING));
+
+    expect(isRecoverableLaterPageError(new AggregateError(errors, 'batch failed'))).toBe(false);
+  });
+
+  it('still recovers a fully inspected aggregate with duplicate, null and circular references', () => {
+    const errors = Array.from({ length: 15 }, () => new Error('socket hang up'));
+    const batch = new AggregateError(errors, 'batch failed');
+    batch.errors.push(errors[0], null, undefined, batch);
+
+    expect(isRecoverableLaterPageError(batch)).toBe(true);
+  });
+
   it('deduplicates messages by message_id while preserving order and anonymous items', () => {
     const out = dedupeMessagesById([
       { message_id: 'om_3', text: 'first' },

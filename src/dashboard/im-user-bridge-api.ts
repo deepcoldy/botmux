@@ -79,6 +79,7 @@ const MIN_SEND_RESERVE_FOR_ANCHOR_MS = 3_000;
 const MIN_USER_PROFILE_BUDGET_MS = 200;
 const CHAT_MODE_FETCH_TIMEOUT_MS = 2_000;
 const SAFE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const SAFE_REACTION_OPEN_ID_RE = /^ou_[A-Za-z0-9_-]+$/;
 const SAFE_EMOJI_TYPE_RE = /^[A-Za-z0-9_+-]{1,64}$/;
 
 /**
@@ -1284,6 +1285,30 @@ function getGateway(deps: ImUserBridgeApiDeps): ImUserBridgeGateway {
   });
 }
 
+function deriveReactionOpenIds(
+  bridges: readonly ImUserBridgeProbeEntry[],
+  sessionAppId: string | undefined,
+): ImUserBridgeProbeEntry[] {
+  return bridges.map(bridge => {
+    const source = bridge.user;
+    if (!source) return bridge;
+    const reactionOpenId = sessionAppId
+      && source.openIdAppId === sessionAppId
+      && SAFE_REACTION_OPEN_ID_RE.test(source.id)
+      ? source.id
+      : undefined;
+    return {
+      ...bridge,
+      user: {
+        id: source.id,
+        name: source.name,
+        ...(source.avatarUrl ? { avatarUrl: source.avatarUrl } : {}),
+        ...(reactionOpenId ? { reactionOpenId } : {}),
+      },
+    };
+  });
+}
+
 export async function handleImUserBridgeStatusRequest(
   _req: IncomingMessage,
   res: ServerResponse,
@@ -1342,7 +1367,7 @@ export async function handleImUserBridgeStatusRequest(
   const responseBody: ImUserBridgeStatusApiResponse = {
     ok: true,
     available: snapshot.available,
-    bridges: snapshot.bridges,
+    bridges: deriveReactionOpenIds(snapshot.bridges, sessionAppId),
     ...(sessionContext ? { sessionContext } : {}),
   };
   writeJson(res, 200, responseBody);

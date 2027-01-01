@@ -4,6 +4,7 @@ import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.j
 import { clearWebhookToolCredential, forgetWebhookGitPreDispatchProcesses } from '../../src/core/webhook-tool-credential.js';
 import { loadWorkerPoolFunction, workerPoolSlice } from './worker-pool-function-harness.js';
 import { typescript } from './source-slices.js';
+import { checkOutboundText } from '../../src/core/outbound-check.js';
 import { readHistoricalSink, interruptSupersededTurnReplyCard } from '../../src/core/turn-reply-card.js';
 import { isSupersededByNewerInputFailure } from '../../src/services/turn-failure-notice.js';
 import {
@@ -105,6 +106,11 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
     scope.getBotBrand = resolveHarnessBotBrand();
   }
   if (!('deliverAntigravityBackgroundCarriers' in scope)) scope.deliverAntigravityBackgroundCarriers = loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
+  if (!('checkOutboundText' in scope)) scope.checkOutboundText = checkOutboundText;
+  // Background progress now reserves its worker-message epoch even without a
+  // hook. Execute the real ordering helpers with this fixture's isolated maps.
+  if (!('beginProgressDelivery' in scope)) scope.beginProgressDelivery = loadWorkerPoolFunction('beginProgressDelivery', scope);
+  if (!('progressDeliveryIsCurrent' in scope)) scope.progressDeliveryIsCurrent = loadWorkerPoolFunction('progressDeliveryIsCurrent', scope);
   if (!('settleScheduledSessionRun' in scope)) scope.settleScheduledSessionRun = settleScheduledSessionRun;
   // The sliced branches run under a raw `with (scope)`: module-level imports in
   // worker-pool.ts are not in scope, so every free binding the branch references

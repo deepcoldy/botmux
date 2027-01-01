@@ -881,4 +881,100 @@ describe('reply footer tokens, custom template, and per-reply extra', () => {
     expect((full as any).quota.fiveHourPercent).toBe(90);
     expect(full.extensionSegments).toEqual(['team-pro']);
   });
+
+  it('wires replyFooterQuotaRemaining and replyFooterQuotaReset through footer prefs, normalization, and template placeholders', () => {
+    expect(REPLY_FOOTER_KEYS).toContain('replyFooterQuotaRemaining');
+    expect(REPLY_FOOTER_KEYS).toContain('replyFooterQuotaReset');
+    expect(normalizeReplyFooter({ replyFooterQuotaRemaining: true, replyFooterQuotaReset: true })).toEqual({
+      replyFooterQuotaRemaining: true,
+      replyFooterQuotaReset: true,
+    });
+
+    // Template placeholders requesting remaining quota or reset countdowns require context/quota fetch.
+    expect(replyFooterTemplateRequirements('{model} · {quotaRemaining}').needsContext).toBe(true);
+    expect(replyFooterTemplateRequirements('5h {quota5hPct}').needsContext).toBe(true);
+    expect(replyFooterTemplateRequirements('5h剩 {quota5hRemainingPct}').needsContext).toBe(true);
+    expect(replyFooterTemplateRequirements('7d {quota7dPct}').needsContext).toBe(true);
+    expect(replyFooterTemplateRequirements('7天限额剩 {quota7dRemainingPct}').needsContext).toBe(true);
+    expect(replyFooterTemplateRequirements('{quota} ({quota5hReset})').needsContext).toBe(true);
+    expect(replyFooterTemplateRequirements('{quota} ({quota7dReset})').needsContext).toBe(true);
+
+    const future5h = Date.now() + (4 * 60 + 15) * 60_000;
+    const future7d = Date.now() + (2 * 24 + 3) * 3_600_000;
+    const usageWithQuota: CardUsageSnapshot = {
+      ...facts,
+      quota: {
+        contextPercent: 25,
+        fiveHourPercent: 2,
+        fiveHourResetsAtMs: future5h,
+        sevenDayPercent: 83,
+        sevenDayResetsAtMs: future7d,
+      },
+    };
+
+    // Boolean toggles render remaining % + reset countdown in standard reply card footer.
+    const zhFooter = buildReplyCardFooter({
+      ...opts,
+      locale: 'zh',
+      usage: usageWithQuota,
+      presentation: {
+        footerPreferences: {
+          replyFooterQuotaRemaining: true,
+          replyFooterQuotaReset: true,
+        },
+      },
+    });
+    expect(zhFooter?.content).toContain('5h 剩98% (4h1');
+    expect(zhFooter?.content).toContain('7d 剩17% (2d3h)');
+
+    const enFooter = buildReplyCardFooter({
+      ...opts,
+      locale: 'en',
+      usage: usageWithQuota,
+      presentation: {
+        footerPreferences: {
+          replyFooterQuotaRemaining: true,
+          replyFooterQuotaReset: true,
+        },
+      },
+    });
+    expect(enFooter?.content).toContain('5h 98% left (4h1');
+    expect(enFooter?.content).toContain('7d 17% left (2d3h)');
+
+    // Custom template can compose {quotaRemaining}, {quota5hReset}, and {quota7dReset} directly;
+    // missing reset timestamps collapse optional brackets cleanly.
+    const tplFooter = buildReplyCardFooter({
+      ...opts,
+      locale: 'zh',
+      usage: {
+        ...facts,
+        quota: {
+          fiveHourPercent: 2,
+          sevenDayPercent: 83,
+          sevenDayResetsAtMs: future7d,
+        },
+      },
+      presentation: {
+        footerPreferences: {
+          replyFooterTemplate: '{quotaRemaining} (5h重置 {quota5hReset}) (周重置 {quota7dReset})',
+        },
+      },
+    });
+    expect(tplFooter?.content).toContain('5h 剩98% · 7d 剩17% (周重置 2d3h)');
+    expect(tplFooter?.content).not.toContain('5h重置');
+
+    // Granular per-window placeholders allow arbitrary custom wording per bucket.
+    const customLabelFooter = buildReplyCardFooter({
+      ...opts,
+      locale: 'zh',
+      usage: usageWithQuota,
+      presentation: {
+        footerPreferences: {
+          replyFooterTemplate: '5h限额 剩{quota5hRemainingPct} ({quota5hReset}后重置) · 7天限额 剩{quota7dRemainingPct} ({quota7dReset}后重置)',
+        },
+      },
+    });
+    expect(customLabelFooter?.content).toContain('5h限额 剩98% (4h1');
+    expect(customLabelFooter?.content).toContain('7天限额 剩17% (2d3h后重置)');
+  });
 });

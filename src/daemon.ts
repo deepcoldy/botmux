@@ -255,7 +255,7 @@ import {
 } from './core/host-overload-alert.js';
 import { readOverloadHostReading } from './core/overload-host-reading.js';
 import { registerOverloadNonce } from './im/lark/overload-nonce.js';
-import { cotSweepDisposition, settleCotMessageForShutdown, sweepOrphanCotMessages } from './im/lark/cot-message.js';
+import { cotSweepDisposition, rotateCotMessageForInterruption, settleCotMessageForShutdown, sweepOrphanCotMessages } from './im/lark/cot-message.js';
 import { settleTurnReplyCards, sweepInterruptedReplyCards, sweepSettledReplyCardProcess } from './core/turn-reply-card.js';
 import { resolveBrowserTargets, detectRunningBrowsers } from './core/browser-restart.js';
 import { countHostOverload } from './im/lark/card-handler.js';
@@ -664,13 +664,19 @@ async function trustedCallerForInboundTurn(
   senderUnionId?: string,
   senderIsBot?: boolean,
   messageId?: string,
-  options?: { skipMessageUnionRepair?: boolean },
+  options?: {
+    skipMessageUnionRepair?: boolean;
+    senderAppId?: string;
+    daemonCommandOperate?: TrustedCaller['daemonCommandOperate'];
+  },
 ): Promise<TrustedCaller | undefined> {
   const caller = await trustedCallerFromInbound({
     larkAppId,
     senderOpenId,
     senderUnionId,
     senderIsBot,
+    senderAppId: options?.senderAppId,
+    daemonCommandOperate: options?.daemonCommandOperate,
     messageId,
     skipMessageUnionRepair: options?.skipMessageUnionRepair,
   }, {
@@ -741,6 +747,7 @@ import {
   type PrincipalLaneRecoveryQuarantineStartupNotice,
   type PrincipalLaneStartupNotice,
 } from './core/principal-lane-recovery.js';
+import { resolveRequesterAuthorizationIdentity } from './core/requester-authorization-identity.js';
 import { stagePendingRepoSetup, persistPendingRepoCardMessageId } from './core/pending-repo-journal.js';
 import { hasPendingSessionTurns, runSessionTurn } from './core/session-turn-queue.js';
 import { setTerminalProxyPort, getTerminalProxyPort, setTerminalExternalPort } from './core/terminal-url.js';
@@ -880,6 +887,7 @@ import {
 } from './core/worker-pool.js';
 import {
   executionCapacityRejectionNoticeKey,
+  principalLaneTerminalRejectionNoticeKey,
   type ExecutionCapacityRejection,
 } from './core/execution-capacity-rejection.js';
 import type { TransientWorkerSpawnRetryOptions } from './core/worker-spawn-retry.js';
@@ -1132,7 +1140,7 @@ import {
 import { loadOrCreateDashboardSecret, loadPersistedToken } from './dashboard/auth.js';
 import { noteReplyCardTurnStarted } from './core/reply-card-turn-start.js';
 import { noteOpeningTurnStarted, noteReforkTurnStarted, observeForkAdmission } from './core/refork-turn-start.js';
-import { setOpeningFollowerHandOver } from './core/opening-route.js';
+import { releaseFailedOpeningOnInput, setOpeningFollowerHandOver, trackOpeningRoute, type FailedOpeningRelease } from './core/opening-route.js';
 import { daemonIpcAuthHeaders, fetchDaemonIpc, loadDaemonIpcSecret } from './core/daemon-ipc-auth.js';
 import {
   authorizeSessionScopedIpc,
@@ -1749,10 +1757,16 @@ import {
 } from './core/personal-substitute-inbound.js';
 import { PersonalSubstituteNativeP2pPoller } from './core/personal-substitute-native-p2p-poller.js';
 import {
+  PersonalSubstituteIntakeWatch,
+  PersonalSubstituteUnansweredAlerts,
+  type PersonalSubstituteUnansweredQuestion,
+} from './core/personal-substitute-intake-health.js';
+import {
   PersonalSubstituteNativeGroupPoller,
   type PersonalSubstituteNativeGroupThreadHint,
 } from './core/personal-substitute-native-group-poller.js';
 import { PersonalSubstituteNativeGroupMembership } from './core/personal-substitute-native-group-membership.js';
+import { nativeSubstituteIngressGapChatIds } from './core/personal-substitute-native-ownership.js';
 import { isPersonalSubstituteOwnerMessage } from './services/personal-substitute-state-store.js';
 import { isSubstituteEnabledForChat } from './services/substitute-chat-toggle-store.js';
 import { resolveSubstituteChatTrust } from './services/substitute-chat-trust.js';
@@ -1851,8 +1865,9 @@ function startAdminUnionsPublisher(larkAppId: string): void {
   void publisher.publish();
 }
 let vcMeetingTerminalReconciler: VcMeetingTerminalReconciler | undefined;
-import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canTalk, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, ensureBotMenuEventSubscribed, ensureReactionCreatedEventSubscribed, ensureBotOpenId, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
+import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canTalk, canRunDaemonCommand, botCanRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, ensureBotMenuEventSubscribed, ensureReactionCreatedEventSubscribed, ensureBotOpenId, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
 import { handleBotMenuClick, selectPrivateChatMenuTarget, type BotMenuClickEvent, type BotMenuExecutionInput, type BotMenuPrivateChat, type BotMenuRuntime } from './im/lark/bot-menu.js';
+import { privateChatMenuBtwSessionSupported } from './core/private-chat-menu.js';
 import { buildReactionRoutingContext, buildReactionSyntheticMessage, handleReactionCreated, selectReactionSessionTarget, type ReactionActiveSessionCandidate, type ReactionCreatedEvent, type ReactionEventRuntime } from './im/lark/reaction-event.js';
 import { ingressGapApplicationContext } from './im/lark/ingress-gap-recovery.js';
 import { commitDocCommentPollCursor, docCommentThreadAnchor, getDocSubscription, isDocNativeWatchSubscription, isPollingDocTriggerMode, listAllDocSubscriptions, normalizeDocNativeWatchSubscription, putDocSubscription, recordDocWatchActivity, removeDocSubscription, settleDocCommentWsDelivery, type DocSubscription } from './services/doc-subs-store.js';
@@ -5752,42 +5767,6 @@ function nativeGroupActiveThreadHints(
   }
   return [...hints.values()].sort((left, right) => right.activeAtMs - left.activeAtMs)
     .slice(0, NATIVE_GROUP_THREAD_HINTS_MAX);
-}
-
-function nativeSubstituteIngressGapChatIds(larkAppId: string): ReadonlySet<string> {
-  const native = new Set<string>();
-  for (const session of sessionStore.listSessionsStrict()) {
-    if (session.larkAppId !== larkAppId || !session.chatId.startsWith('oc_')) continue;
-    const sources = Object.values(session.replyTargets ?? {})
-      .map(entry => entry.substituteOwnerPolicy?.personalBridge?.source);
-    if (session.chatType === 'p2p'
-        && (session.substitutePersonalBridge === true || sources.some(source => source?.nativeP2p === true))) {
-      native.add(session.chatId);
-    } else if (session.chatType === 'group'
-        && (session.nativeGroupSubstitute === true || sources.some(source => source?.nativeGroup === true))) {
-      native.add(session.chatId);
-    }
-  }
-  return native;
-}
-
-function nativeGroupManagedChatIds(larkAppId: string, live: Iterable<DaemonSession>): ReadonlySet<string> {
-  const managed = new Set<string>();
-  const native = new Set<string>();
-  for (const ds of live) {
-    if (ds.larkAppId !== larkAppId || ds.chatType === 'p2p') continue;
-    const pendingNative = ds.pendingSubstituteTrigger?.personalEvidence?.bridge?.nativeGroup === true;
-    if (ds.session.nativeGroupSubstitute || pendingNative) native.add(ds.chatId);
-    else managed.add(ds.chatId);
-  }
-  for (const session of sessionStore.listSessionsStrict()) {
-    if ((session.larkAppId && session.larkAppId !== larkAppId) || session.chatType === 'p2p') continue;
-    const hasNativeTurn = Object.values(session.replyTargets ?? {}).some(entry =>
-      entry.substituteOwnerPolicy?.personalBridge?.source?.nativeGroup === true);
-    if (session.nativeGroupSubstitute || hasNativeTurn || native.has(session.chatId)) native.add(session.chatId);
-    else managed.add(session.chatId);
-  }
-  return managed;
 }
 
 function observeAdmittedSubstituteTurn(ds: DaemonSession, turnId: string): void {
@@ -10238,6 +10217,7 @@ async function submitQueuedMessage(
   ds: DaemonSession, message: LarkMessage, text: string,
   replyTarget?: import('./types.js').FrozenSessionReplyTarget,
   skipMessageUnionRepair = false,
+  daemonCommandOperate?: TrustedCaller['daemonCommandOperate'],
 ): Promise<boolean> {
   const worker = ds.worker;
   const generation = ds.session.workerGeneration;
@@ -10311,7 +10291,7 @@ async function submitQueuedMessage(
     message.senderUnionId,
     senderIsBot,
     message.messageId,
-    { skipMessageUnionRepair },
+    { skipMessageUnionRepair, senderAppId: message.senderAppId, daemonCommandOperate },
   );
   if (!isCurrent()) { rollbackReplyContext(); return false; }
   // The awaits above (sender lookup, turn receipt, trusted-caller resolution)
@@ -10448,10 +10428,15 @@ function commandDepsForInvocation(input: {
       },
     } : {}),
     invocationReplyTarget: replyTarget,
-    submitQueuedMessage: (ds, message, text, target) => submitQueuedMessage(
-      ds, message, text, target,
-      input.nativeP2pSubstituteInbound === true && message.messageId === input.messageId,
-    ),
+    submitQueuedMessage: (ds, message, text, target) => {
+      const larkStampedBot = message.senderType === 'app' || message.senderType === 'bot';
+      const botSender = input.context === 'new-topic' ? larkStampedBot : input.senderIsBot;
+      return submitQueuedMessage(
+        ds, message, text, target,
+        input.nativeP2pSubstituteInbound === true && message.messageId === input.messageId,
+        { botSender, trustUnionId: botSender ? message.senderUnionId : undefined },
+      );
+    },
     revalidateReadOnly: input.revalidateReadOnly,
     deliverCliCommand: (ds, command, message) => {
       // Same refusal as a routed passthrough: a raw command must not overtake
@@ -10659,6 +10644,14 @@ async function handlePrivateChatMenuClick(
       evaluateTalk(larkAppId, chatId, openId, undefined, unionId, 'p2p').allowed,
     resolvePrivateChat: openId => resolvePrivateChatMenuTarget(larkAppId, openId),
     effectiveCliId: chat => privateChatMenuEffectiveCliId(larkAppId, chat),
+    btwSessionSupported: chat => {
+      const ds = findActivePrivateChatSession(larkAppId, chat);
+      if (!ds) return true;
+      return privateChatMenuBtwSessionSupported(ds, {
+        antigravityTransport: guardRoutingTransport(getBot(larkAppId).config, ds),
+        privateReply: privateReplyEnabled(ds.session),
+      });
+    },
     cliDisplayName: cliId => getCliDisplayName((cliId ?? 'claude-code') as CliId),
     canRunCommand: (command, openId, unionId, chat) =>
       humanCanRunDaemonCommand(larkAppId, chat?.chatId ?? '', openId, unionId, command, 'p2p'),
@@ -12115,6 +12108,7 @@ const cardClickTurns = createCardClickTurnBinder({
 setCardClickTurnPoster((larkAppId, body) => cardClickTurns.post(larkAppId, body));
 
 let externalAuthorizationCoordinator: ExternalAuthorizationCoordinator | undefined;
+let personalSubstituteUnansweredAlerts: PersonalSubstituteUnansweredAlerts | undefined;
 let localExternalAuthorizationStore: SqliteDurableCoordinationStore | undefined;
 
 const cardDeps: CardHandlerDeps = {
@@ -31619,13 +31613,64 @@ async function notifyPrincipalLaneCapacityRejection(
   const providerUuid = `capacity_rejected_${createHash('sha256').update(notice.recordId).digest('hex').slice(0, 24)}`;
   principalLaneCapacityRejectionNoticeInFlight.set(deliveryKey, notice.recordId);
   try {
-    const noticeKey = executionCapacityRejectionNoticeKey(reason)
-      ?? 'worker.execution_capacity_rejected.principal_lane_terminal';
+    const noticeAppId = session.larkAppId ?? larkAppId;
+    const {
+      openId: callerOpenId,
+      unionId: callerUnionId,
+      botSender,
+      senderAppId: callerAppId,
+      operate,
+    } = resolveRequesterAuthorizationIdentity({
+      caller,
+      replyContext: session.turnReplyContexts?.[notice.turnId],
+      legacyOpenId: session.ownerOpenId,
+      legacyUnionId: session.ownerUnionId,
+    });
+    const operateBotSender = botSender && (operate
+      ? operate.botSender
+      : callerAppId !== undefined);
+    let canClose = true;
+    try {
+      if (botSender && !botAcceptsSlashFromBots(noticeAppId)) {
+        canClose = false;
+      } else if (operateBotSender) {
+        canClose = botCanRunDaemonCommand({
+          larkAppId: noticeAppId,
+          chatId: session.chatId,
+          senderOpenId: callerOpenId,
+          senderUnionId: operate ? operate.trustUnionId : callerUnionId,
+          cmd: '/close',
+          chatType: session.chatType,
+          senderAppId: callerAppId,
+          larkStampedBotSender: callerAppId !== undefined,
+        });
+      } else if (grantCommandRestriction(
+        noticeAppId, session.chatId, callerOpenId ?? '', session.chatType, false,
+      ).blocked) {
+        canClose = false;
+      } else {
+        canClose = canRunDaemonCommand(
+          noticeAppId,
+          session.chatId,
+          callerOpenId,
+          undefined,
+          '/close',
+          callerUnionId,
+          session.chatType,
+          false,
+          false,
+        );
+      }
+    } catch {
+      canClose = false;
+    }
+    const noticeKey = executionCapacityRejectionNoticeKey(reason, { canClose })
+      ?? principalLaneTerminalRejectionNoticeKey({ canClose });
     await reply(
       storedSessionAnchorId(session),
-      `${callerAt}${tr(noticeKey, undefined, localeForBot(session.larkAppId ?? larkAppId))}`,
+      `${callerAt}${tr(noticeKey, undefined, localeForBot(noticeAppId))}`,
       'text',
-      session.larkAppId ?? larkAppId,
+      noticeAppId,
       undefined,
       { uuid: providerUuid },
     );
@@ -32080,8 +32125,8 @@ export const __testOnly_forkReservedInitialRawSession = forkReservedInitialRawSe
 
 /** Fork an ordinary opening turn and release its route reservation. There is
  * deliberately no await between the final buffered-input snapshot, fork, and
- * release: a later handler either buffers before this block or observes the
- * live worker after it. */
+ * release: while the start is deferred a later handler still buffers behind
+ * the opening, until the final admission hands the route to the worker. */
 function forkReservedInitialSession(
   ds: DaemonSession,
   availableBots: AvailableBot[],
@@ -32142,8 +32187,9 @@ function forkReservedInitialSession(
       if (nativeAdmission) sessionStore.updateSession(ds.session, nativeAdmission);
     });
   }
+  const openingRoute = trackOpeningRoute(ds);
   try {
-    accepted = forkWorker(ds, input, turnId ? {
+    accepted = openingRoute.fork(options => forkWorker(ds, input, turnId ? {
       turnId,
       trustedCaller,
       ...(ds.session.xpiSharedCwdAdmissionGroupId
@@ -32167,7 +32213,7 @@ function forkReservedInitialSession(
             },
           }
         : {}),
-    } : false, admissionOpts);
+    } : false, options), admissionOpts);
   } catch (error) {
     if (turnId) rollbackXpiSharedCwdAdmission(ds, admission, turnId);
     throw error;
@@ -32215,27 +32261,11 @@ function forkReservedInitialSession(
     setActiveInteractiveTurn(ds, turnId, trustedCaller);
   }
   ds.pendingTurnId = undefined;
-  // A no-project pendingRepo fallback enters forkWorker with `session.queued`
-  // still set. forkWorker materializes the exact opening as a tokened
-  // activation journal before returning; keep the route gate until the
-  // adapter-level ACK so a live-worker follower cannot bypass its FIFO tail.
-  const waitsForQueuedAck = ds.session.queuedActivationPending === true;
-  ds.initialStartPending = waitsForQueuedAck
-    || (ds.session.queuedActivationTail?.length ?? 0) > 0
-    || hasPendingSessionTurns(ds.session.sessionId);
+  // A pendingRepo opening with an activation token still waits for its
+  // adapter ACK. Other openings hand off on final admission, never on a
+  // provisional true from forkWorker.
   clearInitialStartBuffers(ds);
-  if (!waitsForQueuedAck && ds.initialStartPending) {
-    // A follower may still be building its prompt behind this opening. The
-    // release is queued behind it, so the handoff sees every admitted entry.
-    void releaseQueuedActivationReservation(ds).then(released => {
-      if (!released) scheduleQueuedActivationTailReleaseRetry(ds);
-    }, err => {
-      logger.error(
-        `[${ds.session.sessionId.slice(0, 8)}] Failed to release the opening route after fork: `
-        + `${err instanceof Error ? err.message : String(err)}`,
-      );
-    });
-  }
+  openingRoute.release();
   return true;
 }
 
@@ -36753,13 +36783,19 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
 
   // senderOpenId 已在上方（force-topic grant 限制前）声明；这里只补 master 新增的 senderUnionId。
   const senderUnionId: string | undefined = data.sender?.sender_id?.union_id;
+  const teamTrustUnionId: string | undefined = isBotSenderType ? senderUnionId : undefined;
+  const teamTrustAppId: string | undefined = isBotSenderType ? data.sender?.sender_id?.app_id : undefined;
   const inboundTrustedCaller = await trustedCallerForInboundTurn(
     larkAppId,
     senderOpenId,
     senderUnionId,
     senderIsBotTriState(parsed.senderType, isForeignBotSender),
     parsed.messageId,
-    { skipMessageUnionRepair: (ctx.nativeP2pSubstituteInbound === true || ctx.nativeGroupSubstituteInbound === true) },
+    {
+      skipMessageUnionRepair: (ctx.nativeP2pSubstituteInbound === true || ctx.nativeGroupSubstituteInbound === true),
+      senderAppId: teamTrustAppId,
+      daemonCommandOperate: { botSender: isBotSenderType, trustUnionId: teamTrustUnionId },
+    },
   );
   const trustedCaller = messageListener && inboundTrustedCaller
     ? { ...inboundTrustedCaller, observedByListener: true as const } : inboundTrustedCaller;
@@ -36778,10 +36814,8 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 飞书盖章的 bot 发送方。既锁 union 信任腿（下面的 teamTrustUnionId），也决定
   // talk 复查走哪个谓词（evaluateBotTalk vs evaluateTalk）——两者必须同源，见
   // enforceMessageQuotaForCliInput 的 botSender 说明。
-  const teamTrustUnionId: string | undefined = isBotSenderType ? senderUnionId : undefined;
   // external roster 不能只凭手填 union 放行：只把飞书盖章的 app_id 与 bot-locked union
   // 一起交给授权层做配对。cross-ref 推断的 bot 不补造这份证据；真人路径恒 undefined。
-  const teamTrustAppId: string | undefined = isBotSenderType ? data.sender?.sender_id?.app_id : undefined;
   // A bot-sent new topic (e.g. a message-listener match on a third-party alert
   // bot's card) must NOT make that bot the session owner: daemon-generated
   // footers --mention-back the owner, so a bot owner means we @ the alert bot
@@ -40117,7 +40151,14 @@ async function handleThreadReplyAdmittedInner(
     threadSenderUnionId,
     senderIsBotTriState(parsed.senderType, isForeignBot),
     parsed.messageId,
-    { skipMessageUnionRepair: (ctx.nativeP2pSubstituteInbound === true || ctx.nativeGroupSubstituteInbound === true) },
+    {
+      skipMessageUnionRepair: (ctx.nativeP2pSubstituteInbound === true || ctx.nativeGroupSubstituteInbound === true),
+      senderAppId: threadTeamTrustAppId,
+      daemonCommandOperate: {
+        botSender: isBotSenderType || isForeignBot,
+        trustUnionId: threadTeamTrustUnionId,
+      },
+    },
   );
   // Follow routing deliberately exempts a followed cross-chat thread from the
   // ordinary talk gate (only an explicit block is rejected upstream). That is
@@ -40201,6 +40242,21 @@ async function handleThreadReplyAdmittedInner(
   // blocker. Do this before command, callback, workflow, and ask-custom early
   // returns so those paths cannot leave stale needs-you rows behind.
   clearAgentAttentionForHumanInbound();
+
+  // Same-topic interruption: a real message landed in the same conversation
+  // surface while a CoT bubble is actively streaming above it. Close the old
+  // bubble cleanly so any subsequent thinking/tool calls lazily restart in a
+  // fresh CoT bubble below the interrupting message.
+  if (!ctx.crossChatThreadFollowUp
+    && !ctx.completionProposalContinuation
+    && !ctx.reactionEventTrigger
+    && !ctx.cascadeBodyReentry
+    && !ctx.effortTaskReentry) {
+    const activeDs = activeSessions.get(runtimeSessionKey);
+    if (activeDs && activeDs.chatId === threadChatId) {
+      rotateCotMessageForInterruption(activeDs, { reason: 'same_topic_message' });
+    }
+  }
 
   const threadHeaderParse = parseTopicHeader(stripBotMentions(
     cmdContent,
@@ -41007,6 +41063,7 @@ async function handleThreadReplyAdmittedInner(
   let initialStartClaimWaitsForQueuedAck = false;
   let retainInitialStartClaim = false;
   let reforkTurn: ReturnType<typeof noteReforkTurnStarted> | undefined;
+  let failedOpeningRelease: FailedOpeningRelease | undefined;
   // The opening marker has a separate one-shot lifetime from the route gate.
   // Keep its lease until an actual worker/durable queue accepts the turn; the
   // outer finally below covers builder/ack failures and every silent early return.
@@ -41017,7 +41074,31 @@ async function handleThreadReplyAdmittedInner(
     releaseInitialUserTurn(ds);
     initialUserTurnClaimed = false;
   };
+  let failedOpeningAdmissionPending = false;
+  const observeFailedOpeningFork = (options: ForkWorkerOptions): ((accepted: boolean) => void) => {
+    let admission: WorkerForkAdmission | undefined;
+    observeForkAdmission(options, value => {
+      admission = value;
+      if (value === 'rejected') failedOpeningRelease?.rollback();
+      else if (value === 'accepted') failedOpeningRelease?.commit();
+      else {
+        failedOpeningAdmissionPending = true;
+        failedOpeningRelease?.defer();
+      }
+    });
+    return accepted => {
+      if (!accepted) {
+        failedOpeningRelease?.rollback();
+        return;
+      }
+      if (admission === undefined) {
+        failedOpeningAdmissionPending = true;
+        failedOpeningRelease?.defer();
+      }
+    };
+  };
   const tryAcquireInitialStartClaim = (): void => {
+    if (ds) failedOpeningRelease ??= releaseFailedOpeningOnInput(ds);
     if (initialStartClaimToken
       || !ds
       || (ds.worker && !ds.worker.killed)
@@ -41996,7 +42077,10 @@ async function handleThreadReplyAdmittedInner(
       const availableBots = (ctx.nativeP2pSubstituteInbound || ctx.nativeGroupSubstituteInbound) ? [] : await getAvailableBots(larkAppId, autoCreateChatId);
       await noteTurnReceived(newDs, parsed.messageId, parsed.content, autoCreateSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
       const primaryAdmission = durablePrimaryWorkerAdmission(ctx, newDs, parsed.messageId);
-      const forkAccepted = await retryWorkerSpawn(newDs, () => forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, primaryAdmission?.options), { signal: ctx.durablePrimaryDispatch?.signal });
+      const forkOptions = primaryAdmission?.options ?? {};
+      const settleFailedOpeningFork = observeFailedOpeningFork(forkOptions);
+      const forkAccepted = await retryWorkerSpawn(newDs, () => forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, forkOptions), { signal: ctx.durablePrimaryDispatch?.signal });
+      settleFailedOpeningFork(forkAccepted);
       primaryAdmission?.markForkReturned();
       await primaryAdmission?.waitIfMarginal();
       // fork 成功即开场已交给 CLI；fork 抛错则开场只存在于内存，保持重发提示。
@@ -42610,6 +42694,7 @@ async function handleThreadReplyAdmittedInner(
       ds.pendingRawInputForkAccepted = undefined;
       const primaryAdmission = durablePrimaryWorkerAdmission(ctx, ds, parsed.messageId);
       const forkOptions = primaryAdmission?.options ?? {};
+      const settleFailedOpeningFork = observeFailedOpeningFork(forkOptions);
       let rawForkOwned = false;
       let rawForkTerminalAccepted = false;
       let rawForkTerminalRejected = false;
@@ -42642,6 +42727,7 @@ async function handleThreadReplyAdmittedInner(
               }
             : {}),
         }, forkOptions), { signal: ctx.durablePrimaryDispatch?.signal });
+        settleFailedOpeningFork(rawReforkAccepted);
         reforkTurn?.markForkReturned(rawReforkAccepted);
         primaryAdmission?.markForkReturned();
         await primaryAdmission?.waitIfMarginal();
@@ -43093,6 +43179,7 @@ async function handleThreadReplyAdmittedInner(
           wrappedInput.trustedCaller = reforkTrustedCaller;
         }
         const forkOptions = primaryAdmission?.options ?? {};
+        const settleFailedOpeningFork = observeFailedOpeningFork(forkOptions);
         observeForkAdmission(forkOptions, admission => reforkTurn?.onForkAdmission(admission));
         reforkAccepted = await retryWorkerSpawn(ds, () => forkWorker(ds, wrappedInput, {
           // See `hadPriorCliInput` above — an opening on a CLI that never took any
@@ -43135,6 +43222,7 @@ async function handleThreadReplyAdmittedInner(
             xpiAdmissionAcquired = false;
           },
         });
+        settleFailedOpeningFork(reforkAccepted);
         reforkTurn?.markForkReturned(reforkAccepted);
       }
       primaryAdmission?.markForkReturned();
@@ -43234,6 +43322,8 @@ async function handleThreadReplyAdmittedInner(
     if (ownsInitialStartClaim() && !retainInitialStartClaim) {
       clearInitialStartClaim(ds!, initialStartClaimToken);
     }
+    if (ctx.ingressAdmission?.admitted && !failedOpeningAdmissionPending) failedOpeningRelease?.commit();
+    failedOpeningRelease?.settle();
   }
 }
 
@@ -46822,6 +46912,20 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   };
   const memoryAdmissionOwnerAlerts = new WorkerAdmissionOwnerAlerts(ownerAlertDependencies);
   const workerOwnerDiagnostics = new WorkerOwnerDiagnostics(ownerAlertDependencies);
+  const personalSubstituteNotices = {
+    larkAppId: cfg.larkAppId,
+    dataDir: config.session.dataDir,
+    locale: () => localeForBot(cfg.larkAppId),
+    notify: async (content: string, key: string) => {
+      const owner = ownerAlertDependencies.ownerForApp(cfg.larkAppId);
+      if (!owner) throw new Error('no_bot_owner');
+      await sendUserMessage(cfg.larkAppId, owner, content, 'text', key, { timeoutMs: 10_000 });
+    },
+    onError: ownerAlertDependencies.onError,
+  };
+  personalSubstituteUnansweredAlerts = new PersonalSubstituteUnansweredAlerts({
+    ...personalSubstituteNotices, botName: () => getBot(cfg.larkAppId).botName ?? cfg.larkAppId,
+  });
   const externalAuthorizer = externalActorAuthorizerFor(cfg.larkAppId, cfg.externalActorAuthorization);
   externalAuthorizationCoordinator?.close();
   externalAuthorizationCoordinator = undefined;
@@ -48915,7 +49019,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       listKnownP2pChats: () => [...new Set(sessionStore.listSessionsStrict()
         .filter(s => s.larkAppId === cfg.larkAppId && s.chatType === 'p2p' && s.chatId?.startsWith('oc_'))
         .map(s => s.chatId))],
-      excludedIngressGapChatIds: () => nativeSubstituteIngressGapChatIds(cfg.larkAppId),
+      excludedIngressGapChatIds: () => nativeSubstituteIngressGapChatIds(cfg.larkAppId, sessionStore.listSessionsStrict()),
       ...(externalAuthorizationCoordinator ? {
         authorizeExternalActor: (data: any, ctx: RoutingContext) =>
           externalAuthorizationCoordinator!.gate(data, ctx.runtimeRoutingAnchor ?? ctx.anchor),
@@ -48998,8 +49102,18 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       handleThreadReply: (data, ctx) => botEventHandlers.handleThreadReply(data, ctx),
       handleNewTopic: (data, ctx) => botEventHandlers.handleNewTopic(data, ctx),
     });
+    const personalSubstituteIntakeWatch = new PersonalSubstituteIntakeWatch(personalSubstituteNotices);
+    stopInternalTaskConsumers.push(() => personalSubstituteIntakeWatch.stop());
+    startEventDispatchers.push(() => {
+      personalSubstituteIntakeWatch.start();
+      personalSubstituteUnansweredAlerts?.start();
+    });
+    const onUnanswered = (question: PersonalSubstituteUnansweredQuestion) =>
+      personalSubstituteUnansweredAlerts?.report(question);
     const personalSubstituteInboundPoller = new PersonalSubstituteInboundPoller({
       larkAppId: cfg.larkAppId,
+      onIntakeState: state => personalSubstituteIntakeWatch.note('plugin', state),
+      onUnanswered,
       readConfig: () => readGlobalConfig().personalSubstitute,
       enabledPluginIds: () => resolveEffectivePluginIds(getBot(cfg.larkAppId).config, readGlobalConfig()),
       deliver: deliverPersonalSubstituteInbound,
@@ -49011,6 +49125,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         larkAppId: cfg.larkAppId,
         readMode: () => resolveEffectiveSubstituteMode(cfg.larkAppId),
         deliver: deliverPersonalSubstituteInbound,
+        onIntakeState: state => personalSubstituteIntakeWatch.note('p2p', state),
+        onUnanswered,
       });
       stopInternalTaskConsumers.push(() => { void nativeP2pPoller.stop(); });
       startEventDispatchers.push(() => nativeP2pPoller.start());
@@ -49018,9 +49134,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         larkAppId: cfg.larkAppId,
         readMode: () => resolveEffectiveSubstituteMode(cfg.larkAppId),
         membership: nativeGroupMembership,
-        managedChatIds: () => nativeGroupManagedChatIds(cfg.larkAppId, activeSessions.values()),
         activeThreadHints: () => nativeGroupActiveThreadHints(cfg.larkAppId, activeSessions.values()),
         deliver: deliverPersonalSubstituteInbound,
+        onIntakeState: state => personalSubstituteIntakeWatch.note('group', state),
+        onUnanswered,
       });
       stopInternalTaskConsumers.push(() => { void nativeGroupPoller.stop(); });
       startEventDispatchers.push(() => nativeGroupPoller.start());
@@ -49183,6 +49300,15 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                   retryIntervalMs: 50,
                 })
                 : await resolveLarkUpdatedOrdering(lookup);
+            },
+            readPrimaryUpdatedPartitionKey: async data => {
+              const store = durableCoordinationRuntime.store;
+              const body = data as any;
+              const message = body?.message ?? body?.event?.message;
+              const messageId = typeof message?.message_id === 'string' ? message.message_id : '';
+              if (!messageId.startsWith('om_') || messageId.length > 256 || !store.readInboxOrderingKey) return undefined;
+              const row = await store.readInboxOrderingKey(`im.message.receive_v1:${cfg.larkAppId}:${messageId}`);
+              return row?.partitionKey;
             },
             awaitPrimaryOrderingChatMode: (chatId, eventId) => {
               if (chatId && eventId) chatModeEventAttempts.acquire(eventId, cfg.larkAppId, chatId);
@@ -52251,6 +52377,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
 
     memoryAdmissionOwnerAlerts.dispose();
     workerOwnerDiagnostics.dispose();
+    personalSubstituteUnansweredAlerts?.dispose();
     scheduler.stopScheduler();
 
     // Settle live CoT thinking bubbles as「因重启中断」BEFORE tearing anything

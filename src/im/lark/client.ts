@@ -1389,20 +1389,28 @@ export interface LarkMessageReactionItem {
   actionTime?: string;
 }
 
+export interface LarkMessageReactionList {
+  items: LarkMessageReactionItem[];
+  /** False when the bounded fetch stopped before the provider's final page. */
+  reactionsComplete: boolean;
+}
+
 /**
  * List emoji reactions on a message via `im.v1.messageReaction.list` (routed
  * through `larkGet` to avoid empty-GET-body 411s). Caps at 2 pages (100 items)
- * so high-traffic reactions never stall history rendering.
+ * so high-traffic reactions never stall history rendering. The completeness
+ * bit is part of the result: aggregate counts alone cannot reveal truncation.
  */
 export async function listMessageReactions(
   larkAppId: string,
   messageId: string,
   options?: LarkRequestOptions,
-): Promise<LarkMessageReactionItem[]> {
+): Promise<LarkMessageReactionList> {
   assertLarkTransport(larkAppId, 'listMessageReactions');
   const c = getBotClient(larkAppId);
   const items: LarkMessageReactionItem[] = [];
   let pageToken: string | undefined;
+  let reactionsComplete = true;
   const MAX_PAGES = 2;
   for (let page = 0; page < MAX_PAGES; page++) {
     options?.signal?.throwIfAborted();
@@ -1432,10 +1440,15 @@ export async function listMessageReactions(
         ...(typeof raw?.action_time === 'string' ? { actionTime: raw.action_time } : {}),
       });
     }
-    if (!res.data?.has_more || !res.data?.page_token) break;
-    pageToken = res.data.page_token;
+    if (!res.data?.has_more) break;
+    const nextPageToken = res.data?.page_token;
+    if (!nextPageToken || page === MAX_PAGES - 1) {
+      reactionsComplete = false;
+      break;
+    }
+    pageToken = nextPageToken;
   }
-  return items;
+  return { items, reactionsComplete };
 }
 
 /**

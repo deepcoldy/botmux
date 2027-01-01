@@ -161,6 +161,7 @@ function MessageRow(props: {
     <div className="fh-msg-actions">
       <FeishuReactionBar
         reactions={m.reactions}
+        reactionsComplete={m.reactionsComplete}
         sessionId={props.sessionId}
         messageId={messageId}
         bridge={props.userBridge}

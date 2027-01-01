@@ -273,6 +273,43 @@ describe('imUserBridge v0.2 Dashboard and daemon API behavior', () => {
     expect(fetchDetail).toHaveBeenCalledTimes(1);
   });
 
+  it('derives reactionOpenId only for a same-app ou_ identity and strips plugin assertions', async () => {
+    const session = makeSession();
+    const { gateway, probeStatus } = fakeGateway();
+    const base = (await probeStatus()).bridges[0]!;
+    probeStatus.mockResolvedValue({
+      platform: 'lark',
+      available: true,
+      bridges: [
+        {
+          ...base,
+          pluginId: 'same-app',
+          user: { id: 'ou_same', name: 'Same', openIdAppId: 'cli_demo_app' },
+        },
+        {
+          ...base,
+          pluginId: 'cross-app',
+          user: { id: 'ou_cross', name: 'Cross', openIdAppId: 'cli_other_app' },
+        },
+        {
+          ...base,
+          pluginId: 'unproven',
+          user: { id: 'ou_unproven', name: 'Unproven', reactionOpenId: 'ou_forged' },
+        },
+      ],
+    });
+    const port = await startDaemonApi(apiDeps(session, gateway));
+    const status = await httpJson(port, {
+      method: 'GET', path: '/api/im-user-bridge/status?platform=lark&sessionId=sess-v02',
+    });
+    expect(status.status).toBe(200);
+    expect(status.json.bridges.map((bridge: any) => bridge.user)).toEqual([
+      { id: 'ou_same', name: 'Same', reactionOpenId: 'ou_same' },
+      { id: 'ou_cross', name: 'Cross' },
+      { id: 'ou_unproven', name: 'Unproven' },
+    ]);
+  });
+
   it('keeps text-only validation and bounded body behavior while allowing attachments with empty text', () => {
     expect(parseSendAsUserClientBody({ text: '', attachments: [IMAGE] })).toMatchObject({
       ok: true,

@@ -8656,7 +8656,7 @@ async function requestReplyCardCorrection(
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'rotate' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'steward' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'reply-card-answered' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'rotate' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'steward' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'reply-card-answered' | 'cot-rotate' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -11040,6 +11040,9 @@ ${SEND_HELP_BODY}
           [--limit N] [--hits N] [--since 时间] [--until 时间] [--bot name|appId] [--format json|text]
                                        按正文或归属标签检索；--tag 默认按层级前缀匹配，可不带关键词
                                        短语加双引号，例如：botmux topic search '"claude code"'
+  topic recent [--limit N] [--since 时间] [--until 时间] [--exclude-scheduled]
+               [--all-chats] [--include-p2p] [--format json|text]
+                                       按本机最近的收发消息列话题；群会话默认只查当前群，私聊默认隐藏
   topic show <anchor|messageId|threadId> [--limit N] [--format json|text]
   topic status                       查看话题索引状态
   topic reindex [--rebuild]           同步或重建话题索引
@@ -21055,6 +21058,24 @@ async function cmdSend(
         advanceAfterPrimaryFinal(false);
       }
     }
+    // Mid-turn non-final send or multi-file distribution into the session's
+    // own chat/topic: notify the daemon once AFTER all attachments have landed
+    // so the active CoT bubble closes cleanly above the files and lazily
+    // restarts below them if the agent keeps working. Strictly best-effort.
+    // Deferred schedule runs keep their local deferred-topic sidecar with no
+    // daemon round-trip (and their turns are silent CoT turns), so they must
+    // not emit this call.
+    if (effectiveResponseKind !== 'final' && !replyingToFollowedThread
+      && targetChatId === s.chatId && !s.deferredScheduleRun) {
+      const cotRotatePort = resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
+      if (cotRotatePort) {
+        const cotRotateReason = (files.length + videoAttachments.length) > 0 ? 'multi_file_send' : 'mid_turn_send';
+        await postSessionCliIpc(cotRotatePort, sid, 'cot-rotate', {
+          ...(markerTurnId ? { expectedTurnId: markerTurnId } : {}),
+          reason: cotRotateReason,
+        }, AbortSignal.timeout(1_000)).catch(() => { /* cosmetic only */ });
+      }
+    }
     for (const u of uncertainAttachments) {
       console.error(`⚠️ 附件投递结果未知（可能已送达，请勿盲目重发，主消息已送达 ${messageId}${u.uuid ? `，uuid=${u.uuid}` : ''}）: ${u.path} — ${u.error}`);
     }
@@ -30279,8 +30300,25 @@ switch (command) {
   case 'preset':   await cmdPreset(process.argv[3] ?? '', process.argv.slice(4)); break;
   case 'history':  await cmdHistory(process.argv.slice(3)); break;
   case 'topic': {
-    const { topicSearchCommand } = await import('./cli/topic-search.js');
+    const { topicSearchCommand, resolveChatNameWithBots } = await import('./cli/topic-search.js');
+    let chatNameClient: Promise<string[]> | undefined;
     process.exitCode = await topicSearchCommand(process.argv.slice(3), undefined, {
+      resolveChatName: async chatId => {
+        // Names are optional: a session without Feishu transport still gets the list.
+        if (turnTransportRefusalDetail('topic recent')) return null;
+        chatNameClient ??= (async () => {
+          const registry = await import('./bot-registry.js');
+          try { for (const config of registry.loadBotConfigs()) if (!config.apiOnly) registry.registerBot(config); }
+          catch { await registerSelfFromCredFile(); }
+          return registry.getAllBots().map(bot => bot.config.larkAppId);
+        })();
+        const { getChatName } = await import('./im/lark/client.js');
+        const appIds = await chatNameClient;
+        const currentAppId = process.env.BOTMUX_LARK_APP_ID;
+        const ordered = currentAppId && appIds.includes(currentAppId)
+          ? [currentAppId, ...appIds.filter(id => id !== currentAppId)] : appIds;
+        return resolveChatNameWithBots(chatId, ordered, (appId, target) => getChatName(appId, target, { timeoutMs: 5_000 }));
+      },
       beforeThreadRootLookup: async () => {
         // Only omt_ resolution needs Lark. Local index operations stay available
         // in no-transport sessions and never pay for credential registration.

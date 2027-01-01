@@ -188,6 +188,7 @@ import { sessionReasoningControl, updateCodexAppEffort, updateCodexCliEffort, to
 import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.js';
 import {
   authorizePersonalSubstituteOwnerDmCardAction,
+  currentPersonalSubstituteOwnerDmTurnId,
   PERSONAL_SUBSTITUTE_OWNER_DM_ACTION_MARKER,
 } from '../../core/personal-substitute-owner-dm-card.js';
 import { cancelQuotaFallbackChainSwitch } from '../../core/quota-fallback-switch-cancel.js';
@@ -6592,13 +6593,23 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
                   staleCardId,
                   (cardJson, uuid) => sessionReply(rootId, cardJson, 'interactive', undefined, uuid ? { uuid } : undefined),
                 );
-                if (reconciled.status !== 'committed') return;
+                // A real lifecycle race still owns silence. A preserved owner-DM
+                // card instead means resumeSession already succeeded: acknowledge
+                // that recovery without claiming a public repost or withdrawal.
+                if (reconciled.status === 'superseded') return;
                 if (resumeMsg) {
                   await deliverEphemeralOrReply(resumedDs, operatorOpenId, resumeMsg, 'text', () => sessionReply(rootId, resumeMsg));
                 }
                 // 日志措辞要反映是否真的发了文本回执：仅普通恢复且开关开启时 resumeMsg
                 // 为 undefined（静默）；默认回执、新会话提醒、远端进度仍会发文本。
                 const receiptSuffix = resumeMsg ? ' + text' : '';
+                if (reconciled.status === 'preserved') {
+                  logger.info(
+                    `[${targetSessionId.substring(0, 8)}] Resumed via card button `
+                    + `(owner-DM card preserved after identity conflict${receiptSuffix})`,
+                  );
+                  return;
+                }
                 logger.info(
                   `[${targetSessionId.substring(0, 8)}] Resumed via card button `
                   + (reconciled.reposted
@@ -7396,7 +7407,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const locDs = localeForBot(ds.larkAppId);
       const native = nativeSessionWebLink(ds);
       if (authorizedPersonalOwnerDmAction) {
-        const turnId = ds.streamCardDisplayTarget?.turnId ?? ds.currentTurnId;
+        const turnId = ds.streamCardDisplayTarget?.turnId ?? ds.currentTurnId
+          ?? currentPersonalSubstituteOwnerDmTurnId(ds);
         // Strict SSO-only resolver: this legacy callback cannot fall back to a
         // bearer URL. It also needs the same session-level route witness as a
         // frozen card; otherwise reply "not ready" instead of issuing a link to

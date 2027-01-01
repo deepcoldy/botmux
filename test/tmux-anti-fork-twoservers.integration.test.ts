@@ -114,7 +114,8 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux || !TMPDIR)('tmux anti-
     // Same pid answers again, its session survived, still ONE listener.
     expect(Number(t(['-L', label, 'display-message', '-p', '#{pid}']).stdout)).toBe(pidA);
     expect(t(['-L', label, 'has-session', '-t', 'bmx-deadbeef']).status).toBe(0);
-    expect(linuxListeningServerPids(socketPath)).toEqual([pidA]);
+    expect(waitForListenerSetToSettle([pidA], { readPids: () => linuxListeningServerPids(socketPath) }))
+      .toEqual({ settled: true, pids: [pidA] });
   });
 
   it('a true cold start (never booted) is allowed to boot without -N', () => {

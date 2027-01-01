@@ -3352,7 +3352,7 @@ function runtimeIdentityForContract(binding: RuntimeEventBinding): RuntimeIdenti
         }
       }
     } else if (!nativeSessionId && lastInitConfig?.cliId === 'grok' && typeof findGrokSessionByPid === 'function') {
-      nativeSessionId = findGrokSessionByPid(childPid)?.sessionId;
+      nativeSessionId = findGrokSessionByPid(childPid, lastInitConfig?.workingDir)?.sessionId;
     } else if (!nativeSessionId && lastInitConfig?.cliId === 'antigravity' && !cliAdapter?.runnerFramedInput
       && (observedBackend as { isReattach?: boolean } | null)?.isReattach === true
       && typeof nativeSessionForkPending === 'function' && !nativeSessionForkPending()) {
@@ -18922,7 +18922,8 @@ function scanRestartInterruption(path: string, family: 'claude' | 'structured'):
   restartInterruptionScanBeforeMs = undefined;
   let work: InterruptedWork;
   try {
-    const from = transcriptTailOffset(path);
+    const spec = bridgeSpecFor(lastInitConfig?.cliId);
+    const from = spec?.baselineExisting?.(path)?.newOffset ?? transcriptTailOffset(path);
     if (family === 'claude') {
       work = claudeInterruptedWork(drainTranscript(path, from).events, beforeMs, {
         ...(previousCliEndedAtMs !== undefined ? { processEndedAtMs: previousCliEndedAtMs } : {}),
@@ -18931,7 +18932,6 @@ function scanRestartInterruption(path: string, family: 'claude' | 'structured'):
       // without being seen must not borrow it.
       previousCliEndedAtMs = undefined;
     } else {
-      const spec = bridgeSpecFor(lastInitConfig?.cliId);
       // Cursor's transcript has no per-record timestamps: nothing in it can be
       // placed before or after the restart.
       if (!spec || structuredBridgeIs('cursor')) return;
@@ -19959,6 +19959,11 @@ let thinkingTurn: { turnId: string; dispatchAttempt?: number; compact?: CompactC
 let thinkingEntries: CotEntry[] = [];
 let thinkingTotalChars = 0;
 let thinkingCapNoted = false;
+let thinkingSegment = 0;
+let thinkingPendingRollover = false;
+let thinkingRolloverQueue: CotEntry[] = [];
+const THINKING_ROLLOVER_QUEUE_MAX = 256;
+const THINKING_ROLLOVER_NOTICE = '⤵ 过程较长，继续在下一条思考中展示…';
 
 /** Whether an entry has the fields its kind promises. Entries are parsed from
  *  CLI transcripts, so the type is not a guarantee: a missing string would throw
@@ -19981,7 +19986,15 @@ function cotEntryChars(e: CotEntry): number {
   switch (e.kind) {
     case 'thinking': return e.text.length;
     case 'text': return e.text.length;
-    case 'tool_call': return e.name.length + e.args.length + (e.subject?.length ?? 0);
+    case 'tool_call': {
+      // Feishu native CoT never renders TOOL_CALL_ARGS; once the transcript
+      // already extracted a concrete `subject` (and the tool is not codemode,
+      // whose script is recovered from `args`), omit invisible JSON `args` from
+      // the display budget so routine tool calls do not hit 60KB prematurely.
+      const hasSubject = typeof e.subject === 'string' && e.subject.length > 0;
+      const omitArgs = hasSubject && !e.name.toLowerCase().includes('codemode');
+      return e.name.length + (omitArgs ? 0 : e.args.length) + (e.subject?.length ?? 0);
+    }
     case 'tool_result': return e.result.length;
   }
 }
@@ -20082,6 +20095,9 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
     thinkingEntries = [];
     thinkingTotalChars = 0;
     thinkingCapNoted = false;
+    if (typeof thinkingSegment === 'number') thinkingSegment = 0;
+    if (typeof thinkingPendingRollover === 'boolean') thinkingPendingRollover = false;
+    if (Array.isArray(thinkingRolloverQueue)) thinkingRolloverQueue = [];
   }
   if (thinkingTurn?.compact) {
     appendThinkingEntries(thinkingTurn.compact.project(kept, exitCode));
@@ -20096,10 +20112,54 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
 
 function appendThinkingEntries(kept: readonly CotEntry[]): void {
   if (!kept.length) return;
+  const maxSegments = typeof lastInitConfig?.cotMaxSegments === 'number'
+    && Number.isInteger(lastInitConfig.cotMaxSegments)
+    && lastInitConfig.cotMaxSegments > 1
+    ? lastInitConfig.cotMaxSegments
+    : 1;
+  const currentSegment = typeof thinkingSegment === 'number' ? thinkingSegment : 0;
+  const canRollover = currentSegment + 1 < maxSegments;
+  const rolloverNoticeText = typeof THINKING_ROLLOVER_NOTICE === 'string'
+    ? THINKING_ROLLOVER_NOTICE
+    : '⤵ 过程较长，继续在下一条思考中展示…';
+  const rolloverNotice: CotEntry = { kind: 'text', text: rolloverNoticeText };
   const capEllipsis: CotEntry = lastInitConfig?.cotShowThinking === false
     ? { kind: 'text', text: '…' }
     : { kind: 'thinking', text: '…' };
-  // Once the timeline has ended with a「…」node it never reopens for text or
+
+  const commitRollover = (nextEntries: readonly CotEntry[]): void => {
+    scheduleThinkingEmit();
+    flushThinkingUpdate(true);
+    thinkingSegment = currentSegment + 1;
+    thinkingEntries = [];
+    thinkingTotalChars = 0;
+    thinkingCapNoted = false;
+    thinkingPendingRollover = false;
+    if (Array.isArray(thinkingRolloverQueue)) thinkingRolloverQueue = [];
+    if (nextEntries.length > 0) appendThinkingEntries(nextEntries);
+  };
+
+  // Waiting for open tool calls in the retiring segment to settle before
+  // opening the next segment so no tool call is orphaned across bubbles.
+  if (canRollover && typeof thinkingPendingRollover === 'boolean' && thinkingPendingRollover) {
+    const openBefore = cotOpenToolCallIds(thinkingEntries);
+    const paired = completeCotToolResultsAfterCap(kept);
+    const queue = Array.isArray(thinkingRolloverQueue) ? thinkingRolloverQueue : (thinkingRolloverQueue = []);
+    const queueCap = typeof THINKING_ROLLOVER_QUEUE_MAX === 'number' ? THINKING_ROLLOVER_QUEUE_MAX : 256;
+    for (const entry of kept) {
+      if (entry.kind === 'tool_result' && openBefore.has(entry.id)) continue;
+      if (queue.length < queueCap) queue.push(entry);
+    }
+    if (cotOpenToolCallIds(thinkingEntries).size === 0) {
+      const drained = queue.splice(0);
+      commitRollover(drained);
+      return;
+    }
+    if (paired) scheduleThinkingEmit();
+    return;
+  }
+
+  // Once the final segment has ended with a「…」node it never reopens for text or
   // new tool calls. The sole exception is a zero-length completion marker for
   // an already-displayed tool call: its real result may arrive after the cap,
   // and pairing it before the ellipsis keeps the tool from spinning forever.
@@ -20108,15 +20168,65 @@ function appendThinkingEntries(kept: readonly CotEntry[]): void {
     return;
   }
   if (thinkingTotalChars >= THINKING_ACCUMULATED_CAP) {
+    if (canRollover && thinkingEntries.length > 0) {
+      thinkingCapNoted = true;
+      thinkingEntries.push(rolloverNotice);
+      const openBefore = cotOpenToolCallIds(thinkingEntries);
+      if (openBefore.size === 0) {
+        commitRollover(kept);
+        return;
+      }
+      thinkingPendingRollover = true;
+      completeCotToolResultsAfterCap(kept);
+      const queue = Array.isArray(thinkingRolloverQueue) ? thinkingRolloverQueue : (thinkingRolloverQueue = []);
+      const queueCap = typeof THINKING_ROLLOVER_QUEUE_MAX === 'number' ? THINKING_ROLLOVER_QUEUE_MAX : 256;
+      for (const entry of kept) {
+        if (entry.kind === 'tool_result' && openBefore.has(entry.id)) continue;
+        if (queue.length < queueCap) queue.push(entry);
+      }
+      if (cotOpenToolCallIds(thinkingEntries).size === 0) {
+        const drained = queue.splice(0);
+        commitRollover(drained);
+        return;
+      }
+      scheduleThinkingEmit();
+      return;
+    }
     thinkingCapNoted = true;
     thinkingEntries.push(capEllipsis);
     completeCotToolResultsAfterCap(kept);
     scheduleThinkingEmit();
     return;
   }
-  for (const entry of kept) {
+  for (let idx = 0; idx < kept.length; idx++) {
+    const entry = kept[idx];
     const chars = cotEntryChars(entry);
     if (thinkingTotalChars + chars > THINKING_ACCUMULATED_CAP) {
+      if (canRollover && thinkingEntries.length > 0) {
+        const remaining = kept.slice(idx);
+        thinkingCapNoted = true;
+        thinkingEntries.push(rolloverNotice);
+        const openBefore = cotOpenToolCallIds(thinkingEntries);
+        if (openBefore.size === 0) {
+          commitRollover(remaining);
+          return;
+        }
+        thinkingPendingRollover = true;
+        completeCotToolResultsAfterCap(remaining);
+        const queue = Array.isArray(thinkingRolloverQueue) ? thinkingRolloverQueue : (thinkingRolloverQueue = []);
+        const queueCap = typeof THINKING_ROLLOVER_QUEUE_MAX === 'number' ? THINKING_ROLLOVER_QUEUE_MAX : 256;
+        for (const rem of remaining) {
+          if (rem.kind === 'tool_result' && openBefore.has(rem.id)) continue;
+          if (queue.length < queueCap) queue.push(rem);
+        }
+        if (cotOpenToolCallIds(thinkingEntries).size === 0) {
+          const drained = queue.splice(0);
+          commitRollover(drained);
+          return;
+        }
+        scheduleThinkingEmit();
+        return;
+      }
       // The cap holds per entry, not per batch: one long entry or a large batch
       // must not carry the total past it. Text keeps what still fits; a tool
       // entry is not cut (its args/result would no longer parse) and is left
@@ -20163,7 +20273,11 @@ function cotCapEllipsisIsTerminal(): boolean {
   // Array.isArray also keeps extracted-function probes with a minimal cap-only
   // scope inert; the production global is always an array.
   const last = Array.isArray(thinkingEntries) ? thinkingEntries.at(-1) : undefined;
-  return thinkingCapNoted && (last?.kind === 'thinking' || last?.kind === 'text') && last.text === '…';
+  const rolloverNoticeText = typeof THINKING_ROLLOVER_NOTICE === 'string'
+    ? THINKING_ROLLOVER_NOTICE
+    : '⤵ 过程较长，继续在下一条思考中展示…';
+  return thinkingCapNoted && (last?.kind === 'thinking' || last?.kind === 'text')
+    && (last.text === '…' || last.text === rolloverNoticeText);
 }
 
 /** Preserve pairing for results observed after the cap without reopening the
@@ -20637,6 +20751,7 @@ function flushThinkingUpdate(finalForTurn = false): void {
     entries: visibleEntries.slice(),
     turnId: thinkingTurn.turnId,
     ...(thinkingTurn.dispatchAttempt !== undefined ? { dispatchAttempt: thinkingTurn.dispatchAttempt } : {}),
+    ...(typeof thinkingSegment === 'number' && thinkingSegment > 0 ? { cotSegment: thinkingSegment } : {}),
   });
 }
 
@@ -20650,6 +20765,9 @@ function resetThinkingChannel(): void {
   thinkingEntries = [];
   thinkingTotalChars = 0;
   thinkingCapNoted = false;
+  thinkingSegment = 0;
+  thinkingPendingRollover = false;
+  thinkingRolloverQueue = [];
   if (typeof claudeCotNarrationBuffer !== 'undefined') claudeCotNarrationBuffer.clear();
 }
 
@@ -28478,9 +28596,14 @@ function codexBridgeStartTimer(): void {
           } else {
             codexBridgeAttach(path, mode, piPendingSessionOffset ?? 0);
           }
-          piPendingSessionFile = undefined;
-          piPendingSessionAttachMode = undefined;
-          piPendingSessionOffset = undefined;
+          // Clear the pending Pi/generic attach hints only after a real attach.
+          // A deferred unified baseline re-saves baseline-existing; clearing it
+          // unconditionally here would make the NEXT late retry fresh-empty.
+          if (codexBridgeBaselineDone) {
+            piPendingSessionFile = undefined;
+            piPendingSessionAttachMode = undefined;
+            piPendingSessionOffset = undefined;
+          }
         } else if (!path) {
           maybeBindUnprovenCodexSession();
         }
@@ -28764,6 +28887,24 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
   if (structuredBridgeIs('antigravity') && mode === 'baseline-existing') {
     rolloutPath = antigravityRecoveryAttachPath(rolloutPath);
   }
+  const nativeBaseline = () => structuredBridgeIs('grok')
+    ? bridgeSpecFor(lastInitConfig?.cliId)?.baselineExisting?.(rolloutPath)
+    : undefined;
+  const deferNativeRecovery = (error: unknown): void => {
+    // A torn unified snapshot is retryable evidence of NOTHING. Keep the journal
+    // untouched and leave the bridge pending so the poller retries the SAME
+    // resume/recovery attach after the host finishes its write.
+    const nativeId = grokSessionIdFromPath(rolloutPath);
+    codexBridgeRolloutPath = undefined;
+    codexBridgeBaselineDone = false;
+    codexBridgePendingTail = '';
+    codexBridgePendingSessionId = nativeId;
+    // Late-attach otherwise defaults to fresh-empty, which would replay the
+    // resumed conversation instead of retrying its journal-aware baseline.
+    if (mode === 'baseline-existing') piPendingSessionAttachMode = 'baseline-existing';
+    codexBridgeStartTimer();
+    log(`Unified Grok baseline/recovery unavailable; will retry (${nativeId ?? 'unknown'}): ${error instanceof Error ? error.message : String(error)}`);
+  };
   codexBridgeRolloutPath = rolloutPath;
   // The transcript path already names the chat. Start the thinking reader
   // here: a reattached Cursor session otherwise waits for the next write,
@@ -29053,12 +29194,24 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
       structuredBridgeRecoveryAttempted = true;
       log(`Codex bridge baselined (doubao two-file): ${rolloutPath} (trajectoryOffset=${traj.newOffset}, assignmentOffset=${assignmentOffset})`);
     } else {
+    // Cache one successful native snapshot for planning AND commit. In
+    // particular, a failed read must never fall through to skipRecovery() and
+    // sample a newer baseline that skips the journaled turn.
+    let nativeCursor: ReturnType<typeof nativeBaseline>;
+    try { nativeCursor = nativeBaseline(); } catch (error) { deferNativeRecovery(error); return; }
     const preRestartBeforeMs = restartInterruptionScanBeforeMs;
     if (!lastInitConfig?.adoptMode) scanRestartInterruption(rolloutPath, 'structured');
     const journalPath = structuredBridgeJournalPath() ?? codexAdoptJournalPath();
     // Cursor's JSONL transcript lacks per-event timestamps and stamps wall-clock Date.now() on drain;
     // timestamp-cutoff replay cannot partition Cursor history, so Cursor stays on the offset EOF baseline.
     const canRecover = journalPath && !structuredBridgeRecoveryAttempted && !structuredBridgeIs('cursor');
+    const deferJournalRecovery = (error: unknown): void => {
+      // Roll back only THIS attach's uncommitted recovery latch. A native
+      // baseline failure on a later CLI generation must not re-arm the
+      // process-wide one-shot restore and duplicate an already-owned turn.
+      if (canRecover) structuredBridgeRecoveryAttempted = false;
+      deferNativeRecovery(error);
+    };
     const restorable = canRecover ? selectRestorableBridgeTurns(readBridgeTurnJournal(journalPath), { currentJsonlPath: rolloutPath }) : [];
     const scheduledRecoveryEntries = canRecover ? antigravityScheduledEntriesForAttach(rolloutPath) : [];
     scheduledRecoveryUsed = scheduledRecoveryEntries.length > 0;
@@ -29096,7 +29249,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
     if (journalPath) structuredBridgeRecoveryAttempted = true;
     if (recoveryEntries.length > 0 && journalPath) {
       let rolloutSize = Number.NaN;
-      try { rolloutSize = statSync(rolloutPath).size; } catch { /* plan fails closed below */ }
+      try { rolloutSize = nativeCursor?.newOffset ?? statSync(rolloutPath).size; } catch { /* plan fails closed below */ }
       const offsets = recoveryEntries.map(entry => entry.offsetAtMark);
       const maxPersistedOffset = Math.max(...offsets);
       const canReanchorShrunkTranscript = persistedAntigravityCursor?.transcriptCursorComplete === true
@@ -29110,7 +29263,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
         ? { kind: 'recover', fromOffset: maxPersistedOffset, recoveryBytes: 0 }
         : planBridgeTurnRecovery(recoveryEntries, rolloutSize);
       const skipRecovery = (reason: string): void => {
-        const cursor = baselineJsonlCursor(rolloutPath);
+        const cursor = nativeCursor ?? baselineJsonlCursor(rolloutPath);
         codexBridgeOffset = cursor.newOffset;
         codexBridgePendingTail = cursor.pendingTail;
         codexBridgeBaselineDone = true;
@@ -29163,6 +29316,14 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
               expectedAntigravityTrailingFinal: verifiedColdResumeFinal,
             } : {},
           );
+          if (nativeCursor && result.readKind === 'skip') {
+            // Unified read failures are values, not exceptions. A skip is not an
+            // empty recovered turn: defer before restoring marks or committing
+            // any cursor/baseline state, or normal lease expiry can erase the
+            // untouched journal while the native snapshot is still unreadable.
+            deferJournalRecovery(new Error('unified transcript snapshot unavailable during journal recovery'));
+            return;
+          }
           const scheduledRecoveryFromOffset = scheduledRecoveryEntries.length > 0
             ? Math.min(...scheduledRecoveryEntries.map(entry => entry.offsetAtMark))
             : undefined;
@@ -29251,6 +29412,12 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
           log(`Structured bridge baseline-existing recovered: ${rolloutPath} (history=${history.length}, live=${live.length}, cutoff=${cutoff}, offset=${codexBridgeOffset})`);
           if (typeof refreshActiveRuntimeContract === 'function') refreshActiveRuntimeContract();
         } catch (error) {
+          // A native drain/queue failure after a valid baseline is also
+          // retryable. Never turn it into a fresh EOF skip of the same journal.
+          if (nativeCursor) {
+            deferJournalRecovery(error);
+            return;
+          }
           skipRecovery(`drain-failed: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
@@ -29258,6 +29425,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
       // Cursor (zero-prompt resume) needs the footer-aware baseline for the
       // same reason as the skip-tail branch above.
       const cursor = (structuredBridgeIs('cursor') ? baselineCursorTranscript(rolloutPath) : undefined)
+        ?? nativeCursor
         ?? baselineJsonlCursor(rolloutPath);
       codexBridgeOffset = cursor.newOffset;
       codexBridgePendingTail = cursor.pendingTail;
@@ -30531,7 +30699,7 @@ function maybeFollowGrokSessionRotationViaPid(): void {
     ?? backend.getChildPid?.()
     ?? codexAdoptPendingPid;
   if (!pid) return;
-  const observed = findGrokSessionByPid(pid);
+  const observed = findGrokSessionByPid(pid, lastInitConfig?.workingDir);
   if (!observed) return;
   const currentSid = grokSessionIdFromPath(codexBridgeRolloutPath);
   if (currentSid?.toLowerCase() === observed.sessionId.toLowerCase()) return;
@@ -31212,7 +31380,10 @@ function codexBridgeIngest(opts: {
   try {
     rolloutPredecessorSettled = codexBridgeQueue.ingest(result.events);
   } catch (error) {
-    if (structuredBridgeIs('antigravity')) {
+    if (structuredBridgeIs('antigravity') || structuredBridgeIs('grok')) {
+      // Grok unified also carries announced-user state across an unfinished
+      // turn. If queue ingestion fails, replay must see the user again rather
+      // than committing a cosmetic dedup mark without its state transition.
       codexBridgeOffset = previousBridgeOffset;
       codexBridgePendingTail = previousBridgePendingTail;
       structuredBridgeDriverState = previousStructuredDriverState;
@@ -33145,6 +33316,15 @@ function pruneExpiredStructuredHeadsAndEmit(source: string): boolean {
   // would let generic pre-start expiry settle the turn before the outer frame
   // can apply the more specific Eligibility Check decision.
   if (antigravityEligibilityRecoveryEvalDepth > 0) return false;
+  if (structuredBridgeIs('grok') && !codexBridgeBaselineDone && codexBridgePendingSessionId
+    && codexBridgeQueue.peek().some(turn => turn.restoredFromJournal)) {
+    // A unified recovery can restore old marks before a later ingest fails.
+    // While its native baseline is deferred, the on-disk journal is the only
+    // committed owner and checkpointing is deliberately gated off. Ordinary
+    // expiry would retire the in-memory mark now and restore it on the next
+    // attach, producing repeated expiry notices before the eventual answer.
+    return false;
+  }
   // A slow adapter receipt can outlive STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS
   // while writeInput still owns the exact mark. Expiring it here would retire a
   // live turn before armInputDeliveryQuarantine() can attach its deferred

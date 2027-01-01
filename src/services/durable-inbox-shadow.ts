@@ -21,6 +21,8 @@ export interface DurableLarkMessageEnvelope {
   /** Rows of one partition with different keys do not wait for each other;
    * keyless rows keep the whole-partition FIFO. */
   orderingKey?: string;
+  /** Ingress has already authoritatively confirmed this exact update as recalled. */
+  authoritativeRecall?: true;
 }
 
 export interface DurableLarkMessageObservation {
@@ -32,6 +34,8 @@ export interface DurableLarkMessageObservation {
   attempts: number;
   /** See {@link DurableLarkMessageEnvelope.orderingKey}. */
   orderingKey?: string;
+  /** Ingress has already authoritatively confirmed this exact update as recalled. */
+  authoritativeRecall?: true;
 }
 
 export interface DurableLarkMessageClaim extends DurableLarkMessageObservation {
@@ -101,6 +105,15 @@ export function parseDurableLarkMessageClaim(claim: InboxClaim): DurableLarkMess
   if (!claim.event.partitionKey.startsWith(`lark-message-routing:${larkAppId}:`)) {
     throw new Error(`durable Lark inbox event ${claim.event.eventId} has a mismatched routing partition`);
   }
+  if (payload.authoritativeRecall !== undefined) {
+    const chatId = typeof message?.chat_id === 'string' ? message.chat_id.trim() : '';
+    if (payload.authoritativeRecall !== true
+        || eventType !== 'lark.im.message.updated_v1'
+        || !chatId
+        || claim.event.partitionKey !== `lark-message-routing:${larkAppId}:${chatId}`) {
+      throw new Error(`durable Lark inbox event ${claim.event.eventId} has invalid recall confirmation`);
+    }
+  }
   return {
     eventType,
     eventId: claim.event.eventId,
@@ -112,6 +125,7 @@ export function parseDurableLarkMessageClaim(claim: InboxClaim): DurableLarkMess
         && payload.orderingKey.length <= 256
       ? { orderingKey: payload.orderingKey }
       : {}),
+    ...(payload.authoritativeRecall === true ? { authoritativeRecall: true as const } : {}),
     data: payload.event as DurableJson,
   };
 }
@@ -132,6 +146,7 @@ export function durableLarkMessageEvent(input: {
   partitionKey: string;
   data: unknown;
   orderingKey?: string;
+  authoritativeRecall?: true;
   now?: number;
 }): DurableInboxEvent {
   const now = input.now ?? Date.now();
@@ -142,6 +157,7 @@ export function durableLarkMessageEvent(input: {
     larkAppId: input.larkAppId,
     event: jsonValue(redactTraeLoginCallbackEvent(input.data)),
     ...(input.orderingKey ? { orderingKey: input.orderingKey } : {}),
+    ...(input.authoritativeRecall ? { authoritativeRecall: true as const } : {}),
   };
   return {
     eventId: input.eventId,

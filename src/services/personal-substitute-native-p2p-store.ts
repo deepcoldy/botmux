@@ -1,11 +1,13 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isNativeTopicId } from '../core/native-topic-id.js';
+import { NATIVE_CATCH_UP_MS } from '../core/personal-substitute-native-catch-up.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import {
   advanceNativeP2pResetGeneration,
   archiveNativeP2pEvictedChats,
+  readNativeP2pChatTopicBaselines,
   readNativeP2pChatWatermarks,
   readNativeP2pResetGeneration,
 } from './session-store.js';
@@ -17,6 +19,20 @@ const MAX_THREADS_PER_CHAT = 16;
 const MAX_TRACKED_THREADS_PER_OWNER = 64;
 const THREAD_TTL_MS = 7 * 24 * 60 * 60_000;
 const MAX_THREAD_SETTLED_IDS = 100;
+
+/** Where reading resumes: everything older is handled, or history by now. */
+export function nativeReadPositionMs(watermarkMs: number, now: number): number {
+  return Math.max(watermarkMs, now - NATIVE_CATCH_UP_MS);
+}
+
+/** Messages are paged oldest first. Once a whole page lies before the read
+ * position, so does everything up to it: start over there instead of paging
+ * through it, or new questions expire behind a long outage's backlog. Compared
+ * in seconds like start_time, so that the new query always gets further. */
+export function nativePageIsBehind(items: readonly unknown[], watermarkMs: number, now: number): boolean {
+  const newestAtMs = Math.max(...items.map(item => Number((item as { create_time?: unknown } | null)?.create_time)));
+  return items.length > 0 && Math.floor(newestAtMs / 1_000) < Math.floor(nativeReadPositionMs(watermarkMs, now) / 1_000);
+}
 
 export type NativeP2pThread = {
   chatId: string;
@@ -66,6 +82,9 @@ type ThreadCursor = NativeP2pThreadMetadata & {
 };
 type ChatCursor = NativeP2pChatMetadata & {
   watermarkMs: number;
+  /** Groups only: the watermark up to which topics on older messages have been
+   * checked for replies, when that lags behind `watermarkMs`. */
+  topicBaselineMs?: number;
   /** Last appearance in the provider's active-first discovery window. */
   lastDiscoveredAtMs?: number;
   settled: SettledMessage[];
@@ -188,6 +207,9 @@ function normalizeChat(raw: unknown, chatId: string): ChatCursor {
   if (chat.lastDiscoveredAtMs !== undefined && !validTimestamp(chat.lastDiscoveredAtMs)) {
     throw new Error('invalid_native_p2p_store');
   }
+  if (chat.topicBaselineMs !== undefined && !validTimestamp(chat.topicBaselineMs)) {
+    throw new Error('invalid_native_p2p_store');
+  }
   if (chat.chatMode !== undefined && chat.chatMode !== 'group' && chat.chatMode !== 'topic') {
     throw new Error('invalid_native_p2p_store');
   }
@@ -207,6 +229,7 @@ function normalizeChat(raw: unknown, chatId: string): ChatCursor {
     ...(typeof chat.chatName === 'string' && chat.chatName ? { chatName: chat.chatName } : {}),
     ...(chat.chatMode ? { chatMode: chat.chatMode } : {}),
     watermarkMs: chat.watermarkMs,
+    ...(chat.topicBaselineMs !== undefined ? { topicBaselineMs: chat.topicBaselineMs } : {}),
     ...(chat.lastDiscoveredAtMs !== undefined ? { lastDiscoveredAtMs: chat.lastDiscoveredAtMs } : {}),
     settled,
     ...(continuation ? { continuation } : {}),
@@ -412,10 +435,14 @@ export class PersonalSubstituteNativeP2pStore {
     if (!validTimestamp(input.discoveredAtMs)) throw new Error('invalid_native_p2p_discovery');
     this.mutate(store => {
       const owner = this.owner(store, input.larkAppId, input.ownerOpenId);
+      const rediscovered = input.chats.filter(chat => !owner.chats[chat.chatId]);
       const archivedWatermarks = readNativeP2pChatWatermarks(
         input.larkAppId, input.ownerOpenId, owner.epoch, owner.resetGeneration ?? 0,
-        input.chats.filter(chat => !owner.chats[chat.chatId]).map(chat => chat.chatId),
-        dirname(this.filename),
+        rediscovered.map(chat => chat.chatId), dirname(this.filename),
+      );
+      const archivedTopicBaselines = readNativeP2pChatTopicBaselines(
+        input.larkAppId, input.ownerOpenId, owner.epoch, owner.resetGeneration ?? 0,
+        rediscovered.map(chat => chat.chatId), dirname(this.filename),
       );
       for (const chat of input.chats) {
         const existing = owner.chats[chat.chatId];
@@ -430,9 +457,13 @@ export class PersonalSubstituteNativeP2pStore {
           else delete existing.chatMode;
           continue;
         }
+        const watermarkMs = Math.max(owner.baselineAtMs, archivedWatermarks.get(chat.chatId) ?? 0);
+        const archivedTopicBaseline = archivedTopicBaselines.get(chat.chatId) ?? watermarkMs;
+        const topicBaselineMs = Math.min(watermarkMs, Math.max(owner.baselineAtMs, archivedTopicBaseline));
         owner.chats[chat.chatId] = {
           ...chat,
-          watermarkMs: Math.max(owner.baselineAtMs, archivedWatermarks.get(chat.chatId) ?? 0),
+          watermarkMs,
+          ...(topicBaselineMs < watermarkMs ? { topicBaselineMs } : {}),
           lastDiscoveredAtMs: input.discoveredAtMs,
           settled: [],
           pending: [],
@@ -541,6 +572,8 @@ export class PersonalSubstituteNativeP2pStore {
 
   cursor(larkAppId: string, ownerOpenId: string, chatId: string): {
     watermarkMs: number;
+    /** First safe read position for a topic nobody has looked at yet. */
+    topicBaselineMs: number;
     settledMessageIds: ReadonlySet<string>;
     pendingMessageIds: ReadonlySet<string>;
     continuation?: PageContinuation;
@@ -548,6 +581,7 @@ export class PersonalSubstituteNativeP2pStore {
     const chat = this.read().bots[larkAppId]?.[ownerOpenId]?.chats[chatId];
     return chat ? {
       watermarkMs: chat.watermarkMs,
+      topicBaselineMs: chat.topicBaselineMs ?? chat.watermarkMs,
       settledMessageIds: new Set(chat.settled.map(entry => entry.id)),
       pendingMessageIds: new Set(chat.pending),
       ...(chat.continuation ? { continuation: { ...chat.continuation } } : {}),
@@ -742,13 +776,40 @@ export class PersonalSubstituteNativeP2pStore {
     chatId: string,
     messageId: string,
     createdAtMs: number,
+    options: { holdTopicBaseline?: true } = {},
   ): void {
     if (!validId(messageId) || !validTimestamp(createdAtMs)) throw new Error('invalid_native_p2p_message');
     this.mutate(store => {
       const chat = this.chat(store, larkAppId, ownerOpenId, chatId);
+      // Reading past a message says nothing about topic replies posted before
+      // it. Keep the old position in the same write, so that no crash or restart
+      // can turn an unseen reply into history.
+      if (options.holdTopicBaseline && createdAtMs > chat.watermarkMs) chat.topicBaselineMs ??= chat.watermarkMs;
       chat.watermarkMs = Math.max(chat.watermarkMs, createdAtMs);
       chat.settled = [...chat.settled.filter(entry => entry.id !== messageId), { id: messageId, createdAtMs }];
       chat.pending = chat.pending.filter(id => id !== messageId);
+    });
+  }
+
+  /** Move the topic position forward once every topic was checked up to it. */
+  advanceTopicBaselines(
+    larkAppId: string,
+    ownerOpenId: string,
+    progress: readonly { chatId: string; baselineAtMs: number }[],
+  ): void {
+    if (progress.some(entry => !validTimestamp(entry.baselineAtMs))) throw new Error('invalid_native_p2p_page');
+    const lagging = (chat: ChatCursor | undefined, baselineAtMs: number): chat is ChatCursor =>
+      chat?.topicBaselineMs !== undefined && chat.topicBaselineMs < baselineAtMs;
+    const current = this.read().bots[larkAppId]?.[ownerOpenId]?.chats;
+    if (!progress.some(entry => lagging(current?.[entry.chatId], entry.baselineAtMs))) return;
+    this.mutate(store => {
+      const { chats } = this.owner(store, larkAppId, ownerOpenId);
+      for (const { chatId, baselineAtMs } of progress) {
+        const chat = chats[chatId];
+        if (!lagging(chat, baselineAtMs)) continue;
+        if (baselineAtMs >= chat.watermarkMs) delete chat.topicBaselineMs;
+        else chat.topicBaselineMs = baselineAtMs;
+      }
     });
   }
 

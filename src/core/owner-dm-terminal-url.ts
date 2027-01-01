@@ -3,6 +3,8 @@ import { sendableCardLink } from '../im/lark/local-address-context.js';
 import { buildPlatformDashboardLoginUrl } from './dashboard-url.js';
 import { nativeSessionWebLink } from './native-session-web.js';
 import {
+  currentPersonalSubstituteOwnerDmTurnId,
+  personalSubstituteOwnerDmCardIdentityConflict,
   personalSubstituteOwnerDmFrozenCard,
   personalSubstituteOwnerDmTarget,
 } from './personal-substitute-owner-dm-card.js';
@@ -24,7 +26,8 @@ export function resolveStreamingCardTurnId(ds: DaemonSession, explicit?: string)
   return explicit
     ?? ds.streamCardPendingTurnId
     ?? ds.streamCardDisplayTarget?.turnId
-    ?? ds.currentTurnId;
+    ?? ds.currentTurnId
+    ?? currentPersonalSubstituteOwnerDmTurnId(ds);
 }
 
 function sessionSupportsWebTerminal(ds: DaemonSession): boolean {
@@ -104,6 +107,9 @@ export function ownerDmCardTerminalUrlFor(
   fallbackUrl: string,
   options: OwnerDmTerminalUrlOptions = {},
 ): string {
+  // A current owner-DM message with conflicting nonce proof must never fall
+  // back to an ordinary bearer URL. An explicit newer-turn POST may replace it.
+  if (personalSubstituteOwnerDmCardIdentityConflict(ds) && !options.turnId) return '';
   const turnId = resolveStreamingCardTurnId(ds, options.turnId);
   const owner = options.existingOwnerDmCard
     ? personalSubstituteOwnerDmFrozenCard(ds, turnId)

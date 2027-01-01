@@ -251,8 +251,8 @@ export function durableInboxPayloadsAreEquivalent(
       || existing.partitionKey !== incoming.partitionKey) return false;
   // Replicas may disagree on the ordering key (chat mode not cached on one of
   // them); it only narrows FIFO and never changes what the event is.
-  if (canonicalJsonStringify(withoutOrderingKey(existing.payload))
-      === canonicalJsonStringify(withoutOrderingKey(incoming.payload))) return true;
+  if (canonicalJsonStringify(withoutVolatileLarkMetadata(existing.payload))
+      === canonicalJsonStringify(withoutVolatileLarkMetadata(incoming.payload))) return true;
   if (orphanControlsDifferOnlyInCard(existing.payload, incoming.payload)) return true;
   const existingKey = durableInboxSemanticKey(existing);
   const existingCanonical = canonicalLarkReceive(existing);
@@ -283,8 +283,15 @@ function orphanControlsDifferOnlyInCard(existing: DurableJson, incoming: Durable
     === canonicalJsonStringify(incomingRest as DurableJson);
 }
 
-function withoutOrderingKey(payload: DurableJson): DurableJson {
+function withoutVolatileLarkMetadata(payload: DurableJson): DurableJson {
   if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return payload;
-  const { orderingKey: _orderingKey, ...rest } = payload as Record<string, DurableJson>;
+  // Recall confirmation is a readback-state observation, not a different event.
+  // The first row stays canonical; its partition and raw chat metadata still
+  // let the consumer settle a later recall even if this flag arrived only in a replay.
+  const {
+    orderingKey: _orderingKey,
+    authoritativeRecall: _authoritativeRecall,
+    ...rest
+  } = payload as Record<string, DurableJson>;
   return rest as DurableJson;
 }

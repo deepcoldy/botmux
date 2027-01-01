@@ -23,7 +23,6 @@ import {
   sendMessage,
   typeThreadReply,
   openChat,
-  openThreadForMessage,
   openNativeTopicForMessage,
   waitForReplyLine,
   reopenTopic,
@@ -35,6 +34,7 @@ import {
 } from './helpers.js';
 import { openFeishuSession, releaseFeishuSession } from './feishu-session.js';
 import { threadHistoryReader } from './feishu-test-daemon.js';
+import { openTopicWithNativeFallback } from './topic-opening.js';
 
 interface BrowserSession {
   browser: Browser;
@@ -62,21 +62,10 @@ export async function openTopicForConversation(
   msg: string,
   ops: { openFromList?: () => Promise<void>; openNative?: () => Promise<void> } = {},
 ): Promise<void> {
-  const openFromList = ops.openFromList
-    ?? (() => openThreadForMessage(agent, { timeoutMs: 120_000, msgHint: msg, page }));
+  // Conversation already supports a narrow native panel. Keep that production
+  // default explicit; the route returned by the shared opener is Codex-only.
   const openNative = ops.openNative ?? (() => openNativeTopicForMessage(agent, page, msg));
-  try {
-    await openFromList();
-  } catch (listError) {
-    try {
-      await openNative();
-    } catch (nativeError) {
-      throw new AggregateError(
-        [listError, nativeError],
-        `Could not open topic ${messageTag(msg)} from the list or its root message`,
-      );
-    }
-  }
+  await openTopicWithNativeFallback(agent, page, msg, { ...ops, openNative });
 }
 
 /**

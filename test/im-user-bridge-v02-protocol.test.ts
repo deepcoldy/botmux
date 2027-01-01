@@ -136,6 +136,26 @@ describe('imUserBridge v0.2 protocol capabilities and attachment bounds', () => 
     }, 'lark', ['status', 'send']).features).toBeUndefined();
   });
 
+  it('parses open_id app provenance without trusting a plugin-supplied reaction identity', () => {
+    const parsed = parseImUserBridgeStatusResponse({
+      ok: true,
+      ready: true,
+      authenticated: true,
+      user: {
+        id: 'ou_same', name: 'Same App', openIdAppId: 'cli_demo_app', reactionOpenId: 'ou_forged',
+      },
+    }, 'lark', ['status', 'send', 'react']);
+    expect(parsed.user).toEqual({ id: 'ou_same', name: 'Same App', openIdAppId: 'cli_demo_app' });
+
+    const invalid = parseImUserBridgeStatusResponse({
+      ok: true,
+      ready: true,
+      authenticated: true,
+      user: { id: 'ou_cross', name: 'Cross App', openIdAppId: 'not-an-app' },
+    }, 'lark', ['status', 'send', 'react']);
+    expect(invalid.user).toEqual({ id: 'ou_cross', name: 'Cross App' });
+  });
+
   it('normalizes safe attachments and rejects traversal, malformed MIME/base64, and inconsistent metadata', () => {
     const parsed = parseImUserBridgeAttachments([imageAttachment({ name: '  picture.png  ', mimeType: 'IMAGE/PNG' })]);
     expect(parsed).toEqual({

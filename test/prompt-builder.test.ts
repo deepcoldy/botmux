@@ -127,6 +127,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
 // ─── Imports ──────────────────────────────────────────────────────────────
 
 import { buildNewTopicPrompt, buildNewTopicCliInput, buildFollowUpContent, buildFollowUpCliInput, buildReforkCliInput, prepareFollowUpReforkInput, rememberLastCliInput, renderSenderTag, renderCursorSenderNote, renderBufferedSenderBlock, buildSilentScheduleHint } from '../src/core/session-manager.js';
+import { PERSONAL_SUBSTITUTE_ANSWER_INSTRUCTION } from '../src/core/personal-substitute-prompt.js';
 import { getActiveSessionsRegistry } from '../src/core/worker-pool.js';
 import { keepSessionRules, keptSessionRules, sessionRulesIn, withSessionRules } from '../src/services/codex-session-rules.js';
 import { updateSession } from '../src/services/session-store.js';
@@ -892,6 +893,28 @@ describe('buildFollowUpContent', () => {
     },
   );
 
+  it('个人 AI 分身的 inline 信封省略冗余 <target>，旧群配置替身仍保留有效 target', () => {
+    for (const chatType of ['p2p', 'group'] as const) {
+      const trigger = personalTrigger(chatType, '');
+      const content = buildFollowUpContent('hello', SESSION_ID, { substituteTrigger: trigger });
+      const block = substituteXmlBlock(content, 'substitute_trigger');
+      expect(block).toContain('<disclosure>none</disclosure>');
+      expect(block).toContain(PERSONAL_SUBSTITUTE_ANSWER_INSTRUCTION);
+      expect(block).not.toContain('<target');
+      expect(block).not.toContain('ou_owner');
+      expect(block).not.toContain('on_owner');
+    }
+
+    const legacy = {
+      target: { name: 'Alice', openId: 'ou_alice', unionId: 'on_alice' },
+      disclosure: 'prefix' as const,
+    };
+    const legacyContent = buildFollowUpContent('hello', SESSION_ID, { substituteTrigger: legacy });
+    const legacyBlock = substituteXmlBlock(legacyContent, 'substitute_trigger');
+    expect(legacyBlock).toContain('<target name="Alice" open_id="ou_alice" union_id="on_alice" />');
+    expect(legacyBlock).toContain('<disclosure>prefix</disclosure>');
+  });
+
   it('keeps the automatic signature hint for a non-empty personal signature', () => {
     const trigger = personalTrigger('group', '— AI signature');
     const content = buildFollowUpContent('hello', SESSION_ID, { substituteTrigger: trigger });
@@ -958,6 +981,7 @@ describe('buildFollowUpContent', () => {
     });
     const policyValue = codex.codexAppInput?.additionalContext?.botmux_substitute_policy?.value ?? '';
     const policyBlock = substituteXmlBlock(policyValue, 'substitute_policy');
+    expect(policyBlock).toContain('<match>personal_global_trigger</match>');
     expect(policyBlock).toContain('<disclosure>none</disclosure>');
     expect(policyBlock).toContain('答案正文');
     expect(policyBlock).not.toContain('clearly disclose that you are answering for them');
