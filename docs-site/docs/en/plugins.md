@@ -308,6 +308,8 @@ Things to know:
 
 Botmux aggregates the MCP servers of all plugins enabled for the current session through one MCP Gateway. When tools from different plugins share a name, the Gateway adds a prefix to tell them apart. The plugin set and credential snapshot are fixed per CLI process, so start a new session after changing enablement or config.
 
+When Codex (`codex`) and Codex App (`codex-app`) use the same Codex home, they share the `[mcp_servers.botmux]` entry in `config.toml`. Each session connects to its own Gateway. No separate MCP server registration is needed for Codex App.
+
 #### Trusted caller identity
 
 When a turn is triggered by a real Feishu user, the Gateway attaches a caller identity to forwarded `tools/call` requests. It is **stamped by the host and cannot be forged by the model**, so plugins can enforce per-user permissions or audit.

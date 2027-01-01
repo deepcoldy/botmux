@@ -19,7 +19,7 @@ import { readGlobalConfigBestEffort } from '../../global-config.js';
 import { normalizeBrand, type Brand } from './lark-hosts.js';
 import { buildNextStepElement, NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
 import { stripFeedbackElements } from './skill-feedback-card.js';
-import { buildRecapElement } from './turn-recap-card.js';
+import { buildRecapElement, TURN_RECAP_ELEMENT_ID } from './turn-recap-card.js';
 import { buildCurrentActivityElements, buildTaskProgressElements, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
 import { isTaskProgressElementId } from './task-progress-element-id.js';
 import { isTaskProgressSettled, type SessionTaskProgressSnapshot } from '../../services/session-task-progress.js';
@@ -707,6 +707,18 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
       }
     }
   }
+  // Actionable chrome (recap, next step) belongs directly under the answer;
+  // keep the collapsed activity log below it instead of between them.
+  const processIndex = card.body.elements.findIndex(element => element.element_id === 'botmux_turn_process');
+  const chromeIndex = card.body.elements.reduce((last, element, index) =>
+    element.element_id === NEXT_STEP_ELEMENT_ID || element.element_id === TURN_RECAP_ELEMENT_ID ? index : last, -1);
+  if (processIndex >= 0 && chromeIndex > processIndex) {
+    const [panel] = card.body.elements.splice(processIndex, 1);
+    const targetChrome = card.body.elements.reduce((last, element, index) =>
+      element.element_id === NEXT_STEP_ELEMENT_ID || element.element_id === TURN_RECAP_ELEMENT_ID ? index : last, -1);
+    card.body.elements.splice(targetChrome + 1, 0, panel);
+    serialized = serialize();
+  }
   return serialized;
 }
 
@@ -723,7 +735,11 @@ export function keepPublishedTaskProgress(rendered: string, published: string | 
     if (!progress.length) return rendered;
     // Same place as before: ahead of the first element that followed it and still exists.
     const followers = before.slice(before.indexOf(progress.at(-1)!) + 1).map(element => element.element_id).filter(Boolean);
-    const index = elements.findIndex(element => followers.includes(element.element_id));
+    // The unified card renders recap/next-step ahead of the collapsed activity
+    // panel, and a later render may add chrome the old snapshot lacked. Anchor
+    // the carried plan before that chrome too, or it would land below it.
+    const anchors = new Set([...followers, NEXT_STEP_ELEMENT_ID, TURN_RECAP_ELEMENT_ID]);
+    const index = elements.findIndex(element => element.element_id && anchors.has(element.element_id));
     elements.splice(index < 0 ? elements.length : index, 0, ...progress);
     return JSON.stringify(card);
   } catch {

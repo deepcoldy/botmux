@@ -4,8 +4,11 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { realpathSync } from 'node:fs';
+import { parse as parseToml } from 'smol-toml';
 import { resolveBotmuxWrapperBinDir } from '../src/core/botmux-wrapper.js';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
+import { createCodexAdapter } from '../src/adapters/cli/codex.js';
+import { createCodexAppAdapter } from '../src/adapters/cli/codex-app.js';
 import { createRelayAdapter } from '../src/adapters/cli/relay.js';
 import { createSeedAdapter } from '../src/adapters/cli/seed.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
@@ -105,6 +108,27 @@ describe('plugin MCP Gateway installer', () => {
     expect(text.match(/\[mcp_servers\.botmux\]/g)).toHaveLength(1);
     expect(text).not.toContain('botmux plugin demo');
     expect(text).not.toContain('legacy-without-leading-marker');
+  });
+
+  it.each(['default', 'custom'])('shares the Codex gateway with codex-app under the %s home', (mode) => {
+    vi.stubEnv('CODEX_HOME', '');
+    const app = createCodexAppAdapter();
+    const dir = join(home, mode === 'custom' ? 'custom-codex' : '.codex');
+    if (mode === 'custom') vi.stubEnv('CODEX_HOME', dir);
+    const path = join(dir, 'config.toml');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path, '[mcp_servers.keep]\ncommand = "keep"\n');
+
+    expect(ensureGatewayEntry(app).state).toBe('installed');
+    expect(parseToml(readFileSync(path, 'utf8')).mcp_servers).toMatchObject({
+      keep: { command: 'keep' },
+      botmux: {
+        args: ['mcp', 'serve'],
+        env_vars: expect.arrayContaining(['BOTMUX_SESSION_ID', 'BOTMUX_MCP_GATEWAY_SOCKET']),
+      },
+    });
+    expect(ensureGatewayEntry(createCodexAdapter()).state).toBe('unchanged');
+    expect(inspectGatewayEntry(app).state).toBe('configured');
   });
 
   it('writes the configured Gateway ceiling as the Codex outer timeout', () => {
@@ -216,6 +240,416 @@ describe('plugin MCP Gateway installer', () => {
     expect(updated).not.toContain('handwritten');
     expect(updated.match(/mcp_servers\.(?:'botmux'|"botmux"|botmux)/g)).toHaveLength(1);
     expect(ensureGatewayEntry(adapter).state).toBe('unchanged');
+  });
+
+  it('normalizes a top-level inline mcp_servers table and preserves user servers', () => {
+    const path = join(home, '.codex', 'config.toml');
+    mkdirSync(dirname(path), { recursive: true });
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+    writeFileSync(path, 'mcp_servers = { keep = { command = "keep" } }\n');
+
+    expect(ensureGatewayEntry(adapter).state).toBe('installed');
+    const installed = readFileSync(path, 'utf8');
+    expect(() => parseToml(installed)).not.toThrow();
+    const parsed = parseToml(installed) as { mcp_servers: Record<string, unknown> };
+    expect(parsed.mcp_servers.keep).toEqual({ command: 'keep' });
+    expect(parsed.mcp_servers.botmux).toMatchObject({ args: ['mcp', 'serve'] });
+    expect(installed).toContain('[mcp_servers.keep]');
+    expect(installed.match(/\[mcp_servers\.botmux\]/g)).toHaveLength(1);
+
+    // The canonical header form is stable across re-entry.
+    expect(ensureGatewayEntry(adapter).state).toBe('unchanged');
+    expect(readFileSync(path, 'utf8')).toBe(installed);
+    expect(inspectGatewayEntry(adapter).state).toBe('configured');
+
+    expect(removeGatewayEntry(adapter).state).toBe('removed');
+    const removed = readFileSync(path, 'utf8');
+    expect(() => parseToml(removed)).not.toThrow();
+    const removedParsed = parseToml(removed) as { mcp_servers?: Record<string, unknown> };
+    expect(removedParsed.mcp_servers?.keep).toEqual({ command: 'keep' });
+    expect(removedParsed.mcp_servers?.botmux).toBeUndefined();
+    expect(removed).not.toContain('[mcp_servers.botmux]');
+    expect(removeGatewayEntry(adapter).state).toBe('absent');
+    expect(readFileSync(path, 'utf8')).toBe(removed);
+  });
+
+  it('expands a multi-line inline table with nested values, comments, and an existing botmux key', () => {
+    const path = join(home, '.codex', 'config.toml');
+    mkdirSync(dirname(path), { recursive: true });
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+    const entry = { command: '/bin/botmux', args: ['mcp', 'serve'] as string[], maxToolTimeoutMs: 600_000 };
+    const initial = [
+      'model = "demo"',
+      'mcp_servers = {',
+      '  # keep comment',
+      '  keep = { command = "keep", env = { KEEP_ENV = "1" } },',
+      '  other = { command = "other" },',
+      '  botmux = { command = "/old/botmux", args = ["mcp", "serve"] },',
+      '}',
+      '[features]',
+      'enabled = true',
+      '',
+    ].join('\n');
+    writeFileSync(path, initial);
+
+    expect(ensureGatewayEntry(adapter, entry).state).toBe('installed');
+    const text = readFileSync(path, 'utf8');
+    expect(() => parseToml(text)).not.toThrow();
+    const parsed = parseToml(text) as {
+      model: string;
+      features: { enabled: boolean };
+      mcp_servers: Record<string, Record<string, unknown>>;
+    };
+    expect(parsed.model).toBe('demo');
+    expect(parsed.features).toEqual({ enabled: true });
+    expect(parsed.mcp_servers.keep).toMatchObject({
+      command: 'keep',
+      env: { KEEP_ENV: '1' },
+    });
+    expect(parsed.mcp_servers.other).toEqual({ command: 'other' });
+    expect(parsed.mcp_servers.botmux).toMatchObject({ command: '/bin/botmux', args: ['mcp', 'serve'] });
+    expect(text).toContain('# keep comment');
+    expect(text.match(/\[mcp_servers\.botmux\]/g)).toHaveLength(1);
+
+    expect(ensureGatewayEntry(adapter, entry).state).toBe('unchanged');
+    expect(readFileSync(path, 'utf8')).toBe(text);
+
+    expect(removeGatewayEntry(adapter).state).toBe('removed');
+    const afterRemove = parseToml(readFileSync(path, 'utf8')) as {
+      mcp_servers: Record<string, unknown>;
+    };
+    expect(afterRemove.mcp_servers.keep).toMatchObject({ command: 'keep' });
+    expect(afterRemove.mcp_servers.other).toEqual({ command: 'other' });
+    expect(afterRemove.mcp_servers.botmux).toBeUndefined();
+    expect(removeGatewayEntry(adapter).state).toBe('absent');
+  });
+
+  it('preserves a trailing comment after the final inline-table comma', () => {
+    const path = join(home, '.codex', 'config.toml');
+    mkdirSync(dirname(path), { recursive: true });
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+    writeFileSync(path, [
+      'mcp_servers = {',
+      '  keep = { command = "keep" },',
+      '  # trailing user comment',
+      '}',
+      '',
+    ].join('\n'));
+
+    expect(ensureGatewayEntry(adapter).state).toBe('installed');
+    const text = readFileSync(path, 'utf8');
+    expect(() => parseToml(text)).not.toThrow();
+    expect(text).toContain('[mcp_servers.keep]');
+    expect(text).toContain('# trailing user comment');
+  });
+
+  it('canonicalizes an inline botmux entry even when its parsed value is already current', () => {
+    const path = join(home, '.codex', 'config.toml');
+    mkdirSync(dirname(path), { recursive: true });
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+    const entry = {
+      command: join(home, '.botmux', 'bin', 'botmux'),
+      args: ['mcp', 'serve'],
+      maxToolTimeoutMs: 600_000,
+    };
+    const envVars = MCP_GATEWAY_FORWARDED_ENV_KEYS.map(value => JSON.stringify(value)).join(', ');
+    writeFileSync(path, [
+      'mcp_servers = {',
+      '  keep = { command = "keep" },',
+      '  botmux = {',
+      `    command = ${JSON.stringify(entry.command)},`,
+      '    args = ["mcp", "serve"],',
+      '    tool_timeout_sec = 600,',
+      `    env_vars = [${envVars}],`,
+      '  },',
+      '}',
+      '',
+    ].join('\n'));
+
+    // Semantic equality alone would skip the write, but the inline form must be
+    // canonicalized so header-based inspection/removal can see it.
+    expect(ensureGatewayEntry(adapter, entry).state).toBe('installed');
+    const text = readFileSync(path, 'utf8');
+    expect(() => parseToml(text)).not.toThrow();
+    expect(text).toContain('[mcp_servers.botmux]');
+    expect(text).not.toContain('mcp_servers = {');
+    expect(inspectGatewayEntry(adapter).state).toBe('configured');
+    expect(ensureGatewayEntry(adapter, entry).state).toBe('unchanged');
+  });
+
+  it('does not lift an inline mcp_servers inside an array-of-tables section to root scope', () => {
+    const path = join(home, '.codex', 'config.toml');
+    mkdirSync(dirname(path), { recursive: true });
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+    const entry = { command: '/bin/botmux', args: ['mcp', 'serve'] as string[], maxToolTimeoutMs: 600_000 };
+    const initial = [
+      '[[skills.config]]',
+      'name = "a"',
+      'mcp_servers = { keep = { command = "keep" } }',
+      '',
+    ].join('\n');
+    writeFileSync(path, initial);
+    const before = readFileSync(path, 'utf8');
+
+    // Nothing at root is owned yet; removal must not rewrite the nested table.
+    expect(removeGatewayEntry(adapter).state).toBe('absent');
+    expect(readFileSync(path, 'utf8')).toBe(before);
+
+    expect(ensureGatewayEntry(adapter, entry).state).toBe('installed');
+    const text = readFileSync(path, 'utf8');
+    expect(() => parseToml(text)).not.toThrow();
+    const parsed = parseToml(text) as {
+      skills: { config: Array<{ mcp_servers: Record<string, unknown> }> };
+      mcp_servers: Record<string, unknown>;
+    };
+    expect(parsed.skills.config[0].mcp_servers.keep).toEqual({ command: 'keep' });
+    expect(parsed.mcp_servers.botmux).toMatchObject({ args: ['mcp', 'serve'] });
+    expect(text).toContain('mcp_servers = { keep = { command = "keep" } }');
+    expect(text).not.toContain('[mcp_servers.keep]');
+  });
+
+  it('normalizes inline mcp_servers for the shared codex-app config path', () => {
+    vi.stubEnv('CODEX_HOME', '');
+    const app = createCodexAppAdapter();
+    const path = app.mcpGateway!.configPath;
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, 'mcp_servers = { keep = { command = "keep" } }\n');
+
+    expect(ensureGatewayEntry(app).state).toBe('installed');
+    const parsed = parseToml(readFileSync(path, 'utf8')) as { mcp_servers: Record<string, unknown> };
+    expect(parsed.mcp_servers.keep).toEqual({ command: 'keep' });
+    expect(parsed.mcp_servers.botmux).toMatchObject({ args: ['mcp', 'serve'] });
+    expect(ensureGatewayEntry(createCodexAdapter()).state).toBe('unchanged');
+  });
+
+  it('fails closed without overwriting corrupt TOML or an un-normalizable mcp_servers definition', () => {
+    const path = join(home, '.codex', 'config.toml');
+    mkdirSync(dirname(path), { recursive: true });
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+
+    const corrupt = 'mcp_servers = { keep = { command = "keep" }\n';
+    writeFileSync(path, corrupt);
+    const ensureCorrupt = ensureGatewayEntry(adapter);
+    expect(ensureCorrupt.state).toBe('adapter-required');
+    expect(ensureCorrupt.warning).toBe('invalid_cli_mcp_toml_config');
+    expect(readFileSync(path, 'utf8')).toBe(corrupt);
+    const removeCorrupt = removeGatewayEntry(adapter);
+    expect(removeCorrupt.state).toBe('adapter-required');
+    expect(removeCorrupt.warning).toBe('invalid_cli_mcp_toml_config');
+    expect(readFileSync(path, 'utf8')).toBe(corrupt);
+
+    // A root dotted-key `mcp_servers.botmux` definition is not an inline table
+    // and cannot be expanded by the normalizer; the candidate parse gate
+    // rejects the append instead of writing invalid TOML.
+    const dottedBotmux = 'mcp_servers.botmux = { command = "old" }\n';
+    writeFileSync(path, dottedBotmux);
+    const ensureDotted = ensureGatewayEntry(adapter);
+    expect(ensureDotted.state).toBe('adapter-required');
+    expect(ensureDotted.warning).toBe('cli_mcp_toml_candidate_invalid');
+    expect(readFileSync(path, 'utf8')).toBe(dottedBotmux);
+  });
+
+  it('keeps root keys following an inline mcp_servers table at document root', () => {
+    const path = join(home, '.codex', 'config.toml');
+    mkdirSync(dirname(path), { recursive: true });
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+    writeFileSync(path, [
+      'mcp_servers = { keep = { command = "keep" } }',
+      'model = "demo"',
+      'approval_policy = "never"',
+      '',
+    ].join('\n'));
+
+    expect(ensureGatewayEntry(adapter).state).toBe('installed');
+    const parsed = parseToml(readFileSync(path, 'utf8')) as {
+      model?: string;
+      approval_policy?: string;
+      mcp_servers: Record<string, unknown>;
+    };
+    // Table headers change TOML scope: the keys after the inline assignment are
+    // root keys and must not be re-parented into `mcp_servers.keep`.
+    expect(parsed.model).toBe('demo');
+    expect(parsed.approval_policy).toBe('never');
+    expect(parsed.mcp_servers.keep).toEqual({ command: 'keep' });
+    expect(ensureGatewayEntry(adapter).state).toBe('unchanged');
+
+    expect(removeGatewayEntry(adapter).state).toBe('removed');
+    const afterRemove = parseToml(readFileSync(path, 'utf8')) as {
+      model?: string;
+      approval_policy?: string;
+      mcp_servers: Record<string, unknown>;
+    };
+    expect(afterRemove.model).toBe('demo');
+    expect(afterRemove.approval_policy).toBe('never');
+    expect(afterRemove.mcp_servers.keep).toEqual({ command: 'keep' });
+    expect(afterRemove.mcp_servers.botmux).toBeUndefined();
+  });
+
+  it('keeps root keys in scope when removing an owned inline botmux entry', () => {
+    const path = join(home, '.codex', 'config.toml');
+    mkdirSync(dirname(path), { recursive: true });
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+    writeFileSync(path, [
+      'mcp_servers = {',
+      '  keep = { command = "keep" },',
+      '  botmux = { command = "/old/botmux", args = ["mcp", "serve"] },',
+      '}',
+      'model = "demo"',
+      '',
+    ].join('\n'));
+
+    expect(removeGatewayEntry(adapter).state).toBe('removed');
+    const parsed = parseToml(readFileSync(path, 'utf8')) as {
+      model?: string;
+      mcp_servers: Record<string, unknown>;
+    };
+    expect(parsed.model).toBe('demo');
+    expect(parsed.mcp_servers.keep).toEqual({ command: 'keep' });
+    expect(parsed.mcp_servers.botmux).toBeUndefined();
+  });
+
+  it('leaves an unowned inline botmux entry and trailing root keys byte-untouched on remove', () => {
+    const path = join(home, '.codex', 'config.toml');
+    mkdirSync(dirname(path), { recursive: true });
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+    const initial = [
+      'mcp_servers = {',
+      '  keep = { command = "keep" },',
+      '  botmux = { command = "/other/mcp", args = ["x"] },',
+      '}',
+      'model = "demo"',
+      '',
+    ].join('\n');
+    writeFileSync(path, initial);
+
+    expect(removeGatewayEntry(adapter).state).toBe('absent');
+    expect(readFileSync(path, 'utf8')).toBe(initial);
+  });
+
+  it('normalizes a quoted root mcp_servers key', () => {
+    const path = join(home, '.codex', 'config.toml');
+    mkdirSync(dirname(path), { recursive: true });
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+    writeFileSync(path, '"mcp_servers" = { keep = { command = "keep" } }\n');
+
+    expect(ensureGatewayEntry(adapter).state).toBe('installed');
+    const text = readFileSync(path, 'utf8');
+    expect(() => parseToml(text)).not.toThrow();
+    const parsed = parseToml(text) as { mcp_servers: Record<string, unknown> };
+    expect(parsed.mcp_servers.keep).toEqual({ command: 'keep' });
+    expect(inspectGatewayEntry(adapter).state).toBe('configured');
+    expect(ensureGatewayEntry(adapter).state).toBe('unchanged');
+  });
+
+  it('keeps dotted leaf entries on their own path beside table entries', () => {
+    const path = join(home, '.codex', 'config.toml');
+    mkdirSync(dirname(path), { recursive: true });
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+    writeFileSync(path, [
+      'mcp_servers = {',
+      '  keep = { command = "keep" },',
+      '  other.command = "x",',
+      '}',
+      '',
+    ].join('\n'));
+
+    expect(ensureGatewayEntry(adapter).state).toBe('installed');
+    const parsed = parseToml(readFileSync(path, 'utf8')) as {
+      mcp_servers: Record<string, Record<string, unknown>>;
+    };
+    expect(parsed.mcp_servers.keep).toEqual({ command: 'keep' });
+    expect(parsed.mcp_servers.other).toEqual({ command: 'x' });
+  });
+
+  it('preserves a comment attached to a dropped inline botmux entry', () => {
+    const path = join(home, '.codex', 'config.toml');
+    mkdirSync(dirname(path), { recursive: true });
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+    writeFileSync(path, [
+      'mcp_servers = {',
+      '  # note about the old botmux entry',
+      '  botmux = { command = "/old/botmux", args = ["mcp", "serve"] },',
+      '  keep = { command = "keep" },',
+      '}',
+      '',
+    ].join('\n'));
+
+    expect(ensureGatewayEntry(adapter).state).toBe('installed');
+    const text = readFileSync(path, 'utf8');
+    expect(() => parseToml(text)).not.toThrow();
+    expect(text).toContain('# note about the old botmux entry');
+  });
+
+  it('preserves a trailing comment on the last dropped inline entry in ensure and remove', () => {
+    const path = join(home, '.codex', 'config.toml');
+    mkdirSync(dirname(path), { recursive: true });
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+    const initial = [
+      'mcp_servers = {',
+      '',
+      '  keep = { command = "keep" },',
+      '',
+      '  botmux = { command = "/old/botmux", args = ["mcp", "serve"] } # LAST_ENTRY_COMMENT',
+      '',
+      '}',
+      'model = "after"',
+      '',
+    ].join('\n');
+    writeFileSync(path, initial);
+
+    expect(ensureGatewayEntry(adapter).state).toBe('installed');
+    const ensured = readFileSync(path, 'utf8');
+    expect(() => parseToml(ensured)).not.toThrow();
+    expect(ensured).toContain('LAST_ENTRY_COMMENT');
+    expect(ensureGatewayEntry(adapter).state).toBe('unchanged');
+
+    expect(removeGatewayEntry(adapter).state).toBe('removed');
+    const removed = readFileSync(path, 'utf8');
+    expect(() => parseToml(removed)).not.toThrow();
+    expect(removed).toContain('LAST_ENTRY_COMMENT');
+    expect(parseToml(removed) as { model?: string }).toMatchObject({ model: 'after' });
+  });
+
+  it('preserves a trailing comment on a dotted scalar leaf dropped by ensure', () => {
+    const path = join(home, '.codex', 'config.toml');
+    mkdirSync(dirname(path), { recursive: true });
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+    writeFileSync(path, [
+      'mcp_servers = {',
+      '  keep = { command = "keep" },',
+      '  botmux.command = "old" # SCALAR_LAST_COMMENT',
+      '}',
+      'model = "after"',
+      '',
+    ].join('\n'));
+
+    expect(ensureGatewayEntry(adapter).state).toBe('installed');
+    const text = readFileSync(path, 'utf8');
+    expect(() => parseToml(text)).not.toThrow();
+    expect(text).toContain('SCALAR_LAST_COMMENT');
+    expect(parseToml(text) as { model?: string }).toMatchObject({ model: 'after' });
+  });
+
+  it('preserves trailing comments on owned dotted botmux leaves during remove', () => {
+    const path = join(home, '.codex', 'config.toml');
+    mkdirSync(dirname(path), { recursive: true });
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+    writeFileSync(path, [
+      'mcp_servers = {',
+      '  keep = { command = "keep" },',
+      '  botmux.command = "/old/botmux", # CMD_COMMENT',
+      '  botmux.args = ["mcp", "serve"] # ARGS_COMMENT',
+      '}',
+      'model = "after"',
+      '',
+    ].join('\n'));
+
+    expect(removeGatewayEntry(adapter).state).toBe('removed');
+    const text = readFileSync(path, 'utf8');
+    expect(() => parseToml(text)).not.toThrow();
+    expect(text).toContain('CMD_COMMENT');
+    expect(text).toContain('ARGS_COMMENT');
+    expect(parseToml(text) as { model?: string }).toMatchObject({ model: 'after' });
   });
 
   it('reports session delivery without creating a Claude state file', () => {
