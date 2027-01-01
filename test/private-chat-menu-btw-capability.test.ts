@@ -95,6 +95,13 @@ describe('private chat /btw active-session capability', () => {
     }
   });
 
+  it('keeps adopted Codex when the bot RPC preference is retained', () => {
+    expect(privateChatMenuBtwSessionSupported(
+      makeSession('codex', { initConfig: { adoptMode: true, codexRpcInput: true } }),
+      terminalContext,
+    )).toBe(true);
+  });
+
   it('rejects every remote backend before considering CLI-specific support', () => {
     for (const backendType of ['riff', 'mojo', 'remote-runner']) {
       for (const cliId of ['claude-code', 'codex', 'antigravity', 'codex-app']) {

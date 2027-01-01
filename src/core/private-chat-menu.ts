@@ -208,7 +208,9 @@ export function privateChatMenuBtwSessionSupported(
         && !context.privateReply
         && !isSilentMessageListenerSession(ds.session);
     case 'codex':
-      return ds.initConfig?.codexRpcInput !== true;
+      // Adopt re-forks can inherit the bot's RPC preference, but RPC eligibility
+      // excludes adoptMode; the adopted local pane still uses raw passthrough.
+      return adopted || ds.initConfig?.codexRpcInput !== true;
     case 'antigravity':
       return context.antigravityTransport === 'terminal'
         && !adopted
