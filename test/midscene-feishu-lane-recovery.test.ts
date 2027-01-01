@@ -24,6 +24,9 @@ const fake = vi.hoisted(() => ({
   // never fires, exercising the isClosed() race conjunct.
   contextClosed: false,
   closeOnListen: false,
+  // The first fresh context reports closed via isClosed() without firing its
+  // close listener, exercising the acquire-time isClosed() conjunct.
+  silentCloseOnAcquire: false,
   contextClose: undefined as undefined | (() => Promise<void>),
 }));
 
@@ -39,6 +42,8 @@ vi.mock('./e2e-browser/helpers.js', async (importOriginal) => {
   const makeContext = () => {
     const context: any = {
       closed: false,
+      // Closed state reported by isClosed() without the 'close' event firing.
+      silentClosed: false,
       // close() resolves for teardown but deliberately never dispatches the
       // 'close' event, so the lane cannot be retired by the event listener.
       once: (event: string, listener: () => void) => {
@@ -49,8 +54,12 @@ vi.mock('./e2e-browser/helpers.js', async (importOriginal) => {
         }
       },
       close: () => fake.contextClose?.() ?? Promise.resolve(),
-      isClosed: () => context.closed || fake.contextClosed,
+      isClosed: () => context.closed || context.silentClosed || fake.contextClosed,
     };
+    if (fake.silentCloseOnAcquire) {
+      fake.silentCloseOnAcquire = false;
+      context.silentClosed = true;
+    }
     fake.contexts.push(context);
     return context;
   };
@@ -65,7 +74,7 @@ vi.mock('./e2e-browser/helpers.js', async (importOriginal) => {
     createContext: async () => makeContext(),
     createPage: async (_b: any, existing?: any) => {
       const context = existing ?? makeContext();
-      if (context.closed) {
+      if (context.isClosed()) {
         throw new Error('browserContext.newPage: browserContext.close: Target page, context or browser has been closed');
       }
       const page: any = { close: async () => {}, once: () => {}, context: () => context };
@@ -87,6 +96,7 @@ afterEach(async () => {
   fake.navigate.mockReset();
   fake.contextClosed = false;
   fake.closeOnListen = false;
+  fake.silentCloseOnAcquire = false;
   fake.contextClose = undefined;
   vi.useRealTimers();
 });
@@ -151,6 +161,20 @@ describe('Feishu lane recovery after a failed navigation', () => {
 
     expect(fake.contexts).toHaveLength(2);
     expect(fake.contexts[0].closed).toBe(true);
+    expect(session.context).toBe(fake.contexts[1]);
+    expect(fake.pages).toHaveLength(1);
+  });
+
+  it('rebuilds a fresh lane whose context reports closed without a close event', async () => {
+    // Event-loss race during acquisition: isClosed() reports the generation
+    // closed but the 'close' listener never ran, so lane.closed stays false.
+    fake.silentCloseOnAcquire = true;
+
+    const session = await openFeishuSession(undefined, { laneKey: 'lane-silent-close-acquire' });
+
+    expect(fake.contexts).toHaveLength(2);
+    expect(fake.contexts[0].closed).toBe(false);
+    expect(fake.contexts[0].isClosed()).toBe(true);
     expect(session.context).toBe(fake.contexts[1]);
     expect(fake.pages).toHaveLength(1);
   });
