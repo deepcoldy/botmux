@@ -271,6 +271,352 @@ function stripCodexNamedMcpSections(text: string, names: ReadonlySet<string>): s
   });
 }
 
+/**
+ * Stable diagnostics for Codex TOML writes. Messages are codes only: smol-toml
+ * errors quote source lines (which may contain user paths/commands), so they
+ * must never be forwarded into the gateway report warning.
+ */
+const CODEX_TOML_INVALID_CONFIG = 'invalid_cli_mcp_toml_config';
+const CODEX_TOML_CANDIDATE_INVALID = 'cli_mcp_toml_candidate_invalid';
+
+function assertValidCodexToml(text: string, code: string): void {
+  if (text.trim() === '') return;
+  try {
+    parseToml(text);
+  } catch {
+    throw new Error(code);
+  }
+}
+
+// Returns the index immediately after a TOML string token starting at `i`
+// (basic `"..."`, literal `'...'`, or their triple-quote multiline forms), or
+// -1 when the string is unterminated.
+function skipTomlString(text: string, i: number): number {
+  const quote = text[i];
+  if (quote !== '"' && quote !== "'") return i + 1;
+  const triple = text.slice(i, i + 3) === quote.repeat(3);
+  if (triple) {
+    // Basic multiline strings process backslash escapes (`\"` must not close
+    // the string); literal multiline strings do not.
+    const isBasic = quote === '"';
+    let j = i + 3;
+    while (j < text.length) {
+      if (isBasic && text[j] === '\\') {
+        j += 2;
+        continue;
+      }
+      if (text.slice(j, j + 3) === quote.repeat(3)) return j + 3;
+      j += 1;
+    }
+    return -1;
+  }
+  let j = i + 1;
+  while (j < text.length) {
+    const ch = text[j];
+    if (quote === '"' && ch === '\\') {
+      j += 2;
+      continue;
+    }
+    if (ch === quote) return j + 1;
+    if (ch === '\n') return -1;
+    j += 1;
+  }
+  return -1;
+}
+
+// Index after the balanced `{...}` / `[...]` block opening at `openIndex`,
+// respecting strings and comments. Returns -1 when unbalanced.
+function matchTomlBalanced(text: string, openIndex: number): number {
+  const n = text.length;
+  let depth = 0;
+  let i = openIndex;
+  while (i < n) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
+      const end = skipTomlString(text, i);
+      if (end === -1) return -1;
+      i = end;
+      continue;
+    }
+    if (ch === '#') {
+      while (i < n && text[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '{' || ch === '[') depth += 1;
+    else if (ch === '}' || ch === ']') {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+// Finds the `=` of a key/value assignment starting at `start`, respecting
+// quoted/dotted keys. Returns -1 at a newline, comment, or header bracket.
+function findTomlAssignmentEquals(text: string, start: number): number {
+  let i = start;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
+      const end = skipTomlString(text, i);
+      if (end === -1) return -1;
+      i = end;
+      continue;
+    }
+    if (ch === '=') return i;
+    if (ch === '\n' || ch === '#' || ch === '[') return -1;
+    i += 1;
+  }
+  return -1;
+}
+
+interface RootInlineMcpServersSpan {
+  /** First character of the `mcp_servers` key (indentation before it is kept). */
+  keyStart: number;
+  /** Index of the opening `{` of the inline table. */
+  braceStart: number;
+  /** Index just after the matching closing `}`. */
+  braceEnd: number;
+}
+
+/**
+ * Locates a root-scope `mcp_servers = { ... }` inline-table assignment. A table
+ * header (`[mcp_servers]`, `[mcp_servers.x]`, ...) means the assignment is not
+ * at root scope; once any header has appeared, TOML keys belong to that table.
+ * The scanner is string/comment/value-depth aware so multiline strings and
+ * continuation lines inside multi-line inline tables cannot be mistaken for
+ * headers.
+ */
+function findRootInlineMcpServers(text: string): RootInlineMcpServersSpan | null {
+  const n = text.length;
+  let i = 0;
+  let atLineStart = true;
+  let depth = 0;
+  let seenHeader = false;
+  while (i < n) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
+      const end = skipTomlString(text, i);
+      if (end === -1) return null;
+      i = end;
+      atLineStart = false;
+      continue;
+    }
+    if (ch === '#') {
+      while (i < n && text[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '\n') {
+      atLineStart = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '\r') {
+      i += 1;
+      continue;
+    }
+    if (atLineStart && (ch === ' ' || ch === '\t')) {
+      i += 1;
+      continue;
+    }
+    if (atLineStart) {
+      if (ch === '[' && depth === 0) {
+        // Both `[table]` and `[[array-of-tables]]` leave root scope for the
+        // remainder of the document; parseTomlTableHeader deliberately reports
+        // `[[...]]` as null, so do not gate the scope change on its result.
+        const lineEnd = text.indexOf('\n', i);
+        const eol = lineEnd === -1 ? n : lineEnd;
+        seenHeader = true;
+        i = eol;
+        continue;
+      }
+      if (!seenHeader && depth === 0) {
+        const eq = findTomlAssignmentEquals(text, i);
+        if (eq !== -1) {
+          const keyRaw = text.slice(i, eq).trim();
+          const segments = parseTomlDottedKey(keyRaw);
+          if (segments && segments.length === 1 && segments[0] === 'mcp_servers') {
+            let j = eq + 1;
+            while (j < n && /\s/.test(text[j])) j += 1;
+            if (text[j] === '{') {
+              const braceEnd = matchTomlBalanced(text, j);
+              if (braceEnd !== -1) return { keyStart: i, braceStart: j, braceEnd };
+            }
+          }
+        }
+      }
+      atLineStart = false;
+    }
+    if (ch === '{' || ch === '[') depth += 1;
+    else if (ch === '}' || ch === ']') depth = Math.max(0, depth - 1);
+    i += 1;
+  }
+  return null;
+}
+
+// Splits the body of an inline table at commas at its own depth, preserving
+// commas inside nested inline tables/arrays and ignoring commas in strings or
+// comments.
+function splitInlineTableSegments(text: string): string[] {
+  const segments: string[] = [];
+  let start = 0;
+  let depth = 0;
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
+      const end = skipTomlString(text, i);
+      if (end === -1) {
+        i += 1;
+        continue;
+      }
+      i = end;
+      continue;
+    }
+    if (ch === '#') {
+      while (i < n && text[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '{' || ch === '[') depth += 1;
+    else if (ch === '}' || ch === ']') depth = Math.max(0, depth - 1);
+    else if (ch === ',' && depth === 0) {
+      segments.push(text.slice(start, i));
+      start = i + 1;
+    }
+    i += 1;
+  }
+  segments.push(text.slice(start));
+  return segments;
+}
+
+interface ParsedInlineEntry {
+  segments: string[];
+  /** Raw key token as written (quotes preserved), e.g. `"my server"`. */
+  keyRaw: string;
+  /** Comments/blank lines before the key. */
+  leading: string;
+  /** Raw value text (balanced block for tables/arrays). */
+  value: string;
+  valueIsTable: boolean;
+  /** Body between the value's outer braces (table values only). */
+  tableInner: string | undefined;
+  /** Text after the balanced value (trailing comments/whitespace). */
+  trailing: string;
+}
+
+function parseInlineEntry(segment: string): ParsedInlineEntry | null {
+  const n = segment.length;
+  let i = 0;
+  while (i < n) {
+    const ch = segment[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i += 1;
+      continue;
+    }
+    if (ch === '#') {
+      while (i < n && segment[i] !== '\n') i += 1;
+      continue;
+    }
+    break;
+  }
+  const leading = segment.slice(0, i);
+  const eq = findTomlAssignmentEquals(segment, i);
+  if (eq === -1) return null;
+  const keyRaw = segment.slice(i, eq).trim();
+  const keySegments = parseTomlDottedKey(keyRaw);
+  if (!keySegments) return null;
+  let j = eq + 1;
+  while (j < n && /\s/.test(segment[j])) j += 1;
+  const valueStart = j;
+  let valueEnd = n;
+  let valueIsTable = false;
+  let tableInner: string | undefined;
+  if (segment[j] === '{' || segment[j] === '[') {
+    const balancedEnd = matchTomlBalanced(segment, j);
+    if (balancedEnd === -1) return null;
+    valueEnd = balancedEnd;
+    if (segment[j] === '{') {
+      valueIsTable = true;
+      tableInner = segment.slice(j + 1, balancedEnd - 1);
+    }
+  }
+  return {
+    segments: keySegments,
+    keyRaw,
+    leading,
+    value: segment.slice(valueStart, valueEnd),
+    valueIsTable,
+    tableInner,
+    trailing: segment.slice(valueEnd),
+  };
+}
+
+// Converts the comma-separated fields of a server inline table into
+// newline-separated key/value lines, preserving comments and nested values.
+function expandInlineTableFields(inner: string): string {
+  return splitInlineTableSegments(inner)
+    .map(segment => segment.trim())
+    .filter(segment => segment.length > 0)
+    .join('\n');
+}
+
+function renderInlineEntry(entry: ParsedInlineEntry): string {
+  const parts: string[] = [];
+  const leading = entry.leading.trim();
+  if (leading) parts.push(leading);
+  if (entry.valueIsTable) {
+    parts.push(`[mcp_servers.${entry.keyRaw}]`);
+    const body = entry.tableInner !== undefined ? expandInlineTableFields(entry.tableInner) : '';
+    if (body.trim()) parts.push(body.trim());
+  } else {
+    // Non-table values (or dotted keys) cannot become a named table header;
+    // keep them as dotted assignments at the document root.
+    const assignment = `mcp_servers.${entry.keyRaw} = ${entry.value.trim()}`;
+    parts.push(assignment);
+  }
+  const trailing = entry.trailing.trim();
+  if (trailing) parts.push(trailing);
+  return parts.join('\n');
+}
+
+/**
+ * Rewrites a root-level inline `mcp_servers = { ... }` table into standard
+ * `[mcp_servers.<name>]` tables (or dotted assignments for non-table values),
+ * preserving entry order, nested values, and comments. Entries whose first key
+ * segment is in `dropNames` (Botmux-owned and legacy plugin names) are omitted
+ * so the header-based stripping logic can own them. Returns the input
+ * unchanged when no root inline table exists.
+ */
+function normalizeRootInlineMcpServers(text: string, dropNames: ReadonlySet<string>): string {
+  const span = findRootInlineMcpServers(text);
+  if (!span) return text;
+  const inner = text.slice(span.braceStart + 1, span.braceEnd - 1);
+  const blocks: string[] = [];
+  const trailingTrivia: string[] = [];
+  for (const segment of splitInlineTableSegments(inner)) {
+    const entry = parseInlineEntry(segment);
+    if (!entry) {
+      // A segment without an assignment is only whitespace/comments (e.g. a
+      // trailing comment after the last comma). Preserve it instead of dropping
+      // the user's comment.
+      const trivia = segment.trim();
+      if (trivia) trailingTrivia.push(trivia);
+      continue;
+    }
+    if (entry.segments[0] && dropNames.has(entry.segments[0])) continue;
+    blocks.push(renderInlineEntry(entry));
+  }
+  // Keep an empty parent table when every entry was dropped (or the inline
+  // table had no entries): deleting the assignment entirely would make removal
+  // rewrite a user's empty `mcp_servers` table even with nothing owned.
+  const replacement = blocks.length > 0
+    ? [...blocks, ...trailingTrivia].join('\n')
+    : ['[mcp_servers]', ...trailingTrivia].join('\n');
+  return text.slice(0, span.keyStart) + replacement + text.slice(span.braceEnd);
+}
+
 function legacyMaterializedCodexNames(): Set<string> {
   const names = new Set<string>();
   try {
@@ -302,11 +648,30 @@ function renderCodexEntry(entry: GatewayEntry): string {
 
 function ensureCodexEntry(path: string, entry: GatewayEntry): boolean {
   const current = existsSync(path) ? readFileSync(path, 'utf-8') : '';
+  // Never rewrite a config that is already unparseable: the line-based cleanup
+  // cannot preserve unknown structure, and a failed parse must not be masked by
+  // sameCodexToml() returning false.
+  assertValidCodexToml(current, CODEX_TOML_INVALID_CONFIG);
   const withoutOwned = dropMarkerLines(stripLegacyPluginBlocks(current), GATEWAY_START, GATEWAY_END);
-  const withoutLegacy = stripCodexNamedMcpSections(withoutOwned, legacyMaterializedCodexNames());
+  const legacyNames = legacyMaterializedCodexNames();
+  // Expand a root inline `mcp_servers = { ... }` before the header-based
+  // stripping below; otherwise appending `[mcp_servers.botmux]` redefines the
+  // inline table and produces invalid TOML.
+  const normalized = normalizeRootInlineMcpServers(
+    withoutOwned,
+    new Set([...legacyNames, 'botmux']),
+  );
+  const normalizedInline = normalized !== withoutOwned;
+  const withoutLegacy = stripCodexNamedMcpSections(normalized, legacyNames);
   const cleaned = stripCodexBotmuxSections(withoutLegacy);
   const next = `${[cleaned, renderCodexEntry(entry)].filter(Boolean).join('\n\n')}\n`;
-  if (next === current || sameCodexToml(next, current)) return false;
+  // Final guard: the candidate must be valid TOML before it replaces the file.
+  assertValidCodexToml(next, CODEX_TOML_CANDIDATE_INVALID);
+  if (next === current) return false;
+  // When an inline table was canonicalized, write even if the parsed data is
+  // already equal (e.g. a handwritten inline botmux entry): header-based
+  // inspection and future removal rely on the canonical form.
+  if (!normalizedInline && sameCodexToml(next, current)) return false;
   mkdirSync(dirname(path), { recursive: true });
   atomicWriteFileSync(path, next, { mode: 0o600 });
   return true;
@@ -351,12 +716,21 @@ function removeCodexEntry(path: string): boolean {
   for (let attempt = 0; attempt < 3; attempt++) {
     if (!existsSync(path)) return false;
     const current = readFileSync(path, 'utf-8');
+    assertValidCodexToml(current, CODEX_TOML_INVALID_CONFIG);
+    const owned = isOwnedCodexBotmuxTable(current);
+    const dropNames = new Set(legacyNames);
+    if (owned) dropNames.add('botmux');
     const withoutLegacyBlocks = stripLegacyPluginBlocks(current);
-    const withoutLegacyNames = stripCodexNamedMcpSections(withoutLegacyBlocks, legacyNames);
-    const cleaned = isOwnedCodexBotmuxTable(current)
+    // Expand an inline mcp_servers table so its botmux/legacy entries can be
+    // removed by name; an unowned inline botmux entry is only reformatted for
+    // comparison and stays byte-for-byte untouched when semantically equal.
+    const normalized = normalizeRootInlineMcpServers(withoutLegacyBlocks, dropNames);
+    const withoutLegacyNames = stripCodexNamedMcpSections(normalized, legacyNames);
+    const cleaned = owned
       ? stripCodexBotmuxSections(dropMarkerLines(withoutLegacyNames, GATEWAY_START, GATEWAY_END))
       : withoutLegacyNames.trimEnd();
     const next = cleaned ? `${cleaned}\n` : '';
+    assertValidCodexToml(next, CODEX_TOML_CANDIDATE_INVALID);
     if (next === current || sameCodexToml(next, current)) return false;
     // Revalidate that config.toml did not change concurrently before committing.
     if (!existsSync(path) || readFileSync(path, 'utf-8') !== current) continue;
