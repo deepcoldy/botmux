@@ -14,6 +14,8 @@ import {
   TASK_PROGRESS_STREAM_ELEMENT_ID,
   TASK_PROGRESS_TURN_ELEMENT_ID,
 } from '../src/im/lark/task-progress-elements.js';
+import { NEXT_STEP_ELEMENT_ID } from '../src/im/lark/next-step-card.js';
+import { TURN_RECAP_ELEMENT_ID } from '../src/im/lark/turn-recap-card.js';
 import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
 import { containsLarkAtTag } from '../src/services/send-policy.js';
@@ -1594,5 +1596,30 @@ describe('task progress URL sanitization and inline Markdown / <at> hardening', 
       const afterStrongText = children.slice(endIdx + 1).map(t => t.content).join('');
       expect(afterStrongText).toContain('FOLLOW_UP_ROW');
     }
+  });
+});
+
+describe('unified reply card chrome order with task progress', () => {
+  it('keeps the task plan ahead of recap/next step and the activity panel last', () => {
+    const card = JSON.parse(buildTurnReplyCard(makeTurnRecord({
+      phase: 'completed',
+      tools: [{ id: 't1', name: 'Bash', subject: 'ls', completed: true }],
+      activity: [{ kind: 'tool', id: 't1' }],
+      nextStep: { text: 'CI 绿了就合', payload: '[1,"cli_app","CI 绿了就合"]', sig: 'sig_x' },
+      recap: { markdown: '## 本轮回顾\n- 完成' },
+    }), {
+      showProcess: true, showToolResults: false, canStop: false,
+      taskProgress: sampleSettledProgress(), locale: 'zh',
+    }));
+    const ids = card.body.elements.map((element: any) => element.element_id ?? element.tag);
+    const plan = ids.findIndex((id: string) => typeof id === 'string'
+      && id.startsWith(TASK_PROGRESS_TURN_ELEMENT_ID));
+    const recap = ids.indexOf(TURN_RECAP_ELEMENT_ID);
+    const next = ids.indexOf(NEXT_STEP_ELEMENT_ID);
+    const process = ids.indexOf('botmux_turn_process');
+    expect(plan).toBeGreaterThanOrEqual(0);
+    expect(plan).toBeLessThan(recap);
+    expect(recap).toBeLessThan(next);
+    expect(next).toBeLessThan(process);
   });
 });
