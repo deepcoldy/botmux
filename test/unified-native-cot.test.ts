@@ -334,12 +334,15 @@ describe('unified replies with an independent native CoT channel', () => {
     worker()({ ...update(''), entries: [
       { kind: 'text', text: 'POST 期间旁白' },
       { kind: 'tool_call', id: 'after_reopen', name: 'Read', args: '{}' },
+      { kind: 'thinking', text: '…' },
     ] });
     await settle();
     await flushTurnReplyTools(ds, 'om_turn');
     finalizeCotMessage(ds, 'om_turn', 'completed');
     await settle();
     expect(request).not.toHaveBeenCalled();
+    const handedBack = new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_turn' })!;
+    expect(handedBack.activity).toContainEqual({ kind: 'thinking', id: 'thinking:2', text: '…' });
   });
 
   it('does not insert native narration between a final answer and its terminal', async () => {
@@ -373,6 +376,43 @@ describe('unified replies with an independent native CoT channel', () => {
     await settle();
     expect(events()).toHaveLength(0);
     expect(order).toEqual(['answer-create']);
+  });
+
+  it('waits for an in-flight late native create before publishing the first answer', async () => {
+    bot.config.cotEnabled = true;
+    bot.config.replyCardNativeCot = true;
+    bot.config.cotShowThinking = false;
+    bot.config.replyCardShowTools = false;
+    expect(replyCardModeFor(ds, 'om_turn')).toBe('unified');
+    expect(await prepareReplyCardNativeThinking(ds, 'om_turn')).toBe(false);
+    const order: string[] = [];
+    let releaseCreate!: () => void;
+    request.mockImplementation(async (req: any) => {
+      if (req.method === 'POST') {
+        order.push('native-start');
+        await new Promise<void>(resolve => { releaseCreate = resolve; });
+        order.push('native-created');
+      }
+      return { code: 0, data: req.method === 'POST' ? { cot_id: 'cot_native', message_id: 'om_cot' } : {} };
+    });
+    send.mockImplementation(async (_body, _type, _uuid, beforeWrite) => {
+      await beforeWrite();
+      order.push('answer-create');
+      return 'om_answer';
+    });
+    worker()({ ...update(''), entries: [{ kind: 'text', text: '真实旁白' }] });
+    await vi.waitFor(() => expect(releaseCreate).toBeTypeOf('function'));
+    let secondResult: boolean | undefined;
+    const second = prepareReplyCardNativeThinking(ds, 'om_turn').then(value => { secondResult = value; });
+    const posting = updateTurnReplyCard(ds, 'om_turn', finalAnswer('完成'), send);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(secondResult).toBeUndefined();
+    expect(send).not.toHaveBeenCalled();
+
+    releaseCreate();
+    await Promise.all([second, posting]);
+    expect(secondResult).toBe(true);
+    expect(order).toEqual(['native-start', 'native-created', 'answer-create']);
   });
 
   it.each(['create', 'prologue'] as const)('waits for a slow native %s before publishing the first answer', async stage => {

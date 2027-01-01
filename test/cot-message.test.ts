@@ -3072,5 +3072,57 @@ describe('replyCardShowTools gate on the native CoT bubble', () => {
     // Closing the switch settles the existing node without expanding new output.
     expect(JSON.parse(resultEvent.content.content).type).toBe('text');
   });
+
+  it('does not replay a first hidden unified CALL without a barrier state', async () => {
+    const config = { ...hidden, replyCardNativeCot: true };
+    vi.mocked(getBot).mockReturnValue({ config } as any);
+    const ds = makeDs({ currentTurnId: 'om_turn1' });
+    expect(handleCotThinkingUpdate(ds, upd([tool]), 'unified')).toBe(true);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+    config.replyCardShowTools = true;
+    handleCotThinkingUpdate(ds, upd([tool, result]), 'unified');
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+    expect(pushedEvents().filter(e => e.content.toolCallId === 'c1')).toHaveLength(0);
+  });
+
+  it('replays a consumed hidden pair exactly once on explicit /cot show', async () => {
+    const config = { ...hidden, replyCardNativeCot: true };
+    vi.mocked(getBot).mockReturnValue({ config } as any);
+    const ds = makeDs({ currentTurnId: 'om_turn1' });
+    expect(await prepareCotMessageBeforeReply(ds, { turnId: 'om_turn1' })).toBe(false);
+    handleCotThinkingUpdate(ds, upd([tool, result]), 'unified');
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+
+    ds.cotForced = true;
+    handleCotThinkingUpdate(ds, upd([tool, result]), 'unified');
+    await flush();
+    handleCotThinkingUpdate(ds, upd([tool, result]), 'unified');
+    await flush();
+    expect(pushedEvents().filter(e => e.content.toolCallId === 'c1').map(e => e.type)).toEqual([
+      'TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END', 'TOOL_CALL_RESULT',
+    ]);
+  });
+
+  it('replays only tools on /cot show without duplicating visible narration', async () => {
+    const config = { ...hidden, replyCardNativeCot: true };
+    vi.mocked(getBot).mockReturnValue({ config } as any);
+    const ds = makeDs({ currentTurnId: 'om_turn1' });
+    handleCotThinkingUpdate(ds, upd([say('公开进度'), tool, result]), 'unified');
+    await flush();
+    expect(pushedEvents().some(e => e.type === 'TOOL_CALL_START')).toBe(false);
+
+    ds.cotForced = true;
+    handleCotThinkingUpdate(ds, upd([say('公开进度'), tool, result]), 'unified');
+    await flush();
+    handleCotThinkingUpdate(ds, upd([say('公开进度'), tool, result]), 'unified');
+    await flush();
+    expect(pushedEvents().filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta)).toEqual(['公开进度']);
+    expect(pushedEvents().filter(e => e.content.toolCallId === 'c1').map(e => e.type)).toEqual([
+      'TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END', 'TOOL_CALL_RESULT',
+    ]);
+  });
 });
 

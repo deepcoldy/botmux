@@ -76,7 +76,9 @@ export function publicReplyCardTools(entries: readonly CotEntry[], showResults: 
 export function publicReplyCardActivity(entries: readonly CotEntry[], showThinking = true, stripSentinels = true): ReplyCardActivity[] {
   return entries.flatMap((entry, index): ReplyCardActivity[] => {
     if (entry.kind === 'thinking') {
-      return showThinking ? [{ kind: 'thinking', id: `thinking:${index}`, text: entry.text }] : [];
+      // The terminal cap marker is a public size-limit notice, not private
+      // reasoning. Keep it on the card fallback just as the native channel does.
+      return showThinking || entry.text === '…' ? [{ kind: 'thinking', id: `thinking:${index}`, text: entry.text }] : [];
     }
     if (entry.kind === 'text') {
       const cleaned = stripSentinels

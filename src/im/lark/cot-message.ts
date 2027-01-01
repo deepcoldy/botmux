@@ -118,6 +118,8 @@ interface CotTimelineBinding {
   cotWorkerGeneration?: number;
 }
 
+type CotToolCallState = 'started' | 'completed' | 'suppressed';
+
 interface CotState {
   /** A policy pause is not delivery proof; retain the existing restart marker. */
   retainOrphanMarker?: boolean;
@@ -149,9 +151,9 @@ interface CotState {
    *  consumed on tool_result so TOOL_CALL_RESULT renders script + output. */
   toolCallScripts?: Map<string, string>;
   /** Unified native turns freeze the decision for each observed toolCallId:
-   *  `started` must still receive its RESULT after the switch closes;
-   *  `suppressed` must never grow an orphan RESULT after it reopens. */
-  toolCallStates?: Map<string, 'started' | 'suppressed'>;
+   *  `started` must still receive its RESULT after the switch closes and then
+   *  becomes `completed`; `suppressed` is retained for one explicit show replay. */
+  toolCallStates?: Map<string, CotToolCallState>;
   /** v2 markers written before toolCallStates existed can contain already-visible
    *  calls. Keep their historical result behavior instead of stranding them. */
   legacyUnknownToolResults?: boolean;
@@ -165,6 +167,14 @@ interface CotState {
   owns?: () => boolean;
   publication?: Promise<void>;
   releasePublication?: () => void;
+  /** Explicit /cot show replay of previously suppressed complete tool entries.
+   * Kept separate from pendingEntries so the normal cumulative cursor never rewinds. */
+  forcedToolReplay?: CotEntry[];
+  /** Owner nonce for the pre-create decision checkpoint, when this state has one. */
+  decisionOwner?: string;
+  /** A failed checkpoint is a local tombstone: do not immediately resume the
+   * stale decision that just failed to preserve the current call. */
+  decisionCheckpointFailed?: boolean;
   /** Set when turn_terminal arrives; consumed by the pump's final flush. */
   finishStatus?: 'done' | 'interrupted';
   /** True once an interrupted notice PUT succeeded; prevents retry sweeps from
@@ -447,6 +457,7 @@ function settleSupersededState(
   finishStatus: 'done' | 'interrupted' = 'done',
 ): void {
   if (state.settled) return;
+  if (!state.cotId) clearCotDecisionCheckpoint(ds, state);
   if (state.disabled) {
     if (state.cotId) {
       state.finishStatus = finishStatus === 'interrupted' ? 'interrupted' : (state.recovery ? 'done' : 'interrupted');
@@ -514,6 +525,7 @@ function recordCotOrphanMarker(ds: DaemonSession, state: CotState): boolean {
     }), { mode: 0o600 });
     renameSync(tmp, path);
     clearCreateIntent(ds, state);
+    clearCotDecisionCheckpoint(ds, state);
     return true;
   } catch { return false; /* cosmetic */ }
 }
@@ -525,6 +537,86 @@ function createIntentPath(ds: DaemonSession, state: CotState): string {
     ds.larkAppId, ds.session.sessionId, ds.chatId, state.turnKey, state.recovery,
   ])).digest('hex');
   return join(cotOrphanDir(), `create-${hash}.json`);
+}
+
+/** Pre-create decisions are deliberately distinct from an unresolved POST intent.
+ * They let a resumed worker honor already-hidden CALLs without pretending that a
+ * remote bubble exists. A created orphan marker supersedes this checkpoint. */
+function cotDecisionPath(ds: DaemonSession, state: CotState): string {
+  const hash = createHash('sha256').update(JSON.stringify([
+    ds.larkAppId, ds.session.sessionId, ds.chatId, state.turnKey, state.recovery,
+  ])).digest('hex');
+  return join(cotOrphanDir(), `decision-${hash}.json`);
+}
+
+function cotDecisionMarkers(ds: DaemonSession): Array<{ path: string; rec: any }> {
+  const candidates: Array<{ path: string; rec: any }> = [];
+  try {
+    for (const file of readdirSync(cotOrphanDir())) {
+      if (!/^decision-[a-f0-9]{64}\.json$/.test(file)) continue;
+      try {
+        const path = join(cotOrphanDir(), file);
+        const rec = JSON.parse(readFileSync(path, 'utf8'));
+        if (rec.version !== 2 || rec.decisionPending !== true || !recoveryIdentityMatches(ds, rec)
+          || typeof rec.turnKey !== 'string' || rec.turnKey.lastIndexOf('|') <= 0
+          || typeof rec.turnId !== 'string' || !rec.turnId
+          || !Number.isSafeInteger(rec.sentCount) || rec.sentCount < 0
+          || !Number.isSafeInteger(rec.nodeOffset) || rec.nodeOffset < 0) continue;
+        candidates.push({ path, rec });
+      } catch { /* uncertain decisions are never adopted */ }
+    }
+  } catch { /* no pending decisions */ }
+  return candidates;
+}
+
+function recordCotDecisionCheckpoint(ds: DaemonSession, state: CotState): boolean {
+  if (!state.beforeReply || !state.recovery || state.cotId) return true;
+  if (!recoveryIdentityMatches(ds, state.recovery)) return false;
+  state.decisionOwner ??= randomUUID();
+  const path = cotDecisionPath(ds, state);
+  try {
+    let createdAt = Date.now();
+    try {
+      const prior = JSON.parse(readFileSync(path, 'utf8'));
+      if (prior.owner !== state.decisionOwner) return false;
+      if (typeof prior.createdAt === 'number') createdAt = prior.createdAt;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+    }
+    mkdirSync(cotOrphanDir(), { recursive: true });
+    const tmp = `${path}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify({
+      version: 2,
+      decisionPending: true,
+      owner: state.decisionOwner,
+      createdAt,
+      ...state.recovery,
+      turnId: state.turnId,
+      turnKey: state.turnKey,
+      ...(state.workerGeneration !== undefined ? { workerGeneration: state.workerGeneration } : {}),
+      sentCount: state.sentCount,
+      reservedCount: state.reservedCount ?? state.sentCount,
+      nodeOffset: state.nodeOffset ?? 0,
+      lastParentId: state.lastParentId,
+      toolCallStates: [...(state.toolCallStates ?? [])],
+      ...(state.legacyUnknownToolResults ? { legacyUnknownToolResults: true } : {}),
+      retiredKeys: retiredKeys.get(ds) ?? [],
+    }), { mode: 0o600 });
+    renameSync(tmp, path);
+    return true;
+  } catch { return false; }
+}
+
+function clearCotDecisionCheckpoint(ds: DaemonSession, state: CotState, force = false): void {
+  if (!state.recovery || (!force && !state.decisionOwner)) return;
+  const path = cotDecisionPath(ds, state);
+  try {
+    const current = JSON.parse(readFileSync(path, 'utf8'));
+    // Orphan adoption is the only force path: a real remote entity is stronger
+    // evidence than any pre-create owner nonce for the same identity/turnKey.
+    if (!force && current.owner !== state.decisionOwner) return;
+    unlinkSync(path);
+  } catch { /* missing or not ours */ }
 }
 
 function reserveCreateIntent(ds: DaemonSession, state: CotState): void {
@@ -759,6 +851,12 @@ function settleCotTurnTerminal(ds: DaemonSession, baseKey: string): boolean {
     if (rec.version !== 2 || !recoveryIdentityMatches(ds, rec)) continue;
     const parsed = parseTurnKey(rec.turnKey);
     if (!parsed || parsed.turnBaseKey !== baseKey) continue;
+    if (rec.decisionPending === true) {
+      // The terminal is already durable, so pre-create decisions can no longer
+      // authorize a new bubble. Drop them atomically with terminal reconciliation.
+      try { unlinkSync(join(cotOrphanDir(), file)); } catch { drained = false; }
+      continue;
+    }
     drained = false;
     if (typeof rec.cotId !== 'string' || typeof rec.messageId !== 'string') continue;
     if (states.get(ds)?.cotId === rec.cotId) continue;
@@ -934,6 +1032,10 @@ function retireSupersededCotMarkers(ds: DaemonSession, binding: CotTimelineBindi
       logger.warn(`[cot] create handoff retained for retry: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
+  for (const { path, rec } of cotDecisionMarkers(ds)) {
+    if (rec.turnKey === key || !cotKeyPrecedes(rec.turnKey, binding)) continue;
+    try { unlinkSync(path); } catch { /* stale decision remains isolated to its old turn */ }
+  }
   for (const rec of cotRecoveryMarkers(ds)) {
     if (sameBaseOnly && parseTurnKey(rec.turnKey)?.turnBaseKey !== turnBaseKey) continue;
     if (rec.turnKey === key) continue;
@@ -968,12 +1070,12 @@ function parseMarkerStringMap(raw: unknown): Map<string, string> {
   return map;
 }
 
-function parseMarkerToolCallStates(raw: unknown): Map<string, 'started' | 'suppressed'> {
-  const states = new Map<string, 'started' | 'suppressed'>();
+function parseMarkerToolCallStates(raw: unknown): Map<string, CotToolCallState> {
+  const states = new Map<string, CotToolCallState>();
   if (!Array.isArray(raw)) return states;
   for (const pair of raw) {
     if (Array.isArray(pair) && pair.length >= 2 && typeof pair[0] === 'string' && pair[0]
-      && (pair[1] === 'started' || pair[1] === 'suppressed')) states.set(pair[0], pair[1]);
+      && (pair[1] === 'started' || pair[1] === 'completed' || pair[1] === 'suppressed')) states.set(pair[0], pair[1]);
   }
   return states;
 }
@@ -1004,6 +1106,32 @@ function recoveredCotState(rec: any): CotState {
   };
 }
 
+function recoveredCotDecisionState(rec: any): CotState {
+  return {
+    turnKey: rec.turnKey,
+    turnId: rec.turnId,
+    ...(typeof rec.workerGeneration === 'number' ? { workerGeneration: rec.workerGeneration } : {}),
+    disabled: false,
+    settled: false,
+    // A replacement reader starts a fresh segment, not the old array position.
+    // Per-call states deduplicate replayed old entries; old sentCount would skip
+    // a genuinely new CALL and could leave its RESULT orphaned.
+    sentCount: 0,
+    reservedCount: 0,
+    nodeOffset: rec.nodeOffset,
+    lastParentId: typeof rec.lastParentId === 'string' ? rec.lastParentId : undefined,
+    toolCallStates: parseMarkerToolCallStates(rec.toolCallStates),
+    legacyUnknownToolResults: rec.legacyUnknownToolResults === true,
+    decisionOwner: typeof rec.owner === 'string' ? rec.owner : undefined,
+    pumping: false,
+    beforeReply: true,
+    recovery: {
+      larkAppId: rec.larkAppId, sessionId: rec.sessionId, chatId: rec.chatId,
+      nativeSessionId: rec.nativeSessionId, targetKey: rec.targetKey,
+    },
+  };
+}
+
 /** Adopt only the exact native session and persistent target. A replacement
  * reader starts at EOF; its fresh segment reserves new reasoning node IDs.
  * An unacknowledged old batch may leave a display gap, but must not be replayed. */
@@ -1015,6 +1143,7 @@ export function resumeCotMessage(ds: DaemonSession, binding?: CotTimelineBinding
     if (!settleCotTurnTerminal(ds, terminal.turnKey)) queueCotTerminalRetry(ds, terminal.turnKey);
   }
   const current = states.get(ds);
+  if (current?.decisionCheckpointFailed) return false;
   const currentBase = current ? parseTurnKey(current.turnKey)?.turnBaseKey : undefined;
   if (currentBase && readCotTerminal(ds, currentBase)) return false;
   if (current && !current.pausedForRestore && (current.cotId || !current.disabled)) return !current.settled;
@@ -1025,10 +1154,33 @@ export function resumeCotMessage(ds: DaemonSession, binding?: CotTimelineBinding
     return !binding || matchesTurnBinding(rec.turnKey, binding);
   });
   const rec = selectCotRecoveryCandidate(candidates);
-  if (!rec) return false;
+  if (!rec) {
+    const decision = selectCotRecoveryCandidate(cotDecisionMarkers(ds).filter(item => {
+      if (ds.currentTurnId && item.rec.turnId !== ds.currentTurnId) return false;
+      return !binding || matchesTurnBinding(item.rec.turnKey, binding);
+    }).map(item => item.rec));
+    if (!decision) return false;
+    const recovered = recoveredCotDecisionState(decision);
+    if (current) current.pausedForRestore = true;
+    states.set(ds, recovered);
+    retiredKeys.set(ds, Array.isArray(decision.retiredKeys)
+      ? decision.retiredKeys.filter((k: unknown) => typeof k === 'string').slice(-RECENT_COT_STATES_MAX) : []);
+    rememberRecentState(ds, recovered);
+    recordCotDecisionCheckpoint(ds, recovered);
+    const parsed = parseTurnKey(decision.turnKey);
+    if (parsed) retireSupersededCotMarkers(ds, {
+      turnId: decision.turnId, dispatchAttempt: parsed.attempt,
+      cotWorkerGeneration: parsed.workerGeneration, cotSegment: parsed.segment,
+    }, true);
+    return true;
+  }
   const state = recoveredCotState(rec);
   if (current) current.pausedForRestore = true;
   states.set(ds, state);
+  // A crash may leave both the stronger orphan marker and the older pre-create
+  // decision. Adopting the remote entity must retire the stale decision even
+  // though this recovered state never owned its nonce.
+  clearCotDecisionCheckpoint(ds, state, true);
   retiredKeys.set(ds, Array.isArray(rec.retiredKeys) ? rec.retiredKeys.filter((k: unknown) => typeof k === 'string').slice(-RECENT_COT_STATES_MAX) : []);
   rememberRecentState(ds, state);
   recordCotOrphanMarker(ds, state);
@@ -1131,12 +1283,13 @@ export async function sweepOrphanCotMessages(
       const rec = JSON.parse(readFileSync(p, 'utf8')) as {
         larkAppId?: string; cotId?: string; messageId?: string; version?: number;
         resumable?: boolean; sessionId?: string; chatId?: string; turnId?: string; turnKey?: string; finishStatus?: string;
-        createPending?: boolean; terminalPending?: boolean; nativeSessionId?: string; targetKey?: string;
+        createPending?: boolean; terminalPending?: boolean; decisionPending?: boolean; nativeSessionId?: string; targetKey?: string;
         prologueStarted?: boolean; lastReasoningId?: string; reasoningOpenId?: string | null;
         lastEventTimestamp?: unknown; noticeSent?: boolean;
       };
       parsedMarker = true;
       if (rec.terminalPending) continue; // consumed by the matching session's recovery path
+      if (rec.decisionPending) continue; // pre-create decision: consumed by the matching session
       if (rec.createPending) continue; // unresolved POST: never create/complete speculatively
       if (rec.larkAppId && rec.cotId && rec.messageId) {
         if (rec.larkAppId !== selfLarkAppId) continue; // sibling daemon's marker — leave it
@@ -2427,6 +2580,10 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
     // unified native 通道才读取卡系工具开关。被抑制的 CALL 不补占位 reasoning，
     // 并记住 ID，配置重开后也不能让它的 RESULT 单独出现。
     if (!cotToolCallsEnabled(ds, tracked ? 'unified' : 'legacy')) {
+      // A pre-toolCallStates marker cannot prove whether this CALL is old or new.
+      // Keep its RESULT as a compact compatibility settlement instead of writing
+      // suppressed and losing it forever. Never expand its result body while off.
+      if (tracked && state.legacyUnknownToolResults) return [];
       if (tracked) state.toolCallStates?.set(entry.id, 'suppressed');
       state.resultLanguages?.delete(entry.id);
       state.toolCallScripts?.delete(entry.id);
@@ -2485,6 +2642,7 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
   const tracked = state.beforeReply === true;
   const callState = tracked ? state.toolCallStates?.get(entry.id) : undefined;
   const toolsEnabled = cotToolCallsEnabled(ds, tracked ? 'unified' : 'legacy');
+  if (tracked && callState === 'completed') return [];
   // 已发 START 的调用始终补 RESULT；已抑制的调用始终不发。只有升级前 marker
   // 里的未知调用保留旧行为，避免把升级前已展示的工具永久留在执行中。
   const suppressResult = callState === 'suppressed' || (tracked && callState !== 'started'
@@ -2493,7 +2651,6 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
     state.resultLanguages?.delete(entry.id);
     state.toolCallScripts?.delete(entry.id);
     state.toolParentIds?.delete(entry.id);
-    if (tracked) state.toolCallStates?.delete(entry.id);
     return [];
   }
   // TOOL_CALL_RESULT settles the tool node. Empty results still need a compact
@@ -2506,7 +2663,7 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
   state.toolCallScripts?.delete(entry.id);
   const parentMessageId = state.toolParentIds?.get(entry.id);
   state.toolParentIds?.delete(entry.id);
-  if (tracked) state.toolCallStates?.delete(entry.id);
+  if (tracked) state.toolCallStates?.set(entry.id, 'completed');
   const basePayload = {
     messageId: `tr-${entry.id}`,
     toolCallId: entry.id,
@@ -2528,6 +2685,7 @@ function stopUnownedCot(ds: DaemonSession, state: CotState): Promise<true> | und
   state.disabled = true;
   state.pendingEntries = undefined;
   state.finishStatus = 'interrupted';
+  if (!state.cotId) clearCotDecisionCheckpoint(ds, state);
   if (state.cotId && !state.settled) {
     state.settled = true;
     return completeAndClear(ds, state, 'error').then(() => true);
@@ -2544,7 +2702,11 @@ function stopUnownedCot(ds: DaemonSession, state: CotState): Promise<true> | und
  * rather than inherit the turn's recorded success outcome.
  */
 function closeDisabledCot(ds: DaemonSession, state: CotState): void {
-  if (!state.cotId || state.settled) return;
+  if (state.settled) return;
+  if (!state.cotId) {
+    clearCotDecisionCheckpoint(ds, state);
+    return;
+  }
   const abandoned = stopUnownedCot(ds, state);
   if (abandoned) {
     void abandoned;
@@ -2558,6 +2720,7 @@ function closeDisabledCot(ds: DaemonSession, state: CotState): void {
  *  不变）；两者都被关掉时只剩旁白 —— 旁白还没到就不建气泡。答案卡尚未发布时可在
  *  第一段旁白到达后补建；答案卡已发布后由 core 的 handed-back 状态接管。 */
 function cotChannelHasContent(ds: DaemonSession, state: CotState): boolean {
+  if (state.forcedToolReplay?.length) return true;
   const showThinking = cotThinkingEnabled(ds);
   const showTools = cotToolCallsEnabled(ds, state.beforeReply === true ? 'unified' : 'legacy');
   const pending = state.pendingEntries ?? [];
@@ -2582,6 +2745,21 @@ function cotChannelHasContent(ds: DaemonSession, state: CotState): boolean {
     }
   }
   return false;
+}
+
+function prepareForcedToolReplay(ds: DaemonSession, state: CotState, entries: readonly CotEntry[]): void {
+  if (!ds.cotForced || state.finishStatus) {
+    state.forcedToolReplay = undefined;
+    return;
+  }
+  const ids = new Set(entries.flatMap(entry => entry.kind === 'tool_call'
+    && state.toolCallStates?.get(entry.id) === 'suppressed' ? [entry.id] : []));
+  if (ids.size === 0) return;
+  const replay = entries.flatMap(entry => (entry.kind === 'tool_call' || entry.kind === 'tool_result') && ids.has(entry.id) ? [entry] : []);
+  // Replaying is a one-time transition to the normal publisher: these IDs become
+  // started/completed below and therefore never replay again on later snapshots.
+  for (const id of ids) state.toolCallStates?.delete(id);
+  state.forcedToolReplay = replay;
 }
 
 /** Single publisher for creation, ordered process events and terminal cleanup. */
@@ -2618,14 +2796,26 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
           state.reservedCount = pending.length;
           state.sentCount = pending.length;
           state.pendingEntries = undefined;
+          if (!recordCotDecisionCheckpoint(ds, state)) {
+            state.decisionCheckpointFailed = true;
+            state.disabled = true;
+            state.releasePublication?.();
+            logger.warn(`[cot] disabled for turn ${state.turnId.substring(0, 12)}: pre-create decision checkpoint unavailable`);
+            break;
+          }
           state.releasePublication?.();
           if (state.finishStatus) {
             // 本回合自始至终没有可见内容：直接收尾，不建消息也不发 PUT。
             state.settled = true;
+            clearCotDecisionCheckpoint(ds, state);
             logger.info(`[cot] skipped empty cot turn=${state.turnId.substring(0, 24)}`);
           }
           break;
         }
+        // A skipped empty probe may already have resolved the first publication.
+        // A real create is a NEW ordering barrier: prepare must wait for this POST
+        // and its prologue rather than reusing that resolved promise.
+        state.publication = new Promise<void>(resolve => { state.releasePublication = resolve; });
         reserveCreateIntent(ds, state);
         await apiCreate(ds, state);
         // Record the orphan marker the moment the bubble exists — before the
@@ -2656,6 +2846,20 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
         logger.info(`[cot] created cot=${state.cotId} msg=${state.messageId} turn=${state.turnId.substring(0, 24)}`);
       }
       state.releasePublication?.();
+      const replay = state.forcedToolReplay;
+      if (replay?.length) {
+        state.forcedToolReplay = undefined;
+        const batch: CotEvent[] = [];
+        for (const entry of replay) batch.push(...entryEvents(ds, state, entry, 0));
+        if (!recordCotOrphanMarker(ds, state) && canResumeCotMessage(ds)) throw new Error('CoT recovery checkpoint unavailable');
+        if (batch.length > 0) {
+          await apiAppend(ds, state, batch);
+          const abandoned = stopUnownedCot(ds, state);
+          if (abandoned) { await abandoned; break; }
+          if (state.pausedForRestore) break;
+        }
+        continue;
+      }
       const pending = state.pendingEntries;
       state.pendingEntries = undefined;
       if (pending && pending.length > state.sentCount) {
@@ -3127,14 +3331,13 @@ function publishThinkingUpdate(
         pendingCotRotations.delete(ds);
       }
     }
-    // A real non-empty batch carrying only filtered entries needs no state
-    // (e.g. hidden `thinking`, hidden tool nodes, or sentinel-only text).
-    // Empty-entry probes from `prepareCotMessageBeforeReply` still allocate the
-    // ordering state. The pump may defer its remote create while neither content
-    // class is visible; once an answer is published, the card owns late narration.
-    // In unified mode that ordering barrier is created before the reply card so
-    // later tool calls and narration are not permanently lost.
-    if (initialSentCount === 0 && msg.entries.length > 0 && !hasVisibleCotEntries(msg.entries, showThinking, showTools, stripSentinels)) {
+    // Legacy ignores a real non-empty batch carrying only filtered entries.
+    // Unified still allocates state even then: the pump consumes hidden CALL
+    // decisions without creating a bubble, so reopening or /cot show cannot replay
+    // them as if they were new. Empty probes allocate the same ordering state;
+    // once an answer is published, the card owns late narration.
+    if (mode === 'legacy' && initialSentCount === 0 && msg.entries.length > 0
+      && !hasVisibleCotEntries(msg.entries, showThinking, showTools, stripSentinels)) {
       return false;
     }
     state = {
@@ -3169,6 +3372,7 @@ function publishThinkingUpdate(
   // Rebind the accepted display mode after recovery too; recoveredCotState only
   // knows the remote entity, while this caller owns the turn's frozen mode.
   state.beforeReply = mode !== 'legacy';
+  if (state.beforeReply) prepareForcedToolReplay(ds, state, msg.entries);
   state.pendingEntries = msg.entries;
   state.owns ??= owns;
   void pump(ds, state);

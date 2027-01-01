@@ -12,7 +12,7 @@ import { getBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import {
   abortCotMessage, canResumeCotMessage, cotRecoveryMatches, cotSweepDisposition, stageAppCotCompletion, finalizeCotMessage,
-  handleCotThinkingUpdate, resumeCotMessage, settleCotMessageForShutdown, sweepOrphanCotMessages,
+  handleCotThinkingUpdate, resumeCotMessage, settleCotMessageForShutdown, sweepOrphanCotMessages, prepareCotMessageBeforeReply,
 } from '../src/im/lark/cot-message.js';
 
 let dataDir: string;
@@ -41,6 +41,8 @@ const markers = () => {
   return existsSync(dir) ? readdirSync(dir).filter(f => f.endsWith('.json')) : [];
 };
 const marker = () => JSON.parse(readFileSync(join(dataDir, 'cot-orphans', 'cot1.json'), 'utf8'));
+const decisionFiles = () => markers().filter(file => file.startsWith('decision-'));
+const decisionMarker = () => JSON.parse(readFileSync(join(dataDir, 'cot-orphans', decisionFiles()[0]), 'utf8'));
 
 function deliver(req: any): any {
   if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
@@ -761,8 +763,180 @@ describe.each(['antigravity', 'codex'])('surviving %s thinking stream', cliId =>
     expect(types).toContain('REASONING_MESSAGE_CONTENT');
   });
 
-  it('settles a started unified tool call across restart after the switch closes', async () => {
-    const cfg = { cotEnabled: true, cliId, replyCardNativeCot: true, cotShowThinking: false, replyCardShowTools: true };
+  it('restores a pre-create suppressed CALL without an orphan RESULT and hands off to a real create', async () => {
+    const cfg = { cotEnabled: true, cliId, replyCardNativeCot: true, cotShowThinking: false, replyCardShowTools: false };
+    vi.mocked(getBot).mockReturnValue({ config: cfg } as any);
+    const before = makeDs({ currentTurnId: 'om_turn' });
+    const call = { kind: 'tool_call' as const, id: 'tc_pre_create', name: 'Read', args: '{"file_path":"/repo/old.ts"}' };
+    const result = { kind: 'tool_result' as const, id: 'tc_pre_create', result: 'OLD_HIDDEN_RESULT' };
+    expect(await prepareCotMessageBeforeReply(before, { turnId: 'om_turn' })).toBe(false);
+    handleCotThinkingUpdate(before, { type: 'thinking_update', turnId: 'om_turn', entries: [call] }, 'unified');
+    await settled(() => decisionFiles().length === 1);
+    await settleCotMessageForShutdown(before);
+    expect(decisionMarker()).toMatchObject({ decisionPending: true, sentCount: 1, toolCallStates: [['tc_pre_create', 'suppressed']] });
+
+    cfg.replyCardShowTools = true;
+    const after = makeDs({ currentTurnId: 'om_turn' });
+    handleCotThinkingUpdate(after, { type: 'thinking_update', turnId: 'om_turn', entries: [result] }, 'unified');
+    // A result-only fresh segment also has length 1: the restored cursor must not
+    // rewind, and a suppressed result must not create or advance a visible bubble.
+    await settled(() => {
+      try { return decisionMarker().sentCount === 1 && decisionMarker().toolCallStates[0][1] === 'suppressed'; } catch { return false; }
+    });
+    expect(entities.size).toBe(0);
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(0);
+
+    const nextCall = { kind: 'tool_call' as const, id: 'tc_new_after_restart', name: 'Read', args: '{"file_path":"/repo/new.ts"}' };
+    const nextResult = { kind: 'tool_result' as const, id: 'tc_new_after_restart', result: 'NEW_VISIBLE_RESULT' };
+    handleCotThinkingUpdate(after, {
+      type: 'thinking_update', turnId: 'om_turn', entries: [result, nextCall, nextResult],
+    }, 'unified');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TOOL_CALL_RESULT' && e.content.toolCallId === 'tc_new_after_restart') === true);
+    const events = entities.get('cot1')!.events;
+    expect(events.some(e => e.content.toolCallId === 'tc_pre_create')).toBe(false);
+    expect(events.some(e => e.type === 'TOOL_CALL_RESULT' && e.content.toolCallId === 'tc_new_after_restart')).toBe(true);
+    expect(decisionFiles()).toEqual([]);
+    finalizeCotMessage(after, 'om_turn', 'completed');
+    await settled(() => entities.get('cot1')?.status === 'done');
+  });
+
+  it('starts a replacement worker at a fresh cursor after decision recovery', async () => {
+    const cfg = { cotEnabled: true, cliId, replyCardNativeCot: true, cotShowThinking: false, replyCardShowTools: false };
+    vi.mocked(getBot).mockReturnValue({ config: cfg } as any);
+    const before = makeDs({ currentTurnId: 'om_turn' });
+    const oldCall = { kind: 'tool_call' as const, id: 'tc_old_hidden', name: 'Read', args: '{}' };
+    const oldResult = { kind: 'tool_result' as const, id: 'tc_old_hidden', result: 'old' };
+    expect(await prepareCotMessageBeforeReply(before, { turnId: 'om_turn' })).toBe(false);
+    handleCotThinkingUpdate(before, {
+      type: 'thinking_update', turnId: 'om_turn', entries: [oldCall, oldResult],
+    }, 'unified');
+    await settled(() => decisionFiles().length === 1 && decisionMarker().sentCount === 2);
+    await settleCotMessageForShutdown(before);
+
+    cfg.replyCardShowTools = true;
+    const after = makeDs({ currentTurnId: 'om_turn' });
+    const nextCall = { kind: 'tool_call' as const, id: 'tc_fresh_segment', name: 'Read', args: '{}' };
+    const nextResult = { kind: 'tool_result' as const, id: 'tc_fresh_segment', result: 'fresh' };
+    // A replacement reader starts at EOF: the first new segment has length 1 and
+    // must not inherit the old segment's two-entry cursor.
+    handleCotThinkingUpdate(after, {
+      type: 'thinking_update', turnId: 'om_turn', entries: [nextCall],
+    }, 'unified');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TOOL_CALL_END') === true);
+    handleCotThinkingUpdate(after, {
+      type: 'thinking_update', turnId: 'om_turn', entries: [nextCall, nextResult],
+    }, 'unified');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TOOL_CALL_RESULT') === true);
+    const events = entities.get('cot1')!.events;
+    expect(events.filter(e => e.content.toolCallId === 'tc_fresh_segment').map(e => e.type)).toEqual([
+      'TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END', 'TOOL_CALL_RESULT',
+    ]);
+    expect(events.some(e => e.content.toolCallId === 'tc_old_hidden')).toBe(false);
+    finalizeCotMessage(after, 'om_turn', 'completed');
+    await settled(() => entities.get('cot1')?.status === 'done');
+  });
+
+  it('clears a stale pre-create decision when adopting an orphan and never resumes it after terminal', async () => {
+    const cfg = { cotEnabled: true, cliId, replyCardNativeCot: true, cotShowThinking: false, replyCardShowTools: false };
+    vi.mocked(getBot).mockReturnValue({ config: cfg } as any);
+    const before = makeDs({ currentTurnId: 'om_turn' });
+    expect(await prepareCotMessageBeforeReply(before, { turnId: 'om_turn' })).toBe(false);
+    handleCotThinkingUpdate(before, {
+      type: 'thinking_update', turnId: 'om_turn',
+      entries: [{ kind: 'tool_call', id: 'tc_coexist', name: 'Read', args: '{}' }],
+    }, 'unified');
+    await settled(() => decisionFiles().length === 1);
+    const stalePath = join(dataDir, 'cot-orphans', decisionFiles()[0]);
+    const staleBytes = readFileSync(stalePath, 'utf8');
+
+    cfg.replyCardShowTools = true;
+    handleCotThinkingUpdate(before, {
+      type: 'thinking_update', turnId: 'om_turn',
+      entries: [
+        { kind: 'tool_call', id: 'tc_coexist', name: 'Read', args: '{}' },
+        { kind: 'text', text: 'visible content creates the orphan' },
+      ],
+    }, 'unified');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TEXT_MESSAGE_END') === true);
+    // Crash injection: the orphan rename won, but decision unlink never ran.
+    writeFileSync(stalePath, staleBytes);
+
+    const adopted = makeDs({ currentTurnId: 'om_turn' });
+    expect(resumeCotMessage(adopted, { turnId: 'om_turn' })).toBe(true);
+    expect(decisionFiles()).toEqual([]);
+    finalizeCotMessage(adopted, 'om_turn', 'completed');
+    await settled(() => entities.get('cot1')?.status === 'done');
+    const nextGeneration = makeDs({ currentTurnId: 'om_turn' });
+    expect(resumeCotMessage(nextGeneration, { turnId: 'om_turn' })).toBe(false);
+  });
+
+  it('replays a restored suppressed pair exactly once on /cot show', async () => {
+    const cfg = { cotEnabled: true, cliId, replyCardNativeCot: true, cotShowThinking: false, replyCardShowTools: false };
+    vi.mocked(getBot).mockReturnValue({ config: cfg } as any);
+    const before = makeDs({ currentTurnId: 'om_turn' });
+    const call = { kind: 'tool_call' as const, id: 'tc_show_restore', name: 'Read', args: '{"file_path":"/repo/show.ts"}' };
+    const result = { kind: 'tool_result' as const, id: 'tc_show_restore', result: 'RESTORED_RESULT' };
+    expect(await prepareCotMessageBeforeReply(before, { turnId: 'om_turn' })).toBe(false);
+    handleCotThinkingUpdate(before, { type: 'thinking_update', turnId: 'om_turn', entries: [call, result] }, 'unified');
+    await settled(() => decisionFiles().length === 1);
+    await settleCotMessageForShutdown(before);
+
+    const after = makeDs({ currentTurnId: 'om_turn', cotForced: true });
+    handleCotThinkingUpdate(after, { type: 'thinking_update', turnId: 'om_turn', entries: [call, result] }, 'unified');
+    await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TOOL_CALL_RESULT') === true);
+    handleCotThinkingUpdate(after, { type: 'thinking_update', turnId: 'om_turn', entries: [call, result] }, 'unified');
+    await flush();
+    const events = entities.get('cot1')!.events.filter(e => e.content.toolCallId === 'tc_show_restore');
+    expect(events.map(e => e.type)).toEqual([
+      'TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END', 'TOOL_CALL_RESULT',
+    ]);
+    expect(decisionFiles()).toEqual([]);
+    finalizeCotMessage(after, 'om_turn', 'completed');
+    await settled(() => entities.get('cot1')?.status === 'done');
+  });
+
+  it.each(['write-failure', 'owner-mismatch'] as const)('disables pre-create native publishing on decision checkpoint %s', async failure => {
+    const cfg = { cotEnabled: true, cliId, replyCardNativeCot: true, cotShowThinking: false, replyCardShowTools: false };
+    vi.mocked(getBot).mockReturnValue({ config: cfg } as any);
+    const ds = makeDs({ currentTurnId: 'om_turn' });
+    expect(await prepareCotMessageBeforeReply(ds, { turnId: 'om_turn' })).toBe(false);
+    const path = join(dataDir, 'cot-orphans', decisionFiles()[0]);
+    if (failure === 'write-failure') {
+      rmSync(path);
+      mkdirSync(path);
+    } else {
+      const prior = JSON.parse(readFileSync(path, 'utf8'));
+      writeFileSync(path, JSON.stringify({ ...prior, owner: 'another-generation' }));
+    }
+    handleCotThinkingUpdate(ds, {
+      type: 'thinking_update', turnId: 'om_turn',
+      entries: [{ kind: 'tool_call', id: 'tc_checkpoint', name: 'Read', args: '{}' }],
+    }, 'unified');
+    await flush();
+    expect(handleCotThinkingUpdate(ds, {
+      type: 'thinking_update', turnId: 'om_turn', entries: [],
+    }, 'unified')).toBe(false);
+    expect(entities.size).toBe(0);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('clears a pre-create decision on an empty terminal without any remote write', async () => {
+    const cfg = { cotEnabled: true, cliId, replyCardNativeCot: true, cotShowThinking: false, replyCardShowTools: false };
+    vi.mocked(getBot).mockReturnValue({ config: cfg } as any);
+    const ds = makeDs({ currentTurnId: 'om_turn' });
+    expect(await prepareCotMessageBeforeReply(ds, { turnId: 'om_turn' })).toBe(false);
+    handleCotThinkingUpdate(ds, {
+      type: 'thinking_update', turnId: 'om_turn',
+      entries: [{ kind: 'tool_call', id: 'tc_empty', name: 'Read', args: '{}' }],
+    }, 'unified');
+    await settled(() => decisionFiles().length === 1);
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    await settled(() => decisionFiles().length === 0);
+    expect(entities.size).toBe(0);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('settles a started unified tool call across restart after the switch closes', async () => {    const cfg = { cotEnabled: true, cliId, replyCardNativeCot: true, cotShowThinking: false, replyCardShowTools: true };
     vi.mocked(getBot).mockReturnValue({ config: cfg } as any);
     const before = makeDs({ currentTurnId: 'om_turn' });
     handleCotThinkingUpdate(before, {
@@ -783,7 +957,7 @@ describe.each(['antigravity', 'codex'])('surviving %s thinking stream', cliId =>
       entries: [{ kind: 'tool_result', id: 'tc_started', result: 'done' }],
     }, 'unified');
     await settled(() => entities.get('cot1')?.events.some(e => e.type === 'TOOL_CALL_RESULT') === true);
-    expect(marker().toolCallStates).toEqual([]);
+    expect(marker().toolCallStates).toEqual([['tc_started', 'completed']]);
     const result = entities.get('cot1')!.events.find(e => e.type === 'TOOL_CALL_RESULT')!;
     expect(result.content.status).toBe('done');
     expect(JSON.parse(result.content.content).type).toBe('text');
@@ -812,9 +986,10 @@ describe.each(['antigravity', 'codex'])('surviving %s thinking stream', cliId =>
       type: 'thinking_update', turnId: 'om_turn',
       entries: [{ kind: 'tool_result', id: 'tc_hidden', result: 'must not be orphaned' }],
     }, 'unified');
-    // The all-hidden batch still checkpoints the consumed decision.
+    // The all-hidden batch still checkpoints the consumed decision, retained so
+    // an explicit /cot show can replay the complete pair later.
     await settled(() => {
-      try { return marker().toolCallStates?.length === 0; } catch { return false; }
+      try { return marker().toolCallStates?.length === 1 && marker().toolCallStates[0][1] === 'suppressed'; } catch { return false; }
     });
     expect(entities.get('cot1')!.events.some(e => e.type === 'TOOL_CALL_RESULT')).toBe(false);
     finalizeCotMessage(after, 'om_turn', 'completed');
@@ -962,6 +1137,36 @@ describe.each(['antigravity', 'codex'])('surviving %s thinking stream', cliId =>
     for (let i = 1; i < events.length; i++) {
       expect(events[i].timestamp).toBeGreaterThan(events[i - 1].timestamp);
     }
+  });
+
+  it('settles a legacy unknown CALL+RESULT without duplicating START or leaking its body', async () => {
+    const orphanDir = join(dataDir, 'cot-orphans');
+    mkdirSync(orphanDir, { recursive: true });
+    entities.set('cot_legacy_pair', { status: 'open', events: [] });
+    writeFileSync(join(orphanDir, 'cot_legacy_pair.json'), JSON.stringify({
+      version: 2, larkAppId: 'app1', cotId: 'cot_legacy_pair', messageId: 'om_cot_legacy_pair',
+      sessionId: 'session1', chatId: 'oc_chat', turnId: 'om_turn', turnKey: 'om_turn|',
+      nextNodeIndex: 2, resumable: true, nativeSessionId: 'native1',
+      targetKey: JSON.stringify(['bmx-session1', '']), prologueStarted: true, reasoningOpenId: null,
+    }));
+    vi.mocked(getBot).mockReturnValue({ config: {
+      cotEnabled: true, cliId, replyCardNativeCot: true, cotShowThinking: false, replyCardShowTools: false,
+    } } as any);
+    const ds = makeDs({ currentTurnId: 'om_turn' });
+    expect(resumeCotMessage(ds, { turnId: 'om_turn' })).toBe(true);
+    const call = { kind: 'tool_call' as const, id: 'tc_legacy_pair', name: 'Read', args: '{"file_path":"/repo/old.ts"}' };
+    handleCotThinkingUpdate(ds, {
+      type: 'thinking_update', turnId: 'om_turn',
+      entries: [call, { kind: 'tool_result', id: 'tc_legacy_pair', result: 'LEGACY_RESULT_BODY' }],
+    }, 'unified');
+    await settled(() => entities.get('cot_legacy_pair')?.events.some(e => e.type === 'TOOL_CALL_RESULT') === true);
+    const events = entities.get('cot_legacy_pair')!.events;
+    expect(events.some(e => e.type === 'TOOL_CALL_START')).toBe(false);
+    const result = events.find(e => e.type === 'TOOL_CALL_RESULT')!;
+    expect(JSON.parse(result.content.content).type).toBe('text');
+    expect(JSON.stringify(result)).not.toContain('LEGACY_RESULT_BODY');
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    await settled(() => entities.get('cot_legacy_pair')?.status === 'done');
   });
 
   it('does not leak result bodies for new calls recovered from an old marker after the switch closes', async () => {
