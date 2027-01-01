@@ -610,6 +610,48 @@ describe('plugin MCP Gateway installer', () => {
     expect(parseToml(removed) as { model?: string }).toMatchObject({ model: 'after' });
   });
 
+  it('preserves a trailing comment on a dotted scalar leaf dropped by ensure', () => {
+    const path = join(home, '.codex', 'config.toml');
+    mkdirSync(dirname(path), { recursive: true });
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+    writeFileSync(path, [
+      'mcp_servers = {',
+      '  keep = { command = "keep" },',
+      '  botmux.command = "old" # SCALAR_LAST_COMMENT',
+      '}',
+      'model = "after"',
+      '',
+    ].join('\n'));
+
+    expect(ensureGatewayEntry(adapter).state).toBe('installed');
+    const text = readFileSync(path, 'utf8');
+    expect(() => parseToml(text)).not.toThrow();
+    expect(text).toContain('SCALAR_LAST_COMMENT');
+    expect(parseToml(text) as { model?: string }).toMatchObject({ model: 'after' });
+  });
+
+  it('preserves trailing comments on owned dotted botmux leaves during remove', () => {
+    const path = join(home, '.codex', 'config.toml');
+    mkdirSync(dirname(path), { recursive: true });
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+    writeFileSync(path, [
+      'mcp_servers = {',
+      '  keep = { command = "keep" },',
+      '  botmux.command = "/old/botmux", # CMD_COMMENT',
+      '  botmux.args = ["mcp", "serve"] # ARGS_COMMENT',
+      '}',
+      'model = "after"',
+      '',
+    ].join('\n'));
+
+    expect(removeGatewayEntry(adapter).state).toBe('removed');
+    const text = readFileSync(path, 'utf8');
+    expect(() => parseToml(text)).not.toThrow();
+    expect(text).toContain('CMD_COMMENT');
+    expect(text).toContain('ARGS_COMMENT');
+    expect(parseToml(text) as { model?: string }).toMatchObject({ model: 'after' });
+  });
+
   it('reports session delivery without creating a Claude state file', () => {
     const adapter = createClaudeCodeAdapter();
     const configured = { cliId: 'claude-code', state: 'configured' };

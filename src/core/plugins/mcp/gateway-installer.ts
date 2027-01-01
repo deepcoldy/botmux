@@ -563,6 +563,27 @@ function splitInlineTableSegments(text: string): string[] {
   return segments;
 }
 
+// Finds the end of a scalar value (string/number/bool/date) at `start`,
+// respecting quoted strings. Stops at a comment, newline, or the depth-0 comma
+// that separates inline-table fields, so a trailing comment is reported via
+// `ParsedInlineEntry.trailing` instead of being swallowed into the value.
+function findScalarValueEnd(text: string, start: number): number {
+  const n = text.length;
+  let i = start;
+  while (i < n) {
+    const ch = text[i];
+    if (ch === '"' || ch === "'") {
+      const end = skipTomlString(text, i);
+      if (end === -1) return n;
+      i = end;
+      continue;
+    }
+    if (ch === '#' || ch === '\n' || ch === ',') return i;
+    i += 1;
+  }
+  return n;
+}
+
 interface ParsedInlineEntry {
   segments: string[];
   /** Raw key token as written (quotes preserved), e.g. `"my server"`. */
@@ -613,6 +634,8 @@ function parseInlineEntry(segment: string): ParsedInlineEntry | null {
       valueIsTable = true;
       tableInner = segment.slice(j + 1, balancedEnd - 1);
     }
+  } else {
+    valueEnd = findScalarValueEnd(segment, j);
   }
   return {
     segments: keySegments,
