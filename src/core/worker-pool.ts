@@ -239,6 +239,7 @@ import { ensureSkills, ensureAskSkill, ensurePluginSkills, ensureWhiteboardSkill
 import { builtinSkillsOffered, shouldInstallGlobalSkills } from '../skills/injection-mode.js';
 import { whiteboardEnabled } from '../services/whiteboard-store.js';
 import { cliSupportsNativeUsage, resolveSessionTranscriptPath, traexHomeFromSpawn } from '../services/transcript-resolver.js';
+import { readLatestPiRuntime } from '../services/pi-transcript.js';
 import { effectiveCodexInstanceBinding, resolveSessionFrozenCodexHome } from '../services/codex-instance-pool.js';
 import { confirmCodexModelLaunch, confirmCodexModelPinApplication, readCodexModelLaunchReceipt, readCodexModelSettingsCursor, refreshCodexModelSelection, recordCodexModelLaunch, resetCodexModelSelection, supportsCodexModelSelection } from '../services/codex-model-selection.js';
 import { mergeStatuslineAndCostIntoCardUsage } from '../services/card-statusline-merge.js';
@@ -1488,6 +1489,32 @@ export function getDaemonReplyCardUsageSnapshot(
   return withDaemonModelDisplayName(ds, withCardRuntimeIdentity(codexAppCardRuntime(ds, effectiveCliId), base, effectiveCliId));
 }
 
+/** Bounded tail lookup for a Pi session's live runtime model when an early
+ *  `botmux send --response-kind final` requests a render snapshot before the
+ *  worker's 1s transcript poller has published `active_runtime`. */
+function readDaemonPiLiveReplyModel(ds: DaemonSession): string | undefined {
+  if ((ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner') return undefined;
+  try {
+    const resolved = resolveSessionTranscriptPath({
+      cliId: 'pi',
+      sessionId: ds.session.sessionId,
+      cliSessionId: ds.session.cliSessionId
+        ?? ds.session.adoptedFrom?.sessionId
+        ?? ds.adoptedFrom?.sessionId,
+      cwd: ds.workingDir
+        ?? ds.session.workingDir
+        ?? ds.session.adoptedFrom?.cwd
+        ?? ds.adoptedFrom?.cwd,
+      larkAppId: ds.larkAppId,
+      fresh: true,
+    });
+    if (!resolved?.path) return undefined;
+    return readLatestPiRuntime(resolved.path).model;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Presentation and timing have their own IPC/snapshot contract, separate from /usage. */
 export function getDaemonReplyCardRenderSnapshot(
   ds: DaemonSession,
@@ -1536,9 +1563,14 @@ export function getDaemonReplyCardRenderSnapshot(
   const usage = getDaemonReplyCardUsageSnapshot(ds, effectiveCliId, canQuote
     ? { replyQuote: { startedAtMs, settings, completedAtMs: duration === undefined ? undefined : startedAtMs + duration } }
     : undefined);
-  if (options.replyModel) {
-    usage.model = options.replyModel;
-    if (effectiveCliId === 'codex' || options.replyReasoningEffort) {
+  const resolvedCliId = effectiveCliId ?? ds.session.cliId ?? ds.adoptedFrom?.cliId;
+  const effectiveReplyModel = options.replyModel
+    ?? (!options.finalTiming && resolvedCliId === 'pi' && (options.finalSend || !ds.statuslineActiveModelStale)
+      ? readDaemonPiLiveReplyModel(ds)
+      : undefined);
+  if (effectiveReplyModel) {
+    usage.model = effectiveReplyModel;
+    if (resolvedCliId === 'codex' || options.replyReasoningEffort) {
       usage.reasoningEffort = options.replyReasoningEffort;
       usage.reasoningEffortSource = options.replyReasoningEffort ? 'last-execution' : undefined;
     }
