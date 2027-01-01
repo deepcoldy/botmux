@@ -206,10 +206,15 @@ describe('Pi reply-card footer model in legacy final-only mode', () => {
       }),
     ].join('\n') + '\n');
 
-    const ds = makePiSession({ activeModel: 'deepseek-4.1-flash' });
+    const ds = makePiSession({ activeModel: 'deepseek-4.1-flash', statuslineActiveModelStale: true });
     const earlyCard = renderLegacyFinalCard(ds, { turnId: 'om_turn_2', finalSend: true }, 'early final');
     expect(earlyCard).toContain('**gpt-6.2-sol**');
     expect(earlyCard).not.toContain('deepseek-4.1-flash');
+
+    // The stale-statusline gate stays closed for ordinary renders; only an
+    // explicit early final send is allowed to read the tail across that fence.
+    const staleOrdinarySnapshot = getDaemonReplyCardRenderSnapshot(ds, { turnId: 'om_turn_2' }, 'pi');
+    expect(staleOrdinarySnapshot.usage.model).toBe('deepseek-4.1-flash');
 
     // Toggling replyFooterModel off hides the model on the early final card too.
     currentBotConfig = { cliId: 'pi', disableStreamingCard: true, replyFooterEnabled: true, replyFooterModel: false };
