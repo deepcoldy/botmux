@@ -35,6 +35,7 @@ vi.mock('./e2e-browser/helpers.js', async (original) => ({
   sendMessage: async () => {},
   openThreadForMessage: vi.fn(async () => {}),
   openNativeTopicForMessage: vi.fn(async () => {}),
+  clickChatFilter: vi.fn(async () => true),
   clickDirectStartIfPresent: vi.fn(async () => {}),
   scrollThreadToBottom: vi.fn(async () => {}),
   waitForCodexSideResponse: vi.fn(async () => {}),
