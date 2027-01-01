@@ -7,6 +7,7 @@ vi.mock('./e2e-browser/helpers.js', async (original) => ({
   ...(await original<typeof import('./e2e-browser/helpers.js')>()),
   openThreadForMessage: vi.fn(async () => {}),
   openNativeTopicForMessage: vi.fn(async () => {}),
+  clickChatFilter: vi.fn(async () => true),
 }));
 
 import { openTopicWithNativeFallback } from './e2e-browser/topic-opening.js';
@@ -21,6 +22,7 @@ const recoverableListError = () => new Error(
 beforeEach(() => {
   vi.mocked(helperMocks.openThreadForMessage).mockReset().mockResolvedValue(undefined);
   vi.mocked(helperMocks.openNativeTopicForMessage).mockReset().mockResolvedValue(undefined);
+  vi.mocked(helperMocks.clickChatFilter).mockReset().mockResolvedValue(true);
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -37,6 +39,21 @@ describe('openTopicWithNativeFallback routes and failure boundary', () => {
 
     await expect(openTopicWithNativeFallback({} as any, {} as any, msg)).resolves.toBe('native');
     expect(helperMocks.openNativeTopicForMessage).toHaveBeenCalledOnce();
+  });
+
+  it('restores the messages view before looking for the native root', async () => {
+    vi.mocked(helperMocks.openThreadForMessage).mockRejectedValue(recoverableListError());
+    const events: string[] = [];
+    vi.mocked(helperMocks.clickChatFilter).mockImplementation(async () => {
+      events.push('messages');
+      return true;
+    });
+    vi.mocked(helperMocks.openNativeTopicForMessage).mockImplementation(async () => {
+      events.push('native');
+    });
+
+    await expect(openTopicWithNativeFallback({} as any, {} as any, msg)).resolves.toBe('native');
+    expect(events).toEqual(['messages', 'native']);
   });
 
   it('lets an injected native opener own its panel semantics', async () => {
@@ -96,6 +113,68 @@ describe('openTopicWithNativeFallback routes and failure boundary', () => {
       ),
     ).then(() => ({ ok: true as const }), (error: unknown) => ({ ok: false as const, error }));
     await vi.advanceTimersByTimeAsync(1_000);
+    const result = await outcome;
+
+    expect(result.ok).toBe(false);
+    expect(openNative).not.toHaveBeenCalled();
+  });
+
+  it('does not start native work when abort lands during the filter restore', async () => {
+    vi.mocked(helperMocks.openThreadForMessage).mockRejectedValue(recoverableListError());
+    let resolveFilter: (value: boolean) => void = () => {};
+    vi.mocked(helperMocks.clickChatFilter).mockImplementation(
+      () => new Promise<boolean>((resolve) => { resolveFilter = resolve; }),
+    );
+    const openNative = vi.fn(async () => {});
+    const outer = new AbortController();
+
+    const outcome = runWithScenarioLifecycle(outer.signal, () =>
+      openTopicWithNativeFallback({} as any, {} as any, msg, { openNative }),
+    ).then(() => ({ ok: true as const }), (error: unknown) => ({ ok: false as const, error }));
+
+    // Let the list failure reach the filter await.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    outer.abort(new Error('stage deadline'));
+    // The filter step completes normally after abort.
+    resolveFilter(true);
+    // Flush the filter-resolve continuation before asserting side effects.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const result = await outcome;
+
+    expect(result.ok).toBe(false);
+    expect(openNative).not.toHaveBeenCalled();
+  });
+
+  it('continues to the native opener when the filter restore fails', async () => {
+    vi.mocked(helperMocks.openThreadForMessage).mockRejectedValue(recoverableListError());
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.mocked(helperMocks.clickChatFilter).mockRejectedValue(new Error('mouse click failed'));
+    const openNative = vi.fn(async () => {});
+
+    await expect(
+      openTopicWithNativeFallback({} as any, {} as any, msg, { openNative }),
+    ).resolves.toBe('native');
+    expect(openNative).toHaveBeenCalledOnce();
+    warn.mockRestore();
+  });
+
+  it('surfaces abort when the filter restore fails after the stage aborted', async () => {
+    vi.mocked(helperMocks.openThreadForMessage).mockRejectedValue(recoverableListError());
+    let rejectFilter: (error: Error) => void = () => {};
+    vi.mocked(helperMocks.clickChatFilter).mockImplementation(
+      () => new Promise<boolean>((_resolve, reject) => { rejectFilter = reject; }),
+    );
+    const openNative = vi.fn(async () => {});
+    const outer = new AbortController();
+
+    const outcome = runWithScenarioLifecycle(outer.signal, () =>
+      openTopicWithNativeFallback({} as any, {} as any, msg, { openNative }),
+    ).then(() => ({ ok: true as const }), (error: unknown) => ({ ok: false as const, error }));
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    outer.abort(new Error('stage deadline'));
+    rejectFilter(new Error('page closed'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
     const result = await outcome;
 
     expect(result.ok).toBe(false);

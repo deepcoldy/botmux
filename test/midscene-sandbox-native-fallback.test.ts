@@ -26,6 +26,7 @@ vi.mock('./e2e-browser/helpers.js', async (original) => ({
   openChat: async () => {},
   openThreadForMessage: mocks.openList,
   openNativeTopicForMessage: mocks.openNative,
+  clickChatFilter: async () => true,
   sendMessage: async () => {},
   recordTextEvidence: async () => {},
   reopenTopic: () => async () => {},
