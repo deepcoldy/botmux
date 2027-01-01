@@ -40,10 +40,3 @@ export function buildCompactActionCell(cell: CompactActionCell): Record<string, 
     ],
   };
 }
-
-/** Chrome, not content: text projections of a card skip these cells. */
-export function isCompactActionCell(element: unknown): boolean {
-  const node = element as { tag?: unknown; element_id?: unknown } | null | undefined;
-  return !!node && typeof node === 'object' && node.tag === 'interactive_container'
-    && typeof node.element_id === 'string' && node.element_id.startsWith(COMPACT_ACTION_ID_PREFIX);
-}

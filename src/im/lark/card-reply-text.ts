@@ -26,7 +26,6 @@
  * reply text through `publicMessageText` before it is persisted.
  */
 import { extractCardContent, isPlaceholderOnlyText } from './message-parser.js';
-import { isCompactActionCell } from './compact-action.js';
 import { NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
 import { TURN_RECAP_ELEMENT_ID } from './turn-recap-card.js';
 import { isTaskProgressElementId } from './task-progress-element-id.js';
@@ -631,7 +630,9 @@ function collectElementSegments(el: unknown, segments: PreparedSegment[], depth 
   if (el.element_id === NEXT_STEP_ELEMENT_ID && (tag === 'column_set' || tag === 'form')) return;
   if (el.element_id === TURN_RECAP_ELEMENT_ID && tag === 'collapsible_panel') return;
   if (isTaskProgressElementId(el.element_id)) return;
-  if (isCompactActionCell(el)) return;
+  // Skip the feedback control subtree by its exact botmux id (not the broad
+  // `botmux_act_` prefix) so third-party containers are never swallowed.
+  if (el.element_id === 'botmux_feedback') return;
 
   if (tag === 'markdown') {
     const rendered = renderLeafElement(stripChildContainers(el));

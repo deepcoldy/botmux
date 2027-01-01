@@ -196,11 +196,19 @@ describe('extractInteractiveCardReplyText', () => {
     })).toBe('真实正文');
   });
 
-  it('leaves borderless signature-row cells out of the reply text', () => {
+  it('leaves the feedback control subtree out but keeps third-party same-prefix containers', () => {
+    const cell = (element_id: string, text: string) => ({
+      tag: 'interactive_container', element_id, behaviors: [], elements: [{ tag: 'div', text: { tag: 'plain_text', content: text } }],
+    });
+    const feedback = {
+      tag: 'column_set', element_id: 'botmux_feedback',
+      columns: [{ tag: 'column', elements: [cell('botmux_act_fb_0', 'Good')] }],
+    };
     expect(extractInteractiveCardReplyText({ schema: '2.0', body: { elements: [
       { tag: 'markdown', content: 'answer' },
-      { tag: 'interactive_container', element_id: 'botmux_act_fb_0', behaviors: [], elements: [{ tag: 'div', text: { tag: 'plain_text', content: 'Good' } }] },
-    ] } })).toBe('answer');
+      feedback,
+      cell('botmux_act_notice', 'Payment approved'),
+    ] } })).toBe('answer\nPayment approved');
   });
 
   it('bounds pathological nesting and size instead of recursing or scanning without limit', () => {
