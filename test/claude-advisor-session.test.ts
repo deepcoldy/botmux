@@ -284,6 +284,7 @@ describe('applying a pick with an in-place reload', () => {
   it.each([
     ['a turn running', (ds: any) => { ds.lastScreenStatus = 'working'; }, (ds: any) => { ds.lastScreenStatus = 'idle'; }],
     ['background tasks', (ds: any) => { ds.backgroundTaskCount = 2; }, (ds: any) => { ds.backgroundTaskCount = 0; }],
+    ['zero-count Monitor hold', (ds: any) => { ds.lastScreenCotHoldForBackground = true; }, (ds: any) => { delete ds.lastScreenCotHoldForBackground; }],
     ['input waiting to be typed', (ds: any) => { ds.pendingRawInput = 'next'; }, (ds: any) => { delete ds.pendingRawInput; }],
   ])('waits through %s, then reloads at the next settled boundary', (_name, busy, free) => {
     const ds = fixture();

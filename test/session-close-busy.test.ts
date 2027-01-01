@@ -71,6 +71,27 @@ describe('sessionCloseBusyState', () => {
     });
   });
 
+  it('treats the zero-count bounded Monitor hold as background work (floor count 1)', () => {
+    expect(sessionCloseBusyState(makeDs({
+      backgroundTaskCount: undefined,
+      lastScreenCotHoldForBackground: true,
+    }))).toEqual({ mainTurn: false, queuedInput: false, backgroundTasks: 1 });
+  });
+
+  it('does not trust the hold flag after the worker died', () => {
+    expect(sessionCloseBusyState(makeDs({
+      worker: { killed: true },
+      lastScreenCotHoldForBackground: true,
+    }))).toBeUndefined();
+  });
+
+  it('clears the hold once the next frame reports it false', () => {
+    const ds = makeDs({ lastScreenCotHoldForBackground: true });
+    expect(sessionCloseBusyState(ds)).toBeDefined();
+    ds.lastScreenCotHoldForBackground = false;
+    expect(sessionCloseBusyState(ds)).toBeUndefined();
+  });
+
   it.each([
     ['pending ordinary input', { pendingOrdinaryInput: true }, { mainTurn: false, queuedInput: true }],
     ['accepted unsettled input', { unsettledAcceptedInput: true }, { mainTurn: true, queuedInput: false }],

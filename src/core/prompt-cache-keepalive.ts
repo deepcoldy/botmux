@@ -26,6 +26,7 @@ import {
 } from '../services/statusline-snapshot.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { BUSY_RUNTIME_STATUSES } from './session-task-status.js';
+import { hasBackgroundActivity } from './background-activity.js';
 import {
   KEEPALIVE_IN_FLIGHT_STALE_MS,
   buildPromptCacheKeepalivePrompt,
@@ -61,8 +62,9 @@ export function promptCacheKeepaliveIneligibility(ds: DaemonSession): string | u
   if (!LOCAL_BACKENDS.has(init.backendType)) return 'remote_backend';
   if (ds.lastScreenStatus !== 'idle') return 'not_idle';
   // Background tasks report back into the conversation on their own; a
-  // keep-alive turn would only interleave with them.
-  if (ds.backgroundTaskCount) return 'background_tasks';
+  // keep-alive turn would only interleave with them. The zero-count cotHold
+  // channel covers a bounded Monitor / suppressed monitor wake.
+  if (hasBackgroundActivity(ds)) return 'background_tasks';
   // A failed turn waits for the provider and its continuation refreshes the
   // cache. A keep-alive turn finishing in that wait would read as someone
   // taking over in the web terminal, and cancel the continuation.

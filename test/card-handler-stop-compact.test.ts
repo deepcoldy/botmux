@@ -1875,6 +1875,13 @@ describe('Claude card effort with claudeEffortApplyNow', () => {
     expect(result.toast.content).toBe(text('card.effort.claude_saved_background'));
   });
 
+  it('does not reload while a zero-count Monitor hold is reported', async () => {
+    const { ds, data } = setup({ lastScreenCotHoldForBackground: true } as any);
+    const result = await handleCardAction(data, depsWith(ds), LARK_APP_ID);
+    expect(pool.requestSessionRestart).not.toHaveBeenCalled();
+    expect(result.toast.content).toBe(text('card.effort.claude_saved_background'));
+  });
+
   it('leaves a suspended session for its next cold resume', async () => {
     const { ds, data } = setup({ worker: null as any });
     ds.session.suspendedColdResume = true;

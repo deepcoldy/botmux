@@ -79,6 +79,22 @@ it('waits for background tasks that outlive the turn, then closes', async () => 
   expect(deps.close).toHaveBeenCalledExactlyOnceWith('a', 'group idle auto-close');
 });
 
+it('waits for a zero-count bounded Monitor hold, then closes once the next frame clears it', async () => {
+  const ds = session();
+  // The worker reports cotHoldForBackground without a numeric backgroundTasks
+  // count while a bounded non-persistent Monitor / suppressed wake is alive.
+  ds.backgroundTaskCount = undefined;
+  ds.lastScreenCotHoldForBackground = true;
+  const { deps, sweep } = setup([ds]);
+  await sweep();
+  expect(deps.close).not.toHaveBeenCalled();
+  expect(isGroupIdleCloseCandidate(ds, settings, now)).toBe(false);
+  // The releasing idle frame mirrors the flag back to false.
+  ds.lastScreenCotHoldForBackground = false;
+  await sweep();
+  expect(deps.close).toHaveBeenCalledExactlyOnceWith('a', 'group idle auto-close');
+});
+
 it.each(['pty', 'tmux', 'zmx', 'remote-runner'])('supports idle and dormant sessions across %s backends', backendType => {
   const ds = session();
   ds.initConfig = { backendType } as any;

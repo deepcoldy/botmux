@@ -1,6 +1,7 @@
 import { canPickDormantRoute, markRoutePin } from '../../core/codex-model-route.js';
 import { bindSessionWorkingDir } from '../../core/session-working-dir.js';
 import { sessionCliPathOverride } from '../../core/cli-selection-snapshot.js';
+import { hasBackgroundActivity } from '../../core/background-activity.js';
 import { ONCALL_IMPROVEMENT_ACTION, ONCALL_IMPROVEMENT_PAIR_ACTION } from './oncall-improvement-card.js';
 import { BOT_MEMORY_PROPOSAL_ACTION, buildBotMemoryProposalCard } from './bot-memory-card.js';
 import { takeNamedPicker } from '../../services/codex-named-adopt.js';
@@ -5953,7 +5954,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           // Anything that a reload would break leaves it saved for next launch.
           if (!ds.worker || ds.worker.killed) return 'claude_saved' as const;
           if (!sessionReasoningControl(ds)?.pending) return 'claude_unchanged' as const;
-          if ((ds.backgroundTaskCount ?? 0) > 0) return 'claude_saved_background' as const;
+          // A reload would kill live background work too, including a bounded
+          // Monitor held via the zero-count cotHold channel.
+          if (hasBackgroundActivity(ds)) return 'claude_saved_background' as const;
           if (!ds.session.cliSessionId || isSessionRestartInFlight(ds) || missingStartDir(ds)) return 'claude_saved' as const;
           // A command typed a moment ago (or a passthrough cascade) has not
           // settled yet: a reload now would cut it off.

@@ -53,6 +53,7 @@ import { substituteOwnerDeliveryDecision } from '../../src/core/reply-target.js'
 import { checkOutboundText, OUTBOUND_CHECK_TRANSPORT } from '../../src/core/outbound-check.js';
 import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../../src/core/substitute-owner-reply.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
+import { hasBackgroundActivity } from '../../src/core/background-activity.js';
 import { hasRecoverableActivationHead } from '../../src/core/deferred-schedule-settlement.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { isProviderRecoveryCli } from '../../src/services/provider-recovery-policy.js';
@@ -255,6 +256,10 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   if (key === 'hasCotMessageForTurn') return () => false;
   if (key === 'resetStartingCardHealth') return resetStartingCardHealth;
   if (key === 'hasProtectedSessionMutationOwnership') return hasProtectedSessionMutationOwnership;
+  // PR #7114: canSafelyReplaceIdleWorker (sliced via the install-change /
+  // managed-ask reclaim closures) calls the shared background-activity helper;
+  // source slicing erases the module import, so wire the real pure predicate.
+  if (key === 'hasBackgroundActivity') return hasBackgroundActivity;
   if (key === 'protectedSessionMutationReasons') return protectedSessionMutationReasons;
   if (key === 'hasRecoverableActivationHead') return hasRecoverableActivationHead;
   if (key === 'isStructuredNoticeProtocolMessage') return isStructuredNoticeProtocolMessage;

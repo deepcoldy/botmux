@@ -2,6 +2,7 @@ import type { DaemonSession } from './types.js';
 import { groupIdleCloseMs, parseGroupIdleClose, type GroupIdleCloseSettings } from './group-idle-close.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
 import { tryWithBotTurnMutation } from './bot-turn-mutation-gate.js';
+import { hasBackgroundActivity } from './background-activity.js';
 import type { BackgroundClose } from './daemon-background-close.js';
 
 export function isGroupIdleCloseCandidate(
@@ -25,7 +26,9 @@ export function isGroupIdleCloseCandidate(
     if (ds.lastScreenStatus !== 'idle' || ds.workerReady !== true) return false;
     // A turn that ended while a background task keeps running also reads as
     // idle. Closing kills the CLI and that task with it, so wait for it.
-    if ((ds.backgroundTaskCount ?? 0) > 0) return false;
+    // The zero-count cotHold channel covers a bounded Monitor / suppressed
+    // monitor wake that the worker still holds without a numeric count.
+    if (hasBackgroundActivity(ds)) return false;
   } else {
     // Suspended/restored sessions can expire too, but never an unknown busy
     // state or a session whose initial input has not reached a CLI yet.

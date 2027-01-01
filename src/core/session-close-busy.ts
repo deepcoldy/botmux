@@ -1,6 +1,7 @@
 import type { DaemonSession } from './types.js';
 import { composeSessionQueueState } from './session-queue-state.js';
 import { protectedSessionMutationReasons } from './session-mutation-guard.js';
+import { hasBackgroundActivity } from './background-activity.js';
 
 /** Live work that an explicit session close would interrupt or discard. */
 export interface SessionCloseBusyState {
@@ -92,8 +93,12 @@ export function sessionCloseBusyState(
       || reason === 'principal_lane_tail'
       || reason === 'initial_start'
     ));
-  const backgroundTasks = liveWorker && (ds.backgroundTaskCount ?? 0) > 0
-    ? ds.backgroundTaskCount!
+  // A dead worker owns no live background work. The hold flag is a zero-count
+  // channel for a bounded Monitor / suppressed monitor wake; report a floor of
+  // one so the busy-close copy names the background work (same convention as
+  // the daemon's CoT hold projection in worker-pool).
+  const backgroundTasks = liveWorker && hasBackgroundActivity(ds)
+    ? Math.max(ds.backgroundTaskCount ?? 0, ds.lastScreenCotHoldForBackground === true ? 1 : 0)
     : 0;
 
   if (!mainTurn && !queuedInput && backgroundTasks === 0) return undefined;
