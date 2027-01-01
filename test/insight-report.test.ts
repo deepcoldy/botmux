@@ -783,6 +783,42 @@ describe('SafeInsightReport', () => {
     }
   });
 
+  it('keeps tool errors when many narrated turns exceed the turnAware limit', () => {
+    const from = Date.parse('2026-06-17T00:00:00Z');
+    const path = join(dir, 'claude-narrated-turns.jsonl');
+    const lines: string[] = [];
+    let clock = 0;
+    const stamp = () => new Date(from + (++clock) * 1000).toISOString();
+    for (let turn = 0; turn < 100; turn++) {
+      lines.push(JSON.stringify({
+        type: 'user', timestamp: stamp(), message: { role: 'user', content: `NARRATED_PROMPT_${turn} investigate` },
+      }));
+      lines.push(JSON.stringify({
+        type: 'assistant', timestamp: stamp(),
+        message: { role: 'assistant', content: [{ type: 'text', text: `NARRATION_${turn} looking at logs` }] },
+      }));
+      const id = `narrated_tool_${turn}`;
+      lines.push(JSON.stringify({
+        type: 'assistant', timestamp: stamp(),
+        message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command: `echo ${turn}` } }] },
+      }));
+      lines.push(JSON.stringify({
+        type: 'user', timestamp: stamp(),
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: true,
+          content: `NARRATED_ERROR_${turn}` }] },
+      }));
+    }
+    writeFileSync(path, lines.join('\n') + '\n', 'utf-8');
+    resolvedPath = path;
+    const q = { cliId: 'claude-code', sessionId: 'narrated-turns', cwd: '/tmp/project' };
+    const activityWindow = { from, to: from + 10_000_000, contextTurns: 0 };
+    const sampled = buildSafeInsightConversation(q, { limit: 200, turnAware: true, activityWindow });
+    expect(sampled.messages.length).toBeLessThanOrEqual(200);
+    expect(sampled.messages.filter(message => message.event?.status === 'error').length).toBeGreaterThan(0);
+    const sampledText = JSON.stringify(sampled.messages);
+    expect(sampledText).toContain('NARRATED_PROMPT_99');
+  });
+
   it.each(['model response', 'tool result'])('includes an Antigravity turn active after local midnight (%s)', activity => {
     const from = Date.parse('2026-06-17T00:00:00+08:00');
     const entry = (offset: number, source: string, type: string, content: string) => ({

@@ -1,17 +1,19 @@
 import type { BotConfig } from '../../bot-registry.js';
 import { validateOncallTraceDir, withStoredOncallTrace } from '../oncall-trace.js';
 import { readTraceSummary } from '../oncall-trace-report.js';
-import { scrubSecrets } from '../insight/scrub.js';
 import { buildSafeInsightConversation } from '../insight/report.js';
 import { evaluateOwnerGroupFollowFilter, type OwnerGroupFollowConfig } from '../owner-group-follow-policy.js';
 import { listOwnerFollowChatItems, ownerFollowChatPages } from '../owner-group-follow-runtime.js';
 import type { ProtectedResultStore } from '../protected-result-store.js';
 import { messageMentionsBot, isPlaceholderOnlyText } from '../../im/lark/message-parser.js';
-import { extractInteractiveCardReplyText } from '../../im/lark/card-reply-text.js';
+import { extractInteractiveCardReplyText, isSuppressedCardElement } from '../../im/lark/card-reply-text.js';
 import { IMPROVEMENT_ANALYZER_INPUT_LIMIT, REVIEW_ENVELOPE_BYTES, improvementEvidenceJson } from './input-budget.js';
 import type { Session } from '../../types.js';
 import type { SessionTurnReply } from '../session-turns.js';
 import { sha256, type EvidenceRef, type ImprovementCoverage } from './store.js';
+import { cleanEvidenceText, evidenceText } from './evidence-text.js';
+
+export { evidenceText };
 
 export type Evidence = EvidenceRef & { text: string; context?: true; archivedTrace?: true };
 export type ReadLark = (resource: 'messages' | 'message' | 'chats', parameters: URLSearchParams) => Promise<any>;
@@ -29,24 +31,17 @@ function historyGap(error: unknown, fallback: string): string {
 // Keep the existing page safety bound while allowing every eligible group on those pages.
 export const IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT = 100;
 
-export function evidenceText(raw: string): string {
-  return cleanEvidenceText(raw).slice(0, 1200);
-}
-
-function cleanEvidenceText(raw: string): string {
-  const cleaned = raw
-    .replace(/<attachments\b[^>]*>[\s\S]*?<\/attachments>/gi, '')
-    .replace(/\[(?:image|file|attachment|card):[^\]]*\]/gi, '')
-    .replace(/\b(?:Bearer|Basic)\s+[\w.+/=:-]{8,}/gi, '[redacted]')
-    .replace(/\b(?:u|t|sk)-(?:[\w-]{12,})\b/g, '[redacted]');
-  return scrubSecrets(cleaned).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim();
-}
-
 // Long bot conclusions (final card replies or `botmux send` text) exceed the
 // single-evidence cap. Split them into a bounded number of chunks instead of
 // raising the cap or shipping unbounded text to the analyzer.
 const EVIDENCE_CHUNK_CHARS = 1200;
 const MAX_EVIDENCE_CHUNKS = 4;
+function codePointSafeCut(text: string, cut: number): number {
+  if (cut <= 0 || cut >= text.length) return cut;
+  const code = text.charCodeAt(cut - 1);
+  return code >= 0xd800 && code <= 0xdbff ? cut - 1 : cut;
+}
+
 function evidenceChunks(raw: string): { chunks: string[]; truncated: boolean } {
   const all: string[] = [];
   let rest = raw;
@@ -54,6 +49,7 @@ function evidenceChunks(raw: string): { chunks: string[]; truncated: boolean } {
     if (rest.length <= EVIDENCE_CHUNK_CHARS) { all.push(rest); break; }
     let cut = rest.lastIndexOf('\n', EVIDENCE_CHUNK_CHARS);
     if (cut < EVIDENCE_CHUNK_CHARS / 2) cut = EVIDENCE_CHUNK_CHARS;
+    cut = codePointSafeCut(rest, cut);
     all.push(rest.slice(0, cut));
     rest = rest.slice(cut).replace(/^\n+/, '');
   }
@@ -83,6 +79,7 @@ function cardText(body: any): string {
     if (!node || typeof node !== 'object' || depth > 16 || size >= CARD_TEXT_LIMIT || nodes >= MAX_CARD_NODES) return;
     if (Array.isArray(node)) { for (const child of node) walk(child, depth + 1); return; }
     nodes++;
+    if (isSuppressedCardElement(node)) return;
     if (['action', 'button', 'img', 'hr', 'at', 'person', 'select_static', 'input', 'form'].includes(node.tag)) return;
     if (typeof node.content === 'string') push(node.content);
     if (typeof node.text === 'string') push(node.text);
@@ -419,8 +416,10 @@ export async function collectImprovementEvidence(input: {
   protection: Pick<ProtectedResultStore, 'redactMessage' | 'sessionHasProtection'>;
   selectExpansionChats?: (payload: string) => Promise<unknown[] | undefined>;
   conversation?: typeof sessionConversation;
-  /** Latest persisted final replies for a session in [from, to]; bounded by the implementation. */
-  sessionReplies?: (sessionId: string, from: number, to: number) => SessionTurnReply[];
+  /** Latest persisted final replies for a session in [from, to]; bounded by the implementation.
+   *  May report overflow when more eligible finals exist beyond the returned window. */
+  sessionReplies?: (sessionId: string, from: number, to: number) =>
+    SessionTurnReply[] | { replies: SessionTurnReply[]; truncated?: boolean };
   /** Live daemon-attested TraeX homes; persisted-only runs omit this and retain
    *  the ordinary best-effort current-config fallback. */
   traeHomes?: ReadonlyMap<string, string>;
@@ -472,21 +471,25 @@ export async function collectImprovementEvidence(input: {
         // Only promote copies still in the non-anchor pool: an item already
         // anchoring another chat must not move out of its own slot.
         if (items.length && items.every(item => otherEvidence.includes(item))) {
-          const total = items.reduce((sum, item) => sum + item.bytes, 0);
-          if (anchorBytes + total > budget) { truncateChat(ref.chatId, 'evidence_budget'); return; }
-          for (const item of items) {
+          const promotedItems = items.map(item => {
+            const entry: Evidence = { ...item.entry, source: ref.source, at: ref.at, chatId: ref.chatId,
+              ...(ref.threadId ? { threadId: ref.threadId } : {}) };
+            delete entry.sessionId;
+            delete entry.turnIndex;
+            delete entry.context;
+            return { item, entry, bytes: Buffer.byteLength(improvementEvidenceJson(entry)) + 1 };
+          });
+          const promotedTotal = promotedItems.reduce((sum, row) => sum + row.bytes, 0);
+          if (anchorBytes + promotedTotal > budget) { truncateChat(ref.chatId, 'evidence_budget'); return; }
+          for (const { item, entry, bytes } of promotedItems) {
             const index = otherEvidence.indexOf(item);
             if (index !== -1) otherEvidence.splice(index, 1);
             otherBytes -= item.bytes;
-            const promoted: Evidence = { ...item.entry, source: ref.source, at: ref.at, chatId: ref.chatId,
-              ...(ref.threadId ? { threadId: ref.threadId } : {}) };
-            delete promoted.sessionId;
-            delete promoted.turnIndex;
-            delete promoted.context;
-            item.entry = promoted;
+            item.entry = entry;
+            item.bytes = bytes;
             selectedEvidence.push(item);
           }
-          anchorBytes += total;
+          anchorBytes += promotedTotal;
           groupsWithEvidence.add(ref.chatId);
         }
       }
@@ -682,12 +685,19 @@ export async function collectImprovementEvidence(input: {
     // replies so long conclusions reach the analyzer intact, even when the
     // projection is unavailable or its last event predates the window.
     let replies: SessionTurnReply[] = [];
+    let repliesTruncated = false;
     if (input.sessionReplies) {
-      try { replies = input.sessionReplies(session.sessionId, input.from, input.to); } catch { replies = []; }
+      try {
+        const result = input.sessionReplies(session.sessionId, input.from, input.to);
+        if (Array.isArray(result)) replies = result;
+        else { replies = result.replies; repliesTruncated = result.truncated === true; }
+      } catch { replies = []; }
     }
-    const finalReplies = replies.filter(reply => reply.responseKind === 'final'
+    const eligibleReplies = replies.filter(reply => reply.responseKind === 'final'
       && typeof reply.text === 'string' && reply.text.trim()
-      && reply.at >= input.from && reply.at <= input.to).slice(-10);
+      && reply.at >= input.from && reply.at <= input.to);
+    if (repliesTruncated || eligibleReplies.length > 10) coverage.truncated = true;
+    const finalReplies = eligibleReplies.slice(-10);
     const hasWindowMessages = result.status === 'ok'
       && result.messages.some(message => (message.turnAtMs ?? 0) >= input.from);
     if (result.status !== 'ok' && !finalReplies.length) { coverage.sessionsSkipped++; continue; }

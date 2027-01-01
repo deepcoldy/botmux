@@ -836,15 +836,31 @@ describe('Oncall self-improvement dual-track wiki inbox routing', () => {
       rt.stop();
     }
 
-    // Feishu card for mixed proposal clearly labels edits-only approve and explains preview/rollback in zh and en.
-    const mixedCardZh = buildOncallImprovementCard(seed({ id: 'p-card-mixed', state: 'pending', edits: [roleEdit], wikiNotes: [validNote] }), false);
-    expect(mixedCardZh).toContain('仅应用改动');
-    expect(mixedCardZh).toContain('应用改动和 Wiki 笔记');
-    expect(mixedCardZh).toContain('仅显示摘要预览');
-    expect(mixedCardZh).toContain('不会随回滚自动删除');
-    const mixedCardEn = buildOncallImprovementCard(store.readProposal('p-card-mixed')!, true);
-    expect(mixedCardEn).toContain('Approve edits only');
-    expect(mixedCardEn).toContain('Approve edits + wiki notes');
+    // Feishu card for mixed proposal exposes edits-only and edits+wiki decisions in zh and en.
+    const mixedSeed = seed({ id: 'p-card-mixed', state: 'pending', edits: [roleEdit], wikiNotes: [validNote] });
+    const decisionButtons = (json: string) => {
+      const buttons: Array<Record<string, unknown>> = [];
+      const walk = (node: unknown): void => {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) { node.forEach(walk); return; }
+        const record = node as Record<string, unknown>;
+        if (record.tag === 'button' && record.value && typeof record.value === 'object'
+          && (record.value as Record<string, unknown>).action === 'oncall_improvement_decision') {
+          buttons.push(record.value as Record<string, unknown>);
+        }
+        for (const value of Object.values(record)) walk(value);
+      };
+      walk(JSON.parse(json));
+      return buttons;
+    };
+    for (const english of [false, true]) {
+      const buttons = decisionButtons(buildOncallImprovementCard(mixedSeed, english));
+      expect(buttons).toHaveLength(3);
+      expect(buttons[0]).toMatchObject({ decision: 'approve', proposalId: 'p-card-mixed' });
+      expect(buttons[0]!.includeWikiNotes).toBeUndefined();
+      expect(buttons[1]).toMatchObject({ decision: 'approve', includeWikiNotes: true, proposalId: 'p-card-mixed' });
+      expect(buttons[2]).toMatchObject({ decision: 'reject', proposalId: 'p-card-mixed' });
+    }
     expect(droppedEditsSummary([{ targetId: 'wiki-note', reason: 'duplicate_fact' }], false)).toContain('重复');
     expect(droppedEditsSummary([{ targetId: 'wiki-note', reason: 'duplicate_fact' }], true)).toContain('duplicated');
 

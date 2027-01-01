@@ -5,6 +5,7 @@ import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.
 import type { TurnSendKind } from './turn-send-ledger.js';
 import type { LarkAttachment, LarkMessage } from '../types.js';
 import { safeScrubAndTruncate } from './insight/scrub.js';
+import { cleanEvidenceText } from './oncall-improvement/evidence-text.js';
 
 export interface SessionTurnInbound {
   messageId: string;
@@ -741,8 +742,76 @@ export function readSessionTurns(dataDir: string, sessionId: string, since: numb
   } as const;
 }
 
+export interface RecentSessionTurnRepliesPage {
+  replies: SessionTurnReply[];
+  truncated: boolean;
+}
+
+const RECENT_REPLY_SCAN_PAGE = 50;
+const RECENT_REPLY_SCAN_LIMIT = 500;
+
 /** Latest persisted final replies for a session inside a time window.
- *  Bounded to the most recent `limit` replies so callers cannot pull unbounded history. */
+ *  Bounded to the most recent `limit` eligible replies and reports whether
+ *  older eligible replies exist beyond the returned window. */
+export function readRecentSessionTurnRepliesPage(
+  dataDir: string,
+  sessionId: string,
+  from: number,
+  to: number,
+  limit = 10,
+): RecentSessionTurnRepliesPage {
+  const bound = Math.min(Math.max(Math.floor(limit) || 0, 0), 20);
+  if (bound <= 0 || !existsSync(databasePath(dataDir))) return { replies: [], truncated: false };
+  return accessTurns(dataDir, false, db => {
+    const valid: SessionTurnReply[] = [];
+    const seenMessages = new Set<string>();
+    let truncated = false;
+    let offset = 0;
+    let scanned = 0;
+    let exhausted = false;
+    while (scanned < RECENT_REPLY_SCAN_LIMIT) {
+      const pageSize = Math.min(RECENT_REPLY_SCAN_PAGE, RECENT_REPLY_SCAN_LIMIT - scanned);
+      const rows = db.prepare(`
+        SELECT payload FROM events
+        WHERE session_id = ? AND event_key LIKE 'reply:final:%' AND at >= ? AND at <= ?
+          AND CASE WHEN json_valid(payload) THEN
+            json_type(payload, '$.reply.text') = 'text'
+            AND trim(COALESCE(json_extract(payload, '$.reply.text'), '')) <> ''
+          ELSE 0 END
+        ORDER BY at DESC, seq DESC LIMIT ? OFFSET ?
+      `).all(sessionId, from, to, pageSize, offset) as { payload: string }[];
+      if (!rows.length) { exhausted = true; break; }
+      scanned += rows.length;
+      offset += rows.length;
+      if (rows.length < pageSize) exhausted = true;
+      let overflow = false;
+      for (const row of rows) {
+        let event: TurnEvent;
+        try { event = JSON.parse(row.payload) as TurnEvent; } catch { continue; }
+        if (!('reply' in event)) continue;
+        const reply = event.reply;
+        if (!reply || typeof reply.text !== 'string') continue;
+        if (reply.responseKind !== 'final') continue;
+        // SQLite trim only strips spaces; reuse the collector's cleanup so
+        // newline/control/markup-only replies cannot consume the LIMIT window.
+        if (!cleanEvidenceText(reply.text)) continue;
+        if (reply.messageId) {
+          if (seenMessages.has(reply.messageId)) continue;
+          seenMessages.add(reply.messageId);
+        }
+        if (valid.length >= bound) { overflow = true; break; }
+        valid.push(reply);
+      }
+      if (overflow) { truncated = true; break; }
+      if (exhausted) break;
+    }
+    if (!exhausted && scanned >= RECENT_REPLY_SCAN_LIMIT) truncated = true;
+    return { replies: valid.reverse(), truncated };
+  });
+}
+
+/** Backwards-compatible array wrapper; callers needing overflow metadata use
+ *  {@link readRecentSessionTurnRepliesPage}. */
 export function readRecentSessionTurnReplies(
   dataDir: string,
   sessionId: string,
@@ -750,25 +819,5 @@ export function readRecentSessionTurnReplies(
   to: number,
   limit = 10,
 ): SessionTurnReply[] {
-  const bound = Math.min(Math.max(Math.floor(limit) || 0, 0), 20);
-  if (bound <= 0 || !existsSync(databasePath(dataDir))) return [];
-  return accessTurns(dataDir, false, db => {
-    const rows = db.prepare(`
-      SELECT payload FROM events
-      WHERE session_id = ? AND event_key LIKE 'reply:final:%' AND at >= ? AND at <= ?
-        AND CASE WHEN json_valid(payload) THEN
-          json_type(payload, '$.reply.text') = 'text'
-          AND trim(COALESCE(json_extract(payload, '$.reply.text'), '')) <> ''
-        ELSE 0 END
-      ORDER BY at DESC, seq DESC LIMIT ?
-    `).all(sessionId, from, to, bound) as { payload: string }[];
-    const replies: SessionTurnReply[] = [];
-    for (const row of rows.reverse()) {
-      try {
-        const event = JSON.parse(row.payload) as TurnEvent;
-        if ('reply' in event && event.reply && typeof event.reply.text === 'string') replies.push(event.reply);
-      } catch { /* malformed rows never hide healthy replies */ }
-    }
-    return replies;
-  });
+  return readRecentSessionTurnRepliesPage(dataDir, sessionId, from, to, limit).replies;
 }

@@ -252,6 +252,69 @@ it('extracts text from interactive card messages in group scans', async () => {
   expect(evidence[0]!.text).not.toContain('Open');
 });
 
+it('does not resurrect suppressed task-progress cards through the fallback card text walker', async () => {
+  const card = {
+    elements: [
+      { tag: 'markdown', element_id: 'botmux_turn_plan', content: 'Working on the request' },
+    ],
+  };
+  const read: ReadLark = async () => page([
+    { ...message('oc_bound', 'om_progress_card', ''), msg_type: 'interactive', body: { content: JSON.stringify(card) } },
+  ]);
+  const { evidence } = await collectImprovementEvidence({ ...input, groups: ['oc_bound'], read });
+  expect(evidence).toEqual([]);
+});
+
+it('recomputes promoted evidence bytes before moving it into the anchor budget', async () => {
+  const sessions = [{ sessionId: 'sess-1', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
+  const budget = IMPROVEMENT_ANALYZER_INPUT_LIMIT - REVIEW_ENVELOPE_BYTES + 1;
+  const id = '0'.repeat(24);
+  const sessionItemBytes = Buffer.byteLength(improvementEvidenceJson({
+    id, source: 'session', at: from + 100, sessionId: 'sess-1', messageId: 'om_promoted', text: 's'.repeat(1200),
+  })) + 1;
+  const expansionItemBytes = Buffer.byteLength(improvementEvidenceJson({
+    id, source: 'expansion', at: from + 100, chatId: 'oc_expand', messageId: 'om_promoted', text: 's'.repeat(1200),
+  })) + 1;
+  expect(expansionItemBytes).toBeGreaterThan(sessionItemBytes);
+  const oldTotal = sessionItemBytes * 4;
+  const targetAnchor = budget - oldTotal;
+  const boundOverhead = Buffer.byteLength(improvementEvidenceJson({
+    id, source: 'oncall', at: from + 50, chatId: 'oc_bound', messageId: 'om_fill_0000', text: '',
+  })) + 1;
+  const fullBytes = boundOverhead + 1200;
+  let fullItems = Math.floor(targetAnchor / fullBytes);
+  let remaining = targetAnchor - fullItems * fullBytes;
+  if (remaining - boundOverhead <= 0) {
+    fullItems -= 1;
+    remaining += fullBytes;
+  }
+  const texts = [
+    ...Array.from({ length: fullItems }, () => 'e'.repeat(1200)),
+    'e'.repeat(remaining - boundOverhead),
+  ];
+  // Each bound group contributes one anchor message, so the anchor pool is
+  // exactly full before the expansion group's first page is scanned.
+  const boundGroups = texts.map((_, index) => `oc_bound_${index}`);
+  const read: ReadLark = async (resource, params) => {
+    if (resource === 'chats') return page([{ chat_id: 'oc_expand' }]);
+    const chatId = params.get('container_id')!;
+    if (chatId === 'oc_expand') return page([message(chatId, 'om_promoted', 'group copy')]);
+    const index = Number(chatId.slice('oc_bound_'.length));
+    const text = texts[index];
+    return page(text ? [message(chatId, `om_fill_${String(index).padStart(4, '0')}`, text)] : []);
+  };
+  const { evidence, coverage } = await collectImprovementEvidence({
+    ...input, groups: boundGroups, sessions, read, expansion: all,
+    selectExpansionChats: async () => ['oc_expand'],
+    conversation: () => ({ status: 'ok', sessionId: 'sess-1', cliId: 'traex', offset: 0, limit: 200, total: 0, hasMore: false, messages: [] }),
+    sessionReplies: () => [{ messageId: 'om_promoted', responseKind: 'final' as const, at: from + 100, text: 's'.repeat(4800) }],
+  });
+  const serialized = `{"targets":[],"evidence":[${evidence.map(improvementEvidenceJson).join(',')}]}`;
+  expect(Buffer.byteLength(serialized)).toBeLessThanOrEqual(IMPROVEMENT_ANALYZER_INPUT_LIMIT);
+  expect(coverage.chatsSkipped).toContainEqual({ chatId: 'oc_expand', reason: 'evidence_budget' });
+  expect(evidence.filter(entry => entry.messageId === 'om_promoted').every(entry => entry.source === 'session')).toBe(true);
+});
+
 it('chunks long final session replies within bounds so full conclusions reach the analyzer', async () => {
   const longReply = Array.from({ length: 20 }, (_, index) =>
     `Line ${index + 1}: ` + 'conclusion detail '.repeat(12)).join('\n');
@@ -268,16 +331,72 @@ it('chunks long final session replies within bounds so full conclusions reach th
       at: from + 100 + index, text: `Reply ${index}\n${longReply}`,
     })).concat([{ messageId: 'om_progress', responseKind: 'progress', at: from + 200, text: 'progress noise' }]),
   });
-  const texts = evidence.filter(entry => entry.messageId?.startsWith('om_reply')).map(entry => entry.text);
-  // Only the latest 10 final replies are kept, each capped to 4 chunks of <= 1200 chars.
-  expect(texts).toHaveLength(40);
-  expect(texts.every(text => text.length <= 1200)).toBe(true);
-  expect(texts.join('\n')).toContain('Reply 11');
-  expect(texts.join('\n')).toContain('Line 20:');
-  expect(texts.join('\n')).not.toContain('Reply 0');
-  expect(texts.join('\n')).not.toContain('Reply 1\n');
-  expect(texts.join('\n')).not.toContain('progress noise');
+  const replyEntries = evidence.filter(entry => entry.messageId?.startsWith('om_reply'));
+  const texts = replyEntries.map(entry => entry.text);
+  const joined = texts.join('\n');
+  // Latest 10 final replies are kept with both head and tail conclusions.
+  expect(joined).toContain('Reply 11');
+  expect(joined).toContain('Line 1:');
+  expect(joined).toContain('Line 20:');
+  expect(joined).not.toContain('Reply 0');
+  expect(joined).not.toContain('Reply 1\n');
+  expect(joined).not.toContain('progress noise');
+  expect(new Set(replyEntries.map(entry => entry.messageId)).size).toBe(10);
+  expect(texts.every(text => text.length < longReply.length)).toBe(true);
+  const serialized = `{"targets":[],"evidence":[${evidence.map(improvementEvidenceJson).join(',')}]}`;
+  expect(Buffer.byteLength(serialized)).toBeLessThanOrEqual(IMPROVEMENT_ANALYZER_INPUT_LIMIT);
   expect(coverage.sessionsRead).toBe(1);
+  expect(coverage.truncated).toBe(true);
+});
+
+it('marks coverage truncated when eligible final replies exceed the bounded window', async () => {
+  const sessions = [{ sessionId: 'sess-1', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
+  const conversation = () => ({
+    status: 'ok' as const, sessionId: 'sess-1', cliId: 'traex', offset: 0, limit: 200, total: 0, hasMore: false, messages: [],
+  });
+  const fromArray = await collectImprovementEvidence({
+    ...input, sessions, read: async () => page([]), conversation,
+    sessionReplies: () => Array.from({ length: 11 }, (_, index) => ({
+      messageId: `om_final_${index}`, responseKind: 'final' as const, at: from + 100 + index, text: `Conclusion ${index}`,
+    })),
+  });
+  expect(fromArray.evidence.filter(entry => entry.messageId?.startsWith('om_final_')).map(entry => entry.text))
+    .toEqual(Array.from({ length: 10 }, (_, index) => `Conclusion ${index + 1}`));
+  expect(fromArray.coverage.truncated).toBe(true);
+
+  const fromMeta = await collectImprovementEvidence({
+    ...input, sessions, read: async () => page([]), conversation,
+    sessionReplies: () => ({ replies: [{ messageId: 'om_meta', responseKind: 'final' as const, at: from + 100, text: 'Conclusion' }], truncated: true }),
+  });
+  expect(fromMeta.evidence.map(entry => entry.text)).toEqual(['Conclusion']);
+  expect(fromMeta.coverage.truncated).toBe(true);
+});
+
+it('chunks long replies on code-point boundaries without splitting surrogate pairs', async () => {
+  const sessions = [{ sessionId: 'sess-1', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
+  const reply = `${'a'.repeat(1199)}😀${'b'.repeat(1300)}`;
+  const { evidence } = await collectImprovementEvidence({
+    ...input, sessions, read: async () => page([]),
+    conversation: () => ({
+      status: 'ok', sessionId: 'sess-1', cliId: 'traex', offset: 0, limit: 200, total: 0, hasMore: false, messages: [],
+    }),
+    sessionReplies: () => [{ messageId: 'om_emoji', responseKind: 'final' as const, at: from + 100, text: reply }],
+  });
+  const chunks = evidence.filter(entry => entry.messageId === 'om_emoji').map(entry => entry.text);
+  expect(chunks.length).toBeGreaterThan(1);
+  const wellFormed = (text: string) => {
+    for (let index = 0; index < text.length; index += 1) {
+      const code = text.charCodeAt(index);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = text.charCodeAt(index + 1);
+        if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+        index += 1;
+      } else if (code >= 0xdc00 && code <= 0xdfff) return false;
+    }
+    return true;
+  };
+  expect(chunks.every(wellFormed)).toBe(true);
+  expect(chunks.some(chunk => chunk.includes('😀'))).toBe(true);
 });
 
 it('reads turn-store final replies even when the transcript projection is unavailable or outside the window', async () => {

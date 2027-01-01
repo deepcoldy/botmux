@@ -35,7 +35,7 @@ import { resolveDashboardCompiledWikiHostDenyRoots } from '../compiled-wiki-conf
 import { rmwBotEntry } from '../config-store.js';
 import { recoveryNoticeRetryDelayMs, recoveryNoticeSendNeverLanded } from '../ordinary-recovery-notice.js';
 import { getSessionFresh, listSessionsStrict } from '../session-store.js';
-import { readRecentSessionTurnReplies } from '../session-turns.js';
+import { readRecentSessionTurnRepliesPage } from '../session-turns.js';
 import { expireOncallTraces } from '../oncall-trace-view.js';
 import { recordOncallSkillPublication } from '../oncall-trace.js';
 import { ProtectedResultStore } from '../protected-result-store.js';
@@ -952,7 +952,8 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
             read: check.read, ...(check.readChats ? { readChats: check.readChats } : {}),
             ...(check.readFallback ? { readFallback: check.readFallback } : {}), protection, signal,
             sessionReplies: (sessionId, from, to) => {
-              try { return readRecentSessionTurnReplies(dataDir, sessionId, from, to); } catch { return []; }
+              try { return readRecentSessionTurnRepliesPage(dataDir, sessionId, from, to); }
+              catch { return { replies: [], truncated: false }; }
             },
             traceBot: settings.analyzer.kind === 'bot-cli' ? current.bot : undefined,
             selectExpansionChats: expansion

@@ -10,6 +10,7 @@ import {
   readSessionTurns,
   readSessionTurn,
   readRecentSessionTurnReplies,
+  readRecentSessionTurnRepliesPage,
   reconcileClosedSessionTurns,
   recordSessionTurnInput,
   recordSessionTurnReplies,
@@ -496,12 +497,40 @@ describe('structured session turns', () => {
       ...Array.from({ length: 11 }, (_, index) => ({
         messageId: `om_attach_${index + 1}`, responseKind: 'final' as const, at: 3000 + index * 400,
       })),
+      // SQLite trim() only strips spaces; newline/control and markup-only
+      // replies must be cleaned before the LIMIT window is counted.
+      ...Array.from({ length: 10 }, (_, index) => ({
+        messageId: `om_blank_${index + 1}`, responseKind: 'final' as const, at: 8000 + index * 100,
+        text: index % 3 === 0 ? '\n\t' : index % 3 === 1 ? '[image:demo]' : '<attachments>attachment</attachments>',
+      })),
     ]);
-    const recent = readRecentSessionTurnReplies(dataDir, sessionId, 1500, 7500);
+    const recent = readRecentSessionTurnReplies(dataDir, sessionId, 1500, 10_000);
     expect(recent).toEqual([
       { messageId: 'om_main', responseKind: 'final', at: 2000, text: 'Root cause: config mismatch' },
     ]);
+    expect(readRecentSessionTurnRepliesPage(dataDir, sessionId, 1500, 10_000)).toEqual({
+      replies: [{ messageId: 'om_main', responseKind: 'final', at: 2000, text: 'Root cause: config mismatch' }],
+      truncated: false,
+    });
     expect(readRecentSessionTurnReplies(dataDir, sessionId, 2500, 7500)).toEqual([]);
     expect(readRecentSessionTurnReplies(dataDir, sessionId, 0, 10_000, 0)).toEqual([]);
+  });
+
+  it('reports overflow metadata when more eligible final replies exist than the read limit', () => {
+    stage('turn-overflow');
+    recordSessionTurnInput({ dataDir, sessionId, turnId: 'turn-overflow', input: 'investigate', cliId: 'claude-code', at: 1000 });
+    recordSessionTurnReplies(dataDir, sessionId, 'turn-overflow',
+      Array.from({ length: 11 }, (_, index) => ({
+        messageId: `om_final_${index}`, responseKind: 'final' as const, at: 2000 + index * 100, text: `Reply ${index}`,
+      })));
+    const page = readRecentSessionTurnRepliesPage(dataDir, sessionId, 1500, 10_000, 10);
+    expect(page.truncated).toBe(true);
+    expect(page.replies.map(reply => reply.messageId)).toEqual(Array.from({ length: 10 }, (_, index) => `om_final_${index + 1}`));
+    expect(readRecentSessionTurnReplies(dataDir, sessionId, 1500, 10_000, 10).map(reply => reply.messageId))
+      .toEqual(Array.from({ length: 10 }, (_, index) => `om_final_${index + 1}`));
+    expect(readRecentSessionTurnRepliesPage(dataDir, sessionId, 1500, 10_000, 20)).toMatchObject({
+      truncated: false,
+      replies: expect.arrayContaining([expect.objectContaining({ messageId: 'om_final_0' })]),
+    });
   });
 });

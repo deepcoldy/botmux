@@ -1083,16 +1083,23 @@ function selectTurnAwareMessages(all: InsightConversationMessage[], limit: numbe
       seen.add(message);
       ordered.push(message);
     };
-    for (const message of rows) if (!message.event) push(message);
+    const nonEvents = rows.filter(message => !message.event);
     const events = rows.filter(message => message.event);
     const errors = events.filter(message => message.event?.status === 'error');
-    if (errors.length <= TURN_AWARE_ERROR_CAP) errors.forEach(push);
-    else {
+    const selectedErrors = errors.length <= TURN_AWARE_ERROR_CAP ? errors : (() => {
       const head = Math.ceil(TURN_AWARE_ERROR_CAP / 2);
-      errors.slice(0, head).forEach(push);
-      errors.slice(-(TURN_AWARE_ERROR_CAP - head)).forEach(push);
-    }
-    events.slice(-TURN_AWARE_TAIL_EVENTS).forEach(push);
+      return [...errors.slice(0, head), ...errors.slice(-(TURN_AWARE_ERROR_CAP - head))];
+    })();
+    const tailEvents = events.slice(-TURN_AWARE_TAIL_EVENTS);
+    // Keep one signal event (first error, else a tail event) immediately after
+    // the turn prompt so turns with prompt + narration cannot consume the
+    // round-robin depth budget before any error/tail event is reached.
+    if (nonEvents[0]) push(nonEvents[0]);
+    const priorityEvent = selectedErrors[0] ?? tailEvents[0];
+    if (priorityEvent) push(priorityEvent);
+    for (const message of nonEvents.slice(1)) push(message);
+    for (const message of selectedErrors) push(message);
+    for (const message of tailEvents) push(message);
     return ordered;
   });
   const chosen = new Set<InsightConversationMessage>();
