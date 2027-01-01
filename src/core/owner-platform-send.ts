@@ -1,5 +1,5 @@
 import { isNativeTopicId } from './native-topic-id.js';
-import type { OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
+import type { OutputProviderPayload, OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
 import {
   beginPersonalCardPost,
   commitPersonalSubstituteOwnerOutbound,
@@ -124,8 +124,11 @@ export interface OwnerPlatformSendInput {
     resolvedMentions: ReadonlyArray<OwnerPlatformResolvedBotMention>;
   }): Promise<void> | void;
   /** Exact provider identity persisted by the output journal before the POST.
-   * Replays must rebuild precisely this URL/body/uuid or the journal fails closed. */
-  beforeSend?(identity: OutputProviderRequestIdentity): void;
+   * Replays must present precisely this URL/body/uuid or the journal fails closed. */
+  beforeSend?(identity: OutputProviderRequestIdentity, payload: OutputProviderPayload): void;
+  /** Body of the first request of this clientRequestId, sent again as it was: the
+   * Bot name and the roster behind a rebuilt one may have changed since. */
+  firstPayload?: OutputProviderPayload;
 }
 
 export interface OwnerPlatformSendDeps {
@@ -955,6 +958,10 @@ async function sendOwnerTextViaPlatformInner(
 
   let request = prepared ?? prepareRequest(mentions);
   if (!request.ok) return { ok: false, code: request.code, providerAttempted: false };
+  if (input.firstPayload) {
+    const { msgType, content } = input.firstPayload;
+    request = { ok: true, body: { ...request.body, msg_type: msgType as PersonalPayload['msg_type'], content } };
+  }
   // Human ID mapping and bot pagination can all yield while live authority or
   // request cancellation changes. This is the final synchronous pre-POST fence.
   if (Date.now() >= deadlineAt) {
@@ -997,7 +1004,7 @@ async function sendOwnerTextViaPlatformInner(
     try {
       outboxRollback = recordBody(request.body);
     } catch {
-      if (request.body.msg_type === 'interactive') {
+      if (request.body.msg_type === 'interactive' && !input.firstPayload) {
         request = prepareRequest(mentions, true);
         if (!request.ok) return { ok: false, code: request.code, providerAttempted: false };
         try { outboxRollback = recordBody(request.body); }
@@ -1069,7 +1076,7 @@ async function sendOwnerTextViaPlatformInner(
     requestFingerprint: createHash('sha256').update(JSON.stringify([url, request.body])).digest('hex'),
   };
   try {
-    input.beforeSend?.(requestIdentity);
+    input.beforeSend?.(requestIdentity, { msgType: request.body.msg_type, content: request.body.content });
   } catch (error) {
     rollbackPrePostEvidence();
     // Journal fence errors are control-plane evidence, not a provider/session

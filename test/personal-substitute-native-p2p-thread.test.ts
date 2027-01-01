@@ -451,11 +451,14 @@ it.each(['plain', 'quote'] as const)('delivers %s on the timeline and refuses a 
   }
   expect(requests.some(url => url.searchParams.get('container_id_type') === 'thread')).toBe(false);
   const ownerPolicy = ctx.substituteTrigger!.ownerPolicy!;
-  fixture.settings.dmReplyMode = 'thread';
-  await expect(sendSubstituteOwnerFinal({ bot: { larkAppId: app, larkAppSecret: 'fixture' },
+  const target = ownerPolicy.personalBridge!.source!.replyTarget!;
+  const send = (to: typeof target) => sendSubstituteOwnerFinal({ bot: { larkAppId: app, larkAppSecret: 'fixture' },
     global: { personalSubstitute: fixture.settings }, sessionId: 'fixture', chatId: chat,
-    target: ownerPolicy.personalBridge!.source!.replyTarget!, ownerPolicy, clientRequestId: 'changed', text: 'answer',
-  })).rejects.toThrow('reply_target_mismatch');
+    target: to, ownerPolicy, clientRequestId: 'changed', text: 'answer' });
+  // A later settings edit shapes the next question, not this settled answer.
+  fixture.settings.dmReplyMode = 'thread';
+  await expect(send(target)).resolves.toMatchObject({ messageId: 'om_sent_1' });
+  await expect(send({ mode: 'thread', rootMessageId: 'om_root' })).rejects.toThrow('reply_target_mismatch');
   expect(fixture.post).toHaveBeenCalledOnce();
 });
 

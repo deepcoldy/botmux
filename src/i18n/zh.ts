@@ -3626,6 +3626,8 @@ export const messages: Record<string, string> = {
   'worker.substitute_owner_send_failed': '⚠️ 本人身份代答失败（{code}），已停止自动重试。请根据错误码检查所选通道和发送状态；未确认前请勿重复执行同一任务。',
   'worker.substitute_owner_send_failed_network': '⚠️ 本人身份代答因网络超时、连接异常或回执缺失而未确认（{code}），已停止自动重试，未改用其他身份另发新消息。请先在目标群核实是否已送达，避免重复回复。',
   'worker.substitute_owner_send_failed_authorization': '⚠️ 本人身份代答未能确认发送（{code}），已停止自动重试。请检查本人授权、代答开关和所选通道配置后重试。',
+  'worker.substitute_owner_send_failed_question': '对应提问：{question}（来自 {source}）',
+  'worker.substitute_owner_send_failed_others': '同一时段如有其他未确认送达的代答，不再逐条私聊，请在 Dashboard 查看对应会话。',
   'worker.coco_session_dir_gone': '⚠️ 当前 CoCo 进程的会话目录已被删除（可能是 e2e 测试清理或手动 rm），写到 events.jsonl 的内容会落到一个失效 inode 上，桥接读不到。请重启 CoCo 后重新 /adopt。',
   'worker.opencode_auto_needs_upgrade': '本次使用 {cliName} {version}，该版本不支持 {flag}。如果工具操作等待确认，请在此会话的可写终端中处理，或请有操作权限的同事协助。升级到 {minVersion} 或更高版本即可使用这个启动选项。',
   'worker.cli_flag_needs_upgrade': '⚠️ 本机 {cliName} 是 {version}，低于 {minVersion}，不支持启动参数 {flag}，这次启动已经去掉了它（旧版本没有 hooks 信任确认这一步，启动不受影响）。建议升级到 {minVersion} 或更新的版本；PATH 上装了多份时，请确认 bot 实际用的是哪一份（`which -a traex traecli`）。',

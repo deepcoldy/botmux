@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
 import { mergeOutputReplay, validateOutputSnapshot, isOutputJournalAppId, type OutputSnapshot } from './universal-output-handoff.js';
 import type { FrozenSessionReplyContext } from '../types.js';
+import { PROVIDER_TTL_MS } from '../workflows/shared/provider-reconciler.js';
 
 export type PersonalDeliveryPhase = 'draft' | 'final';
 
@@ -37,6 +38,12 @@ export interface OutputProviderRequestIdentity {
   requestFingerprint: string;
 }
 
+/** Message body of a request, without its uuid, URL or credentials. */
+export interface OutputProviderPayload {
+  msgType: string;
+  content: string;
+}
+
 export interface OutputProviderEffectHooks {
   beforeProviderEffect(): void;
   providerRequestStarted(identity?: OutputProviderRequestIdentity): void;
@@ -55,11 +62,15 @@ interface StoredProviderAttempt {
   idempotency?: OutputProviderRequestIdentity & { attempts: number; firstAttemptAt: number };
 }
 
-// Feishu deduplicates a send_as_user uuid for one hour. Keep the retry window
-// far below that provider expiry, and bound it across process restarts as well
-// as across the worker's ordinary three-attempt delivery loop.
+// Feishu deduplicates a send_as_user uuid for one hour. Stop a minute before
+// that expiry, and bound attempts across process restarts as well as across the
+// worker's ordinary three-attempt delivery loop. The window must outlast the 60s
+// output lease: a replacement daemon cannot resume an interrupted send sooner.
 const LARK_SEND_AS_USER_MAX_ATTEMPTS = 3;
-const LARK_SEND_AS_USER_RETRY_WINDOW_MS = 60_000;
+export const LARK_SEND_AS_USER_RETRY_WINDOW_MS = PROVIDER_TTL_MS['feishu-im'] - 60_000;
+// Direct senders abandon a POST after 10s. An older unsettled attempt has lost
+// its process; a younger one may still be waiting for its own receipt.
+const LARK_SEND_AS_USER_IN_FLIGHT_MS = 15_000;
 
 function providerRequestIdentity(value: unknown): OutputProviderRequestIdentity | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
@@ -71,22 +82,23 @@ function providerRequestIdentity(value: unknown): OutputProviderRequestIdentity 
     : undefined;
 }
 
+function storedIdempotency(value: unknown): StoredProviderAttempt['idempotency'] {
+  const identity = providerRequestIdentity(value);
+  if (!identity) return undefined;
+  const { attempts, firstAttemptAt } = value as Record<string, unknown>;
+  if (!Number.isSafeInteger(attempts) || (attempts as number) < 1
+    || !Number.isSafeInteger(firstAttemptAt) || (firstAttemptAt as number) < 0) return undefined;
+  return { ...identity, attempts: attempts as number, firstAttemptAt: firstAttemptAt as number };
+}
+
 function storedProviderAttempt(receipt: string | null): StoredProviderAttempt | undefined {
   if (!receipt) return undefined;
   try {
     const value = JSON.parse(receipt) as Record<string, unknown>;
     if (!value || typeof value !== 'object' || typeof value.attempt !== 'string' || typeof value.owner !== 'string') return undefined;
     if (value.idempotency === undefined) return { attempt: value.attempt, owner: value.owner };
-    const identity = providerRequestIdentity(value.idempotency);
-    const attempts = (value.idempotency as Record<string, unknown>).attempts;
-    const firstAttemptAt = (value.idempotency as Record<string, unknown>).firstAttemptAt;
-    if (!identity || !Number.isSafeInteger(attempts) || (attempts as number) < 1
-      || !Number.isSafeInteger(firstAttemptAt) || (firstAttemptAt as number) < 0) return undefined;
-    return {
-      attempt: value.attempt,
-      owner: value.owner,
-      idempotency: { ...identity, attempts: attempts as number, firstAttemptAt: firstAttemptAt as number },
-    };
+    const idempotency = storedIdempotency(value.idempotency);
+    return idempotency ? { attempt: value.attempt, owner: value.owner, idempotency } : undefined;
   } catch { return undefined; }
 }
 
@@ -166,6 +178,7 @@ export class OutputDeliveryJournal {
         state TEXT NOT NULL, reason TEXT, message_id TEXT, open_message_id TEXT, updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS personal_receipts ON personal_deliveries(chat_id,message_id);
+      CREATE TABLE IF NOT EXISTS personal_delivery_attempts(request_id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS output_effects(output_id TEXT NOT NULL,effect_key TEXT NOT NULL,state TEXT NOT NULL,receipt TEXT,PRIMARY KEY(output_id,effect_key));`);
     chmodSync(this.filename, 0o600);
   }
@@ -392,6 +405,7 @@ export class OutputDeliveryJournal {
     });
     if (previous) return previous.value;
     let attempt: string | undefined;
+    let earlierAttempt: string | null = null;
     let receipt: T;
     try {
       receipt = await dispatch({
@@ -434,13 +448,21 @@ export class OutputDeliveryJournal {
               this.db.prepare("INSERT INTO output_effects(output_id,effect_key,state,receipt) VALUES(?,?,'attempting',?)").run(id, key, nextAttempt);
             }
             attempt = nextAttempt;
+            earlierAttempt = row?.receipt ?? null;
           });
         },
         providerRequestNotDelivered: () => {
           if (!attempt) return;
           // This HTTP response is evidence even if its lease has expired. The
-          // exact token prevents an old response clearing a newer request.
-          this.db.prepare("DELETE FROM output_effects WHERE output_id=? AND effect_key=? AND state='attempting' AND receipt=?").run(id, key, attempt);
+          // exact token prevents an old response clearing a newer request. It says
+          // nothing about an earlier unresolved request, whose evidence (and
+          // original dedupe deadline) therefore goes back in place.
+          if (earlierAttempt) {
+            this.db.prepare("UPDATE output_effects SET receipt=? WHERE output_id=? AND effect_key=? AND state='attempting' AND receipt=?")
+              .run(earlierAttempt, id, key, attempt);
+          } else {
+            this.db.prepare("DELETE FROM output_effects WHERE output_id=? AND effect_key=? AND state='attempting' AND receipt=?").run(id, key, attempt);
+          }
           attempt = undefined;
         },
       });
@@ -457,12 +479,56 @@ export class OutputDeliveryJournal {
   }
   /** Shared by worker outputs and the independent guest approval outbox.
    * A process that lost a POST cannot recover by acquiring a new output lease.
-   * No provider call is allowed after this insert, except by its winner. */
-  beginPersonalDelivery(requestId: string, chatId: string, phase: PersonalDeliveryPhase, target: string): boolean {
-    return Number(this.db.prepare(`INSERT OR IGNORE INTO personal_deliveries
-      (request_id,chat_id,phase,target,state,updated_at)
-      VALUES(?,?,?,?,'attempting',?)`)
-      .run(requestId, chatId, phase, target, Date.now()).changes) === 1;
+   * No provider call is allowed after this claim, except by its winner. A later
+   * claim succeeds only as a bounded repeat of the identical request: same uuid,
+   * URL and body, which Feishu collapses into the first message. */
+  beginPersonalDelivery(requestId: string, chatId: string, phase: PersonalDeliveryPhase, target: string,
+    identity?: OutputProviderRequestIdentity): boolean {
+    const request = identity ? providerRequestIdentity(identity) : undefined;
+    return this.transaction(() => {
+      const now = Date.now();
+      const inserted = Number(this.db.prepare(`INSERT OR IGNORE INTO personal_deliveries
+        (request_id,chat_id,phase,target,state,updated_at)
+        VALUES(?,?,?,?,'attempting',?)`)
+        .run(requestId, chatId, phase, target, now).changes) === 1;
+      if (inserted) {
+        if (request) this.savePersonalAttempt(requestId, { ...request, attempts: 1, firstAttemptAt: now });
+        return true;
+      }
+      if (this.personalDeliveryResume(requestId) !== 'retry') return false;
+      const earlier = this.personalAttempt(requestId)!;
+      // Different bytes under a shared uuid prove nothing about either request.
+      if (!request || !sameProviderRequest(earlier, request)) throw new Error('output_effect_unknown');
+      this.db.prepare("UPDATE personal_deliveries SET state='attempting',reason=NULL,updated_at=? WHERE request_id=?").run(now, requestId);
+      this.savePersonalAttempt(requestId, { ...earlier, attempts: earlier.attempts + 1 });
+      return true;
+    });
+  }
+
+  private personalAttempt(requestId: string): StoredProviderAttempt['idempotency'] {
+    const row = this.db.prepare('SELECT value FROM personal_delivery_attempts WHERE request_id=?').get(requestId) as { value: string } | undefined;
+    if (!row) return undefined;
+    try { return storedIdempotency(JSON.parse(row.value)); } catch { return undefined; }
+  }
+
+  private savePersonalAttempt(requestId: string, value: NonNullable<StoredProviderAttempt['idempotency']>): void {
+    this.db.prepare(`INSERT INTO personal_delivery_attempts(request_id,value) VALUES(?,?)
+      ON CONFLICT(request_id) DO UPDATE SET value=excluded.value`).run(requestId, JSON.stringify(value));
+  }
+
+  /** What another invocation may do about an earlier undelivered request.
+   * `blocked` covers an exhausted budget and rows without a recorded identity
+   * (older versions, plugin bridges): repeating those could post twice. */
+  personalDeliveryResume(requestId: string): 'in_flight' | 'retry' | 'blocked' | undefined {
+    const row = this.db.prepare('SELECT state,updated_at AS updatedAt FROM personal_deliveries WHERE request_id=?')
+      .get(requestId) as { state: string; updatedAt: number } | undefined;
+    if (!row) return undefined;
+    const now = Date.now();
+    const earlier = this.personalAttempt(requestId);
+    if (row.state === 'delivered' || !earlier) return 'blocked';
+    const age = now - Number(row.updatedAt);
+    if (row.state === 'attempting' && age >= 0 && age < LARK_SEND_AS_USER_IN_FLIGHT_MS) return 'in_flight';
+    return providerRetryExhausted(earlier, now) ? 'blocked' : 'retry';
   }
 
   personalDelivery(requestId: string) {
@@ -473,10 +539,23 @@ export class OutputDeliveryJournal {
   }
 
   /** Roll back only a definite pre-provider outcome. An observer may already
-   * have marked the row uncertain; that state is never deleted as "not sent". */
+   * have marked the row uncertain; that state is never deleted as "not sent".
+   * Neither is an earlier unresolved request this one was repeating. */
   cancelPersonalDelivery(requestId: string): boolean {
-    return Number(this.db.prepare("DELETE FROM personal_deliveries WHERE request_id=? AND state='attempting'")
-      .run(requestId).changes) === 1;
+    return this.transaction(() => {
+      const current = this.personalAttempt(requestId);
+      if (current && current.attempts > 1) {
+        const kept = this.db.prepare("UPDATE personal_deliveries SET state='uncertain',updated_at=? WHERE request_id=? AND state='attempting'")
+          .run(Date.now(), requestId);
+        if (Number(kept.changes) !== 1) return false;
+        this.savePersonalAttempt(requestId, { ...current, attempts: current.attempts - 1 });
+        return true;
+      }
+      const removed = this.db.prepare("DELETE FROM personal_deliveries WHERE request_id=? AND state='attempting'").run(requestId);
+      if (Number(removed.changes) !== 1) return false;
+      this.db.prepare('DELETE FROM personal_delivery_attempts WHERE request_id=?').run(requestId);
+      return true;
+    });
   }
 
   uncertainPersonalDelivery(requestId: string, reason: string): void {
@@ -485,12 +564,24 @@ export class OutputDeliveryJournal {
   }
 
   confirmPersonalDelivery(requestId: string, messageId: string, openMessageId?: string): void {
-    // Only the INSERT winner can present a real receipt. A concurrent reader
+    // Only a claim winner can present a real receipt. A concurrent reader
     // may have marked its in-flight request uncertain, but never sent another.
-    const saved = this.db.prepare(`UPDATE personal_deliveries SET state='delivered',message_id=?,open_message_id=?,
-      reason=NULL,updated_at=? WHERE request_id=? AND state IN ('attempting','uncertain')`)
-      .run(messageId, openMessageId ?? null, Date.now(), requestId);
+    // Feishu answers a repeat of the same request with the same message.
+    const saved = this.db.prepare(`UPDATE personal_deliveries SET state='delivered',message_id=?,
+      open_message_id=COALESCE(?,open_message_id),reason=NULL,updated_at=?
+      WHERE request_id=? AND (state IN ('attempting','uncertain') OR message_id=?)`)
+      .run(messageId, openMessageId ?? null, Date.now(), requestId, messageId);
     if (Number(saved.changes) !== 1) throw new Error('personal_delivery_receipt_conflict');
+  }
+
+  /** Provider receipt of a turn's owner-authored final, whichever of its outputs
+   * and of the two journals owned the request. */
+  deliveredOwnerFinal(outputIds: readonly string[], requestId: string): string | undefined {
+    const row = this.db.prepare(`SELECT message_id AS messageId FROM personal_deliveries WHERE request_id=? AND state='delivered'
+      UNION ALL SELECT json_extract(receipt,'$.messageId') FROM output_effects
+        WHERE output_id IN (SELECT value FROM json_each(?)) AND effect_key='substitute-owner-final' AND state='delivered' LIMIT 1`)
+      .get(requestId, JSON.stringify(outputIds)) as { messageId: string | null } | undefined;
+    return row?.messageId ?? undefined;
   }
 
   /** Read-only evidence for personal-owner echo suppression after a restart.

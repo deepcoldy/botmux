@@ -74,6 +74,19 @@ export function personalSubstituteOwnerDmFrozenCard(
   };
 }
 
+/** Recipient of a one-off failure message about this exact turn: its frozen
+ * owner, only while still the single configured one. Independent of the live-card
+ * toggle, because a lost answer must be reported even to an owner without cards. */
+export function personalSubstituteOwnerNoticeRecipient(
+  ds: DaemonSession,
+  turnId: string,
+): PersonalSubstituteOwnerDmTarget | undefined {
+  const frozen = personalSubstituteOwnerDmFrozenCard(ds, turnId);
+  const mode = frozen && resolveEffectiveSubstituteMode(ds.larkAppId);
+  if (!mode || mode.personalSubstitute?.targetBotAppId !== ds.larkAppId) return undefined;
+  return personalSubstituteNativeP2pOwner({ targets: mode.targets })?.openId === frozen.openId ? frozen : undefined;
+}
+
 /** Exact durable proof that an already-published card still occupies an owner DM.
  * A current proof survives until a matching per-turn publication records withdrawal;
  * after replacement, the retained per-turn proof still protects late settlement. */

@@ -329,7 +329,7 @@ describe('Background preview handoff', () => {
       const record=journal.accept(outputSnapshot(ds.larkAppId,msg),{kind:'im',context:{target:{mode:'thread',rootMessageId:'om_root'}},chatId:ds.chatId,chatType:ds.chatType});
       const outer=loadWorkerPoolFunction<(...args:any[])=>Promise<any>>('deliverFinalOutputWithOutputControl',{
         config,TurnSendLedger,MessageWithdrawnError,isInternalBridgeFinal,deliverFinalOutput:deliver,
-        bridgeFinalOutputUuid:()=> 'bf_outer-original',beginFinalOutputDelivery:()=>()=>{},sessionPromptInjection:()=> 'default',
+        bridgeFinalOutputUuid:()=> 'bf_outer-original',beginFinalOutputDelivery:()=>()=>{},sessionPromptInjection:()=> 'default',interruptedOwnerReply:()=>undefined,
       });
       const settled=vi.fn(); const errors=vi.fn();
       const run=new OutputDeliveryCoordinator(journal).deliver(record,{owns:()=>true,settled,error:errors,

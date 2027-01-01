@@ -136,9 +136,9 @@ describe.each([
     expect(next.plan.target).toEqual({ mode: 'thread', rootMessageId: dm.openMessageId });
   });
 
-  it.each(['timeout', 'disconnect', 'http', 'business', 'malformed', 'missing'])('never replays an ambiguous %s after reopen', async fault => {
+  it.each(['timeout', 'disconnect', 'http', 'business', 'malformed', 'missing'])('repeats an ambiguous %s after reopen only as the identical request', async fault => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-    const { input, post, requestGrant } = sendInput(message(self), { replyFormat });
+    const { input, post } = sendInput(message(self), { replyFormat });
     const claim = vi.spyOn(journal(), 'beginPersonalDelivery');
     post.mockImplementationOnce(async () => {
       if (fault === 'timeout') return new Promise(() => {});
@@ -146,7 +146,9 @@ describe.each([
       return { status: fault === 'http' ? 503 : 200, json: fault === 'malformed' ? null
         : { code: fault === 'business' ? 999999 : 0, data: {} } } as any;
     });
-    const pending = expect(sendSubstituteOwnerFinal(input)).rejects.toMatchObject({ uncertain: true });
+    // An answer without a success code ends the delivery; the caller may repeat the others.
+    const pending = expect(sendSubstituteOwnerFinal(input)).rejects
+      .toMatchObject({ uncertain: fault === 'business' || fault === 'malformed' });
     await vi.advanceTimersByTimeAsync(60_000);
     await pending;
     const id = claim.mock.calls[0][0];
@@ -157,11 +159,13 @@ describe.each([
     expect(journal().personalDelivery(id)).toMatchObject({ state: 'uncertain' });
     if (fault === 'business') expect(journal().personalDelivery(id)?.reason).toContain('999999');
     await vi.advanceTimersByTimeAsync(30_000);
-    await expect(sendSubstituteOwnerFinal({ ...input, sessionId: 'restarted', clientRequestId: 'other',
-      ownerPolicy: { ...input.ownerPolicy!, replyFormat: 'post' } }))
-      .rejects.toMatchObject({ uncertain: true });
+    const restarted = { ...input, sessionId: 'restarted', clientRequestId: 'other' };
+    await expect(sendSubstituteOwnerFinal({ ...restarted, ownerPolicy: { ...input.ownerPolicy!, replyFormat: 'legacy' } }))
+      .rejects.toThrow('output_effect_unknown');
     expect(post).toHaveBeenCalledOnce();
-    expect(requestGrant).toHaveBeenCalledOnce();
+    await expect(sendSubstituteOwnerFinal(restarted)).resolves.toMatchObject({ messageId: 'om_result' });
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(post.mock.calls[1].slice(0, 2)).toEqual(post.mock.calls[0].slice(0, 2));
   });
 
   it('returns a delivered receipt after a restart and binds the target against forged reentry', async () => {
@@ -187,10 +191,10 @@ describe.each([
     const id = claim.mock.calls[0][0];
     expect(journal().personalDelivery(id)?.state).toBe('attempting');
     journal().close();
-    await expect(sendSubstituteOwnerFinal(input)).rejects.toMatchObject({ uncertain: true });
-    expect(journal().personalDelivery(id)?.state).toBe('uncertain');
+    await expect(sendSubstituteOwnerFinal(input)).rejects.toMatchObject({ code: 'concurrent_delivery' });
+    expect(journal().personalDelivery(id)?.state).toBe('attempting');
     release();
-    await expect(first).rejects.toMatchObject({ uncertain: true });
+    await expect(first).rejects.toMatchObject({ code: 'receipt_persist_failed' });
     expect(post).toHaveBeenCalledOnce();
   });
 
@@ -518,11 +522,11 @@ it('fences both provider aliases even if the journal receipt fails, with no seco
       { sender_type: 'user', sender_id: { open_id: owner.openId } })).toBe(true);
     return { status: 200, json: { code: 0, data: { message_id: '1234', open_message_id: 'om_alias' } } };
   });
-  await expect(sendSubstituteOwnerFinal(input)).rejects.toMatchObject({ uncertain: true, code: 'receipt_persist_failed' });
+  await expect(sendSubstituteOwnerFinal(input)).rejects.toMatchObject({ code: 'receipt_persist_failed' });
   journal().close();
   for (const id of ['1234', 'om_alias']) expect(isPersonalSubstituteOwnerMessage(app, input.chatId, id)).toBe(true);
   await expect(sendSubstituteOwnerFinal({ ...input, ownerPolicy: { ...input.ownerPolicy!, replyFormat: 'legacy' } }))
-    .rejects.toMatchObject({ uncertain: true });
+    .rejects.toThrow('output_effect_unknown');
   expect(post).toHaveBeenCalledOnce();
 });
 
