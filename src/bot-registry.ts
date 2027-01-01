@@ -1,6 +1,6 @@
 import { adaptiveRepliesEnabled } from './im/lark/adaptive-reply.js';
 import { normalizeP2pDeniedReply } from './services/p2p-denied-reply.js';
-import { normalizeGuestToolPolicy } from './core/guest-tool-policy.js';
+import { GUEST_TOOL_POLICIES, isGuestRestrictingPolicy, normalizeGuestToolPolicy, resolveGuestToolPolicy, type GuestToolPolicy } from './core/guest-tool-policy.js';
 import { tracePromptOverrides, type TracePrompts } from './utils/oncall-trace-prompts.js';
 import { antigravityTransport } from './services/antigravity-transport.js';
 import { validInternalTaskHostConfig } from './services/internal-agent-registry.js';
@@ -42,7 +42,7 @@ import { normalizeVcMeetingListenerChatPolicy, type VcMeetingListenerChatPolicy 
 import { normalizeReplyFooter, parseReplyFooterEnv, type ReplyFooterPreferences } from './services/reply-footer.js';
 import { parseGroupCreationDefaults, type GroupCreationDefaults } from './services/group-creation-options.js';
 import { parseInviteConfig, type InviteConfig } from './services/invite-config.js';
-import { readGlobalConfigBestEffort } from './global-config.js';
+import { readGlobalConfig, readGlobalConfigBestEffort } from './global-config.js';
 import { getTurnResultRuntime } from './core/turn-result-runtime.js';
 import { parseSandboxNetworkPolicy } from './core/sandbox-network-policy.js';
 import { isProtectedResultToolsConfig } from './core/plugins/mcp/protected-result-policy.js';
@@ -94,6 +94,7 @@ import {
 import { createLarkUploadHttpPool } from './utils/lark-http-pool.js';
 import { isLocale, setBotLookup, type Locale } from './i18n/index.js';
 import { HIDE_LOCAL_ADDRESSES_ENV, setHideLocalAddressesResolver } from './im/lark/local-address-switch.js';
+import { GUEST_TOOL_POLICY_ENV, setVisitorPolicyResolver } from './core/guest-guard/visitor-policy-switch.js';
 import type { VoiceConfig } from './services/voice/types.js';
 import { parseVolcengineConfig } from './services/voice/volcengine-config.js';
 import { normalizeTraceFollowup, type TraceFollowupSettings } from './core/oncall-trace-followup.js';
@@ -2751,6 +2752,10 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   replyFooterUsage?: boolean;
   /** Show session cumulative token counts and cache hit rate in reply footers. Default off; display only. */
   replyFooterTokens?: boolean;
+  /** Display 5h/7d account quota in reply footers as remaining percentage (`100 - used`) instead of used percentage. Default off; display only. */
+  replyFooterQuotaRemaining?: boolean;
+  /** Append compact reset countdowns (e.g. `(4h17m)`) beside 5h/7d account quota in reply footers when reset timestamps are available. Default off; display only. */
+  replyFooterQuotaReset?: boolean;
   /** Custom template for reply-card footers (supports `{model}`, `{cost}`, `{tokens}`, `{tokensRaw}`, `{cacheHit}`, `{cacheHitPct}`, `{waiting}`, `{duration}`, `{extra}`, etc.). Recipients always stay last. */
   replyFooterTemplate?: string;
   replyFooterCost?: import('./services/reply-turn-cost.js').ReplyFooterCost;
@@ -3396,6 +3401,7 @@ export function __testOnly_resetBotRegistry(): void {
 // a hard import cycle between `i18n` and `bot-registry`.
 setBotLookup((id) => bots.get(id));
 setHideLocalAddressesResolver(resolveHideLocalAddresses);
+setVisitorPolicyResolver(hasVisitorReplyPolicy);
 
 /** Path of the bot config file we loaded (so `/oncall` can persist bindings back). */
 let loadedConfigPath: string | undefined;
@@ -4519,6 +4525,44 @@ export function resolveHideLocalAddresses(larkAppId: string): boolean {
     } catch { /* isolated send: disk is intentionally unreadable */ }
   }
   return process.env.BOTMUX_LARK_APP_ID === larkAppId && process.env[HIDE_LOCAL_ADDRESSES_ENV] === '1';
+}
+
+/** The visitor policy in force for a Bot, read like {@link resolveHideLocalAddresses}:
+ * registry, then bots.json, then the snapshot an isolated `botmux send` carries. */
+export function resolveEffectiveGuestToolPolicy(larkAppId: string): GuestToolPolicy {
+  const personal = (() => {
+    try { return readGlobalConfig().personalSubstitute; } catch { return undefined; }
+  })();
+  const inMem = bots.get(larkAppId);
+  if (inMem) return resolveGuestToolPolicy(inMem.config, personal).mode;
+  const path = loadedConfigPath ?? botsConfigDiskPath();
+  if (path) {
+    try {
+      const entry = selectDiskBotEntry(path, larkAppId);
+      if (entry) {
+        return resolveGuestToolPolicy({
+          larkAppId,
+          sandbox: entry.sandbox as BotConfig['sandbox'],
+          substituteMode: entry.substituteMode as BotConfig['substituteMode'],
+          guestToolPolicy: normalizeGuestToolPolicy(entry.guestToolPolicy),
+        }, personal).mode;
+      }
+    } catch { /* isolated send: disk is intentionally unreadable */ }
+  }
+  const snapshot = process.env.BOTMUX_LARK_APP_ID === larkAppId ? process.env[GUEST_TOOL_POLICY_ENV] : undefined;
+  return GUEST_TOOL_POLICIES.find(policy => policy === snapshot) ?? 'off';
+}
+
+/** Reply redaction follows every visitor restriction that survives config
+ * precedence. An explicit off tool policy does not undo sandbox=readonly. */
+function hasVisitorReplyPolicy(larkAppId: string): boolean {
+  if (isGuestRestrictingPolicy(resolveEffectiveGuestToolPolicy(larkAppId))) return true;
+  const inMem = bots.get(larkAppId);
+  if (inMem) return inMem.config.sandbox === 'readonly';
+  const path = loadedConfigPath ?? botsConfigDiskPath();
+  if (!path) return false;
+  try { return selectDiskBotEntry(path, larkAppId)?.sandbox === 'readonly'; }
+  catch { return false; }
 }
 
 /**

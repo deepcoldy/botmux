@@ -108,7 +108,8 @@ function selectExactMessageItem(readback: unknown, messageId: string): Record<st
   return undefined;
 }
 
-function classifyGoneError(error: unknown): 'error_withdrawn' | 'error_deleted' | undefined {
+/** Only structured evidence from a single-message lookup can establish a recall. */
+export function classifyMessageGoneError(error: unknown): 'error_withdrawn' | 'error_deleted' | undefined {
   if (error instanceof Error && error.name === 'MessageWithdrawnError') {
     return 'error_withdrawn';
   }
@@ -214,7 +215,7 @@ export async function checkLateInboundMessageRecalled(
     if (timedOut || error instanceof LarkCallTimeoutError) {
       return { gone: false, reason: 'timeout' };
     }
-    const goneReason = classifyGoneError(error);
+    const goneReason = classifyMessageGoneError(error);
     if (goneReason) return { gone: true, reason: goneReason };
     const code = structuredLarkCode(error);
     return { gone: false, reason: 'lookup_failed', ...(code !== undefined ? { code } : {}) };

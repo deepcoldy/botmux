@@ -9,6 +9,7 @@ import {
   personalSubstituteOwnerDmStreamingCardEnabled,
 } from './personal-substitute-config.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
+import { isPersonalSubstituteTurn } from './reply-target.js';
 
 /** Untrusted callback marker. Authorization never trusts this bit on its own. */
 export const PERSONAL_SUBSTITUTE_OWNER_DM_ACTION_MARKER = 'personal_substitute_owner_dm';
@@ -73,6 +74,44 @@ export function personalSubstituteOwnerDmFrozenCard(
   };
 }
 
+/** Exact durable proof that an already-published card still occupies an owner DM.
+ * A current proof survives until a matching per-turn publication records withdrawal;
+ * after replacement, the retained per-turn proof still protects late settlement. */
+function hasRetainedPersonalSubstituteOwnerDmCard(ds: DaemonSession, turnId: string | undefined): boolean {
+  if (!turnId) return false;
+  const publication = ds.session.replyTargets?.[turnId]?.ownerDmCardPublication;
+  const current = ds.session.ownerDmStreamCard;
+  if (current?.turnId === turnId) {
+    return !(publication?.messageId === current.messageId && publication.withdrawn === true);
+  }
+  return publication !== undefined && publication.withdrawn !== true;
+}
+
+/** Whether this exact personal turn must keep its live card in the owner DM.
+ * This is a routing requirement, independent of the feature toggle and of
+ * whether an owner can currently be resolved. A new Bot-WS group turn has no
+ * per-turn bridge/native-group evidence and instead uses the ordinary
+ * source-group card, unless an exact existing publication proves that its live
+ * card was already emitted to the owner DM before an upgrade.
+ * Missing exact policy on a dedicated personal session stays owner-DM-only:
+ * without that evidence there is no safe source-chat fallback. */
+export function personalSubstituteOwnerDmRequired(
+  ds: DaemonSession,
+  turnId = ds.currentTurnId,
+): boolean {
+  if (!isPersonalSubstituteTurn(ds, turnId)) return false;
+  const policy = turnId ? ds.session.replyTargets?.[turnId]?.substituteOwnerPolicy : undefined;
+  if (policy?.personal !== true) return true;
+  if (hasRetainedPersonalSubstituteOwnerDmCard(ds, turnId)) return true;
+  const chatType = policy.ownerDmCard?.chatType ?? policy.personalBridge?.source?.chatType ?? ds.chatType;
+  return policy.personalBridge !== undefined
+    || chatType === 'p2p'
+    // A native-group marker is session-scoped and can outlive Bot membership.
+    // Frozen per-turn context proves a newer no-bridge Bot-WS group turn; only
+    // legacy records without that evidence need the session-marker fallback.
+    || (policy.ownerDmCard === undefined && ds.session.nativeGroupSubstitute === true);
+}
+
 /** Resolve the only permitted live-card recipient for this exact turn.
  *
  * The per-turn owner must match the current personal policy's single, fully
@@ -83,6 +122,7 @@ export function personalSubstituteOwnerDmTarget(
   ds: DaemonSession,
   turnId = ds.currentTurnId,
 ): PersonalSubstituteOwnerDmTarget | undefined {
+  if (!personalSubstituteOwnerDmRequired(ds, turnId)) return undefined;
   const frozen = personalSubstituteOwnerDmFrozenCard(ds, turnId);
   if (!frozen) return undefined;
   const mode = resolveEffectiveSubstituteMode(ds.larkAppId);
@@ -91,6 +131,29 @@ export function personalSubstituteOwnerDmTarget(
     || !personalSubstituteOwnerDmStreamingCardEnabled(config)) return undefined;
   const owner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
   return owner?.openId === frozen.openId ? frozen : undefined;
+}
+
+/** Resolve the turn recorded for the CURRENT owner-DM card publication.
+ *
+ * This is only a fallback for runtime fields that are absent on an opening or
+ * restored session. A retained publication for a replaced card, or one whose
+ * persisted nonce disagrees with the live card, proves nothing about the
+ * current card and must never lend it a turn. Legacy records without a nonce
+ * retain exact-message matching. */
+export function currentPersonalSubstituteOwnerDmTurnId(ds: DaemonSession): string | undefined {
+  const publication = ds.session.ownerDmStreamCard;
+  if (!publication || publication.messageId !== ds.streamCardId) return undefined;
+  if (publication.nonce !== undefined && publication.nonce !== ds.streamCardNonce) return undefined;
+  return publication.turnId;
+}
+
+/** The durable proof names the current owner-DM message, but its nonce cannot
+ * authenticate the runtime card. Such a card must stay untouched: rendering it
+ * as an ordinary session would expose bearer links and non-owner controls. */
+export function personalSubstituteOwnerDmCardIdentityConflict(ds: DaemonSession): boolean {
+  const publication = ds.session.ownerDmStreamCard;
+  if (!publication || publication.messageId !== ds.streamCardId) return false;
+  return publication.nonce !== undefined && publication.nonce !== ds.streamCardNonce;
 }
 
 /** Owner-DM cards are private control surfaces, not merely private renders.
@@ -107,9 +170,11 @@ export function authorizePersonalSubstituteOwnerDmCardAction(
 ): boolean {
   if (!ds || ds.session.status !== 'active' || !input.operatorOpenId
     || !input.cardMessageId || !input.sessionId || !input.cardNonce) return false;
+  if (personalSubstituteOwnerDmCardIdentityConflict(ds)) return false;
   if (ds.streamCardId !== input.cardMessageId
     || ds.streamCardNonce !== input.cardNonce
     || ds.session.sessionId !== input.sessionId) return false;
-  const turnId = ds.streamCardDisplayTarget?.turnId ?? ds.currentTurnId;
+  const turnId = ds.streamCardDisplayTarget?.turnId ?? ds.currentTurnId
+    ?? currentPersonalSubstituteOwnerDmTurnId(ds);
   return personalSubstituteOwnerDmTarget(ds, turnId)?.openId === input.operatorOpenId;
 }

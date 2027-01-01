@@ -9,6 +9,7 @@ import {
 import {
   isActivePersonalSubstitute,
   evaluatePersonalSubstituteGate,
+  isPersonalSubstituteNativeOwnerColleagueDm,
   isPersonalSubstituteNativeOwnerSender,
   matchPersonalSubstitutePrefix,
   isPersonalSubstituteOwnerSender,
@@ -40,8 +41,7 @@ import {
   botReadOnlySessionRoutingAnchor,
 } from './bot-read-only-admission.js';
 import {
-  legacyPersonalSubstituteOwnerOnlyForScene,
-  personalSubstituteSessionLaneForReadOnly,
+  personalSubstituteSessionLaneForTurn,
   personalSubstituteSessionRoutingAnchor,
 } from './personal-substitute-session-lane.js';
 import { resolveRoutingBotReadOnly } from './bot-read-only-routing.js';
@@ -635,12 +635,24 @@ export function admitPersonalSubstituteInboundMessage(input: {
       return { ok: false, reason: 'ordinary_bot_mention', gate };
     }
     if (!gate.ok) {
-      // Native polling can observe the same bare message before the plugin.
-      // A missing prefix on that copy must not consume the plugin's only try.
-      if ((input.nativeP2p || input.nativeGroup) && gate.reason === 'prefix_required'
+      // Native P2P can observe the same bare DM before the plugin, whose
+      // authenticated bare-DM exception may still admit it. A native-group
+      // prefix rejection releases the in-memory lease too: only Bot WS has
+      // membership proof and may legitimately admit the same authored message
+      // under its relaxed group policy. The native poller persists its own
+      // settlement immediately, while generic bridge groups hit the same gate
+      // and cannot turn this release into execution.
+      // A plugin copy always needs the mention. With requireMention off, native
+      // polling may still admit the same message, so that rejection must not
+      // consume it for whichever copy arrives second.
+      if ((input.nativeGroup && gate.reason === 'prefix_required')
+          || (message.chatType === 'group' && !input.nativeGroup && gate.reason === 'mention_required'
+          && mode.personalSubstitute.requireMention === false
+          && personalSubstituteNativeGroupActive(mode.personalSubstitute))
+          || (input.nativeP2p && gate.reason === 'prefix_required'
           && mode.personalSubstitute.transport === 'platform' && !mode.personalSubstitute.allowExternal
           && personalSubstituteInboundRoute(mode.personalSubstitute, message.chatType) === 'plugin'
-          && !requiresPersonalSubstitutePrefix(mode.personalSubstitute, message.chatType)) {
+          && !requiresPersonalSubstitutePrefix(mode.personalSubstitute, message.chatType))) {
         claim.release();
       } else {
         claim.complete('ignored');
@@ -650,7 +662,19 @@ export function admitPersonalSubstituteInboundMessage(input: {
     const trust = personalSubstituteTrustAdmission(
       mode.personalSubstitute,
       { external: message.isExternal },
-      { ownerSender, scene: message.chatType },
+      {
+        ownerSender,
+        scene: message.chatType,
+        colleagueAudience: input.nativeP2p === true && isPersonalSubstituteNativeOwnerColleagueDm(mode, {
+          chatType: message.chatType,
+          chatId: resolvedChatId,
+          sender: sanitizedSender,
+          bridge: {
+            ...bridgeGateEvidence(message, stripped),
+            nativeP2p: true,
+          },
+        }),
+      },
     );
     if (!trust.allow) {
       claim.complete('ignored');
@@ -746,6 +770,12 @@ export function personalSubstituteInboundLarkEvent(message: ImUserBridgeInboundM
       }),
     },
     __personalSubstituteInbound: true,
+    ...(message.nativeQuotedMessageId ? {
+      __personalSubstituteQuotedMessageId: message.nativeQuotedMessageId,
+    } : {}),
+    ...(message.quotedMessage ? {
+      __personalSubstituteQuotedMessage: { ...message.quotedMessage },
+    } : {}),
   };
 }
 
@@ -923,26 +953,24 @@ export function createPersonalSubstituteInboundDelivery(
       const deliveryTargetMentioned = mentionsBridgeTarget(
         mode, message, directBotMention, unprefixedRequest,
       );
-      const internalPrefixedRequest = mode.personalSubstitute.transport === 'platform'
+      const internalPrefixedRequest = (mode.personalSubstitute.transport === 'platform' || message.chatType === 'group')
         && admission.gate.explicitPrefix && !!prefix?.text
         && message.isExternal === false
         && !message.forwarded && !message.hasAttachments
         && message.sender.senderType === 'user'
-        && (!nativeGroup || deliveryTargetMentioned)
         && (nativeP2p || message.chatType === 'group' || !!message.ownerSelfChat || !!message.p2pPeer);
-      const externalNativePrefixedRequest = nativeGroup === true
+      const externalGroupPrefixedRequest = message.chatType === 'group'
         && message.isExternal === true
         && mode.personalSubstitute.allowExternal === true
         && admission.gate.explicitPrefix && !!prefix?.text
         && !message.forwarded && !message.hasAttachments
-        && message.sender.senderType === 'user'
-        && deliveryTargetMentioned;
+        && message.sender.senderType === 'user';
       const prefixedRequest = internalPrefixedRequest
         || (peerAttestedExternalDm && mode.personalSubstitute.allowExternal === true
           && admission.gate.explicitPrefix && !!prefix?.text
           && !message.forwarded && !message.hasAttachments
           && message.sender.senderType === 'user')
-        || externalNativePrefixedRequest;
+        || externalGroupPrefixedRequest;
       const verifiedRequest = prefixedRequest || unprefixedRequest;
       const reactionPluginId = verifiedRequest ? context?.pluginId : undefined;
       // Keep the full event through every daemon routing/classification pass.
@@ -950,9 +978,8 @@ export function createPersonalSubstituteInboundDelivery(
       const data = personalSubstituteInboundLarkEvent(message);
       const { scope, anchor } = admission.replyPlan;
       const topic = scope === 'thread';
-      const sessionLane = personalSubstituteSessionLaneForReadOnly(
-        admission.readOnly,
-        legacyPersonalSubstituteOwnerOnlyForScene(mode.personalSubstitute, message.chatType),
+      const sessionLane = personalSubstituteSessionLaneForTurn(
+        admission.readOnly, mode.personalSubstitute, message.chatType,
       );
       const personalRoutingAnchor = personalSubstituteSessionRoutingAnchor(anchor, sessionLane);
       const targetName = nonEmptyId(target.name);
@@ -1006,7 +1033,7 @@ export function createPersonalSubstituteInboundDelivery(
           bridge: {
             ...bridgeGateEvidence(message, gateText),
             ...(prefixedRequest ? { prefixedRequest: true as const } : {}),
-            ...(externalNativePrefixedRequest ? { externalPrefixedRequest: true as const } : {}),
+            ...(externalGroupPrefixedRequest ? { externalPrefixedRequest: true as const } : {}),
             ...(unprefixedRequest ? { unprefixedRequest: true as const } : {}),
             ...(reactionPluginId ? { reactionPluginId } : {}),
             ...(message.chatName ? { chatName: message.chatName } : {}),

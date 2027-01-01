@@ -856,9 +856,47 @@ function quotaPercent(value: unknown): number | undefined {
   return isNonNegativeFinite(value) ? Math.min(100, Math.round(value)) : undefined;
 }
 
+/** Compact countdown to a future quota reset deadline (e.g. `<1m`, `42m`, `4h17m`, `2d3h`).
+ *  Returns undefined for missing, non-finite, or already-elapsed deadlines. */
+export function formatQuotaResetCountdown(
+  resetsAtMs: number | undefined,
+  nowMs: number = Date.now(),
+): string | undefined {
+  if (typeof resetsAtMs !== 'number' || !Number.isFinite(resetsAtMs) || !Number.isFinite(nowMs)) return undefined;
+  const diffMs = resetsAtMs - nowMs;
+  if (diffMs <= 0) return undefined;
+  if (diffMs < 60_000) return '<1m';
+  const totalMinutes = Math.ceil(diffMs / 60_000);
+  if (totalMinutes < 60) return `${totalMinutes}m`;
+  const totalHours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  if (totalHours < 24) return mins > 0 ? `${totalHours}h${mins}m` : `${totalHours}h`;
+  const days = Math.floor(totalHours / 24);
+  const hours = totalHours % 24;
+  return hours > 0 ? `${days}d${hours}h` : `${days}d`;
+}
+
+function formatQuotaBucket(
+  label: string,
+  usedPercent: number,
+  opts: { remaining: boolean; resetText?: string; locale?: Locale },
+): string {
+  const pctText = opts.remaining
+    ? t('card.usage.quota_remaining', { pct: Math.max(0, Math.min(100, 100 - usedPercent)) }, opts.locale)
+    : `${usedPercent}%`;
+  return opts.resetText ? `${label} ${pctText} (${opts.resetText})` : `${label} ${pctText}`;
+}
+
 interface CardUsageFooterParts {
   context?: string;
   quota?: string;
+  quotaRemaining?: string;
+  quota5hPct?: string;
+  quota5hRemainingPct?: string;
+  quota5hReset?: string;
+  quota7dPct?: string;
+  quota7dRemainingPct?: string;
+  quota7dReset?: string;
   credits?: string;
   cost?: string;
   extension?: string;
@@ -875,7 +913,13 @@ function cardUsageFooterParts(
   usage: CardUsageSnapshot,
   locale?: Locale,
   variant: 'footer' | 'streaming' = 'footer',
-  opts?: { compactHintThreshold?: number; includeTokens?: boolean },
+  opts?: {
+    compactHintThreshold?: number;
+    includeTokens?: boolean;
+    showQuotaRemaining?: boolean;
+    includeQuotaReset?: boolean;
+    nowMs?: number;
+  },
 ): CardUsageFooterParts {
   const out: CardUsageFooterParts = {};
   const quota = usage.quota ?? undefined;
@@ -933,12 +977,37 @@ function cardUsageFooterParts(
   // 它比 Token 累计更值得占 footer 的位置（用户关心的是「还能跑多久」）。
   // 窗口已滚动的桶在读取端已被丢弃（readStatuslineSnapshot），这里只看是否有值。
   if (quota) {
+    const nowMs = opts?.nowMs ?? Date.now();
+    const showRemaining = opts?.showQuotaRemaining === true;
+    const includeReset = opts?.includeQuotaReset === true;
     const quotaParts: string[] = [];
+    const remainingParts: string[] = [];
     const fiveHour = quotaPercent(quota.fiveHourPercent);
-    if (fiveHour !== undefined) quotaParts.push(`${t('card.usage.quota_5h', undefined, locale)} ${fiveHour}%`);
+    if (fiveHour !== undefined) {
+      const label5h = t('card.usage.quota_5h', undefined, locale);
+      const reset5h = formatQuotaResetCountdown(quota.fiveHourResetsAtMs, nowMs);
+      out.quota5hPct = `${fiveHour}%`;
+      out.quota5hRemainingPct = `${Math.max(0, Math.min(100, 100 - fiveHour))}%`;
+      if (reset5h) out.quota5hReset = reset5h;
+      const resetArg = includeReset ? reset5h : undefined;
+      quotaParts.push(formatQuotaBucket(label5h, fiveHour, { remaining: showRemaining, resetText: resetArg, locale }));
+      remainingParts.push(formatQuotaBucket(label5h, fiveHour, { remaining: true, resetText: resetArg, locale }));
+    }
     const sevenDay = quotaPercent(quota.sevenDayPercent);
-    if (sevenDay !== undefined) quotaParts.push(`${t('card.usage.quota_7d', undefined, locale)} ${sevenDay}%`);
-    if (quotaParts.length > 0) out.quota = quotaParts.join(' · ');
+    if (sevenDay !== undefined) {
+      const label7d = t('card.usage.quota_7d', undefined, locale);
+      const reset7d = formatQuotaResetCountdown(quota.sevenDayResetsAtMs, nowMs);
+      out.quota7dPct = `${sevenDay}%`;
+      out.quota7dRemainingPct = `${Math.max(0, Math.min(100, 100 - sevenDay))}%`;
+      if (reset7d) out.quota7dReset = reset7d;
+      const resetArg = includeReset ? reset7d : undefined;
+      quotaParts.push(formatQuotaBucket(label7d, sevenDay, { remaining: showRemaining, resetText: resetArg, locale }));
+      remainingParts.push(formatQuotaBucket(label7d, sevenDay, { remaining: true, resetText: resetArg, locale }));
+    }
+    if (quotaParts.length > 0) {
+      out.quota = quotaParts.join(' · ');
+      out.quotaRemaining = remainingParts.join(' · ');
+    }
   }
   if (isNonNegativeFinite(usage.credits) && usage.credits > 0) {
     const formattedCredits = usage.credits.toFixed(2);
@@ -1022,7 +1091,13 @@ export function cardUsageFooterSegment(
   usage: CardUsageSnapshot,
   locale?: Locale,
   variant: 'footer' | 'streaming' = 'footer',
-  opts?: { compactHintThreshold?: number; includeTokens?: boolean },
+  opts?: {
+    compactHintThreshold?: number;
+    includeTokens?: boolean;
+    showQuotaRemaining?: boolean;
+    includeQuotaReset?: boolean;
+    nowMs?: number;
+  },
 ): string | null {
   const p = cardUsageFooterParts(usage, locale, variant, opts);
   const parts = [
@@ -1292,11 +1367,16 @@ export function buildReplyCardFooter(opts: {
   const traceText = rawBrandSeg && policy.console && traceUrl
     ? `[${t('card.reply_trace', undefined, opts.locale)}](${traceUrl})`
     : null;
+  const footerUsageOpts = {
+    includeTokens: policy.tokens,
+    showQuotaRemaining: policy.quotaRemaining,
+    includeQuotaReset: policy.quotaReset,
+  };
   const usageParts = opts.usage && policy.usage
-    ? cardUsageFooterParts(opts.usage, opts.locale, 'footer', { includeTokens: policy.tokens })
+    ? cardUsageFooterParts(opts.usage, opts.locale, 'footer', footerUsageOpts)
     : undefined;
   const usageSeg = opts.usage && policy.usage
-    ? cardUsageFooterSegment(opts.usage, opts.locale, 'footer', { includeTokens: policy.tokens })
+    ? cardUsageFooterSegment(opts.usage, opts.locale, 'footer', footerUsageOpts)
     : null;
   const runtimeSeg = opts.usage && policy.model
     ? cardUsageRuntimeSegment(opts.usage, opts.locale, { showEffortSource: policy.effortSource, compact: policy.compact })
@@ -1344,6 +1424,13 @@ export function buildReplyCardFooter(opts: {
       usage: usageSeg,
       context: usageParts?.context,
       quota: usageParts?.quota,
+      quotaRemaining: usageParts?.quotaRemaining,
+      quota5hPct: usageParts?.quota5hPct,
+      quota5hRemainingPct: usageParts?.quota5hRemainingPct,
+      quota5hReset: usageParts?.quota5hReset,
+      quota7dPct: usageParts?.quota7dPct,
+      quota7dRemainingPct: usageParts?.quota7dRemainingPct,
+      quota7dReset: usageParts?.quota7dReset,
       credits: usageParts?.credits,
       cost: usageParts?.cost,
       tokens: usageParts?.tokens,

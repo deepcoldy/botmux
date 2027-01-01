@@ -188,6 +188,7 @@ import { sessionReasoningControl, updateCodexAppEffort, updateCodexCliEffort, to
 import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.js';
 import {
   authorizePersonalSubstituteOwnerDmCardAction,
+  currentPersonalSubstituteOwnerDmTurnId,
   PERSONAL_SUBSTITUTE_OWNER_DM_ACTION_MARKER,
 } from '../../core/personal-substitute-owner-dm-card.js';
 import { cancelQuotaFallbackChainSwitch } from '../../core/quota-fallback-switch-cancel.js';
@@ -220,6 +221,7 @@ import { activeSessionKey, sessionKey, sessionAnchorId, runtimeSessionAnchorId, 
 import type { DaemonSession } from '../../core/types.js';
 import { readPrincipalLaneTurnBinding } from '../../core/principal-lane-turn.js';
 import { buildTerminalUrl, platformTerminalReadEntryActive } from '../../core/terminal-url.js';
+import { ownerDmCardTerminalUrlFor, personalOwnerDmSsoTerminalUrl } from '../../core/owner-dm-terminal-url.js';
 import { nativeSessionWebLink } from '../../core/native-session-web.js';
 import { sendableCardLink } from './local-address-context.js';
 import type { ProjectInfo } from '../../services/project-scanner.js';
@@ -273,6 +275,7 @@ import { resolveEffectiveSubstituteMode } from '../../core/personal-substitute-r
 import { blocksAdoptRestart, cardAdoptMode, isSharedAdoptSession } from '../../core/shared-adopt.js';
 import { cancelQueuedWorkerTurn } from '../../core/worker-pool.js';
 import { codexAppFollowUpModeState } from '../../core/trusted-session-controller.js';
+import { GUEST_APPROVAL_ACTION } from './guest-approval-card.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────
 
@@ -309,6 +312,8 @@ export interface CardHandlerDeps {
   /** Provider-neutral external actor authorization cards. */
   externalAuthorizationCardAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
   secretaryReviewAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
+  /** Owner's answer to a guest's tool call (core/guest-guard); checks the operator itself. */
+  guestApprovalAction?: (data: CardActionData, larkAppId: string) => unknown;
   /** 授权成功后重放之前被拦截的消息，让用户无需再 @ 一遍。 */
   replayGrantedMessage?: (data: any, larkAppId: string) => void;
   /** Durable/awaitable bot-round held message replay (primary enqueues into Durable Inbox; standalone awaits processMessageEvent and returns explicit admission outcome). */
@@ -1802,7 +1807,7 @@ export async function commitRepoSelection(
           dirLabel,
           current.chatType,
           current.scope,
-          { source: 'ordinary-feishu' },
+          { source: 'ordinary-feishu', replaces: oldSession },
         );
         current.session = session;
         current.lastUserPrompt = undefined;
@@ -2610,6 +2615,7 @@ function cardClickTurnToastKey(reason: string): string {
     case 'handled': return 'card.click_turn.handled';
     case 'principal_lane': return 'card.click_turn.principal_lane';
     case 'cross_principal': return 'card.click_turn.cross_principal';
+    case 'owner_session': return 'card.click_turn.owner_session';
     case 'assistant_group': return 'card.click_turn.assistant_group';
     default: return 'card.click_turn.rejected';
   }
@@ -2813,6 +2819,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
 
   if (value?.action === 'secretary_review' && deps.secretaryReviewAction && larkAppId) {
     return deps.secretaryReviewAction(data, larkAppId);
+  }
+  if (value?.action === GUEST_APPROVAL_ACTION && deps.guestApprovalAction && larkAppId) {
+    return deps.guestApprovalAction(data, larkAppId);
   }
   if (value?.action?.startsWith('external_actor_authorization_') && deps.externalAuthorizationCardAction && larkAppId) {
     return deps.externalAuthorizationCardAction(data, larkAppId);
@@ -3813,7 +3822,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           'stale_next_step', 'expired', 'blocked', 'not_allowed', 'grant_blocked',
           'chat_mismatch', 'quota_denied', 'session_not_found', 'working_dir_mismatch',
           'working_dir_required', 'working_dir_missing', 'chat_type_mismatch',
-          'principal_lane', 'cross_principal', 'assistant_group',
+          'principal_lane', 'cross_principal', 'owner_session', 'assistant_group',
         ]);
         const failureReason = failed && result && typeof result === 'object' && 'reason' in result
           ? String(result.reason) : undefined;
@@ -6584,13 +6593,23 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
                   staleCardId,
                   (cardJson, uuid) => sessionReply(rootId, cardJson, 'interactive', undefined, uuid ? { uuid } : undefined),
                 );
-                if (reconciled.status !== 'committed') return;
+                // A real lifecycle race still owns silence. A preserved owner-DM
+                // card instead means resumeSession already succeeded: acknowledge
+                // that recovery without claiming a public repost or withdrawal.
+                if (reconciled.status === 'superseded') return;
                 if (resumeMsg) {
                   await deliverEphemeralOrReply(resumedDs, operatorOpenId, resumeMsg, 'text', () => sessionReply(rootId, resumeMsg));
                 }
                 // 日志措辞要反映是否真的发了文本回执：仅普通恢复且开关开启时 resumeMsg
                 // 为 undefined（静默）；默认回执、新会话提醒、远端进度仍会发文本。
                 const receiptSuffix = resumeMsg ? ' + text' : '';
+                if (reconciled.status === 'preserved') {
+                  logger.info(
+                    `[${targetSessionId.substring(0, 8)}] Resumed via card button `
+                    + `(owner-DM card preserved after identity conflict${receiptSuffix})`,
+                  );
+                  return;
+                }
                 logger.info(
                   `[${targetSessionId.substring(0, 8)}] Resumed via card button `
                   + (reconciled.reposted
@@ -6771,7 +6790,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
 
       let cardJson: string | undefined;
       if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL && workerHasInitialized(ds)) {
-        const readUrl = liveReadableTerminalUrlFor(ds);
+        const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
         const cardTitle = resolveStreamingCardTitle(
           ds.session,
           ds.currentTurnTitle,
@@ -7388,13 +7407,15 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const locDs = localeForBot(ds.larkAppId);
       const native = nativeSessionWebLink(ds);
       if (authorizedPersonalOwnerDmAction) {
-        const turnId = ds.streamCardDisplayTarget?.turnId ?? ds.currentTurnId;
-        const ssoUrl = !native && !ds.riffAccessUrl && sessionSupportsWebTerminal(ds)
-          && platformTerminalReadEntryActive() && turnId
-          && ds.session.replyTargets?.[turnId]?.substituteOwnerPolicy?.personalOwner?.unionId
-          ? buildPlatformDashboardLoginUrl(
-              `/s/${encodeURIComponent(ds.session.sessionId)}?twinTurn=${encodeURIComponent(turnId)}`,
-            )
+        const turnId = ds.streamCardDisplayTarget?.turnId ?? ds.currentTurnId
+          ?? currentPersonalSubstituteOwnerDmTurnId(ds);
+        // Strict SSO-only resolver: this legacy callback cannot fall back to a
+        // bearer URL. It also needs the same session-level route witness as a
+        // frozen card; otherwise reply "not ready" instead of issuing a link to
+        // the proxy's NOT FOUND page. New owner-DM cards hide this entry when
+        // either SSO or readiness is unavailable.
+        const ssoUrl = readableTerminalUrlFor(ds)
+          ? personalOwnerDmSsoTerminalUrl(ds, turnId)
           : undefined;
         if (ssoUrl) {
           const cardJson = JSON.stringify({
@@ -7595,7 +7616,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         opts: { canReceiveFreshFrame: boolean; serviceTierBadge: string | undefined; idleLabel: ReturnType<typeof streamCardLabel> },
       ): { cardJson: string; unavailable: boolean } => {
         const effectiveCliId = sessionCliId(ds);
-        const readUrl = liveReadableTerminalUrlFor(ds);
+        const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
         const turnTitle = resolveStreamingCardTitle(
           ds.session,
           ds.currentTurnTitle,
@@ -7905,7 +7926,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // fresh screenshot PATCH (~1s).
       if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL && workerHasInitialized(ds)) {
         const effectiveCliId = sessionCliId(ds);
-        const readUrl = liveReadableTerminalUrlFor(ds);
+        const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
         const turnTitle = resolveStreamingCardTitle(
           ds.session,
           ds.currentTurnTitle,
@@ -8108,7 +8129,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // 唯一差异是 status 参数传 'interrupted' 而非 ds.lastScreenStatus。
       if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL && workerHasInitialized(ds)) {
         const effectiveCliId = sessionCliId(ds);
-        const readUrl = liveReadableTerminalUrlFor(ds);
+        const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
         const turnTitle = resolveStreamingCardTitle(
           ds.session,
           ds.currentTurnTitle,
@@ -8710,7 +8731,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       }
       if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL && workerHasInitialized(ds)) {
         const effectiveCliId = sessionCliId(ds);
-        const readUrl = liveReadableTerminalUrlFor(ds);
+        const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
         const turnTitle = resolveStreamingCardTitle(
           ds.session,
           ds.currentTurnTitle,

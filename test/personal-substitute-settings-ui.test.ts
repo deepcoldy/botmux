@@ -1329,10 +1329,38 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(dmInput.props.disabled).toBe(false);
     expect(groupInput.parent.findAllByType('small')).toHaveLength(0);
 
+    // Relaxing the Bot-WS preference exposes the native-group fail-closed hint;
+    // restoring the requirement hides it again without changing the saved shape.
+    act(() => groupInput.props.onChange({ currentTarget: { checked: false } }));
+    expect(groupInput.parent.findAllByType('small')).toHaveLength(1);
+    act(() => groupInput.props.onChange({ currentTarget: { checked: true } }));
+    expect(groupInput.parent.findAllByType('small')).toHaveLength(0);
+
     await act(async () => save.props.onClick());
     expect(onSave.mock.calls[1][0]).toMatchObject({
       groupTriggerPrefixes: ['/ai'], dmTriggerPrefixes: ['/ai'],
     });
+  });
+
+  it.each([
+    { label: 'native groups on the default inbound', patch: {}, locked: false },
+    { label: 'native groups beside the plugin', patch: { inboundTransport: 'auto' }, locked: false },
+    { label: 'plugin-only groups', patch: { inboundTransport: 'plugin' }, locked: true },
+  ])('lets the mention switch follow the saved choice: $label', async ({ patch, locked }) => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => String(url).includes('platform-status')
+      ? platformResponse() : bridgeResponse([])));
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true, targetBotAppId: 'cli_self', transport: 'platform', enableGroup: true,
+      groupTriggerPrefixes: ['/bot'], groupRequirePrefix: false, requireMention: false,
+      targets: [{ openId: 'ou_owner', unionId: 'on_owner' }], ...patch,
+    }));
+    const mention = () => renderer.root.findByProps({ 'data-action': 'personal-substitute-require-mention' });
+    expect(mention().props).toMatchObject({ disabled: locked, checked: locked });
+    if (locked) return;
+    act(() => mention().props.onChange({ currentTarget: { checked: true } }));
+    expect(mention().props.checked).toBe(true);
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
+    expect(onSave.mock.calls.at(-1)![0]).toMatchObject({ requireMention: true });
   });
 
   it('requires a fixed echo marker for bare plugin DMs in both the editor and strict configuration', async () => {
@@ -1609,7 +1637,7 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(summary).not.toContain('/ai');
   });
 
-  it.each(['off', 'readonly'] as const)('shows exactly one $mode target-Bot policy with a security deep link while advanced is mounted', async mode => {
+  it.each(['off', 'guarded', 'readonly'] as const)('shows exactly one $mode target-Bot policy with a security deep link while advanced is mounted', async mode => {
     vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
     const { renderer } = await mountEditor(value({
       targets: [{ openId: 'ou_owner' }],
@@ -1696,6 +1724,22 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(save.props.disabled).toBe(false);
     await act(async () => save.props.onClick());
     expect(onSave).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])('saves a target whose Bot asks for approval when its CLI can be guarded (%s)', async supported => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true, targets: [{ openId: 'ou_owner' }],
+      botOptions: [{ larkAppId: 'cli_target', cliId: 'codex', readOnlySupported: false, guestGuardSupported: supported,
+        guestToolPolicy: { mode: 'guarded', source: 'configured' } }],
+    }));
+    act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-signature' }).props.onChange({ currentTarget: { value: '— owner' } }));
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation'])
+      .toBe(supported ? 'valid' : 'guestGuard');
+    const save = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
+    expect(save.props.disabled).toBe(!supported);
+    if (supported) await act(async () => save.props.onClick());
+    expect(onSave).toHaveBeenCalledTimes(supported ? 1 : 0);
   });
 
   it('localizes access-expansion settings save failures in both supported languages', () => {

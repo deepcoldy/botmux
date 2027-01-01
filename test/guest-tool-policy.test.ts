@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   applyGuestToolPolicyToPersonalSubstitute,
+  GUEST_TOOL_POLICIES,
   guestToolPolicyChangeRequiresConfirmation,
   normalizeGuestToolPolicy,
   resolveGuestToolPolicy,
@@ -36,8 +37,8 @@ function bot(policy?: GuestToolPolicy, sandbox: BotConfig['sandbox'] = false) {
 }
 
 describe('Bot guest tool policy compatibility', () => {
-  it('accepts two current modes and fails closed when reading retired tiered config', () => {
-    expect(['off', 'readonly'].map(normalizeGuestToolPolicy)).toEqual(['off', 'readonly']);
+  it('accepts the current modes and fails closed when reading retired tiered config', () => {
+    for (const mode of GUEST_TOOL_POLICIES) expect(normalizeGuestToolPolicy(mode)).toBe(mode);
     expect(normalizeGuestToolPolicy('tiered')).toBe('readonly');
     expect(normalizeGuestToolPolicy(undefined)).toBeUndefined();
     expect(() => normalizeGuestToolPolicy('tiered', { rejectLegacyTiered: true })).toThrow('removed');
@@ -86,7 +87,7 @@ describe('Bot guest tool policy compatibility', () => {
 
   it('uses only an explicit Bot value to supersede legacy fields, never an absent one', () => {
     const legacyTiered = { ...personal(), tieredAccessEnabled: true };
-    for (const mode of ['off', 'readonly'] as const) {
+    for (const mode of GUEST_TOOL_POLICIES) {
       expect(resolveGuestToolPolicy(bot(mode, 'readonly'), legacyTiered)).toEqual({ mode, source: 'configured' });
     }
     expect(resolveGuestToolPolicy(bot(), { ...legacyTiered, targetBotAppId: 'cli_other' }))
@@ -105,23 +106,24 @@ describe('Bot guest tool policy compatibility', () => {
 
   it('projects an explicit Bot policy onto an unmigrated per-Bot substitute mode', () => {
     const perBot = { enabled: true, replyAsOwner: true, readOnlyTools: true, targets: [owner] };
-    for (const mode of ['off', 'readonly'] as const) {
+    for (const mode of GUEST_TOOL_POLICIES) {
       const effective = composeEffectiveSubstituteMode(appId, perBot, undefined, bot(mode));
       expect(effective).toMatchObject({ replyAsOwner: true, readOnlyTools: mode !== 'off' });
     }
   });
 
-  it('requires informed consent only for a transition to unrestricted tools', () => {
-    expect(guestToolPolicyChangeRequiresConfirmation('readonly', 'off')).toBe(true);
-    expect(guestToolPolicyChangeRequiresConfirmation('readonly', 'readonly')).toBe(false);
-    expect(guestToolPolicyChangeRequiresConfirmation('off', 'readonly')).toBe(false);
-    expect(guestToolPolicyChangeRequiresConfirmation('off', 'off')).toBe(false);
+  it('requires informed consent exactly for a step that gives visitors more', () => {
+    const strictestFirst = ['readonly', 'guarded', 'off'] as const;
+    strictestFirst.forEach((before, from) => strictestFirst.forEach((after, to) => {
+      expect(guestToolPolicyChangeRequiresConfirmation(before, after), `${before} -> ${after}`).toBe(to > from);
+    }));
   });
 });
 
 describe('AI Twin inheritance of the Bot policy', () => {
   it.each([
     { mode: 'off', readOnly: false },
+    { mode: 'guarded', readOnly: true },
     { mode: 'readonly', readOnly: true },
   ] as const)('projects $mode into the ordinary runtime gates', ({ mode, readOnly }) => {
     const projected = applyGuestToolPolicyToPersonalSubstitute(personal({ readOnlyTools: !readOnly }), bot(mode));

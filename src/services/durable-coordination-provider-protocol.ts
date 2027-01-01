@@ -364,7 +364,8 @@ export function validateDurableCoordinationProviderResult(
     case 'readInboxOrderingKey': {
       const item = record(value);
       valid = value === null || (!!item
-        && (item.orderingKey === null || typeof item.orderingKey === 'string'));
+        && (item.orderingKey === null || typeof item.orderingKey === 'string')
+        && (item.partitionKey === undefined || nonempty(item.partitionKey)));
       break;
     }
     case 'readInboxStatus': {

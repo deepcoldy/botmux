@@ -511,6 +511,21 @@ jobs:
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode == 'targeted-empty'
         run: echo "[vitest-targeted] 0 allowlist files affected (all targeted non-allowlist unit tests run in bun-test); fast-passing shard ${{ matrix.shard }}/2."
 
+      # Bun runs every unit test since the Vitest-only allowlist became empty. Installing
+      # and building here would then only precede a run of zero files. The list is read
+      # from the tested tree, so the first entry added to it brings the whole leg back;
+      # scripts/run-bun-tests.mjs refuses a list that differs from what Bun really skips.
+      - name: Count Vitest-only test files
+        id: vitest-only
+        if: steps.pr-gate.outputs.docs_only != 'true'
+        run: |
+          set -euo pipefail
+          count="$(node -e 'const list = JSON.parse(require("node:fs").readFileSync("test/vitest-only-allowlist.json", "utf8")); if (!Array.isArray(list)) throw new Error("not an array"); console.log(list.length)')"
+          if [ "$count" = 0 ]; then
+            echo "empty=true" >> "$GITHUB_OUTPUT"
+            echo "[vitest-only] 0 files; shard ${{ matrix.shard }}/2 has nothing to run (bun-test covers every unit test)."
+          fi
+
       # dsh 沙盒、linux-isolation 等集成用例要在 runner 上真跑 bwrap(含 bwrap
       # 里再起 bwrap 的嵌套形态)。各镜像要补的系统设置(放开
       # apparmor_restrict_unprivileged_userns、24.04 预装 bubblewrap、26.04 卸掉
@@ -519,7 +534,7 @@ jobs:
       # ::warning:: 注解。整步 best-effort,不阻塞:测试侧有运行时探测 gate,
       # 跑不了会 loud skip。
       - name: Enable bwrap sandbox for integration tests (best-effort)
-        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1)
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.vitest-only.outputs.empty != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1)
         env:
           VITEST_MODE: ${{ steps.pr-gate.outputs.vitest_mode }}
         run: |
@@ -532,12 +547,12 @@ jobs:
           bash scripts/ci-enable-bwrap.sh
 
       - uses: ./.github/actions/setup-bun
-        if: (steps.pr-gate.outputs.docs_only == 'true' && matrix.shard == 1) || (steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1))
+        if: (steps.pr-gate.outputs.docs_only == 'true' && matrix.shard == 1) || (steps.pr-gate.outputs.docs_only != 'true' && steps.vitest-only.outputs.empty != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1))
         with:
           bun-version: 1.5.0
-      - if: (steps.pr-gate.outputs.docs_only == 'true' && matrix.shard == 1) || (steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1))
+      - if: (steps.pr-gate.outputs.docs_only == 'true' && matrix.shard == 1) || (steps.pr-gate.outputs.docs_only != 'true' && steps.vitest-only.outputs.empty != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1))
         run: node scripts/ci-net-retry.mjs bun install --frozen-lockfile
-      - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1)
+      - if: steps.pr-gate.outputs.docs_only != 'true' && steps.vitest-only.outputs.empty != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty' && (steps.pr-gate.outputs.vitest_mode != 'targeted' || matrix.shard == 1)
         run: bun run build
       - name: Doc consistency tests (docs-only fast-path)
         if: steps.pr-gate.outputs.docs_only == 'true' && matrix.shard == 1
@@ -551,7 +566,7 @@ jobs:
       # Once that allowlist reaches [], full mode still keeps both required
       # matrix shards green instead of failing with "No test files found".
       - name: Unit tests (shard ${{ matrix.shard }}/2)
-        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty'
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.vitest-only.outputs.empty != 'true' && steps.pr-gate.outputs.vitest_mode != 'targeted' && steps.pr-gate.outputs.vitest_mode != 'targeted-empty'
         env:
           BOTMUX_VITEST_ALLOWLIST_ONLY: "1"
         # The self-hosted slots are 32-core hosts with each slot pinned to 8
@@ -829,6 +844,34 @@ jobs:
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode == 'targeted' && matrix.shard != 1
         run: echo "[bun-targeted] Skipping Bun shard ${{ matrix.shard }}/12 (affected non-allowlist tests + runtime canaries run in shard 1/12)."
 
+      # guest-guard-shell-policy deliberately exercises real ripgrep: its invert
+      # and ignore-file behavior is the contract under test. ubuntu-26.04 hosted
+      # images do not ship rg; the ENOENT fallback is not an equivalent test of
+      # that contract (#7061). Install only on disposable hosted VMs. Persistent
+      # self-hosted runners must be provisioned separately and fail here with an
+      # actionable error instead of mutating a shared host or failing three
+      # unrelated-looking assertions later.
+      - name: Ensure ripgrep for guest-guard search tests
+        if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
+        run: |
+          set -euo pipefail
+          # `rg --version` also catches a present-but-unusable binary, unlike a
+          # PATH lookup alone.
+          if rg --version >/dev/null 2>&1; then
+            exit 0
+          fi
+          if [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]; then
+            echo "::error title=ripgrep unavailable::guest-guard tests require rg on PATH; preinstall ripgrep on persistent self-hosted runners (CI jobs never install packages on shared hosts)."
+            exit 1
+          fi
+          # A partial index download makes plain `apt-get update` exit 0, which
+          # would bypass ci-net-retry and leave install on stale indexes. Make any
+          # index error fatal; disable apt's own retries/timeouts so the wrapper
+          # owns bounded retries (same flags as sandbox-network.yml).
+          node scripts/ci-net-retry.mjs sudo -n apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o APT::Update::Error-Mode=any update
+          node scripts/ci-net-retry.mjs sudo -n apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y ripgrep
+          rg --version >/dev/null
+
       # Same step as the `test` job above (it moved there with the 3-way unit
       # shard, #1288), repeated because jobs share no filesystem. WITHOUT IT this
       # leg is a runner lottery: `prepareDirectSandbox()`
@@ -863,8 +906,9 @@ jobs:
       #
       # This job is a blocking gate; if this self-check fails the suite result
       # below is meaningless, so it runs first and its failure is the one worth
-      # reading.
-      - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && (steps.pr-gate.outputs.bun_mode != 'targeted' || matrix.shard == 1)
+      # reading. Every shard runs the same revision's runner, so one shard checks it
+      # for all: `bun-test` needs every shard green.
+      - if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'skip' && matrix.shard == 1
         run: bun run test:bun:self-check
       - name: Bun targeted tests (changed tests + runtime canaries)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode == 'targeted' && matrix.shard == 1

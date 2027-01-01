@@ -399,9 +399,10 @@ describe('quota fallback chain switch', () => {
   });
 
   it('restores the previous CLI and reports the failure when the new CLI cannot start', async () => {
-    forkWorkerMock.mockImplementation(() => false);
+    // The launch may have decided the sandbox for the new CLI before it failed.
+    forkWorkerMock.mockImplementation((ds: DaemonSession) => { ds.session.sandbox = true; return false; });
     const compactRoleReceipt = { cliId: 'claude-code', nativeId: 'claude-native-1', count: 4 };
-    const ds = makeDs({}, { compactRoleReceipt });
+    const ds = makeDs({}, { compactRoleReceipt, sandbox: false });
     activeDs = ds;
     const { reply, fallThrough, args } = trigger(ds);
     expect(startQuotaFallbackChainSwitch(ds, args)).toBe(true);
@@ -410,6 +411,7 @@ describe('quota fallback chain switch', () => {
     expect(killWorkerMock).toHaveBeenCalledTimes(1);
     expect(ds.session).toMatchObject({ cliId: 'claude-code', cliSessionId: 'claude-native-1', model: 'claude-opus-5-5' });
     expect(ds.session.compactRoleReceipt).toEqual(compactRoleReceipt);
+    expect(ds.session.sandbox).toBe(false);
     expect(ds.session.cliLaunchSnapshot).toBeUndefined();
     expect(ds.session.quotaFallback).toBeUndefined();
     expect(ds.session.failedTurnRecovery).toBeUndefined();

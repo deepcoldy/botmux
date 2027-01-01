@@ -28,6 +28,7 @@ import {
   buildReplyCardFooter,
   brandFooterSegment,
   cardUsageFooterSegment,
+  formatQuotaResetCountdown,
   cardUsageRuntimeSegment,
   contextOverCompactThreshold,
   contextSharingSegment,
@@ -2502,6 +2503,75 @@ describe('cardUsageFooterSegment — Claude Code statusline quota (ctx / 5h / 7d
     expect(cardUsageFooterSegment(withStaleTranscript, 'zh', 'footer')).toBe('ctx 4.1K');
     expect(cardUsageFooterSegment(withStaleTranscript, 'zh', 'streaming')).toBe('ctx 4.1K');
     expect(contextOverCompactThreshold(withStaleTranscript, 20)).toBe(false);
+  });
+
+  it('formats compact quota reset countdowns cleanly across boundaries and drops invalid/elapsed timestamps', () => {
+    const now = 1_800_000_000_000;
+    expect(formatQuotaResetCountdown(undefined, now)).toBeUndefined();
+    expect(formatQuotaResetCountdown(Number.NaN, now)).toBeUndefined();
+    expect(formatQuotaResetCountdown(now, now)).toBeUndefined();
+    expect(formatQuotaResetCountdown(now - 10_000, now)).toBeUndefined();
+    expect(formatQuotaResetCountdown(now + 30_000, now)).toBe('<1m');
+    expect(formatQuotaResetCountdown(now + 60_000, now)).toBe('1m');
+    expect(formatQuotaResetCountdown(now + 42 * 60_000, now)).toBe('42m');
+    expect(formatQuotaResetCountdown(now + 60 * 60_000, now)).toBe('1h');
+    expect(formatQuotaResetCountdown(now + (4 * 60 + 17) * 60_000, now)).toBe('4h17m');
+    expect(formatQuotaResetCountdown(now + (2 * 24 * 60 + 30) * 60_000, now)).toBe('2d');
+    expect(formatQuotaResetCountdown(now + (3 * 24 + 23) * 3_600_000, now)).toBe('3d23h');
+  });
+
+  it('supports opt-in remaining percentage and reset countdown without changing default footer output', () => {
+    const now = 1_800_000_000_000;
+    const usage = {
+      context: null,
+      tokens: null,
+      quota: {
+        contextPercent: 23,
+        fiveHourPercent: 2,
+        fiveHourResetsAtMs: now + (4 * 60 + 17) * 60_000,
+        sevenDayPercent: 83,
+        sevenDayResetsAtMs: now + 2 * 24 * 3_600_000,
+      },
+    };
+    // Default (both off): byte-identical used-percentage form with no countdown.
+    expect(cardUsageFooterSegment(usage, 'zh', 'footer', { nowMs: now }))
+      .toBe('ctx 23% · 5h 2% · 7d 83%');
+
+    // Reset countdown only (used percentage + countdown).
+    expect(cardUsageFooterSegment(usage, 'zh', 'footer', { includeQuotaReset: true, nowMs: now }))
+      .toBe('ctx 23% · 5h 2% (4h17m) · 7d 83% (2d)');
+
+    // Remaining percentage only (zh / en).
+    expect(cardUsageFooterSegment(usage, 'zh', 'footer', { showQuotaRemaining: true, nowMs: now }))
+      .toBe('ctx 23% · 5h 剩98% · 7d 剩17%');
+    expect(cardUsageFooterSegment(usage, 'en', 'footer', { showQuotaRemaining: true, nowMs: now }))
+      .toBe('ctx 23% · 5h 98% left · 7d 17% left');
+
+    // Remaining percentage + reset countdown together (zh / en).
+    expect(cardUsageFooterSegment(usage, 'zh', 'footer', { showQuotaRemaining: true, includeQuotaReset: true, nowMs: now }))
+      .toBe('ctx 23% · 5h 剩98% (4h17m) · 7d 剩17% (2d)');
+    expect(cardUsageFooterSegment(usage, 'en', 'footer', { showQuotaRemaining: true, includeQuotaReset: true, nowMs: now }))
+      .toBe('ctx 23% · 5h 98% left (4h17m) · 7d 17% left (2d)');
+
+    // Elapsed 5h reset timestamp is omitted while future 7d reset still renders; orphan reset without percent stays null.
+    const partial = {
+      context: null,
+      tokens: null,
+      quota: {
+        fiveHourPercent: 2,
+        fiveHourResetsAtMs: now - 5_000,
+        sevenDayPercent: 83,
+        sevenDayResetsAtMs: now + 2 * 24 * 3_600_000,
+      },
+    };
+    expect(cardUsageFooterSegment(partial, 'zh', 'footer', { showQuotaRemaining: true, includeQuotaReset: true, nowMs: now }))
+      .toBe('5h 剩98% · 7d 剩17% (2d)');
+    expect(cardUsageFooterSegment(
+      { context: null, tokens: null, quota: { fiveHourResetsAtMs: now + 3_600_000 } },
+      'zh',
+      'footer',
+      { showQuotaRemaining: true, includeQuotaReset: true, nowMs: now },
+    )).toBeNull();
   });
 });
 

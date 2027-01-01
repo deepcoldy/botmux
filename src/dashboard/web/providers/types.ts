@@ -43,7 +43,7 @@ export interface ProviderDeploymentCapabilities {
 export type CardBehaviorField =
   | 'replyCardMode' | 'disableStreamingCard' | 'silentTurnReactions' | 'silentTurnReceipt' | 'silentTurnRecheck' | 'receivedReactionEmoji' | 'doneReactionEmoji' | 'reactionEventTrigger' | 'suppressResumeSuccessNotice' | 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand' | 'goalStatusCard'
   | 'cotEnabled' | 'cotShowThinking' | 'replyCardShowTools' | 'replyCardNativeCot' | 'replyCardMermaid' | 'pinStreamingCard'
-  | 'replyFooterEnabled' | 'replyFooterBrand' | 'replyFooterConsole' | 'replyFooterModel' | 'replyFooterEffortSource' | 'replyFooterUsage' | 'replyFooterTokens' | 'replyFooterTemplate'
+  | 'replyFooterEnabled' | 'replyFooterBrand' | 'replyFooterConsole' | 'replyFooterModel' | 'replyFooterEffortSource' | 'replyFooterUsage' | 'replyFooterTokens' | 'replyFooterQuotaRemaining' | 'replyFooterQuotaReset' | 'replyFooterTemplate'
   | 'replyFooterRecipients' | 'replyFooterSession' | 'replyFooterContextSharing' | 'replyFooterCompact' | 'replyFooterVoice' | 'showReplyTiming' | 'usageDisplay'
   | 'writableTerminalLinkInCard' | 'replyCardActions' | 'privateCard' | 'taskProgressInCard';
 

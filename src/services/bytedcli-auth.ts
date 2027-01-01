@@ -367,6 +367,11 @@ export async function runBytedcliInHome(
   if (!ensurePrivateHome(home)) return { ok: false, stdout: '', stderr: UNSAFE_HOME_MARKER };
   const env = { ...process.env };
   scrubSessionTurnMarkerEnv(env);
+  // A site-scoped env ticket can make auth status/login report an existing
+  // session before consulting this person's isolated HOME.
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('BYTEDCLI_USER_CLOUD_JWT_')) delete env[key];
+  }
   for (const key of [
     'BYTEDCLI_PROFILE', 'BYTEDCLI_CODEBASE_APP_ID', 'BYTEDCLI_CODEBASE_APP_SECRET',
     'AIME_WORKSPACE_PATH', 'AIME_CURRENT_USER',

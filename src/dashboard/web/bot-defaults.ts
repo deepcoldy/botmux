@@ -386,7 +386,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.replyCardRecap', 'botDefaults.taskProgressInCard', 'botDefaults.taskProgressMinSteps',
       'botDefaults.cotEnabled', 'botDefaults.cotShowThinking', 'botDefaults.replyCardTools', 'botDefaults.replyCardShowTools',
       'botDefaults.replyFooterEnabled', 'botDefaults.replyFooterBrand', 'botDefaults.replyFooterConsole', 'botDefaults.replyFooterModel', 'botDefaults.replyFooterEffortSource',
-      'botDefaults.replyFooterUsage', 'botDefaults.replyFooterTokens', 'botDefaults.replyFooterCost',
+      'botDefaults.replyFooterUsage', 'botDefaults.replyFooterTokens', 'botDefaults.replyFooterQuotaRemaining', 'botDefaults.replyFooterQuotaReset', 'botDefaults.replyFooterCost',
       'botDefaults.turnCostMode', 'botDefaults.turnCurrency', 'botDefaults.turnSession',
       'botDefaults.replyFooterTemplate', 'botDefaults.replyFooterRecipients', 'botDefaults.replyFooterSession', 'botDefaults.replyFooterContextSharing', 'botDefaults.replyFooterVoice',
       'botDefaults.streamingButton.output', 'botDefaults.streamingButton.terminal',
@@ -801,6 +801,8 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
     mode: import('../../core/guest-tool-policy.js').GuestToolPolicy;
     source: import('../../core/guest-tool-policy.js').GuestToolPolicySource;
   } | null;
+  /** Whether and how this Bot can hold visitors on the approval mode; absent from old daemons. */
+  guestGuard?: import('../../core/guest-guard/support.js').GuestGuardSupport | null;
   /** Effective six-category policy; absent from old daemons means all enabled. */
   readOnlyTools?: import('../../core/read-only-tool-options.js').ReadOnlyToolOptions;
   scratchStorage?: 'tmpfs' | 'disk' | null;
@@ -902,6 +904,8 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   replyFooterEffortSource?: boolean;
   replyFooterUsage?: boolean;
   replyFooterTokens?: boolean;
+  replyFooterQuotaRemaining?: boolean;
+  replyFooterQuotaReset?: boolean;
   replyFooterTemplate?: string;
   replyFooterRecipients?: boolean;
   replyFooterSession?: boolean;

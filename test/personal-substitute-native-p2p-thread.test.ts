@@ -7,11 +7,9 @@ import * as runtime from '../src/core/personal-substitute-runtime.js';
 import * as policy from '../src/core/personal-substitute-config.js';
 import * as planning from '../src/core/personal-substitute-reply-plan.js';
 import * as stateStore from '../src/services/personal-substitute-state-store.js';
-import { legacyPersonalSubstituteOwnerOnlyForScene, personalSubstituteSessionLaneForReadOnly } from '../src/core/personal-substitute-session-lane.js';
+import { legacyPersonalSubstituteOwnerOnlyForScene, personalSubstituteSessionLaneForTurn } from '../src/core/personal-substitute-session-lane.js';
 import { supportsSubstituteDelivery } from '../src/core/personal-substitute-target-policy.js';
 import { config } from '../src/config.js';
-import { resolveBotCodexRpcInput } from '../src/services/codex-rpc-input-policy.js';
-import { substituteReadOnlySupportReason } from '../src/core/substitute-mode-policy.js';
 import { createPersonalSubstituteInboundDelivery, PersonalSubstituteMessageDedupLedger } from '../src/core/personal-substitute-inbound.js';
 import { PersonalSubstituteNativeP2pPoller } from '../src/core/personal-substitute-native-p2p-poller.js';
 import { PersonalSubstituteNativeP2pStore } from '../src/services/personal-substitute-native-p2p-store.js';
@@ -46,9 +44,9 @@ vi.mock('../src/platform/platform-http.js', () => ({ postJson: fixture.post, get
 const { app, chat, owner } = fixture;
 const now = Date.now();
 const prepare = loadDaemonFunction('prepareSubstituteModeAdmission', {
-  ...runtime, ...planning, ...policy, ...stateStore, personalSubstituteSessionLaneForReadOnly,
-  legacyPersonalSubstituteOwnerOnlyForScene, supportsSubstituteDelivery, config, resolveBotCodexRpcInput,
-  substituteReadOnlySupportReason,
+  ...runtime, ...planning, ...policy, ...stateStore, personalSubstituteSessionLaneForTurn,
+  legacyPersonalSubstituteOwnerOnlyForScene, supportsSubstituteDelivery, config,
+  restrictedLaneUnsupportedReason: () => undefined,
   freezePersonalSubstituteOwnerDmCardContext,
   isSubstituteEnabledForChat: () => true,
 });
@@ -352,10 +350,34 @@ it('requires exact internal human peer proof even when owner_id and the prefix m
     chats = [message('om_peer_' + requests.length, Object.keys(patch).length ? 'ask question' : 'ordinary')];
     await tick();
   }
-  chats = [message('om_outbound', 'ask question', owner.openId)];
-  await tick();
   expect(turns).toEqual([]);
   expect(fixture.post).not.toHaveBeenCalled();
+});
+
+it('delivers an explicitly prefixed owner request to a colleague as a read-only native turn', async () => {
+  peer = 'ou_guest';
+  chats = [message('om_owner_colleague_final', 'ask question', owner.openId)];
+  await tick();
+
+  expect(turns).toHaveLength(1);
+  expect(turns[0]).toMatchObject({
+    messageId: 'om_owner_colleague_final', scope: 'thread', anchor: 'om_owner_colleague_final',
+    substituteTrigger: {
+      sessionLane: 'read-only',
+      ownerPolicy: {
+        personalBridge: {
+          source: {
+            nativeP2p: true, senderOpenId: owner.openId,
+            p2pPeer: { chatId: chat, peerOpenId: peer, isOwnerSelfChat: false, isExternal: false },
+          },
+        },
+      },
+    },
+  });
+  expect(turns[0]!.substituteTrigger?.ownerPolicy?.personalBridge?.source?.ownerSelfChat).toBeUndefined();
+  expect(fixture.post).toHaveBeenCalledOnce();
+  expect(fixture.post.mock.calls[0][0]).toContain('/messages/om_owner_colleague_final/reply');
+  expect(hasNativeP2pSettlement(app, chat, 'om_sent_1', directory)).toBe(true);
 });
 
 it.each(['plain', 'quote'] as const)('delivers %s on the timeline and refuses a changed frozen target', async mode => {

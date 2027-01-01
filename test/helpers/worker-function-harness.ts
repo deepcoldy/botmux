@@ -48,10 +48,11 @@ import {
   resolveRotationSupersededMeta,
 } from '../../src/services/rotation-command-origin.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { readFileSync, watch as fsWatch } from 'node:fs';
+import { watch as fsWatch } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import ts from 'typescript';
+import type ts from 'typescript';
+import { compiledSlice, typescript } from './source-slices.js';
 import {
   cliUsageLimitEpisodeKey,
   isAntigravityNativeLimit,
@@ -125,6 +126,7 @@ import { migrateLegacySandboxFields } from '../../src/adapters/cli/fs-policy.js'
 import { syncWorkerSendCredForSpawn as realSyncWorkerSendCredForSpawn, isolationPanePolicyDigestSet } from '../../src/adapters/cli/read-isolation.js';
 import { envSandboxMode } from '../../src/adapters/cli/sandbox-mode.js';
 import { fileSandboxOnlyMode } from '../../src/adapters/cli/file-sandbox-mode.js';
+import { withoutReplySecrets } from '../../src/core/guest-guard/secret-redaction.js';
 import { validateCodexConfigHome } from '../../src/services/codex-config-home.js';
 import { setWorkerSessionTempRoot } from '../../src/core/session-temp.js';
 import { syncClientAssertionApp } from '../../src/im/lark/lark-auth.js';
@@ -173,7 +175,7 @@ import {
 } from '../../src/adapters/cli/atomcode.js';
 import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedModel } from '../../src/core/model-removal-interrupt.js';
 import { takeCodexModelPinApply } from '../../src/core/worker-launch-model.js';
-import { CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_RATE_LIMIT_ERROR_CODE } from '../../src/services/codex-transcript.js';
+import { CODEX_MODEL_POLICY_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_RATE_LIMIT_ERROR_CODE } from '../../src/services/codex-transcript.js';
 import { CodexAppEngineRootWaitCancelled } from '../../src/services/codex-app-engine-identity.js';
 import { antigravitySupersededHostDeferIndex, attributableSupersededFinalMarkers, finalBridgeSendMarkerCoversOwnThread, isBridgeNothingToSendFinal, isFinalBridgeSendMarker, parseTrailingBridgeNeedsInput, stripTrailingBridgeSentinelLine } from '../../src/services/bridge-fallback-gate.js';
 import { resolveAbsorbedTurnCoverage } from '../../src/core/turn-absorption.js';
@@ -349,21 +351,18 @@ const INERT_LEGACY_AGENT_ACK_PAIRER = { observe: () => [] as Array<{ taskId: str
 /** The worker's away-summary focus controller, doing nothing unless a test supplies its own. */
 const INERT_AWAY_SUMMARY_FOCUS = { request() {}, noteSuggestion() {}, beforeDaemonMessage() {}, noteRecap() {}, noteCliTurnStarted() {}, restore() {}, reset() {}, isBlurred: false, isActive: false };
 
-let parsed: ts.SourceFile | undefined;
-
-function workerSourceFile(): ts.SourceFile {
-  parsed ??= ts.createSourceFile(
-    'worker.ts',
-    readFileSync(join(process.cwd(), 'src/worker.ts'), 'utf8'),
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.TS,
-  );
-  return parsed;
+// Some mutation suites chdir after their static imports. Resolve at first use,
+// not module import, and key the compiled slice by that actual source path.
+function workerSourcePath(): string {
+  return join(process.cwd(), 'src/worker.ts');
 }
 
 function transpiledWorkerFunction(name: string): string {
-  const source = workerSourceFile();
+  return compiledSlice(workerSourcePath(), `function:${name}`, module => compileWorkerFunction(name, module.ast, module.path));
+}
+
+function compileWorkerFunction(name: string, source: ts.SourceFile, sourcePath: string): string {
+  const ts = typescript();
   let declaration = source.statements.find((statement): statement is ts.FunctionDeclaration =>
     ts.isFunctionDeclaration(statement) && statement.name?.text === name);
   // Some lifecycle callbacks capture their spawn-local ownership boundary.
@@ -389,7 +388,7 @@ function transpiledWorkerFunction(name: string): string {
     const visit: ts.Visitor = child => {
       if (ts.isPropertyAccessExpression(child) && ts.isMetaProperty(child.expression)
         && child.expression.keywordToken === ts.SyntaxKind.ImportKeyword && child.name.text === 'url') {
-        return context.factory.createStringLiteral(pathToFileURL(join(process.cwd(), 'src/worker.ts')).href);
+        return context.factory.createStringLiteral(pathToFileURL(sourcePath).href);
       }
       return ts.visitEachChild(child, visit, context);
     };
@@ -876,6 +875,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // pure helpers for both Node/vitest and Bun harness paths.
     if (key === 'envSandboxMode') return envSandboxMode;
     if (key === 'fileSandboxOnlyMode') return fileSandboxOnlyMode;
+    if (key === 'withoutReplySecrets') return withoutReplySecrets;
     if (key === 'validateCodexConfigHome') return validateCodexConfigHome;
     // Runtime-plugin lifecycle predicates/helpers are module imports invisible to
     // the AST-extracted spawnCliBody; wire the real pure implementations (and
@@ -1120,6 +1120,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'isModelRemovalAbort') return isModelRemovalAbort;
     if (key === 'shouldInterruptRemovedModel') return shouldInterruptRemovedModel;
     if (key === 'modelRemovalReceiptKey') return modelRemovalReceiptKey;
+    if (key === 'CODEX_MODEL_POLICY_ERROR_CODE') return CODEX_MODEL_POLICY_ERROR_CODE;
     if (key === 'CODEX_MODEL_UNAVAILABLE_ERROR_CODE') return CODEX_MODEL_UNAVAILABLE_ERROR_CODE;
     // PR #4845's Codex App 429 classification references the rate-limit code
     // inside the extracted marker; the control line's cancel path also evaluates
@@ -1186,9 +1187,8 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
   return new Function('scope', `with (scope) { ${transpiledWorkerFunction(name)}; return ${name}; }`)(proxy) as T;
 }
 
-/** Execute one real IPC case without starting the worker's process listeners. */
-export function loadWorkerMessageHandler(name: string, scope: Record<string, unknown>): (message: unknown) => Promise<void> {
-  const source = workerSourceFile();
+function compileWorkerMessageCase(name: string, source: ts.SourceFile): string {
+  const ts = typescript();
   let clause: ts.CaseClause | undefined;
   function visit(node: ts.Node) {
     if (ts.isSwitchStatement(node) && node.expression.getText(source) === 'msg.type') {
@@ -1199,9 +1199,14 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
   }
   visit(source);
   if (!clause) throw new Error(`Missing worker IPC case: ${name}`);
-  const code = ts.transpileModule(`async function handle(msg: any) { switch (msg.type) { ${clause.getText(source)} } }`, {
+  return ts.transpileModule(`async function handle(msg: any) { switch (msg.type) { ${clause.getText(source)} } }`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText;
+}
+
+/** Execute one real IPC case without starting the worker's process listeners. */
+export function loadWorkerMessageHandler(name: string, scope: Record<string, unknown>): (message: unknown) => Promise<void> {
+  const code = compiledSlice(workerSourcePath(), `message:${name}`, module => compileWorkerMessageCase(name, module.ast));
   const proxy = new Proxy(scope, {
     has: (_target, key) => key !== Symbol.unscopables,
     get: (target, key) => {

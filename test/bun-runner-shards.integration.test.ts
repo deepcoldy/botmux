@@ -14,7 +14,7 @@ function fixture(files: Record<string, string>) {
   temporary.push(dir);
   mkdirSync(join(dir, 'scripts'));
   mkdirSync(join(dir, 'test/helpers'), { recursive: true });
-  for (const file of ['run-bun-tests.mjs', 'bun-test-shards.mjs', 'bun-test-batch.mjs', 'duration-shards.mjs', 'test-concurrency.mjs', 'merge-bun-test-timings.mjs', 'test-process-reaper.mjs']) {
+  for (const file of ['run-bun-tests.mjs', 'bun-test-shards.mjs', 'bun-test-batch.mjs', 'bun-test-lanes.mjs', 'duration-shards.mjs', 'test-concurrency.mjs', 'merge-bun-test-timings.mjs', 'test-process-reaper.mjs']) {
     copyFileSync(join(ROOT, 'scripts', file), join(dir, 'scripts', file));
   }
   copyFileSync(join(ROOT, 'test/helpers/bun-leg-selectors.ts'), join(dir, 'test/helpers/bun-leg-selectors.ts'));
@@ -455,6 +455,103 @@ test('serial', () => {
       return total + (existsSync(path) ? Number(readFileSync(path, 'utf8')) : 0);
     }, 0);
     expect(serialRuns).toBe(1);
+  });
+
+  it('reports INCOMPLETE when every base worker crashes with work still queued', async () => {
+    const dir = fixture(Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`test/p${i}.integration.test.ts`, passing])));
+    // Replace only the group executor with a rejecting test double. The real
+    // runner still owns the queue, lane controller, completeness ledger and exit.
+    copyFileSync(join(dir, 'scripts/bun-test-batch.mjs'), join(dir, 'scripts/bun-test-batch-real.mjs'));
+    writeFileSync(join(dir, 'scripts/bun-test-batch.mjs'), `
+      export {
+        allocateBunBatchDurations, BUN_BATCH_ONLY_FAILURE_MESSAGE, bunBatchWallLimit,
+        chunkBunTestFilesByDuration, parseBunBatchJunit, parseBunBatchSummary, resolveBunTestBatchSize,
+      } from './bun-test-batch-real.mjs';
+      export async function runBunGroup() { throw new Error('probe worker crash'); }
+    `);
+
+    const output = join(dir, 'crashed.json');
+    const running = launch(dir, [`--timings-output=${output}`], 'run-bun-tests.mjs', {
+      BOTMUX_BUN_TEST_CONCURRENCY: '', BOTMUX_BUN_TEST_EXTRA_LANES: '1', BOTMUX_BUN_TEST_SERIAL_AFTER_FILES: '',
+    });
+    let deadline: NodeJS.Timeout | undefined;
+    try {
+      const result = await Promise.race([
+        running.completed,
+        new Promise<never>((_, reject) => {
+          deadline = setTimeout(() => reject(new Error('runner did not settle after every base worker crashed')), 10_000);
+        }),
+      ]);
+      expect(result.code, result.output).toBe(1);
+      expect(result.output).toContain('bun test: INCOMPLETE — 0/12 files ran');
+      expect(result.output).toContain('worker crashed: Error: probe worker crash');
+      const report = JSON.parse(readFileSync(output, 'utf8'));
+      expect(report.complete).toBe(false);
+      expect(report.plannedCount).toBe(12);
+      expect(report.files).toEqual([]);
+    } finally {
+      if (deadline) clearTimeout(deadline);
+      running.child.kill('SIGTERM');
+      await running.completed;
+    }
+  }, 20_000);
+
+  it('shares the transpiler cache with test processes but never a compile cache written on exit', async () => {
+    const dir = fixture({
+      'test/caches.integration.test.ts': `import { test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+const read = 'JSON.stringify([process.env.BUN_RUNTIME_TRANSPILER_CACHE_PATH ?? null, process.env.NODE_COMPILE_CACHE ?? null])';
+test('records what this process and its children inherit', () => {
+  const child = spawnSync(process.execPath, ['-e', 'console.log(' + read + ')'], { encoding: 'utf8' });
+  writeFileSync(process.env.FIXTURE_DIR! + '/caches', JSON.stringify([eval(read), child.stdout.trim()]));
+});`,
+    });
+    // Even one the caller's shell exports must not reach the children.
+    const result = await launch(dir, [], 'run-bun-tests.mjs', {
+      FIXTURE_DIR: dir, NODE_COMPILE_CACHE: join(dir, 'compile-cache'),
+    }).completed;
+    expect(result.code, result.output).toBe(0);
+    const [own, child] = (JSON.parse(readFileSync(join(dir, 'caches'), 'utf8')) as string[]).map(row => JSON.parse(row));
+    expect(own).toEqual([expect.stringContaining('botmux-bun-cache-'), null]);
+    expect(child).toEqual(own);
+  });
+
+  it('runs every file once and keeps the serial-after boundary when extra lanes may open', async () => {
+    // Opted in, without an explicit concurrency: the default lanes plus those the idle CPUs allow.
+    const marker = (name: string) => `import { test } from 'bun:test';
+import { writeFileSync } from 'node:fs';
+test('${name}', async () => {
+  const events = process.env.FIXTURE_DIR! + '/events';
+  writeFileSync(events, '${name}:start\\n', { flag: 'a' });
+  await new Promise(resolve => setTimeout(resolve, 1500));
+  writeFileSync(events, '${name}:end\\n', { flag: 'a' });
+});`;
+    const parallel = Array.from({ length: 12 }, (_, i) => `test/p${i}.integration.test.ts`);
+    const serial = ['test/y.integration.test.ts', 'test/z.integration.test.ts'];
+    const dir = fixture(Object.fromEntries([...parallel, ...serial].map(file => [file, marker(file)])));
+    const output = join(dir, 'lanes.json');
+    const result = await launch(dir, [`--timings-output=${output}`], 'run-bun-tests.mjs', {
+      FIXTURE_DIR: dir, BOTMUX_BUN_TEST_CONCURRENCY: '', BOTMUX_BUN_TEST_EXTRA_LANES: '1', BOTMUX_BUN_TEST_SERIAL_AFTER_FILES: serial.join(','),
+    }).completed;
+    expect(result.code, result.output).toBe(0);
+    const events = readFileSync(join(dir, 'events'), 'utf8').trim().split('\n');
+    expect(events.filter(event => event.endsWith(':start')).sort()).toEqual([...parallel, ...serial].map(file => `${file}:start`).sort());
+    const lastParallelEnd = Math.max(...parallel.map(file => events.indexOf(`${file}:end`)));
+    for (const file of serial) expect(events.indexOf(`${file}:start`)).toBeGreaterThan(lastParallelEnd);
+    const report = JSON.parse(readFileSync(output, 'utf8'));
+    expect(report.complete).toBe(true);
+    expect(report.files).toHaveLength(14);
+    expect(result.output).toContain('Extra lanes: at most');
+  });
+
+  it('keeps the fixed concurrency unless extra lanes are asked for', async () => {
+    const dir = fixture({ 'test/p.integration.test.ts': passing, 'test/z.integration.test.ts': passing });
+    const result = await launch(dir, [], 'run-bun-tests.mjs', {
+      BOTMUX_BUN_TEST_CONCURRENCY: '', BOTMUX_BUN_TEST_EXTRA_LANES: '', BOTMUX_BUN_TEST_SERIAL_AFTER_FILES: 'test/z.integration.test.ts',
+    }).completed;
+    expect(result.code, result.output).toBe(0);
+    expect(result.output).not.toContain('Extra lanes: at most');
   });
 
   it('runs the deployment-continuation readiness suite after parallel files by default', async () => {

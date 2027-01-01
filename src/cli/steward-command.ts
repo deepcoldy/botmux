@@ -1,4 +1,14 @@
 import { randomUUID } from 'node:crypto';
+import {
+  formatStewardSnapshot,
+  isStewardSnapshotView,
+  normalizeStewardSnapshotInteger,
+  STEWARD_SNAPSHOT_DEFAULT_MESSAGE_PREVIEW_CHARS,
+  STEWARD_SNAPSHOT_DEFAULT_STALE_HOURS,
+  STEWARD_SNAPSHOT_MAX_MESSAGE_PREVIEW_CHARS,
+  STEWARD_SNAPSHOT_MAX_STALE_HOURS,
+  type StewardSnapshotDocument,
+} from '../core/steward/snapshot.js';
 
 export const STEWARD_IPC_TIMEOUT_MS = 90_000;
 
@@ -14,6 +24,10 @@ export const STEWARD_CLI_USAGE = `botmux steward — 当前管家会话的 owner
       [--bot <appId>] [--status <status[,status...]> ...] [--query <关键词>] [--json]
   botmux steward session-messages --session-id <目标会话>
       [--machine <id>] [--limit <1-100>] [--json]
+  botmux steward snapshot [--view <all|active|waiting|decide|accept>]
+      [--stale-hours <0-8760>] [--all-machines] [--include-pr]
+      [--message-preview-chars <0-2000>] [--json]
+  botmux steward digest [同 snapshot 参数]
 
 仅在已启用且配置了管家群的当前管家会话中可用。send-as-owner 经中心化平台的
 im:message.send_as_user 短效授权发送；仅 @Bot 时额外按需申请 im:chat.members:read。
@@ -34,10 +48,14 @@ botmux 机器人）用 --mention "bot:<机器人显示名>"，按完整名称精
 sessions 默认读本机所有 Bot；--all-machines 读同 owner 机器聚合，旧平台不支持时
 明确降级为本机结果。--machine <id> 只查询指定远端机器，不用本机结果冒充。
 session-messages 复用各所属 daemon 的标准只读 history，返回白名单、脱敏、有界页面。
+snapshot / digest 一键汇总未结案看板事项与关联 Bot 会话，全程只读、0-Token；
+默认仅本机，--all-machines 复用 sessions 聚合并在旧平台上明确降级。默认不访问
+GitHub；只有显式 --include-pr 且事项挂了 pr=owner/repo#N 时才只读查询 PR 状态。
+--stale-hours 默认 72；--message-preview-chars 默认 160，0 表示不读取消息预览。
 `;
 
 interface ParsedCommand {
-  action: 'send-as-owner' | 'sessions' | 'session-messages';
+  action: 'send-as-owner' | 'sessions' | 'session-messages' | 'snapshot' | 'digest';
   json: boolean;
   values: Map<string, string[]>;
   flags: Set<string>;
@@ -65,8 +83,9 @@ const VALUE_FLAGS = new Set([
   '--machine', '--bot', '--status', '--query', '--session-id', '--limit',
   '--wait-ack-timeout',
   '--expect-binding-app', '--expect-binding-dir',
+  '--view', '--stale-hours', '--message-preview-chars',
 ]);
-const BOOL_FLAGS = new Set(['--thread', '--all-machines', '--json', '--wait-ack', '--plain']);
+const BOOL_FLAGS = new Set(['--thread', '--all-machines', '--include-pr', '--json', '--wait-ack', '--plain']);
 const ACTION_FLAGS: Record<ParsedCommand['action'], { value: Set<string>; bool: Set<string> }> = {
   'send-as-owner': {
     value: new Set([
@@ -81,12 +100,21 @@ const ACTION_FLAGS: Record<ParsedCommand['action'], { value: Set<string>; bool: 
   'session-messages': {
     value: new Set(['--machine', '--session-id', '--limit']), bool: new Set(['--json']),
   },
+  snapshot: {
+    value: new Set(['--view', '--stale-hours', '--message-preview-chars']),
+    bool: new Set(['--all-machines', '--include-pr', '--json']),
+  },
+  digest: {
+    value: new Set(['--view', '--stale-hours', '--message-preview-chars']),
+    bool: new Set(['--all-machines', '--include-pr', '--json']),
+  },
 };
 
 function parse(argv: string[]): { ok: true; value: ParsedCommand } | { ok: true; help: true } | { ok: false; error: string } {
   const action = argv[0];
   if (!action || action === 'help' || action === '--help' || action === '-h') return { ok: true, help: true };
-  if (action !== 'send-as-owner' && action !== 'sessions' && action !== 'session-messages') {
+  if (action !== 'send-as-owner' && action !== 'sessions' && action !== 'session-messages'
+    && action !== 'snapshot' && action !== 'digest') {
     return { ok: false, error: `未知子命令：${action}` };
   }
   const values = new Map<string, string[]>();
@@ -230,6 +258,32 @@ async function requestBody(parsed: ParsedCommand, deps: StewardCommandDeps): Pro
       ...(statuses.length ? { statuses } : {}),
     };
   }
+  if (parsed.action === 'snapshot' || parsed.action === 'digest') {
+    const rawView = one(parsed, '--view') ?? 'all';
+    if (!isStewardSnapshotView(rawView)) throw new StewardArgumentError('--view 需要 all / active / waiting / decide / accept');
+    const staleHours = normalizeStewardSnapshotInteger(
+      one(parsed, '--stale-hours'),
+      STEWARD_SNAPSHOT_DEFAULT_STALE_HOURS,
+      STEWARD_SNAPSHOT_MAX_STALE_HOURS,
+    );
+    if (staleHours === undefined) throw new StewardArgumentError(`--stale-hours 需要 0-${STEWARD_SNAPSHOT_MAX_STALE_HOURS} 的整数`);
+    const messagePreviewChars = normalizeStewardSnapshotInteger(
+      one(parsed, '--message-preview-chars'),
+      STEWARD_SNAPSHOT_DEFAULT_MESSAGE_PREVIEW_CHARS,
+      STEWARD_SNAPSHOT_MAX_MESSAGE_PREVIEW_CHARS,
+    );
+    if (messagePreviewChars === undefined) {
+      throw new StewardArgumentError(`--message-preview-chars 需要 0-${STEWARD_SNAPSHOT_MAX_MESSAGE_PREVIEW_CHARS} 的整数`);
+    }
+    return {
+      action: 'snapshot',
+      view: rawView,
+      staleHours,
+      allMachines: parsed.flags.has('--all-machines'),
+      includePr: parsed.flags.has('--include-pr'),
+      messagePreviewChars,
+    };
+  }
   if (!one(parsed, '--session-id')) throw new Error('session-messages 需要 --session-id <目标会话>');
   return {
     action: parsed.action,
@@ -272,6 +326,10 @@ function printAckLine(ack: unknown, write: (text: string) => void): void {
 }
 
 function printHuman(body: Record<string, unknown>, write: (text: string) => void): void {
+  if (body.kind === 'steward_task_snapshot') {
+    write(formatStewardSnapshot(body as unknown as StewardSnapshotDocument));
+    return;
+  }
   if (body.messageId) {
     write(`✓ 已以 owner 身份发送：${String(body.messageId)}${body.replayed === true ? '（幂等重放）' : ''}\n`);
     printAckLine(body.ack, write);
@@ -373,7 +431,7 @@ export async function runStewardCommand(argv: string[], deps: StewardCommandDeps
       }, true);
       return 1;
     }
-    if (!parsed.value.json && typeof result.degraded === 'string') {
+    if (!parsed.value.json && typeof result.degraded === 'string' && result.kind !== 'steward_task_snapshot') {
       writeError(`⚠ 平台聚合不可用（${result.degraded}），以下仅为本机结果。\n`);
     }
     emit(result);

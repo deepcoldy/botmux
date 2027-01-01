@@ -611,4 +611,158 @@ describe('worker CoT accumulated cap', () => {
     expect(update.entries).toEqual([call, head, completion, ellipsis]);
     expect(publicReplyCardTools(update.entries, true)[0]).toMatchObject({ id: call.id, completed: true, result: '' });
   });
+
+  it('omits invisible args from budget when subject is present on non-codemode tool_call', () => {
+    const w = worker(true);
+    const turn = { turnId: 'om_omit_args' };
+    const call: CotEntry = {
+      kind: 'tool_call',
+      id: 'c1',
+      name: 'run_command',
+      subject: 'git status',
+      args: JSON.stringify({ CommandLine: 'x'.repeat(500) }),
+    };
+    w.observeCotEntries([call], turn);
+    expect(w.thinkingTotalChars).toBe('run_command'.length + 'git status'.length);
+    expect(w.thinkingCapNoted).toBe(false);
+
+    // Codemode tool calls still charge args because their script body is rendered.
+    const codemodeCall: CotEntry = {
+      kind: 'tool_call',
+      id: 'c2',
+      name: 'codemode_exec',
+      subject: 'run',
+      args: JSON.stringify({ code: 'a'.repeat(50) }),
+    };
+    w.observeCotEntries([codemodeCall], turn);
+    expect(w.thinkingTotalChars).toBe('run_command'.length + 'git status'.length + 'codemode_exec'.length + codemodeCall.args.length + 'run'.length);
+  });
+
+  it('rolls over to new CoT segments up to cotMaxSegments and caps on the final segment', () => {
+    const w = worker(true);
+    w.thinkingSegment = 0;
+    w.thinkingPendingRollover = false;
+    w.thinkingRolloverQueue = [];
+    w.lastInitConfig = { cliId: 'antigravity', cotMaxSegments: 3 };
+    const turn = { turnId: 'om_rollover' };
+
+    w.observeCotEntries([{ kind: 'text', text: 'a'.repeat(80) }], turn);
+    expect(w.thinkingSegment).toBe(0);
+
+    // Crossing CAP on segment 0 flushes segment 0 with rollover notice and starts segment 1.
+    w.observeCotEntries([{ kind: 'text', text: 'b'.repeat(70) }], turn);
+    expect(w.thinkingSegment).toBe(1);
+    const seg0Send = w.send.mock.calls.find(([m]: any[]) => m.type === 'thinking_update' && m.cotSegment === undefined)?.[0];
+    expect(seg0Send.entries).toEqual([
+      { kind: 'text', text: 'a'.repeat(80) },
+      { kind: 'text', text: '⤵ 过程较长，继续在下一条思考中展示…' },
+    ]);
+    w.flushThinkingUpdate();
+    const seg1Send = w.send.mock.calls.filter(([m]: any[]) => m.type === 'thinking_update' && m.cotSegment === 1).at(-1)?.[0];
+    expect(seg1Send.entries).toEqual([{ kind: 'text', text: 'b'.repeat(70) }]);
+
+    // Crossing CAP on segment 1 rolls over to segment 2 (final segment).
+    w.observeCotEntries([{ kind: 'text', text: 'c'.repeat(80) }], turn);
+    expect(w.thinkingSegment).toBe(2);
+    w.flushThinkingUpdate();
+    const seg2Send = w.send.mock.calls.filter(([m]: any[]) => m.type === 'thinking_update' && m.cotSegment === 2).at(-1)?.[0];
+    expect(seg2Send.entries).toEqual([{ kind: 'text', text: 'c'.repeat(80) }]);
+
+    // Crossing CAP on the final segment (segment 2) stops cleanly with 「…」 instead of opening segment 3.
+    w.observeCotEntries([{ kind: 'text', text: 'd'.repeat(80) }], turn);
+    expect(w.thinkingSegment).toBe(2);
+    expect(w.thinkingCapNoted).toBe(true);
+    expect(w.thinkingEntries.at(-1)).toEqual({ kind: 'thinking', text: '…' });
+  });
+
+  it('waits for open tool calls to settle before rolling over to the next segment', () => {
+    const w = worker(true);
+    w.thinkingSegment = 0;
+    w.thinkingPendingRollover = false;
+    w.thinkingRolloverQueue = [];
+    w.lastInitConfig = { cliId: 'antigravity', cotMaxSegments: 3 };
+    const turn = { turnId: 'om_rollover_open_tool' };
+
+    const call: CotEntry = { kind: 'tool_call', id: 'c1', name: 'run_command', subject: 'ls', args: '{}' };
+    w.observeCotEntries([call, { kind: 'text', text: 'a'.repeat(70) }], turn);
+    expect(w.thinkingSegment).toBe(0);
+
+    // Overflow arrives while c1 is still open: hold rollover and buffer next-segment entry.
+    w.observeCotEntries([{ kind: 'text', text: 'b'.repeat(50) }], turn);
+    expect(w.thinkingSegment).toBe(0);
+    expect(w.thinkingPendingRollover).toBe(true);
+
+    // Once c1 returns, segment 0 pairs c1 before the rollover notice, flushes, and opens segment 1 with buffered text.
+    w.observeCotEntries([{ kind: 'tool_result', id: 'c1', result: 'ok' }], turn);
+    expect(w.thinkingSegment).toBe(1);
+    expect(w.thinkingPendingRollover).toBe(false);
+    const seg0Send = w.send.mock.calls.filter(([m]: any[]) => m.type === 'thinking_update' && m.cotSegment === undefined).at(-1)?.[0];
+    expect(seg0Send.entries.slice(-2)).toEqual([
+      { kind: 'tool_result', id: 'c1', result: '' },
+      { kind: 'text', text: '⤵ 过程较长，继续在下一条思考中展示…' },
+    ]);
+    w.flushThinkingUpdate();
+    const seg1Send = w.send.mock.calls.filter(([m]: any[]) => m.type === 'thinking_update' && m.cotSegment === 1).at(-1)?.[0];
+    expect(seg1Send.entries).toEqual([{ kind: 'text', text: 'b'.repeat(50) }]);
+  });
+
+  it('does not charge hidden thinking entries against the cap when cotShowThinking is false', () => {
+    const w = worker(true);
+    w.lastInitConfig = { cliId: 'antigravity', cotShowThinking: false };
+    const turn = { turnId: 'om_hidden_thinking' };
+    // Hidden thinking exceeds the cap many times over, but must not consume display budget
+    // while still reporting model_output activity.
+    w.observeCotEntries([{ kind: 'thinking', text: 't'.repeat(CAP * 5) }], turn);
+    expect(w.thinkingTotalChars).toBe(0);
+    expect(w.thinkingCapNoted).toBe(false);
+    expect(w.thinkingEntries).toEqual([]);
+    expect(w.send).toHaveBeenCalledWith({ type: 'turn_progress', ...turn, stage: 'model_output' });
+
+    const call: CotEntry = { kind: 'tool_call', id: 'c1', name: 'Bash', args: '12345' };
+    const note: CotEntry = { kind: 'text', text: 'visible progress' };
+    w.observeCotEntries([call, note], turn);
+    expect(w.thinkingEntries).toEqual([call, note]);
+    expect(w.thinkingCapNoted).toBe(false);
+
+    // Once visible entries hit the cap, the terminal ellipsis is emitted as visible text
+    // and late tool_result completion still pairs cleanly before the ellipsis.
+    w.observeCotEntries([{ kind: 'text', text: 'v'.repeat(CAP + 20) }], turn);
+    expect(w.thinkingCapNoted).toBe(true);
+    expect(w.thinkingEntries.at(-1)).toEqual({ kind: 'text', text: '…' });
+
+    w.observeCotEntries([{ kind: 'tool_result', id: 'c1', result: 'done' }], turn);
+    w.flushThinkingUpdate();
+    const update = w.send.mock.lastCall![0];
+    expect(update.entries.slice(-2)).toEqual([
+      { kind: 'tool_result', id: 'c1', result: '' },
+      { kind: 'text', text: '…' },
+    ]);
+  });
+
+  it('coexists cleanly when both cotShowThinking=false and cotMaxSegments>1 are configured', () => {
+    const w = worker(true);
+    w.thinkingSegment = 0;
+    w.thinkingPendingRollover = false;
+    w.thinkingRolloverQueue = [];
+    w.lastInitConfig = { cliId: 'antigravity', cotShowThinking: false, cotMaxSegments: 2 };
+    const turn = { turnId: 'om_hidden_thinking_rollover' };
+
+    // Hidden thinking must neither consume budget nor trigger premature rollover.
+    w.observeCotEntries([{ kind: 'thinking', text: 't'.repeat(CAP * 4) }], turn);
+    expect(w.thinkingSegment).toBe(0);
+    expect(w.thinkingTotalChars).toBe(0);
+
+    // Visible entries crossing CAP on segment 0 roll over to segment 1 with visible rollover notice.
+    w.observeCotEntries([{ kind: 'text', text: 'a'.repeat(80) }], turn);
+    w.observeCotEntries([{ kind: 'text', text: 'b'.repeat(70) }], turn);
+    expect(w.thinkingSegment).toBe(1);
+    const seg0Send = w.send.mock.calls.find(([m]: any[]) => m.type === 'thinking_update' && m.cotSegment === undefined)?.[0];
+    expect(seg0Send.entries.at(-1)).toEqual({ kind: 'text', text: '⤵ 过程较长，继续在下一条思考中展示…' });
+
+    // On final segment 1, crossing CAP emits visible text ellipsis (not hidden thinking ellipsis).
+    w.observeCotEntries([{ kind: 'text', text: 'c'.repeat(80) }], turn);
+    expect(w.thinkingSegment).toBe(1);
+    expect(w.thinkingCapNoted).toBe(true);
+    expect(w.thinkingEntries.at(-1)).toEqual({ kind: 'text', text: '…' });
+  });
 });

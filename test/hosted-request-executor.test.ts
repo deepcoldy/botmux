@@ -169,6 +169,24 @@ describe('hosted request executor with real SDK and loopback edge', () => {
     }
   });
 
+  it('does not echo raw proxy hosts or IP addresses from hosted proxy errors', async () => {
+    stack.controls.httpFaults.push({
+      match: /\/bot\/v3\/info/,
+      status: 503,
+      headers: { 'x-botmux-proxy-error': 'proxy.corp.invalid 10.20.30.40' },
+      body: { code: 503, msg: 'unavailable' },
+    });
+    const result = await validateCredentials(HOSTED_APP_ID, MACHINE_SECRET_CANARY, 'feishu', transportOptions());
+    expect(result).toMatchObject({ ok: false, error: 'network', networkSubtype: 'proxy' });
+    if (!result.ok) {
+      expect(result.message).not.toContain('proxy.corp.invalid');
+      expect(result.message).not.toContain('10.20.30.40');
+      expect(result.detail).not.toContain('proxy.corp.invalid');
+      expect(result.detail).not.toContain('10.20.30.40');
+      expect(result.detail).toBe('proxy_error');
+    }
+  });
+
   it('stops hosted registration before config PATCH when edge authentication fails', async () => {
     const options = transportOptions();
     options.hostedTransport!.credentialProvider = async () => ({

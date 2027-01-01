@@ -32,6 +32,16 @@ afterEach(() => {
 });
 
 describe('status session reply recovery', () => {
+  it('uses authenticated thread history instead of ambiguous body text when provided', async () => {
+    const page = pageWithText(() => `/status\nSession: ${HISTORICAL_SESSION}\nStatus: 等待中`);
+    const readHistory = vi.fn(async () => `/status\nSession: ${NEW_SESSION}\nStatus: 运行中`);
+    await expect(waitForNewStatusSession(
+      page, new Set([HISTORICAL_SESSION]), 20,
+      undefined, undefined, undefined, readHistory,
+    )).resolves.toBe(NEW_SESSION);
+    expect(readHistory).toHaveBeenCalled();
+  });
+
   it('reopens a stale topic and returns only the newly rendered session id', async () => {
     vi.useFakeTimers();
     let text = `/status\nSession: ${OLD_SESSION}\nStatus: 等待中`;

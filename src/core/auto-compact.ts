@@ -178,10 +178,11 @@ export function autoCompactBlockers(input: AutoCompactEligibilitySnapshot): Auto
  * compact fires, so a watcher that runs for hours kept the session from ever
  * being compacted.
  *
- * The session must still be idle (`not_idle`): a background agent of the
- * current prompt keeps the CLI working, so the session never goes idle and no
- * compact is considered. A human gate (`pending_ask`, `awaiting_authorization`)
- * is never tolerated.
+ * The session must still be idle (`not_idle`): a session whose foreground turn
+ * is still running (the CLI reports working for it) is not compacted. Once the
+ * turn has ended its idle edge is published, and waiting background work no
+ * longer keeps the session non-idle. A human gate (`pending_ask`,
+ * `awaiting_authorization`) is never tolerated.
  */
 export const AUTO_COMPACT_TOLERATED_BLOCKERS: ReadonlySet<AutoCompactBlocker> = new Set<AutoCompactBlocker>(['background_tasks']);
 
