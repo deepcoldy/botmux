@@ -41,6 +41,15 @@ describe('autoCompact config layers', () => {
     expect(resolved).toEqual({ enabled: true, maxTokens: 100 });
   });
 
+  it('resolves notify from the bot layer first and leaves it out when no layer sets it', () => {
+    expect(resolveAutoCompactPolicy({ enabled: true, notify: 'none' }, undefined).notify).toBe('none');
+    expect(resolveAutoCompactPolicy({ enabled: true, notify: 'none' }, { notify: 'all' }).notify).toBe('all');
+    expect(resolveAutoCompactPolicy({ enabled: true }, { threshold: 60 })).not.toHaveProperty('notify');
+    expect(normalizeAutoCompactConfig({ notify: 'none' })).toEqual({ notify: 'none' });
+    expect(() => normalizeAutoCompactConfig({ notify: 'compacted' })).toThrow(/all, none/);
+    expect(() => normalizeAutoCompactConfig({ notify: false })).toThrow();
+  });
+
   it('rejects bad values and unknown keys in the bot block', () => {
     expect(() => normalizeAutoCompactConfig({ maxTokens: -1 })).toThrow();
     expect(() => normalizeAutoCompactConfig({ maxTokens: 1.5 })).toThrow();

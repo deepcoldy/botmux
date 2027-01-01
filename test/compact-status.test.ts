@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { CompactStatusTracker, COMPACT_STATUS_TIMEOUT_MS, type CompactStatusPhase } from '../src/core/compact-status.js';
+import { resolveAutoCompactPolicy } from '../src/services/auto-compact-policy.js';
 import { buildCompactStatusCard } from '../src/im/lark/compact-status-card.js';
 import { isClaudeFamilyCliId } from '../src/adapters/cli/types.js';
 import { sessionAnchorId } from '../src/core/types.js';
@@ -29,6 +30,7 @@ function daemonScope(overrides: Record<string, unknown> = {}) {
     localeForBot,
     buildCompactStatusCard,
     isClaudeFamilyCliId,
+    autoCompactPolicy: () => ({ enabled: true }),
     sessionStore: { updateSession },
     findActiveBySessionId: (sessionId: string) => activeSessions.get(sessionId),
     randomUUID,
@@ -425,6 +427,48 @@ describe('daemon auto-compact trigger', () => {
     expect(deliverPassthroughToExistingSession.mock.calls[0]![1]).toBe('/compact');
     expect(sessionReply).toHaveBeenCalledTimes(1);
     expect(cardBody(sessionReply.mock.calls[0]![1] as string)).toBe(t('compact_status.card.compacting'));
+  });
+
+  it('compacts without announcing it when notify is none', async () => {
+    const deliverPassthroughToExistingSession = vi.fn(() => true);
+    const { scope, sessionReply, updateMessage, updateSession, compactStatusTracker } = daemonScope({
+      deliverPassthroughToExistingSession,
+      reconcileAutoCompactAwaySummaryDeferral: vi.fn(),
+      autoCompactCoordinator: {
+        observe: (observation: { trigger: (threshold: number) => boolean }) => {
+          expect(observation.trigger(75)).toBe(true);
+        },
+      },
+      autoCompactPolicy: () => ({ enabled: true, threshold: 75, notify: 'none' }),
+      autoCompactThreshold: () => 75,
+      autoCompactPercent: () => 80,
+      autoCompactMaxTokens: () => undefined,
+      idleAutoCompactContextTokens: () => 385_776,
+      autoCompactEligible: () => true,
+      autoCompactBlockers: () => [],
+      autoCompactSnapshot: () => ({}),
+    });
+    const ds = liveDaemonSession();
+
+    loadDaemonFunction<(ds: unknown, status: string) => void>('observeAutoCompact', scope)(ds, 'idle');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(compactStatusTracker.peek('sess-compact-status')).toBeUndefined();
+    (scope.settleCompactStatus as (id: string, phase: CompactStatusPhase) => void)('sess-compact-status', 'completed');
+
+    expect(deliverPassthroughToExistingSession).toHaveBeenCalledTimes(1);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(updateMessage).not.toHaveBeenCalled();
+    expect(updateSession).not.toHaveBeenCalled();
+  });
+
+  it('feeds both config layers into the policy', () => {
+    const scope = {
+      readGlobalConfig: () => ({ dashboard: { autoCompactEnabled: true, autoCompactThreshold: 60, autoCompactNotify: 'none' } }),
+      getBot: () => ({ config: { autoCompact: { threshold: 75 } } }),
+      resolveAutoCompactPolicy,
+    };
+    expect(loadDaemonFunction<(ds: unknown) => unknown>('autoCompactPolicy', scope)(liveDaemonSession()))
+      .toEqual({ enabled: true, threshold: 75, notify: 'none' });
   });
 
   it('does not announce a compaction the worker refused to take', async () => {

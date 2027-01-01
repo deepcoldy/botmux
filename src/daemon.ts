@@ -9467,7 +9467,7 @@ function autoCompactPolicy(ds: DaemonSession) {
   return resolveAutoCompactPolicy(
     dashboard
       ? { enabled: dashboard.autoCompactEnabled, threshold: dashboard.autoCompactThreshold,
-          maxTokens: dashboard.autoCompactMaxTokens }
+          maxTokens: dashboard.autoCompactMaxTokens, notify: dashboard.autoCompactNotify }
       : undefined,
     getBot(ds.larkAppId).config.autoCompact,
   );
@@ -9692,6 +9692,10 @@ function startCompactStatus(ds: DaemonSession, turnId?: string): void {
       ?? ds.session.cliId
       ?? getBot(ds.larkAppId).config.cliId;
     if (!isClaudeFamilyCliId(compactCliId)) return;
+    if (autoCompactPolicy(ds).notify === 'none') {
+      logger.info(`[${tag(ds)}] auto-compact started; status card not posted (notify=none)`);
+      return;
+    }
     const now = Date.now();
     const entry: CompactStatusEntry = {
       sessionId: ds.session.sessionId,
