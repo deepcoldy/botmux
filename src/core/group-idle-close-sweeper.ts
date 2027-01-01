@@ -23,6 +23,9 @@ export function isGroupIdleCloseCandidate(
   const live = ds.worker && !ds.worker.killed;
   if (live) {
     if (ds.lastScreenStatus !== 'idle' || ds.workerReady !== true) return false;
+    // A turn that ended while a background task keeps running also reads as
+    // idle. Closing kills the CLI and that task with it, so wait for it.
+    if ((ds.backgroundTaskCount ?? 0) > 0) return false;
   } else {
     // Suspended/restored sessions can expire too, but never an unknown busy
     // state or a session whose initial input has not reached a CLI yet.

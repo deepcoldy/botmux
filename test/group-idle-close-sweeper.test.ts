@@ -68,6 +68,17 @@ it.each([
   expect(isGroupIdleCloseCandidate(ds, settings, now)).toBe(false);
 });
 
+it('waits for background tasks that outlive the turn, then closes', async () => {
+  const ds = session();
+  ds.backgroundTaskCount = 1;
+  const { deps, sweep } = setup([ds]);
+  await sweep();
+  expect(deps.close).not.toHaveBeenCalled();
+  ds.backgroundTaskCount = 0;
+  await sweep();
+  expect(deps.close).toHaveBeenCalledExactlyOnceWith('a', 'group idle auto-close');
+});
+
 it.each(['pty', 'tmux', 'zmx', 'remote-runner'])('supports idle and dormant sessions across %s backends', backendType => {
   const ds = session();
   ds.initConfig = { backendType } as any;
