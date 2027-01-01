@@ -18791,11 +18791,15 @@ async function cmdSend(
   feedbackPolicy = feedbackPolicyForScheduledSend({ policy: feedbackPolicy,
     requesterSubjectId: feedbackRequesterSubjectId,
     authenticatedTurnId: authoritativeOriginTurnCtx?.turnId, session: scheduledOrigin });
-  // Replying back into a followed cross-thread / cross-chat origin topic is a
-  // legitimate final delivery for that turn. Feedback controls belong to the
-  // origin session's chat, so omit them instead of refusing `--response-kind final`.
-  if (feedbackPolicy && effectiveResponseKind === 'final' && replyingToFollowedThread
-    && !asVoice && !sendTopLevel && !vcMeetingManagedSendOrigin) {
+  // A final answer delivered outside this turn's own conversation (a followed
+  // thread, another topic or chat, the group's top level, a voice or managed
+  // meeting message) is still a legitimate final delivery. Feedback controls
+  // belong to the turn's own conversation, so omit them there instead of
+  // refusing the send: turning feedback on must not stop an answer from going
+  // out. An `--into` that names the turn's own topic stays inside it.
+  if (feedbackPolicy && effectiveResponseKind === 'final'
+    && (replyingToFollowedThread || asVoice || sendTopLevel || !!vcMeetingManagedSendOrigin
+      || (sendInto ? !reachesTurnConversation({ mode: 'thread', rootMessageId: sendInto }) : !!overrideChatId))) {
     feedbackPolicy = undefined;
   }
   if (feedbackPolicy?.buttonPlacement === 'footer' && effectiveResponseKind === 'final') {
@@ -18838,10 +18842,6 @@ async function cmdSend(
   if (feedbackPolicy && effectiveResponseKind === 'final' && feedbackPolicy.audience === 'requester' && !feedbackRequesterSubjectId) {
     try { scheduledSendAttempt?.fail(new Error('requester identity missing for final feedback')); } catch { /* best-effort */ }
     console.error('botmux send: 无法确认本次提问者身份，不能发送带反馈控件的最终回答');
-    process.exit(2);
-  }
-  if (feedbackPolicy && effectiveResponseKind === 'final' && (asVoice || sendTopLevel || !!overrideChatId || !!sendInto || !!vcMeetingManagedSendOrigin)) {
-    console.error('botmux send: --response-kind final 仅支持当前会话内的最终答案卡片');
     process.exit(2);
   }
   // Ambiguity gate for --mention-back. --mention-back means "@ back the one
