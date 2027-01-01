@@ -244,6 +244,48 @@ describe('native private-Bot P2P adaptive polling', () => {
     }
   });
 
+  it('answers what a restart missed, but nothing that is history by then', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    const MINUTE = 60_000;
+    const sent: ReturnType<typeof rawMessage>[] = [];
+    const delivered: string[] = [];
+    let now = NOW;
+    const polled = async () => {
+      let roundComplete!: () => void;
+      const round = new Promise<void>(resolve => { roundComplete = resolve; });
+      const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, async urlText => {
+        const url = new URL(urlText);
+        const from = Number(url.searchParams.get('start_time')) * 1_000;
+        return { status: 200, json: { code: 0, data: {
+          items: url.pathname.endsWith('/chats') ? [{ chat_id: 'oc_direct', chat_mode: 'p2p', external: false }]
+            : sent.filter(message => Number(message.create_time) >= from),
+          has_more: false,
+        } } };
+      }, async message => { delivered.push(message.openMessageId!); }, {
+        now: () => now,
+        sleep: (_ms: number, signal: AbortSignal) => new Promise<boolean>(resolve => {
+          roundComplete();
+          if (signal.aborted) { resolve(false); return; }
+          signal.addEventListener('abort', () => resolve(false), { once: true });
+        }),
+      }));
+      poller.start();
+      await round;
+      await poller.stop();
+    };
+    await polled();
+    sent.push(rawMessage('om_missed', now + 1, '/ai one'));
+    now += 10 * MINUTE;
+    await polled();
+    expect(delivered).toEqual(['om_missed']);
+
+    sent.push(rawMessage('om_stale', now + 1, '/ai two'));
+    now += 180 * MINUTE;
+    sent.push(rawMessage('om_recent', now - 5 * MINUTE, '/ai three'));
+    await polled();
+    expect(delivered).toEqual(['om_missed', 'om_recent']);
+  });
+
   it('resumes durable cursors after restart without duplicate answers and accepts a new same-millisecond id', async () => {
     const store = new PersonalSubstituteNativeP2pStore(directory());
     let items = [rawMessage('om_once', NOW + 1, '/ai once')];
@@ -3225,6 +3267,51 @@ describe('native DM thread discovery', () => {
     expect(post).toHaveBeenCalledTimes(2);
   });
 
+  it('finishes an interrupted topic delivery after a long outage, but no other reply from that time', async () => {
+    const store = setup(1);
+    const expired = { ...child(0), message_id: 'om_expired', thread_message_position: '1' };
+    const recent = { ...child(0), message_id: 'om_recent', thread_message_position: '2',
+      create_time: String(NOW + 175 * 60_000) };
+    const get = async (path: string) => {
+      const url = new URL(path);
+      if (url.pathname.endsWith('/chats')) return ok([directChat]);
+      return url.searchParams.get('container_id') === 'omt_0' ? ok([child(0), expired, recent]) : ok([]);
+    };
+    await round(store, get, vi.fn().mockRejectedValueOnce(new Error('crashed')));
+    expect(store.trackedThreads(...ids)[0]!.thread.pending).toBe('om_child_0');
+    const delivered: string[] = [];
+    await round(store, get, async message => { delivered.push(message.openMessageId!); },
+      { now: () => NOW + 180 * 60_000 });
+    expect(delivered).toEqual(['om_child_0', 'om_recent']);
+  });
+
+  it.each([false, true])('leaves a long backlog behind after an interrupted delivery (recalled: %s)', async recalled => {
+    const store = setup();
+    store.claimMessage(...ids, 'oc_direct', 'om_claimed');
+    const end = NOW + 12 * 60 * 60_000;
+    const rows = [
+      { ...rawMessage('om_claimed', NOW + 1, '/ai one'), ...(recalled ? { deleted: true } : {}) },
+      ...Array.from({ length: 400 }, (_, index) => rawMessage(`om_old_${index}`, NOW + 1_000 + index * 60_000, '/ai old')),
+      rawMessage('om_fresh', end - 60_000, '/ai two'),
+    ];
+    const get = async (path: string) => {
+      const url = new URL(path);
+      if (url.pathname.endsWith('/chats')) return ok([directChat]);
+      const from = Number(url.searchParams.get('start_time')) * 1_000;
+      const offset = Number(url.searchParams.get('page_token') ?? 0);
+      const found = rows.filter(row => Number(row.create_time) >= from);
+      return { status: 200, json: { code: 0, data: {
+        items: found.slice(offset, offset + 50), has_more: offset + 50 < found.length, page_token: String(offset + 50),
+      } } };
+    };
+    const delivered: string[] = [];
+    const deliver = async (message: ImUserBridgeInboundMessage) => { delivered.push(message.openMessageId!); };
+    await round(store, get, deliver, { now: () => end });
+    await round(store, get, deliver, { now: () => end });
+    expect(delivered).toEqual([...(recalled ? [] : ['om_claimed']), 'om_fresh']);
+    expect(store.cursor(...ids, 'oc_direct')!.pendingMessageIds.size).toBe(0);
+  });
+
   it('retries only unsettled work, fences evicted ids and enforces LRU, expiry and epoch boundaries', async () => {
     const store = setup(1);
     const get = async (path: string) => {
@@ -3249,13 +3336,13 @@ describe('native DM thread discovery', () => {
     expect(threads()).toHaveLength(64);
     expect(threads().map(t => t.threadId)).toContain('omt_1');
     expect(threads().map(t => t.threadId)).not.toContain('omt_0');
+    store.trackThread(...ids, 0, seed(0, NOW + 200), NOW);
+    for (let i = 0; i < 64 && !threads().find(t => t.threadId === 'omt_0')?.settled.length; i++) await round(store, get, deliver, patch);
+    expect(threads().find(t => t.threadId === 'omt_0')!.settled).toContain('om_child_0');
+    expect(deliver).toHaveBeenCalledTimes(2);
     const later = NOW + 8 * 86_400_000;
     store.ensureOwner(...ids, 0, later);
     expect(threads()).toEqual([]);
-    store.trackThread(...ids, 0, seed(0, later), later);
-    await round(store, get, deliver, { ...patch, now: () => later });
-    expect(threads()[0].settled).toContain('om_child_0');
-    expect(deliver).toHaveBeenCalledTimes(2);
     store.ensureOwner(...ids, 1, later);
     store.trackThread(...ids, 0, seed(1, later), later);
     expect(threads()).toEqual([]);

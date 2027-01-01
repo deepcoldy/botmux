@@ -1761,10 +1761,7 @@ import {
   type PersonalSubstituteNativeGroupThreadHint,
 } from './core/personal-substitute-native-group-poller.js';
 import { PersonalSubstituteNativeGroupMembership } from './core/personal-substitute-native-group-membership.js';
-import {
-  nativeGroupManagedChatIds,
-  nativeSubstituteIngressGapChatIds,
-} from './core/personal-substitute-native-ownership.js';
+import { nativeSubstituteIngressGapChatIds } from './core/personal-substitute-native-ownership.js';
 import { isPersonalSubstituteOwnerMessage } from './services/personal-substitute-state-store.js';
 import { isSubstituteEnabledForChat } from './services/substitute-chat-toggle-store.js';
 import { resolveSubstituteChatTrust } from './services/substitute-chat-trust.js';
@@ -49096,9 +49093,6 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         larkAppId: cfg.larkAppId,
         readMode: () => resolveEffectiveSubstituteMode(cfg.larkAppId),
         membership: nativeGroupMembership,
-        managedChatIds: () => nativeGroupManagedChatIds(
-          cfg.larkAppId, activeSessions.values(), sessionStore.listSessionsStrict(),
-        ),
         activeThreadHints: () => nativeGroupActiveThreadHints(cfg.larkAppId, activeSessions.values()),
         deliver: deliverPersonalSubstituteInbound,
       });
