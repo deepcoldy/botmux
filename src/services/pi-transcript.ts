@@ -75,7 +75,7 @@ import { fileURLToPath } from 'node:url';
 import { writeFileAtomic0600 } from './cli-credential-source.js';
 import { codexTaskFailureCode, safeFailureSummary, type CodexCotEntry } from './codex-transcript.js';
 import { boundSubjectForTransport, isCodemodeToolName, subjectFromInputObject } from './cot-subject.js';
-import { beginJsonlDrain, iterateJsonlLines } from './jsonl-cursor.js';
+import { baselineJsonlCursor, beginJsonlDrain, iterateJsonlLines, scanJsonlBackward } from './jsonl-cursor.js';
 import { contentHasToolCall, messageContentText } from './pi-family-content.js';
 import { listProcessOpenFiles } from '../utils/process-open-files.js';
 import {
@@ -155,6 +155,8 @@ export interface PiBridgeEvent {
    *  stay in the session JSONL / Web terminal. */
   terminalErrorSummary?: string;
   sourceSessionId?: string;
+  /** Execution model reported on the Pi assistant record that closed this turn. */
+  replyModel?: string;
   /** Opaque native turn identifier (opening user message entry id) carried for
    *  observability correlation without altering bridge queue routing. */
   nativeTurnId?: string;
@@ -233,6 +235,34 @@ export interface PiDrainResult {
   events: PiBridgeEvent[];
   newOffset: number;
   pendingTail: string;
+  /** Newest model observed in this drain window (`assistant` message.model or `model_change.modelId`). */
+  latestModel?: string;
+}
+
+export interface PiRuntimeSnapshot {
+  model?: string;
+}
+
+const PI_RUNTIME_SCAN_MAX_BYTES = 4 * 1024 * 1024;
+
+function normalizePiModel(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '<synthetic>') return undefined;
+  return trimmed;
+}
+
+function piAssistantMessageModel(obj: any): string | undefined {
+  if (obj?.type !== 'message' || !obj.message || typeof obj.message !== 'object') return undefined;
+  if (obj.message.role !== 'assistant') return undefined;
+  return normalizePiModel(obj.message.model ?? obj.model);
+}
+
+function piRuntimeModelFromRecord(obj: any): string | undefined {
+  if (obj?.type === 'model_change') {
+    return normalizePiModel(obj.modelId ?? obj.model);
+  }
+  return piAssistantMessageModel(obj);
 }
 
 /** Pi's own name for a cwd's session directory — a mirror of pi-coding-agent's
@@ -948,6 +978,7 @@ interface PiPendingTurnState {
     text: string;
     errorMessage?: string;
     heldSinceMs?: number;
+    replyModel?: string;
     /** Pi recorded that it is retrying this request (see the `context_edit`
      *  branch of drainPiTranscript): the turn is still running, so neither the
      *  timeout nor a steered user record may report it. */
@@ -1035,6 +1066,7 @@ function flushHeldPiError(
     kind: 'assistant_final',
     text: held.text,
     sourceSessionId: sessionId,
+    ...(held.replyModel ? { replyModel: held.replyModel } : {}),
     ...(held.nativeTurnId ? { nativeTurnId: held.nativeTurnId } : {}),
     ...piTerminalOutcome('error', held.errorMessage),
   }];
@@ -1082,6 +1114,7 @@ export function drainPiTranscript(
 
   const sessionId = piSessionIdFromPath(path);
   const events: PiBridgeEvent[] = [];
+  let latestModel: string | undefined;
   const pending = piPendingTurnState(path);
   for (const { line, lineStart } of iterateJsonlLines(completeText, step.start)) {
     let obj: any;
@@ -1149,6 +1182,12 @@ export function drainPiTranscript(
       if (held?.entryId !== undefined && obj.targetId === held.entryId && obj.replacement === null) {
         held.retrying = true;
       }
+      continue;
+    }
+
+    if (obj?.type === 'model_change') {
+      const changedModel = piRuntimeModelFromRecord(obj);
+      if (changedModel) latestModel = changedModel;
       continue;
     }
 
@@ -1232,6 +1271,9 @@ export function drainPiTranscript(
     // Only assistant records can close a turn; other roles are not activity.
     if (role !== 'assistant') continue;
 
+    const replyModel = piAssistantMessageModel(obj);
+    if (replyModel) latestModel = replyModel;
+
     const stopReason =
       typeof obj.stopReason === 'string'
         ? obj.stopReason
@@ -1297,6 +1339,7 @@ export function drainPiTranscript(
         ...(typeof obj.id === 'string' ? { entryId: obj.id } : {}),
         ...(pending.openingUserEntryId ? { nativeTurnId: pending.openingUserEntryId } : {}),
         timestampMs,
+        ...(replyModel ? { replyModel } : {}),
         text: joinTextContent(obj.message.content),
         errorMessage,
       };
@@ -1331,6 +1374,7 @@ export function drainPiTranscript(
       kind: 'assistant_final',
       text: joinTextContent(obj.message.content),
       sourceSessionId: sessionId,
+      ...(replyModel ? { replyModel } : {}),
       ...(nativeTurnId ? { nativeTurnId } : {}),
       ...piTerminalOutcome(stopReason as PiTerminalStopReason, errorMessage),
     });
@@ -1340,5 +1384,46 @@ export function drainPiTranscript(
   // that died mid-retry still surfaces its failure instead of going silent.
   events.push(...flushPiPendingError(path, sessionId, nowMs));
 
-  return { events, newOffset, pendingTail };
+  return {
+    events,
+    newOffset,
+    pendingTail,
+    ...(latestModel ? { latestModel } : {}),
+  };
+}
+
+/** One-shot bounded backward scan of Pi's session JSONL for the newest active
+ *  model (`assistant` message.model or `model_change.modelId`). Mirrors
+ *  `readLatestRolloutRuntime` for attach/resume seeding and mid-turn early
+ *  `botmux send --response-kind final` snapshots. */
+export function readLatestPiRuntime(
+  path: string,
+  scanMaxBytes = PI_RUNTIME_SCAN_MAX_BYTES,
+): PiRuntimeSnapshot {
+  if (!path || !existsSync(path)) return {};
+  let completeEnd: number;
+  try { completeEnd = baselineJsonlCursor(path).newOffset; } catch { return {}; }
+  if (completeEnd <= 0) return {};
+
+  let latestModel: string | undefined;
+  try {
+    scanJsonlBackward(path, {
+      endOffset: completeEnd,
+      floor: Math.max(0, completeEnd - scanMaxBytes),
+      dropPartialAtFloor: true,
+      onLine: (lineBytes) => {
+        const line = lineBytes.toString('utf8');
+        if (!line.trim()) return false;
+        let obj: any;
+        try { obj = JSON.parse(line); } catch { return false; }
+        const model = piRuntimeModelFromRecord(obj);
+        if (!model) return false;
+        latestModel = model;
+        return true;
+      },
+    });
+  } catch {
+    return latestModel ? { model: latestModel } : {};
+  }
+  return latestModel ? { model: latestModel } : {};
 }

@@ -2907,3 +2907,23 @@ export function pruneExpiredPreStartHeadsAndEmit(
   }
   return dropped;
 }
+
+/** Decide whether a drained structured-bridge turn should carry its per-turn
+ *  execution model onto `final_output`.
+ *  - Adopt turns carry their transcript runtime across CLIs (Codex / AGY / Pi).
+ *  - Ordinary Pi turns also carry per-turn `replyModel` from the closing
+ *    assistant record so legacy/unified footers stay accurate even when the
+ *    session switches models mid-conversation or `ds.activeModel` lags behind.
+ *    Non-adopt Codex/AGY turns retain their existing live-observation path. */
+export function resolveStructuredBridgeReplyRuntime(
+  turn: Pick<CodexPendingTurn, 'replyModel' | 'replyReasoningEffort'>,
+  opts: { adoptMode: boolean; cliId?: string },
+): { replyModel?: string; replyReasoningEffort?: string } {
+  const model = turn.replyModel?.trim();
+  if (!model || (!opts.adoptMode && opts.cliId !== 'pi')) return {};
+  const effort = turn.replyReasoningEffort?.trim();
+  return {
+    replyModel: model,
+    ...(effort ? { replyReasoningEffort: effort } : {}),
+  };
+}
