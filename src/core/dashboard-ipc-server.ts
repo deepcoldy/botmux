@@ -409,6 +409,7 @@ import { defaultReplyDeliveryFor, effectiveReplyDelivery, openCodeTranscriptEnvi
 import { resolveFeedbackTeamId, traceFeedbackPolicyForDelivery, type FeedbackPolicyLayer } from '../services/feedback-policy-resolver.js';
 import { isResolvableReviewerEntry, validateReviewerEntries, type FeedbackReviewerWarnings } from '../services/feedback-policy.js';
 import { prepareReplyCardNativeThinking, repaintAnsweredReplyCard, replyCardDispatchAttempt } from './turn-reply-card.js';
+import { rotateCotMessageForInterruption } from '../im/lark/cot-message.js';
 import { recordRelayedTurnDelivery, RELAYED_TURN_DELIVERY_MAX_BYTES, RELAYED_TURN_DELIVERY_ROUTE } from './relayed-turn-delivery.js';
 import {
   createTurnReplyQuotaTracker,
@@ -1996,7 +1997,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // 该会话的 rotating per-turn
   // capability 并绑定到 URL 里的 sessionId（同 /api/asks 姿势）——capability 只
   // 证明「我是这个会话当前这一轮的 CLI」，选不了别的会话。
-  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|rotate|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|steward|superagent|task-routing|project-dispatch-policy|continuation|self-continue|guest-approval|dispatch-handoff|oncall-trace|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|reply-card-answered|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|auth-check|native-gateway-send)$/.test(pathname)) return true;
+  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|rotate|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|steward|superagent|task-routing|project-dispatch-policy|continuation|self-continue|guest-approval|dispatch-handoff|oncall-trace|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|reply-card-answered|cot-rotate|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|auth-check|native-gateway-send)$/.test(pathname)) return true;
   // UserPromptSubmit hook 的 envelope claim：沙箱内 hook 读不到 host secret，
   // 走 body 里的 per-turn capability；handler 内 sessionCliIpcAuth 绑定到 URL 的
   // sessionId + 按 managedTurnOrigin.turnId 权威取（同 /close 姿势）。
@@ -3922,6 +3923,23 @@ ipcRoute('POST', '/api/sessions/:sessionId/reply-card-answered', async (req, res
     logger.warn(`[reply-card] late answer: ${error instanceof Error ? error.message : String(error)}`);
     return jsonRes(res, 502, { ok: false, error: 'repaint_failed' });
   }
+});
+
+/** Mid-turn non-final send / multi-file distribution finished posting below
+ *  the active CoT bubble: rotate it so subsequent thinking/tool calls lazily
+ *  restart in a fresh CoT bubble below the dispatched files. Cosmetic only. */
+ipcRoute('POST', '/api/sessions/:sessionId/cot-rotate', async (req, res, params) => {
+  const body = await readJsonBody<Record<string, unknown>>(req).catch(() => undefined);
+  const ds = findActiveBySessionId(params.sessionId);
+  const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
+  if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
+  if (!ds || ds.session.status === 'closed' || ds.larkAppId !== cachedLarkAppId) {
+    return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
+  }
+  const turnId = typeof body?.expectedTurnId === 'string' && body.expectedTurnId ? body.expectedTurnId : undefined;
+  const reason = body?.reason === 'multi_file_send' ? 'multi_file_send' : 'mid_turn_send';
+  const rotated = rotateCotMessageForInterruption(ds, { ...(turnId ? { turnId } : {}), reason });
+  return jsonRes(res, 200, { ok: true, rotated });
 });
 
 ipcRoute('POST', '/api/sessions/:sessionId/oncall-trace', async (req, res, params) => {

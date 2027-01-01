@@ -133,7 +133,7 @@ function unifiedRecord(over: Partial<TurnReplyCardRecord> = {}): TurnReplyCardRe
 const presentation = { locale: 'zh' as const, showProcess: true, showToolResults: false, canStop: true };
 
 describe('unified reply card', () => {
-  it('renders the row of a completed turn above its footer row, after the activity panel', () => {
+  it('renders the row of a completed turn above its footer row, before the activity panel', () => {
     const card = JSON.parse(buildTurnReplyCard(unifiedRecord({
       nextStep: NEXT,
       tools: [{ id: 't1', name: 'Bash', subject: 'ls', completed: true }],
@@ -141,8 +141,10 @@ describe('unified reply card', () => {
     }), presentation));
     const ids = card.body.elements.map((element: any) => element.element_id ?? element.tag);
     const row = ids.indexOf(NEXT_STEP_ELEMENT_ID);
-    expect(row).toBeGreaterThan(ids.indexOf('botmux_turn_process'));
-    expect(ids.slice(row + 1).some((id: string) => id === 'botmux_reply_footer' || id === 'botmux_reply_actions')).toBe(true);
+    const process = ids.indexOf('botmux_turn_process');
+    expect(row).toBeGreaterThan(-1);
+    expect(process).toBeGreaterThan(row);
+    expect(ids.slice(process + 1).some((id: string) => id === 'botmux_reply_footer' || id === 'botmux_reply_actions')).toBe(true);
   });
 
   it('leaves the row out rather than overflow a card near the size limit', () => {

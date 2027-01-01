@@ -38,8 +38,8 @@ export class PluginInboundSource implements PersonalSubstituteInboundSource {
     const requireSend = personalSubstituteTransport(config) === 'plugin';
     const ready = snapshot.bridges.filter(entry => enabled.includes(entry.pluginId) && entry.ready && entry.authenticated
       && entry.capabilities.includes('inbound') && (!requireSend || entry.capabilities.includes('send')));
-    if (ready.length !== 1) return { count: ready.length };
-    return { count: 1, source: new PluginInboundSource(ready[0].pluginId, gateway, enabled,
+    if (ready.length !== 1) return { count: ready.length, installed: snapshot.bridges.length > 0 };
+    return { count: 1, installed: true, source: new PluginInboundSource(ready[0].pluginId, gateway, enabled,
       ready[0].policy ? pluginInboundPolicy(config) : undefined, ready[0].policy?.hasSelfChat) };
   }
 

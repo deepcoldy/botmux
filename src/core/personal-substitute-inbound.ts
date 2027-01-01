@@ -36,6 +36,13 @@ import {
 } from './personal-substitute-config.js';
 import { planPersonalReplyForAdmission, type PersonalReplyPlan } from './personal-substitute-reply-plan.js';
 import { isNativeTopicId } from './native-topic-id.js';
+import {
+  boundedDelivery,
+  FailingDeliveries,
+  PLUGIN_DELIVERY_GIVE_UP_MS,
+  type PersonalSubstituteIntakeState,
+  type PersonalSubstituteUnansweredQuestion,
+} from './personal-substitute-intake-health.js';
 import { personalSubstituteInboundRoute, pluginInboundPolicy, PluginInboundSource, usesAllInternalGroups, type PersonalSubstituteInboundSource } from './personal-substitute-inbound-source.js';
 import {
   botReadOnlySessionRoutingAnchor,
@@ -642,7 +649,13 @@ export function admitPersonalSubstituteInboundMessage(input: {
       // under its relaxed group policy. The native poller persists its own
       // settlement immediately, while generic bridge groups hit the same gate
       // and cannot turn this release into execution.
+      // A plugin copy always needs the mention. With requireMention off, native
+      // polling may still admit the same message, so that rejection must not
+      // consume it for whichever copy arrives second.
       if ((input.nativeGroup && gate.reason === 'prefix_required')
+          || (message.chatType === 'group' && !input.nativeGroup && gate.reason === 'mention_required'
+          && mode.personalSubstitute.requireMention === false
+          && personalSubstituteNativeGroupActive(mode.personalSubstitute))
           || (input.nativeP2p && gate.reason === 'prefix_required'
           && mode.personalSubstitute.transport === 'platform' && !mode.personalSubstitute.allowExternal
           && personalSubstituteInboundRoute(mode.personalSubstitute, message.chatType) === 'plugin'
@@ -820,6 +833,11 @@ export interface PersonalSubstituteInboundDeliveryContext {
 /** Route one authenticated bridge message through the ordinary daemon ingress.
  * The claim is rolled back only when the route throws before its shared ingress
  * box records durable admission; post-admission UX failures must not requeue it. */
+/** The reader is signed in as somebody else, so none of its messages apply. */
+class PersonalInboundOwnerMismatch extends Error {
+  constructor() { super('personal_inbound_owner_mismatch'); }
+}
+
 export function createPersonalSubstituteInboundDelivery(
   options: PersonalSubstituteInboundDeliveryOptions,
 ): (message: ImUserBridgeInboundMessage, context?: PersonalSubstituteInboundDeliveryContext) => Promise<void> {
@@ -876,7 +894,7 @@ export function createPersonalSubstituteInboundDelivery(
     if (message.ownerSelfChat && context?.self?.openId !== message.ownerSelfChat.peerOpenId) return;
     if (mode.personalSubstitute.transport === 'platform' && context?.self?.openId
         && target?.openId && context.self.openId !== target.openId) {
-      throw new Error('personal_inbound_owner_mismatch');
+      throw new PersonalInboundOwnerMismatch();
     }
     if (context?.self && hasContradictingTargetIds(mode.targets, normalizeIdentity(context.self))) {
       return;
@@ -1110,6 +1128,12 @@ export interface PersonalSubstituteInboundPollerOptions {
   readConfig(): PersonalSubstituteGlobalConfig | undefined;
   enabledPluginIds(): readonly string[];
   deliver(message: ImUserBridgeInboundMessage, context: InboundDeliveryContext): Promise<void>;
+  /** Whether the plugin can be read, after every attempt. */
+  onIntakeState?(state: PersonalSubstituteIntakeState): void;
+  /** A question was skipped because handling it kept failing. */
+  onUnanswered?(question: PersonalSubstituteUnansweredQuestion): void;
+  /** How long one delivery may take before it counts as failed. */
+  deliveryTimeoutMs?: number;
   gateway?: ImUserBridgeGateway;
   waitSec?: number;
   reconcileIntervalMs?: number;
@@ -1199,10 +1223,18 @@ export class PersonalSubstituteInboundPoller {
   private selection?: { config: PersonalSubstituteGlobalConfig; enabled: readonly string[]; ownerKey: string };
   private cachedSelection?: { generation: number; cachedAtMs: number; expiresAtMs: number; source: PluginInboundSource };
   private pendingBatch?: PendingInboundBatch;
+  private readonly failingDeliveries: FailingDeliveries;
+  /** Messages after the confirmed cursor that are done with, answered or given
+   * up. They come again when a later one in the same batch failed. */
+  private readonly handled = new Set<string>();
 
   constructor(private readonly options: PersonalSubstituteInboundPollerOptions) {
     this.gateway = options.gateway ?? createImUserBridgeGateway();
     this.log = options.log ?? logger;
+    this.failingDeliveries = new FailingDeliveries(PLUGIN_DELIVERY_GIVE_UP_MS, question => {
+      this.log.warn(`[personal-substitute:${options.larkAppId}] skipped message=${question.messageId} after repeated delivery failures error=${question.reason}`);
+      options.onUnanswered?.(question);
+    });
     this.delay = options.sleep ?? abortableDelay;
     this.now = options.now ?? (() => Date.now());
     this.random = options.random ?? Math.random;
@@ -1289,6 +1321,8 @@ export class PersonalSubstituteInboundPoller {
         const ownerKey = serializePersonalSubstituteTargets(personal.targets);
         key = JSON.stringify([personalSubstituteTransport(personal), personal.inboundTransport, enabled, ownerKey, pluginInboundPolicy(personal)]);
         selection = { config: personal, enabled, ownerKey };
+      } else {
+        this.options.onIntakeState?.({ state: 'off' });
       }
     } catch (error) {
       // Configuration read failures fail closed and abort the old epoch rather
@@ -1349,6 +1383,7 @@ export class PersonalSubstituteInboundPoller {
       this.iterationController = iteration;
       const onStop = () => iteration.abort();
       stopSignal.addEventListener('abort', onStop, { once: true });
+      this.options.onIntakeState?.({ state: 'working' });
       let activeBatch: PendingInboundBatch | undefined;
       try {
         const nowBeforeSelect = this.now();
@@ -1363,6 +1398,7 @@ export class PersonalSubstituteInboundPoller {
           : undefined;
         let source = cacheHit;
         let count = cacheHit ? 1 : 0;
+        let installed = !!cacheHit;
         if (!source) {
           this.cachedSelection = undefined;
           const selected = await PluginInboundSource.select(
@@ -1370,10 +1406,16 @@ export class PersonalSubstituteInboundPoller {
           );
           source = selected.source;
           count = selected.count;
+          installed = selected.installed;
         }
         if (stale()) continue;
         if (!source) {
           this.cachedSelection = undefined;
+          // Automatic selection without a plugin is complete: the owner's own
+          // access reads every chat then.
+          const optional = !installed && selection.config.inboundTransport === 'auto'
+            && personalSubstituteTransport(selection.config) === 'platform';
+          this.options.onIntakeState?.(optional ? { state: 'off' } : { state: 'stalled', problem: 'plugin_unavailable' });
           failures += 1;
           healthyPollsSinceRateLimit = 0;
           if (failures === 1 || failures % 10 === 0) {
@@ -1418,6 +1460,7 @@ export class PersonalSubstituteInboundPoller {
           const nextCursor = nonEmptyId(result.cursor);
           if (!nextCursor) {
             this.cachedSelection = undefined;
+            this.options.onIntakeState?.({ state: 'stalled', problem: 'plugin_unavailable' });
             failures += 1;
             healthyPollsSinceRateLimit = 0;
             this.log.warn(`[personal-substitute:${this.options.larkAppId}] inbound poll returned empty cursor`);
@@ -1439,8 +1482,32 @@ export class PersonalSubstituteInboundPoller {
         while (activeBatch.messages.length > 0) {
           if (stale()) break;
           const message = activeBatch.messages[0]!;
+          if (this.handled.has(message.eventId)) { activeBatch.messages.shift(); continue; }
           const { pluginId, self, effectivePolicy, hasSelfChat } = activeBatch;
-          await this.options.deliver(message, { pluginId, self, effectivePolicy, hasSelfChat });
+          try {
+            await boundedDelivery(() => this.options.deliver(message, { pluginId, self, effectivePolicy, hasSelfChat }),
+              undefined, this.options.deliveryTimeoutMs);
+            this.options.onIntakeState?.({ state: 'working' });
+          } catch (error) {
+            if (error instanceof PersonalInboundOwnerMismatch) {
+              this.options.onIntakeState?.({ state: 'stalled', problem: 'plugin_account' });
+              throw error;
+            }
+            // Every chat shares this queue, so one message that cannot be
+            // handled must not hold the others back for long.
+            if (stale() || !this.failingDeliveries.giveUp({
+              messageId: message.openMessageId ?? message.providerMessageId,
+              eventId: message.eventId,
+              ...(message.chatName ? { chatName: message.chatName } : {}),
+              reason: error instanceof Error ? error.message : String(error),
+            }, this.now())) {
+              // Without a cursor the next poll starts at the present and would
+              // miss these messages, so they are kept instead.
+              if (this.confirmed?.sourceId !== pluginId) this.pendingBatch = { ...activeBatch, capturedAtMs: this.now() };
+              throw error;
+            }
+          }
+          this.handled.add(message.eventId);
           activeBatch.messages.shift();
         }
         // If a config epoch switch interrupted delivery mid-batch, never deliver
@@ -1459,7 +1526,9 @@ export class PersonalSubstituteInboundPoller {
         if (commitCursor) {
           this.confirmed = { sourceId: pluginId, cursor: commitCursor, ownerKey: selection.ownerKey };
         }
+        this.handled.clear();
         this.pendingBatch = undefined;
+        this.options.onIntakeState?.({ state: 'ok' });
         failures = 0;
         // Do not immediately zero rate-limit escalation on a single empty 200
         // (for instance while the plugin's internal search cooldown skipped the
@@ -1488,6 +1557,7 @@ export class PersonalSubstituteInboundPoller {
           }
           continue;
         }
+        if (!activeBatch) this.options.onIntakeState?.({ state: 'stalled', problem: 'plugin_unavailable' });
         const rateLimit = extractRateLimitFailure(error);
         let waitMs: number;
         if (rateLimit.rateLimited) {

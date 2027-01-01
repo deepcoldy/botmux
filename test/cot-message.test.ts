@@ -2520,6 +2520,51 @@ describe('AG-UI event ordering and tool call parent binding', () => {
       vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true } } as any);
     }
   });
+  it('closes the previous segment bubble and opens a fresh bubble when cotSegment advances, then finalizes cleanly', async () => {
+    let createdCount = 0;
+    request.mockImplementation(async (req: any) => {
+      if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
+        createdCount += 1;
+        return { code: 0, data: { cot_id: `cot_seg_${createdCount}`, message_id: `om_cot_seg_${createdCount}` } };
+      }
+      return { code: 0, data: {} };
+    });
+
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([say('seg 0 step 1')]));
+    await flush();
+    expect(createdCount).toBe(1);
+
+    // Advance to segment 1 for the same turn: segment 0 receives RUN_FINISHED and segment 1 creates a new bubble.
+    handleCotThinkingUpdate(ds, { ...upd([say('seg 1 step 1')]), cotSegment: 1 });
+    await flush();
+    await flush();
+    expect(createdCount).toBe(2);
+
+    const putCalls = request.mock.calls
+      .map(([req]: any[]) => req)
+      .filter((req: any) => req.method === 'PUT' && req.url === '/open-apis/im/v1/message_cot');
+    const seg0Finished = putCalls.some((req: any) =>
+      req.data.cot_id === 'cot_seg_1'
+      && req.data.events.some((e: any) => e.event_type === 'RUN_FINISHED'));
+    expect(seg0Finished).toBe(true);
+
+    // Finalizing the turn settles the active segment 1 bubble.
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed')).toBe(true);
+    await flush();
+    const seg1Finished = request.mock.calls
+      .map(([req]: any[]) => req)
+      .filter((req: any) => req.method === 'PUT' && req.url === '/open-apis/im/v1/message_cot')
+      .some((req: any) =>
+        req.data.cot_id === 'cot_seg_2'
+        && req.data.events.some((e: any) => e.event_type === 'RUN_FINISHED'));
+    expect(seg1Finished).toBe(true);
+
+    // A late update for segment 2 after turn finalization must not spawn a zombie bubble.
+    expect(handleCotThinkingUpdate(ds, { ...upd([say('too late seg 2')]), cotSegment: 2 })).toBe(false);
+    await flush();
+    expect(createdCount).toBe(2);
+  });
 
   it('renders dedicated subagent and swarm labels and task icons', async () => {
     const ds = makeDs();
@@ -2538,7 +2583,6 @@ describe('AG-UI event ordering and tool call parent binding', () => {
     expect(swStart.icon).toBe('task');
     expect(swStart.title).toBe('Swarm 协作 · add billing-auditor');
   });
-
   it('skips CoT creation for non-Lark virtual chatIds such as schedule-private:*', async () => {
     const ds = makeDs({ chatId: 'schedule-private:52c23661' });
     expect(handleCotThinkingUpdate(ds, upd([think('scheduled step')]))).toBe(false);

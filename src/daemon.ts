@@ -255,7 +255,7 @@ import {
 } from './core/host-overload-alert.js';
 import { readOverloadHostReading } from './core/overload-host-reading.js';
 import { registerOverloadNonce } from './im/lark/overload-nonce.js';
-import { cotSweepDisposition, settleCotMessageForShutdown, sweepOrphanCotMessages } from './im/lark/cot-message.js';
+import { cotSweepDisposition, rotateCotMessageForInterruption, settleCotMessageForShutdown, sweepOrphanCotMessages } from './im/lark/cot-message.js';
 import { settleTurnReplyCards, sweepInterruptedReplyCards, sweepSettledReplyCardProcess } from './core/turn-reply-card.js';
 import { resolveBrowserTargets, detectRunningBrowsers } from './core/browser-restart.js';
 import { countHostOverload } from './im/lark/card-handler.js';
@@ -1757,10 +1757,16 @@ import {
 } from './core/personal-substitute-inbound.js';
 import { PersonalSubstituteNativeP2pPoller } from './core/personal-substitute-native-p2p-poller.js';
 import {
+  PersonalSubstituteIntakeWatch,
+  PersonalSubstituteUnansweredAlerts,
+  type PersonalSubstituteUnansweredQuestion,
+} from './core/personal-substitute-intake-health.js';
+import {
   PersonalSubstituteNativeGroupPoller,
   type PersonalSubstituteNativeGroupThreadHint,
 } from './core/personal-substitute-native-group-poller.js';
 import { PersonalSubstituteNativeGroupMembership } from './core/personal-substitute-native-group-membership.js';
+import { nativeSubstituteIngressGapChatIds } from './core/personal-substitute-native-ownership.js';
 import { isPersonalSubstituteOwnerMessage } from './services/personal-substitute-state-store.js';
 import { isSubstituteEnabledForChat } from './services/substitute-chat-toggle-store.js';
 import { resolveSubstituteChatTrust } from './services/substitute-chat-trust.js';
@@ -1861,6 +1867,7 @@ function startAdminUnionsPublisher(larkAppId: string): void {
 let vcMeetingTerminalReconciler: VcMeetingTerminalReconciler | undefined;
 import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canTalk, canRunDaemonCommand, botCanRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, ensureBotMenuEventSubscribed, ensureReactionCreatedEventSubscribed, ensureBotOpenId, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
 import { handleBotMenuClick, selectPrivateChatMenuTarget, type BotMenuClickEvent, type BotMenuExecutionInput, type BotMenuPrivateChat, type BotMenuRuntime } from './im/lark/bot-menu.js';
+import { privateChatMenuBtwSessionSupported } from './core/private-chat-menu.js';
 import { buildReactionRoutingContext, buildReactionSyntheticMessage, handleReactionCreated, selectReactionSessionTarget, type ReactionActiveSessionCandidate, type ReactionCreatedEvent, type ReactionEventRuntime } from './im/lark/reaction-event.js';
 import { ingressGapApplicationContext } from './im/lark/ingress-gap-recovery.js';
 import { commitDocCommentPollCursor, docCommentThreadAnchor, getDocSubscription, isDocNativeWatchSubscription, isPollingDocTriggerMode, listAllDocSubscriptions, normalizeDocNativeWatchSubscription, putDocSubscription, recordDocWatchActivity, removeDocSubscription, settleDocCommentWsDelivery, type DocSubscription } from './services/doc-subs-store.js';
@@ -5760,42 +5767,6 @@ function nativeGroupActiveThreadHints(
   }
   return [...hints.values()].sort((left, right) => right.activeAtMs - left.activeAtMs)
     .slice(0, NATIVE_GROUP_THREAD_HINTS_MAX);
-}
-
-function nativeSubstituteIngressGapChatIds(larkAppId: string): ReadonlySet<string> {
-  const native = new Set<string>();
-  for (const session of sessionStore.listSessionsStrict()) {
-    if (session.larkAppId !== larkAppId || !session.chatId.startsWith('oc_')) continue;
-    const sources = Object.values(session.replyTargets ?? {})
-      .map(entry => entry.substituteOwnerPolicy?.personalBridge?.source);
-    if (session.chatType === 'p2p'
-        && (session.substitutePersonalBridge === true || sources.some(source => source?.nativeP2p === true))) {
-      native.add(session.chatId);
-    } else if (session.chatType === 'group'
-        && (session.nativeGroupSubstitute === true || sources.some(source => source?.nativeGroup === true))) {
-      native.add(session.chatId);
-    }
-  }
-  return native;
-}
-
-function nativeGroupManagedChatIds(larkAppId: string, live: Iterable<DaemonSession>): ReadonlySet<string> {
-  const managed = new Set<string>();
-  const native = new Set<string>();
-  for (const ds of live) {
-    if (ds.larkAppId !== larkAppId || ds.chatType === 'p2p') continue;
-    const pendingNative = ds.pendingSubstituteTrigger?.personalEvidence?.bridge?.nativeGroup === true;
-    if (ds.session.nativeGroupSubstitute || pendingNative) native.add(ds.chatId);
-    else managed.add(ds.chatId);
-  }
-  for (const session of sessionStore.listSessionsStrict()) {
-    if ((session.larkAppId && session.larkAppId !== larkAppId) || session.chatType === 'p2p') continue;
-    const hasNativeTurn = Object.values(session.replyTargets ?? {}).some(entry =>
-      entry.substituteOwnerPolicy?.personalBridge?.source?.nativeGroup === true);
-    if (session.nativeGroupSubstitute || hasNativeTurn || native.has(session.chatId)) native.add(session.chatId);
-    else managed.add(session.chatId);
-  }
-  return managed;
 }
 
 function observeAdmittedSubstituteTurn(ds: DaemonSession, turnId: string): void {
@@ -10673,6 +10644,14 @@ async function handlePrivateChatMenuClick(
       evaluateTalk(larkAppId, chatId, openId, undefined, unionId, 'p2p').allowed,
     resolvePrivateChat: openId => resolvePrivateChatMenuTarget(larkAppId, openId),
     effectiveCliId: chat => privateChatMenuEffectiveCliId(larkAppId, chat),
+    btwSessionSupported: chat => {
+      const ds = findActivePrivateChatSession(larkAppId, chat);
+      if (!ds) return true;
+      return privateChatMenuBtwSessionSupported(ds, {
+        antigravityTransport: guardRoutingTransport(getBot(larkAppId).config, ds),
+        privateReply: privateReplyEnabled(ds.session),
+      });
+    },
     cliDisplayName: cliId => getCliDisplayName((cliId ?? 'claude-code') as CliId),
     canRunCommand: (command, openId, unionId, chat) =>
       humanCanRunDaemonCommand(larkAppId, chat?.chatId ?? '', openId, unionId, command, 'p2p'),
@@ -12129,6 +12108,7 @@ const cardClickTurns = createCardClickTurnBinder({
 setCardClickTurnPoster((larkAppId, body) => cardClickTurns.post(larkAppId, body));
 
 let externalAuthorizationCoordinator: ExternalAuthorizationCoordinator | undefined;
+let personalSubstituteUnansweredAlerts: PersonalSubstituteUnansweredAlerts | undefined;
 let localExternalAuthorizationStore: SqliteDurableCoordinationStore | undefined;
 
 const cardDeps: CardHandlerDeps = {
@@ -40263,6 +40243,21 @@ async function handleThreadReplyAdmittedInner(
   // returns so those paths cannot leave stale needs-you rows behind.
   clearAgentAttentionForHumanInbound();
 
+  // Same-topic interruption: a real message landed in the same conversation
+  // surface while a CoT bubble is actively streaming above it. Close the old
+  // bubble cleanly so any subsequent thinking/tool calls lazily restart in a
+  // fresh CoT bubble below the interrupting message.
+  if (!ctx.crossChatThreadFollowUp
+    && !ctx.completionProposalContinuation
+    && !ctx.reactionEventTrigger
+    && !ctx.cascadeBodyReentry
+    && !ctx.effortTaskReentry) {
+    const activeDs = activeSessions.get(runtimeSessionKey);
+    if (activeDs && activeDs.chatId === threadChatId) {
+      rotateCotMessageForInterruption(activeDs, { reason: 'same_topic_message' });
+    }
+  }
+
   const threadHeaderParse = parseTopicHeader(stripBotMentions(
     cmdContent,
     parsed.mentions,
@@ -46917,6 +46912,20 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   };
   const memoryAdmissionOwnerAlerts = new WorkerAdmissionOwnerAlerts(ownerAlertDependencies);
   const workerOwnerDiagnostics = new WorkerOwnerDiagnostics(ownerAlertDependencies);
+  const personalSubstituteNotices = {
+    larkAppId: cfg.larkAppId,
+    dataDir: config.session.dataDir,
+    locale: () => localeForBot(cfg.larkAppId),
+    notify: async (content: string, key: string) => {
+      const owner = ownerAlertDependencies.ownerForApp(cfg.larkAppId);
+      if (!owner) throw new Error('no_bot_owner');
+      await sendUserMessage(cfg.larkAppId, owner, content, 'text', key, { timeoutMs: 10_000 });
+    },
+    onError: ownerAlertDependencies.onError,
+  };
+  personalSubstituteUnansweredAlerts = new PersonalSubstituteUnansweredAlerts({
+    ...personalSubstituteNotices, botName: () => getBot(cfg.larkAppId).botName ?? cfg.larkAppId,
+  });
   const externalAuthorizer = externalActorAuthorizerFor(cfg.larkAppId, cfg.externalActorAuthorization);
   externalAuthorizationCoordinator?.close();
   externalAuthorizationCoordinator = undefined;
@@ -49010,7 +49019,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       listKnownP2pChats: () => [...new Set(sessionStore.listSessionsStrict()
         .filter(s => s.larkAppId === cfg.larkAppId && s.chatType === 'p2p' && s.chatId?.startsWith('oc_'))
         .map(s => s.chatId))],
-      excludedIngressGapChatIds: () => nativeSubstituteIngressGapChatIds(cfg.larkAppId),
+      excludedIngressGapChatIds: () => nativeSubstituteIngressGapChatIds(cfg.larkAppId, sessionStore.listSessionsStrict()),
       ...(externalAuthorizationCoordinator ? {
         authorizeExternalActor: (data: any, ctx: RoutingContext) =>
           externalAuthorizationCoordinator!.gate(data, ctx.runtimeRoutingAnchor ?? ctx.anchor),
@@ -49093,8 +49102,18 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       handleThreadReply: (data, ctx) => botEventHandlers.handleThreadReply(data, ctx),
       handleNewTopic: (data, ctx) => botEventHandlers.handleNewTopic(data, ctx),
     });
+    const personalSubstituteIntakeWatch = new PersonalSubstituteIntakeWatch(personalSubstituteNotices);
+    stopInternalTaskConsumers.push(() => personalSubstituteIntakeWatch.stop());
+    startEventDispatchers.push(() => {
+      personalSubstituteIntakeWatch.start();
+      personalSubstituteUnansweredAlerts?.start();
+    });
+    const onUnanswered = (question: PersonalSubstituteUnansweredQuestion) =>
+      personalSubstituteUnansweredAlerts?.report(question);
     const personalSubstituteInboundPoller = new PersonalSubstituteInboundPoller({
       larkAppId: cfg.larkAppId,
+      onIntakeState: state => personalSubstituteIntakeWatch.note('plugin', state),
+      onUnanswered,
       readConfig: () => readGlobalConfig().personalSubstitute,
       enabledPluginIds: () => resolveEffectivePluginIds(getBot(cfg.larkAppId).config, readGlobalConfig()),
       deliver: deliverPersonalSubstituteInbound,
@@ -49106,6 +49125,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         larkAppId: cfg.larkAppId,
         readMode: () => resolveEffectiveSubstituteMode(cfg.larkAppId),
         deliver: deliverPersonalSubstituteInbound,
+        onIntakeState: state => personalSubstituteIntakeWatch.note('p2p', state),
+        onUnanswered,
       });
       stopInternalTaskConsumers.push(() => { void nativeP2pPoller.stop(); });
       startEventDispatchers.push(() => nativeP2pPoller.start());
@@ -49113,9 +49134,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         larkAppId: cfg.larkAppId,
         readMode: () => resolveEffectiveSubstituteMode(cfg.larkAppId),
         membership: nativeGroupMembership,
-        managedChatIds: () => nativeGroupManagedChatIds(cfg.larkAppId, activeSessions.values()),
         activeThreadHints: () => nativeGroupActiveThreadHints(cfg.larkAppId, activeSessions.values()),
         deliver: deliverPersonalSubstituteInbound,
+        onIntakeState: state => personalSubstituteIntakeWatch.note('group', state),
+        onUnanswered,
       });
       stopInternalTaskConsumers.push(() => { void nativeGroupPoller.stop(); });
       startEventDispatchers.push(() => nativeGroupPoller.start());
@@ -52355,6 +52377,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
 
     memoryAdmissionOwnerAlerts.dispose();
     workerOwnerDiagnostics.dispose();
+    personalSubstituteUnansweredAlerts?.dispose();
     scheduler.stopScheduler();
 
     // Settle live CoT thinking bubbles as「因重启中断」BEFORE tearing anything

@@ -223,6 +223,14 @@ CREATE TABLE IF NOT EXISTS native_p2p_chat_watermarks (
   watermark_ms INTEGER NOT NULL,
   PRIMARY KEY(owner_open_id, epoch, reset_generation, chat_id)
 );
+CREATE TABLE IF NOT EXISTS native_p2p_chat_topic_baselines (
+  owner_open_id TEXT NOT NULL,
+  epoch INTEGER NOT NULL,
+  reset_generation INTEGER NOT NULL,
+  chat_id TEXT NOT NULL,
+  topic_baseline_ms INTEGER NOT NULL,
+  PRIMARY KEY(owner_open_id, epoch, reset_generation, chat_id)
+);
 CREATE TABLE IF NOT EXISTS native_p2p_reset_generations (
   id INTEGER PRIMARY KEY CHECK(id = 1),
   generation INTEGER NOT NULL
@@ -2608,6 +2616,8 @@ export function readNativeP2pResetGeneration(appId: string, dataDir = config.ses
 export type NativeP2pEvictedChatArchive = {
   chatId: string;
   watermarkMs: number;
+  /** Effective topic position; undefined means it had caught up to watermark. */
+  topicBaselineMs?: number;
   settled: readonly { id: string }[];
 };
 
@@ -2635,12 +2645,22 @@ export function archiveNativeP2pEvictedChats(
       VALUES(?, ?, ?, ?, ?)
       ON CONFLICT(owner_open_id, epoch, reset_generation, chat_id) DO UPDATE SET
         watermark_ms=MAX(watermark_ms, excluded.watermark_ms)`);
+    const upsertTopicBaseline = db.prepare(`INSERT INTO native_p2p_chat_topic_baselines(
+        owner_open_id, epoch, reset_generation, chat_id, topic_baseline_ms)
+      VALUES(?, ?, ?, ?, ?)
+      ON CONFLICT(owner_open_id, epoch, reset_generation, chat_id) DO UPDATE SET
+        topic_baseline_ms=MAX(topic_baseline_ms, excluded.topic_baseline_ms)`);
     const insertSettlement = db.prepare(`INSERT OR IGNORE INTO native_p2p_settlements(
         message_id, chat_id, settled_at) VALUES(?, ?, ?)`);
     const selectSettlement = db.prepare('SELECT chat_id FROM native_p2p_settlements WHERE message_id=?');
     const settledAt = Date.now();
     for (const chat of chats) {
       upsertWatermark.run(ownerOpenId, epoch, resetGeneration, chat.chatId, chat.watermarkMs);
+      // The optional JSON field means "caught up". Archive that effective value
+      // too, so a later eviction cannot resurrect an older lagging baseline.
+      upsertTopicBaseline.run(
+        ownerOpenId, epoch, resetGeneration, chat.chatId, chat.topicBaselineMs ?? chat.watermarkMs,
+      );
       for (const message of chat.settled) {
         insertSettlement.run(message.id, chat.chatId, settledAt);
         const row = selectSettlement.get(message.id) as { chat_id: string } | undefined;
@@ -2675,6 +2695,35 @@ export function readNativeP2pChatWatermarks(
     for (const chatId of chatIds) {
       const row = select.get(ownerOpenId, epoch, resetGeneration, chatId) as { watermark_ms: number } | undefined;
       if (row) result.set(chatId, row.watermark_ms);
+    }
+    return result;
+  } finally {
+    if (db && !borrowed) db.close();
+  }
+}
+
+export function readNativeP2pChatTopicBaselines(
+  appId: string,
+  ownerOpenId: string,
+  epoch: number,
+  resetGeneration: number,
+  chatIds: readonly string[],
+  dataDir = config.session.dataDir,
+): Map<string, number> {
+  const result = new Map<string, number>();
+  if (chatIds.length === 0 || classifyStorePresence(appId, dataDir) === 'absent') return result;
+  let db: SqliteDatabaseLike | undefined;
+  const borrowed = currentAppId === appId && ownStore && storeDbPath(appId, dataDir) === getDbPath()
+    ? ownStore.db : undefined;
+  try {
+    db = borrowed ?? openDbForRead(storeDbPath(appId, dataDir));
+    const table = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='native_p2p_chat_topic_baselines'").get();
+    if (!table) return result;
+    const select = db.prepare(`SELECT topic_baseline_ms FROM native_p2p_chat_topic_baselines
+      WHERE owner_open_id=? AND epoch=? AND reset_generation=? AND chat_id=?`);
+    for (const chatId of chatIds) {
+      const row = select.get(ownerOpenId, epoch, resetGeneration, chatId) as { topic_baseline_ms: number } | undefined;
+      if (row) result.set(chatId, row.topic_baseline_ms);
     }
     return result;
   } finally {

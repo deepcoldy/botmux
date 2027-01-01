@@ -48,6 +48,12 @@ export interface BotMenuRuntime {
   ) => boolean | Promise<boolean>;
   resolvePrivateChat: (openId: string) => Promise<BotMenuPrivateChat | undefined>;
   effectiveCliId: (chat: BotMenuPrivateChat | undefined) => string | undefined;
+  /**
+   * `/btw` capability of the active session's frozen launch/transport/backend.
+   * Return true when no active session exists so the normal session-policy
+   * guidance still applies. Busy/starting/restarting states do not belong here.
+   */
+  btwSessionSupported?: (chat: BotMenuPrivateChat | undefined) => boolean;
   cliDisplayName: (cliId: string | undefined) => string;
   canRunCommand: (
     command: string,
@@ -260,11 +266,17 @@ export async function handleBotMenuClick(event: BotMenuClickEvent, runtime: BotM
   const reply = (content: string) => runtime.reply({ openId: event.operatorOpenId, chat, content });
 
   const cliId = runtime.effectiveCliId(chat);
-  if (spec.cliId !== undefined && !commandCliIdMatches(spec.cliId, cliId)) {
-    await reply(t('private_chat_menu.cli_unsupported', {
-      cli: runtime.cliDisplayName(cliId),
-      cmd: command,
-    }, locale));
+  const supportedCliIds = item.supportedCliIds ?? spec.cliId;
+  const replyCliUnsupported = () => reply(t('private_chat_menu.cli_unsupported', {
+    cli: runtime.cliDisplayName(cliId),
+    cmd: command,
+  }, locale));
+  if (supportedCliIds !== undefined && !commandCliIdMatches(supportedCliIds, cliId)) {
+    await replyCliUnsupported();
+    return;
+  }
+  if (command === '/btw' && runtime.btwSessionSupported?.(chat) === false) {
+    await replyCliUnsupported();
     return;
   }
 

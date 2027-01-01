@@ -602,15 +602,19 @@ export function evaluatePersonalSubstituteGate(
     // Frozen prefixed evidence reaches the daemon consistency check below.
     // Initial native bare copies lack that evidence and still yield to a plugin.
     if (!bare && !configuredPrefix?.text && input.bridge?.prefixedRequest !== true) return denied('prefix_required');
-    if (!input.targetMentioned && (!ownerPrefix || input.bridge.leadingMention)) return denied('mention_required');
+    // requireMention alone decides whether a group without the Bot needs the
+    // mention, in every inbound mode; the shared check below applies it. Opening
+    // with somebody else's mention still addresses that person, not the target.
+    if (!input.targetMentioned && (input.bridge.leadingMention
+        || (!ownerPrefix && input.bridge.nativeGroup !== true))) return denied('mention_required');
   }
   const prefix = configuredPrefix;
   const explicitPrefix = !!prefix;
   const directOwnerQuestion = ownerPrefix && input.bridge?.external === false
     && (input.bridge.chatMode === 'group' || input.bridge.chatMode === 'topic')
     && !input.bridge.forwarded && !input.bridge.leadingMention
-    // Native REST group intake has no synchronized plugin owner-prefix proof;
-    // its explicit prefix path still requires a verified target mention.
+    // Native REST group intake has no synchronized plugin owner-prefix proof,
+    // so the owner follows requireMention there like everybody else.
     && input.bridge.nativeGroup !== true;
   const nativeOwnerGroup = input.chatType === 'group' && input.bridge?.nativeGroup === true
     && isPersonalSubstituteNativeOwnerSender(mode, sender);

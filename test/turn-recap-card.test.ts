@@ -92,7 +92,7 @@ function unifiedRecord(over: Partial<TurnReplyCardRecord> = {}): TurnReplyCardRe
 const presentation = { locale: 'zh' as const, showProcess: true, showToolResults: false, canStop: true };
 
 describe('unified reply card', () => {
-  it('renders the panel of a completed turn above the「下一步」row and the footer', () => {
+  it('renders the panel of a completed turn above the「下一步」row and keeps the activity panel below them', () => {
     const card = JSON.parse(buildTurnReplyCard(unifiedRecord({
       recap: { markdown: MARKDOWN },
       nextStep: NEXT,
@@ -101,12 +101,16 @@ describe('unified reply card', () => {
     }), presentation));
     const order = ids(card);
     const panel = order.indexOf(TURN_RECAP_ELEMENT_ID);
-    expect(panel).toBeGreaterThan(order.indexOf('botmux_turn_process'));
+    const next = order.indexOf(NEXT_STEP_ELEMENT_ID);
+    const process = order.indexOf('botmux_turn_process');
+    expect(panel).toBeGreaterThan(-1);
     expect(order[panel + 1]).toBe(NEXT_STEP_ELEMENT_ID);
+    expect(next).toBeGreaterThan(panel);
+    expect(process).toBeGreaterThan(next);
     expect(card.body.elements[panel]).toEqual(buildRecapElement(MARKDOWN, 'zh'));
     const footer = card.body.elements.findIndex((element: any) => element.element_id === 'botmux_reply_footer'
       || element.element_id === 'botmux_reply_actions');
-    expect(footer).toBeGreaterThan(panel);
+    expect(footer).toBeGreaterThan(process);
   });
 
   it('renders no panel before the turn completed or for a failed turn', () => {

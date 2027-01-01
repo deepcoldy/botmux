@@ -19959,6 +19959,11 @@ let thinkingTurn: { turnId: string; dispatchAttempt?: number; compact?: CompactC
 let thinkingEntries: CotEntry[] = [];
 let thinkingTotalChars = 0;
 let thinkingCapNoted = false;
+let thinkingSegment = 0;
+let thinkingPendingRollover = false;
+let thinkingRolloverQueue: CotEntry[] = [];
+const THINKING_ROLLOVER_QUEUE_MAX = 256;
+const THINKING_ROLLOVER_NOTICE = '⤵ 过程较长，继续在下一条思考中展示…';
 
 /** Whether an entry has the fields its kind promises. Entries are parsed from
  *  CLI transcripts, so the type is not a guarantee: a missing string would throw
@@ -19981,7 +19986,15 @@ function cotEntryChars(e: CotEntry): number {
   switch (e.kind) {
     case 'thinking': return e.text.length;
     case 'text': return e.text.length;
-    case 'tool_call': return e.name.length + e.args.length + (e.subject?.length ?? 0);
+    case 'tool_call': {
+      // Feishu native CoT never renders TOOL_CALL_ARGS; once the transcript
+      // already extracted a concrete `subject` (and the tool is not codemode,
+      // whose script is recovered from `args`), omit invisible JSON `args` from
+      // the display budget so routine tool calls do not hit 60KB prematurely.
+      const hasSubject = typeof e.subject === 'string' && e.subject.length > 0;
+      const omitArgs = hasSubject && !e.name.toLowerCase().includes('codemode');
+      return e.name.length + (omitArgs ? 0 : e.args.length) + (e.subject?.length ?? 0);
+    }
     case 'tool_result': return e.result.length;
   }
 }
@@ -20082,6 +20095,9 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
     thinkingEntries = [];
     thinkingTotalChars = 0;
     thinkingCapNoted = false;
+    if (typeof thinkingSegment === 'number') thinkingSegment = 0;
+    if (typeof thinkingPendingRollover === 'boolean') thinkingPendingRollover = false;
+    if (Array.isArray(thinkingRolloverQueue)) thinkingRolloverQueue = [];
   }
   if (thinkingTurn?.compact) {
     appendThinkingEntries(thinkingTurn.compact.project(kept, exitCode));
@@ -20096,10 +20112,54 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
 
 function appendThinkingEntries(kept: readonly CotEntry[]): void {
   if (!kept.length) return;
+  const maxSegments = typeof lastInitConfig?.cotMaxSegments === 'number'
+    && Number.isInteger(lastInitConfig.cotMaxSegments)
+    && lastInitConfig.cotMaxSegments > 1
+    ? lastInitConfig.cotMaxSegments
+    : 1;
+  const currentSegment = typeof thinkingSegment === 'number' ? thinkingSegment : 0;
+  const canRollover = currentSegment + 1 < maxSegments;
+  const rolloverNoticeText = typeof THINKING_ROLLOVER_NOTICE === 'string'
+    ? THINKING_ROLLOVER_NOTICE
+    : '⤵ 过程较长，继续在下一条思考中展示…';
+  const rolloverNotice: CotEntry = { kind: 'text', text: rolloverNoticeText };
   const capEllipsis: CotEntry = lastInitConfig?.cotShowThinking === false
     ? { kind: 'text', text: '…' }
     : { kind: 'thinking', text: '…' };
-  // Once the timeline has ended with a「…」node it never reopens for text or
+
+  const commitRollover = (nextEntries: readonly CotEntry[]): void => {
+    scheduleThinkingEmit();
+    flushThinkingUpdate(true);
+    thinkingSegment = currentSegment + 1;
+    thinkingEntries = [];
+    thinkingTotalChars = 0;
+    thinkingCapNoted = false;
+    thinkingPendingRollover = false;
+    if (Array.isArray(thinkingRolloverQueue)) thinkingRolloverQueue = [];
+    if (nextEntries.length > 0) appendThinkingEntries(nextEntries);
+  };
+
+  // Waiting for open tool calls in the retiring segment to settle before
+  // opening the next segment so no tool call is orphaned across bubbles.
+  if (canRollover && typeof thinkingPendingRollover === 'boolean' && thinkingPendingRollover) {
+    const openBefore = cotOpenToolCallIds(thinkingEntries);
+    const paired = completeCotToolResultsAfterCap(kept);
+    const queue = Array.isArray(thinkingRolloverQueue) ? thinkingRolloverQueue : (thinkingRolloverQueue = []);
+    const queueCap = typeof THINKING_ROLLOVER_QUEUE_MAX === 'number' ? THINKING_ROLLOVER_QUEUE_MAX : 256;
+    for (const entry of kept) {
+      if (entry.kind === 'tool_result' && openBefore.has(entry.id)) continue;
+      if (queue.length < queueCap) queue.push(entry);
+    }
+    if (cotOpenToolCallIds(thinkingEntries).size === 0) {
+      const drained = queue.splice(0);
+      commitRollover(drained);
+      return;
+    }
+    if (paired) scheduleThinkingEmit();
+    return;
+  }
+
+  // Once the final segment has ended with a「…」node it never reopens for text or
   // new tool calls. The sole exception is a zero-length completion marker for
   // an already-displayed tool call: its real result may arrive after the cap,
   // and pairing it before the ellipsis keeps the tool from spinning forever.
@@ -20108,15 +20168,65 @@ function appendThinkingEntries(kept: readonly CotEntry[]): void {
     return;
   }
   if (thinkingTotalChars >= THINKING_ACCUMULATED_CAP) {
+    if (canRollover && thinkingEntries.length > 0) {
+      thinkingCapNoted = true;
+      thinkingEntries.push(rolloverNotice);
+      const openBefore = cotOpenToolCallIds(thinkingEntries);
+      if (openBefore.size === 0) {
+        commitRollover(kept);
+        return;
+      }
+      thinkingPendingRollover = true;
+      completeCotToolResultsAfterCap(kept);
+      const queue = Array.isArray(thinkingRolloverQueue) ? thinkingRolloverQueue : (thinkingRolloverQueue = []);
+      const queueCap = typeof THINKING_ROLLOVER_QUEUE_MAX === 'number' ? THINKING_ROLLOVER_QUEUE_MAX : 256;
+      for (const entry of kept) {
+        if (entry.kind === 'tool_result' && openBefore.has(entry.id)) continue;
+        if (queue.length < queueCap) queue.push(entry);
+      }
+      if (cotOpenToolCallIds(thinkingEntries).size === 0) {
+        const drained = queue.splice(0);
+        commitRollover(drained);
+        return;
+      }
+      scheduleThinkingEmit();
+      return;
+    }
     thinkingCapNoted = true;
     thinkingEntries.push(capEllipsis);
     completeCotToolResultsAfterCap(kept);
     scheduleThinkingEmit();
     return;
   }
-  for (const entry of kept) {
+  for (let idx = 0; idx < kept.length; idx++) {
+    const entry = kept[idx];
     const chars = cotEntryChars(entry);
     if (thinkingTotalChars + chars > THINKING_ACCUMULATED_CAP) {
+      if (canRollover && thinkingEntries.length > 0) {
+        const remaining = kept.slice(idx);
+        thinkingCapNoted = true;
+        thinkingEntries.push(rolloverNotice);
+        const openBefore = cotOpenToolCallIds(thinkingEntries);
+        if (openBefore.size === 0) {
+          commitRollover(remaining);
+          return;
+        }
+        thinkingPendingRollover = true;
+        completeCotToolResultsAfterCap(remaining);
+        const queue = Array.isArray(thinkingRolloverQueue) ? thinkingRolloverQueue : (thinkingRolloverQueue = []);
+        const queueCap = typeof THINKING_ROLLOVER_QUEUE_MAX === 'number' ? THINKING_ROLLOVER_QUEUE_MAX : 256;
+        for (const rem of remaining) {
+          if (rem.kind === 'tool_result' && openBefore.has(rem.id)) continue;
+          if (queue.length < queueCap) queue.push(rem);
+        }
+        if (cotOpenToolCallIds(thinkingEntries).size === 0) {
+          const drained = queue.splice(0);
+          commitRollover(drained);
+          return;
+        }
+        scheduleThinkingEmit();
+        return;
+      }
       // The cap holds per entry, not per batch: one long entry or a large batch
       // must not carry the total past it. Text keeps what still fits; a tool
       // entry is not cut (its args/result would no longer parse) and is left
@@ -20163,7 +20273,11 @@ function cotCapEllipsisIsTerminal(): boolean {
   // Array.isArray also keeps extracted-function probes with a minimal cap-only
   // scope inert; the production global is always an array.
   const last = Array.isArray(thinkingEntries) ? thinkingEntries.at(-1) : undefined;
-  return thinkingCapNoted && (last?.kind === 'thinking' || last?.kind === 'text') && last.text === '…';
+  const rolloverNoticeText = typeof THINKING_ROLLOVER_NOTICE === 'string'
+    ? THINKING_ROLLOVER_NOTICE
+    : '⤵ 过程较长，继续在下一条思考中展示…';
+  return thinkingCapNoted && (last?.kind === 'thinking' || last?.kind === 'text')
+    && (last.text === '…' || last.text === rolloverNoticeText);
 }
 
 /** Preserve pairing for results observed after the cap without reopening the
@@ -20637,6 +20751,7 @@ function flushThinkingUpdate(finalForTurn = false): void {
     entries: visibleEntries.slice(),
     turnId: thinkingTurn.turnId,
     ...(thinkingTurn.dispatchAttempt !== undefined ? { dispatchAttempt: thinkingTurn.dispatchAttempt } : {}),
+    ...(typeof thinkingSegment === 'number' && thinkingSegment > 0 ? { cotSegment: thinkingSegment } : {}),
   });
 }
 
@@ -20650,6 +20765,9 @@ function resetThinkingChannel(): void {
   thinkingEntries = [];
   thinkingTotalChars = 0;
   thinkingCapNoted = false;
+  thinkingSegment = 0;
+  thinkingPendingRollover = false;
+  thinkingRolloverQueue = [];
   if (typeof claudeCotNarrationBuffer !== 'undefined') claudeCotNarrationBuffer.clear();
 }
 
