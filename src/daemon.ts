@@ -245,6 +245,8 @@ import {
   buildOverloadAlertCard,
   buildOverloadRecoveredCard,
   initialOverloadCardState,
+  cardLacksMemoryStall,
+  withMemoryStall,
   INITIAL_OVERLOAD_STATE,
   computeOverloadThresholds,
   isOverloadAlertTarget,
@@ -253,8 +255,10 @@ import {
   type OverloadCardBrowser,
   type OverloadCardState,
 } from './core/host-overload-alert.js';
-import { readOverloadHostReading } from './core/overload-host-reading.js';
-import { registerOverloadNonce } from './im/lark/overload-nonce.js';
+import { createHostCpuSampler, readOverloadHostReading } from './core/overload-host-reading.js';
+import { sampleOverloadProcesses } from './core/overload-processes.js';
+import { latestOverloadCardState, registerOverloadNonce, saveOverloadCardState } from './im/lark/overload-nonce.js';
+import { withOverloadCardWork } from './im/lark/overload-card-sync.js';
 import { cotSweepDisposition, rotateCotMessageForInterruption, settleCotMessageForShutdown, sweepOrphanCotMessages } from './im/lark/cot-message.js';
 import { settleTurnReplyCards, sweepInterruptedReplyCards, sweepSettledReplyCardProcess } from './core/turn-reply-card.js';
 import { resolveBrowserTargets, detectRunningBrowsers } from './core/browser-restart.js';
@@ -46832,6 +46836,21 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // and adds a host-pressure backstop. Both layers reuse the strict idle
   // selector + suspendWorker; neither introduces a new kill path.
   let overloadAlertCard: { messageId: string; state: OverloadCardState } | undefined;
+  // Patch the alert card that is already out, on top of whatever clicks changed.
+  const patchOverloadAlertCard = async (change: (shown: OverloadCardState) => OverloadCardState): Promise<void> => {
+    if (!overloadAlertCard) return;
+    const { messageId, state } = overloadAlertCard;
+    const nextState = change(latestOverloadCardState(state.nonce) ?? state);
+    overloadAlertCard.state = nextState;
+    saveOverloadCardState(nextState);
+    await withOverloadCardWork({ nonce: state.nonce, larkAppId: cfg.larkAppId, messageId }, async () => {
+      try {
+        await updateMessage(cfg.larkAppId, messageId, buildOverloadAlertCard(nextState));
+      } catch (err) {
+        logger.warn(`[overload] alert card patch failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+  };
   let autoSuspendedInEpisode = 0;
   let hostPressureState = INITIAL_HOST_PRESSURE_STATE;
   let idleSpinTimer: ReturnType<typeof setTimeout> | undefined;
@@ -46919,18 +46938,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           + `total=${autoSuspendedInEpisode} load15=${(loadavg()[2] ?? 0).toFixed(2)} `
           + `hostCpu=${hostCpuPct.toFixed(0)}% strikes=${tick.strikes}`,
         );
-        if (overloadAlertCard) {
-          const nextState: OverloadCardState = {
-            ...overloadAlertCard.state,
-            autoSuspendedN: autoSuspendedInEpisode,
-          };
-          overloadAlertCard.state = nextState;
-          try {
-            await updateMessage(cfg.larkAppId, overloadAlertCard.messageId, buildOverloadAlertCard(nextState));
-          } catch (err) {
-            logger.debug(`[host-pressure] overload card patch skipped: ${err instanceof Error ? err.message : String(err)}`);
-          }
-        }
+        await patchOverloadAlertCard(shown => ({ ...shown, autoSuspendedN: autoSuspendedInEpisode }));
       }
     } catch (err) {
       logger.warn(`[idle-spin] guard tick failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -52083,6 +52091,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // BOTMUX_OVERLOAD_ALERT=0 to force the whole feature off regardless of config.
   if (process.env.BOTMUX_OVERLOAD_ALERT !== '0') {
     let overloadState: OverloadState = INITIAL_OVERLOAD_STATE;
+    let sampleHostCpuPct = createHostCpuSampler();
     const overloadTimer = setInterval(() => {
       void (async () => {
       try {
@@ -52090,15 +52099,25 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         // daemon samples. When disabled, or the target is another bot / unset,
         // reset local state so a later re-enable starts clean (no stale edge).
         const alertCfg = readGlobalConfig().hostOverloadAlert ?? {};
-        if (!isOverloadAlertTarget(alertCfg, { larkAppId: cfg.larkAppId, apiOnly: cfg.apiOnly })) { overloadState = INITIAL_OVERLOAD_STATE; return; }
+        if (!isOverloadAlertTarget(alertCfg, { larkAppId: cfg.larkAppId, apiOnly: cfg.apiOnly })) {
+          overloadState = INITIAL_OVERLOAD_STATE;
+          sampleHostCpuPct = createHostCpuSampler();
+          return;
+        }
         // Re-read thresholds each tick so live config edits (enter load/mem)
         // take effect on the next sample without a restart.
         const overloadThresholds = resolveOverloadThresholds();
 
-        const reading = readOverloadHostReading({ includeMemoryPsi: true });
+        const reading = { ...readOverloadHostReading({ includeMemoryPsi: true }), cpuPct: sampleHostCpuPct() };
         const { nextState, action } = evaluateOverload(overloadState, reading, overloadThresholds, Date.now());
         overloadState = nextState;
-        if (!action) return;
+        if (!action) {
+          if (overloadAlertCard && cardLacksMemoryStall(nextState, latestOverloadCardState(overloadAlertCard.state.nonce) ?? overloadAlertCard.state)) {
+            logger.info(`[overload] memory stall confirmed inside the episode: memPsiFullAvg60=${reading.memoryPsi?.fullAvg60}% bot=${cfg.larkAppId}`);
+            await patchOverloadAlertCard(shown => withMemoryStall(shown, reading.memoryPsi));
+          }
+          return;
+        }
 
         // Belt-and-suspenders de-dup: normally only the target daemon reaches
         // here, but a stale duplicate daemon for the same bot could double-fire.
@@ -52110,7 +52129,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         const ownerOpenId = resolvePrimaryOwnerOpenId(cfg.larkAppId);
         const psi = action.metrics.memoryPsi;
         logger.info(
-          `[overload] ${action.kind}: load15=${action.metrics.load15.toFixed(2)} `
+          `[overload] ${action.kind}: load1=${action.metrics.load1?.toFixed(2) ?? '?'} load15=${action.metrics.load15.toFixed(2)} `
+          + `cpu=${action.metrics.cpuPct === undefined ? '?' : `${action.metrics.cpuPct.toFixed(0)}%`} `
           + `perCpu=${action.metrics.loadPerCpu.toFixed(2)} mem=${(action.metrics.memUsedFrac * 100).toFixed(0)}% `
           + (psi ? `memPsiSomeAvg60=${psi.someAvg60}% memPsiFullAvg60=${psi.fullAvg60}% ` : '')
           + `reasons=[${action.reasons.join(',')}] owner=${ownerOpenId ? 'yes' : 'none'} bot=${cfg.larkAppId}`,
@@ -52118,8 +52138,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         if (!ownerOpenId) return; // No resolvable owner to DM; the log above still records the edge.
         // Interactive card. `entered`: register a one-shot nonce, count the
         // machine-wide zombie/idle candidates so the buttons can show「(N)」
-        // before a click, and send the stateful two-button card (clicking one
-        // never removes the other — the handler rebuilds this same card).
+        // before a click, list the heaviest processes, and send the stateful card
+        // (clicking one button never removes the others — the handler rebuilds
+        // this same card).
         // `recovered`: display-only card. On any send failure, fall back to the
         // plain-text alert so the owner still hears about it.
         let cardJson: string;
@@ -52127,9 +52148,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         if (action.kind === 'entered') {
           const nonce = randomUUID();
           registerOverloadNonce(nonce);
-          let counts = { stopped: 0, idle: 0 };
-          try { counts = await countHostOverload(); }
-          catch (err) { logger.warn(`[overload] count failed, showing 0: ${err instanceof Error ? err.message : String(err)}`); }
+          // Both are bounded and run together, so they delay the alert by seconds at most.
+          const [counts, topProcs] = await Promise.all([
+            countHostOverload().catch((err) => {
+              logger.warn(`[overload] count failed, showing unknown: ${err instanceof Error ? err.message : String(err)}`);
+              return { stopped: 0, idle: 0, failedDaemons: 0, totalDaemons: 0 };
+            }),
+            sampleOverloadProcesses(action.reasons),
+          ]);
           // Probe which configured browsers are running + holding memory so the
           // card can offer a per-browser「♻️ 重启」button (the real memory hog on
           // a dev Mac is usually a browser, not botmux sessions). Best-effort:
@@ -52140,10 +52166,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             const running = await detectRunningBrowsers(targets);
             browsers = running.map(b => ({ bundleId: b.bundleId, label: b.label, memMB: b.memMB }));
           } catch (err) { logger.warn(`[overload] browser probe failed, no restart buttons: ${err instanceof Error ? err.message : String(err)}`); }
-          enteredCardState = initialOverloadCardState(action, counts, nonce, browsers);
+          enteredCardState = initialOverloadCardState(action, counts, nonce, browsers, topProcs);
           // The guard may have already reclaimed before this card was built
           // (both timers are 30s and independently phased); keep that count.
           if (autoSuspendedInEpisode > 0) enteredCardState.autoSuspendedN = autoSuspendedInEpisode;
+          saveOverloadCardState(enteredCardState);
           cardJson = buildOverloadAlertCard(enteredCardState);
         } else {
           cardJson = buildOverloadRecoveredCard(action);
@@ -52167,8 +52194,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           }
         })();
       } catch (err) {
-        if (overloadState.memoryPressurePending) {
-          overloadState = { ...overloadState, memoryPressurePending: false, pendingEnterMemFrac: undefined };
+        // Two confirming samples must be consecutive; a failed one breaks the run.
+        if (overloadState.memoryPressurePending || overloadState.memoryStallPending) {
+          overloadState = { ...overloadState, memoryPressurePending: false, pendingEnterMemFrac: undefined, memoryStallPending: false };
         }
         logger.warn(`[overload] sample failed: ${err instanceof Error ? err.message : String(err)}`);
       }

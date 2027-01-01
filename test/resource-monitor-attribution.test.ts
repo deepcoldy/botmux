@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { attributeResources } from '../src/core/resource-monitor/attribution.js';
+import { attributeProcessSessions, attributeResources } from '../src/core/resource-monitor/attribution.js';
 import type { ProcessResourceSample } from '../src/core/resource-monitor/types.js';
 
 const processes: ProcessResourceSample[] = [
@@ -10,6 +10,35 @@ const processes: ProcessResourceSample[] = [
   { pid: 40, ppid: 1, rssBytes: 500, cpuTicks: 5000, cmd: 'daemon-b' },
   { pid: 50, ppid: 1, rssBytes: 600, cpuTicks: 6000, cmd: 'adopted-cli' },
 ];
+
+describe('attributeProcessSessions', () => {
+  const session = (sessionId: string) => ({ sessionId, larkAppId: '' });
+
+  it('gives a session everything below its CLI and leaves the rest unowned', () => {
+    const owners = attributeProcessSessions({
+      processes: [...processes, { pid: 22, ppid: 21, rssBytes: 1, cpuTicks: 1 }],
+      sessions: [session('s1')],
+      cliMarkers: new Map([[21, { sessionId: 's1' }]]),
+    });
+    expect([...owners]).toEqual(expect.arrayContaining([[21, 's1'], [22, 's1']]));
+    expect(owners.size).toBe(2);
+  });
+
+  it('names no owner for a process two sessions claim, nor for a recycled marker pid', () => {
+    const nested = attributeProcessSessions({
+      processes,
+      sessions: [session('outer'), session('inner')],
+      cliMarkers: new Map([[20, { sessionId: 'outer' }], [21, { sessionId: 'inner' }]]),
+    });
+    expect(nested.get(21)).toBeUndefined();
+    const recycled = attributeProcessSessions({
+      processes: [{ pid: 21, ppid: 1, rssBytes: 1, cpuTicks: 1, startTicks: 200 }],
+      sessions: [session('s1')],
+      cliMarkers: new Map([[21, { sessionId: 's1', procStart: '100' }]]),
+    });
+    expect(recycled.size).toBe(0);
+  });
+});
 
 describe('attributeResources', () => {
   it('attributes all current sessions and keeps bot aggregates independent of Top selection', () => {

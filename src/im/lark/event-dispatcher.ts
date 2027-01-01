@@ -2080,6 +2080,10 @@ function cardActionKey(larkAppId: string, data: any): string {
     // bundleId so rapidly clicking Arc then Chrome isn't collapsed into one
     // in-flight dedupe key that drops the second click.
     bundleId: value?.bundleId,
+    // Same for the overload card's per-process buttons. The start token keeps a
+    // recycled pid on a refreshed card apart from the process it replaced.
+    pid: value?.pid,
+    startToken: value?.startToken,
   })}`;
 }
 

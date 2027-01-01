@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { readOverloadHostReading, type OverloadHostReadingDeps } from '../src/core/overload-host-reading.js';
+import { createHostCpuSampler, readOverloadHostReading, type OverloadHostReadingDeps } from '../src/core/overload-host-reading.js';
 import {
   buildOverloadAlertCard,
   DEFAULT_OVERLOAD_THRESHOLDS,
@@ -241,5 +241,34 @@ describe('Linux memory PSI alert', () => {
     });
     expect(reading.memoryPsi).toBeUndefined();
     expect(evaluateOverload(INITIAL_OVERLOAD_STATE, reading, thresholds, 1_000).action?.reasons).toEqual(['memory']);
+  });
+});
+
+describe('host CPU sampler', () => {
+  const sampler = (samples: Array<{ total: number; idle: number } | Error>) => createHostCpuSampler(() => {
+    const next = samples.shift()!;
+    if (next instanceof Error) throw next;
+    return next;
+  });
+
+  it('measures the window between two calls', () => {
+    const cpu = sampler([{ total: 1000, idle: 900 }, { total: 1400, idle: 1000 }, { total: 1500, idle: 1100 }]);
+    expect(cpu()).toBeUndefined();
+    expect(cpu()).toBeCloseTo(75);
+    expect(cpu()).toBeCloseTo(0);
+  });
+
+  it('leaves the number out after a failed read or an empty window', () => {
+    const cpu = sampler([
+      { total: 1000, idle: 900 }, new Error('EIO'), { total: 2000, idle: 1000 },
+      { total: 2000, idle: 1000 }, { total: 2100, idle: 1000 },
+    ]);
+    expect([cpu(), cpu(), cpu(), cpu()]).toEqual([undefined, undefined, undefined, undefined]);
+    expect(cpu()).toBeCloseTo(100);
+  });
+
+  it('carries load1 next to load15', () => {
+    expect(readOverloadHostReading({ ...defaults, platform: 'darwin', readVmStat: () => vmStat(1, 1) }))
+      .toMatchObject({ load1: 3, load15: 4.1 });
   });
 });

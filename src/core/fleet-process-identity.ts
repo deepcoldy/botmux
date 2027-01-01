@@ -59,6 +59,9 @@ const BUILTIN_FLEET_ENTRY_MARKERS: Partial<Record<BotmuxEntry, { token: string; 
   dashboard: { token: '__dashboard', script: 'index-dashboard.js' },
   'topic-indexer': { token: '__topic-indexer', script: 'index-topic-indexer.js' },
   supervisor: { token: '__supervisor', script: 'index-supervisor.js' },
+  'core-only': { token: '__core-only', script: 'index-core-only.js' },
+  'plugin-supervisor': { token: '__plugin-supervisor', script: 'index-plugin-supervisor.js' },
+  'plugin-supervisor-swap': { token: '__plugin-supervisor-swap', script: 'index-plugin-supervisor-swap.js' },
   // Session workers: `fork(<dist>/worker.js)`, or `<binary> __worker` compiled.
   worker: { token: '__worker', script: 'worker.js' },
 };

@@ -163,6 +163,8 @@ export interface ProcessResourceSample {
   // readProcessStartIdentity() produces, so the values line up per platform.
   startTicks?: number | string;
   cmd?: string;
+  /** Only when the sampler was asked for it (`processDetail`). */
+  detail?: { comm: string; state: string; kernelThread: boolean; readAtMs: number };
 }
 
 export interface ProcfsSample {

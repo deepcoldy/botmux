@@ -117,21 +117,10 @@ import {
   updatePendingGrantLimits,
 } from './grant-pending.js';
 import { normalizeGrantDurationOption, normalizeGrantQuotaOption } from '../../services/grant-policy.js';
-import { claimOverloadNonce, releaseOverloadNonce } from './overload-nonce.js';
-import {
-  buildOverloadAlertCard,
-  buildOverloadExpiredCard,
-  OVERLOAD_ACTION_CLEAN_STOPPED,
-  OVERLOAD_ACTION_SUSPEND_IDLE,
-  OVERLOAD_ACTION_RESTART_BROWSER,
-  OVERLOAD_ACTION_NOOP,
-  buildOverloadBrowserFailureCard,
-  type OverloadCardState,
-} from '../../core/host-overload-alert.js';
-import { restartBrowser, resolveBrowserTargets } from '../../core/browser-restart.js';
-import { readGlobalConfig } from '../../global-config.js';
+import { handleOverloadCardAction, isOverloadCardAction } from './overload-card-actions.js';
+import type { OverloadSessionCounts } from '../../core/host-overload-alert.js';
 import { handleSessionTagCardAction, SESSION_TAG_ACTIONS } from '../../services/session-tag.js';
-import { listOnlineDaemons } from '../../utils/daemon-discovery.js';
+import { listOnlineDaemons, readDaemonDiscovery } from '../../utils/daemon-discovery.js';
 import { fetchDaemonIpc } from '../../core/daemon-ipc-auth.js';
 import { recordObservedBots, listObservedBots } from '../../services/observed-bots-store.js';
 import type { V3GateCardHandlerDeps } from './v3-gate-card-handler.js';
@@ -2368,8 +2357,13 @@ export async function runAutoWorktreeCommit(deps: {
  * exact "显示 0、实际没清" symptom this fix exists to kill — just triggered by
  * "the daemon holding the zombies failed" instead of "the first daemon had none".
  */
-async function sweepHostOverload(mode: 'clean_stopped' | 'suspend_idle'): Promise<number> {
-  const daemons = listOnlineDaemons();
+async function sweepHostOverload(mode: 'clean_stopped' | 'suspend_idle'): Promise<{ affected: number; skipped: number }> {
+  const discovery = readDaemonDiscovery();
+  const daemons = discovery.online;
+  // Stuck daemons would only hang the sweep, but the caller must know about them:
+  // they are in the counts, so their sessions are still waiting to be swept.
+  // An older unresolved descriptor is never contacted, but is just as incomplete.
+  const skipped = discovery.unresponsive.length + discovery.unresolved.length;
   if (daemons.length === 0) throw new Error(`sweep ${mode}: no online daemon`);
 
   const postSweep = async (d: { ipcPort: number; larkAppId: string }): Promise<number | null> => {
@@ -2397,29 +2391,46 @@ async function sweepHostOverload(mode: 'clean_stopped' | 'suspend_idle'): Promis
   if (failed > 0) {
     throw new Error(`sweep ${mode}: ${failed}/${daemons.length} daemon(s) did not ack — retriable`);
   }
-  return results.reduce((sum: number, n) => sum + (n ?? 0), 0);
+  return { affected: results.reduce((sum: number, n) => sum + (n ?? 0), 0), skipped };
 }
+
+/** Long enough for a busy daemon, short enough not to hold up the alert. */
+const OVERLOAD_COUNT_TIMEOUT_MS = 3_000;
 
 /**
  * Machine-wide counts for the overload alert preview. Each daemon reports its
  * bot-scoped stopped sessions and its own live workers, so both fields must be
- * summed. Best-effort: an unreachable daemon just contributes 0.
+ * summed. Best-effort: a daemon that does not answer in time, or an old live
+ * descriptor that cannot safely be contacted, is counted in `failedDaemons`,
+ * because on an overloaded host "no answer" is common and must not read as
+ * "0 sessions".
  */
-export async function countHostOverload(): Promise<{ stopped: number; idle: number }> {
-  const daemons = listOnlineDaemons();
-  let stopped = 0;
-  let idle = 0;
-  await Promise.all(daemons.map(async (d) => {
+export async function countHostOverload(): Promise<Required<OverloadSessionCounts>> {
+  const discovery = readDaemonDiscovery();
+  const daemons = [...discovery.online, ...discovery.unresponsive];
+  const answers = await Promise.all(daemons.map(async (d) => {
     try {
-      const res = await fetchDaemonIpc(d.ipcPort, '/api/host-overload/counts', { method: 'GET' });
-      const body: any = await res.json().catch(() => ({}));
-      if (res.ok && body?.ok) {
-        if (typeof body.stopped === 'number') stopped += body.stopped;
-        if (typeof body.idle === 'number') idle += body.idle;
+      const res = await fetchDaemonIpc(d.ipcPort, '/api/host-overload/counts', {
+        method: 'GET',
+        signal: AbortSignal.timeout(OVERLOAD_COUNT_TIMEOUT_MS),
+      });
+      const body: any = await res.json();
+      if (res.ok && body?.ok && typeof body.stopped === 'number' && typeof body.idle === 'number') {
+        return { stopped: body.stopped as number, idle: body.idle as number };
       }
-    } catch { /* unreachable daemon contributes 0 */ }
+      logger.warn(`[overload-count] daemon ${d.larkAppId} returned ${res.status}`);
+    } catch (err) {
+      logger.warn(`[overload-count] daemon ${d.larkAppId} did not answer: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return undefined;
   }));
-  return { stopped, idle };
+  const ok = answers.filter(a => a !== undefined);
+  return {
+    stopped: ok.reduce((sum, a) => sum + a.stopped, 0),
+    idle: ok.reduce((sum, a) => sum + a.idle, 0),
+    failedDaemons: daemons.length - ok.length + discovery.unresolved.length,
+    totalDaemons: daemons.length + discovery.unresolved.length,
+  };
 }
 
 /** Resolve a card's actual visible placement from Lark, not action.value
@@ -3075,134 +3086,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return { toast: { type: 'error', content: '预览动作处理失败' } };
     }
   }
-  // ─── 机器过载告警卡动作（overload_clean_stopped / overload_suspend_idle / noop）──
-  // 不绑 session。owner 强闸门 + nonce 一次性核销（每按钮各一次，防重复点/超时重投/旧卡）。
-  // 点完不替换成死卡：重建同一张卡，把点过的按钮标 done+数量并 disabled，另一个仍可点。
-  if (value?.action === OVERLOAD_ACTION_NOOP) {
-    // 已完成的按钮（disabled 兜底）——个别客户端仍会回调，给个 toast 不做任何事。
-    return { toast: { type: 'info', content: '该操作已执行过' } };
-  }
-  if (value?.action && (value.action === OVERLOAD_ACTION_CLEAN_STOPPED || value.action === OVERLOAD_ACTION_SUSPEND_IDLE) && larkAppId) {
-    const owner = getOwnerOpenId(larkAppId);
-    if (!operatorOpenId || operatorOpenId !== owner) {
-      logger.info(`Overload action "${value.action}" blocked for non-owner: ${operatorOpenId}`);
-      return { toast: { type: 'error', content: '仅 owner 可操作' } };
-    }
-    // Parse the card state carried on the button. Missing/corrupt → treat as a
-    // stale card (daemon restart drops the nonce too).
-    let st: OverloadCardState;
-    try { st = JSON.parse(value.st ?? ''); } catch { return JSON.parse(buildOverloadExpiredCard()); }
-    if (!st?.nonce) return JSON.parse(buildOverloadExpiredCard());
-    // One-shot per (nonce, action): the OTHER button on the same card stays
-    // clickable (different action), but this button can't re-fire.
-    if (!claimOverloadNonce(st.nonce, value.action)) {
-      return JSON.parse(buildOverloadExpiredCard('这个按钮已点过，或该告警卡已过期。'));
-    }
-    const mode = value.action === OVERLOAD_ACTION_CLEAN_STOPPED ? 'clean_stopped' : 'suspend_idle';
-    let affected: number;
-    try {
-      affected = await sweepHostOverload(mode);
-    } catch (err) {
-      logger.warn(`[overload] ${value.action} failed: ${err instanceof Error ? err.message : String(err)}`);
-      // Only the destructive sweep is guarded here: roll back the claim so a
-      // transient sweep failure doesn't permanently burn the button — the owner
-      // can click it again to retry. (The post-sweep count refresh below is
-      // deliberately outside this try: once the sweep has run, its failure must
-      // not re-open the button for a second destructive run.)
-      releaseOverloadNonce(st.nonce, value.action);
-      return { toast: { type: 'error', content: '执行失败，请稍后重试或用 CLI 手动处理' } };
-    }
-    if (mode === 'clean_stopped') st.cleanedN = affected; else st.suspendedN = affected;
-    // Refresh the machine-wide candidate counts so the still-live button and
-    // the header reflect what's left after this sweep. Best-effort: the sweep
-    // already succeeded, so a count failure must not roll back the nonce.
-    try {
-      const counts = await countHostOverload();
-      st.stopped = counts.stopped;
-      st.idle = counts.idle;
-    } catch (err) {
-      logger.warn(`[overload] post-sweep count refresh failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    logger.info(`[overload] ${value.action} by owner ${operatorOpenId}: affected=${affected}, remaining stopped=${st.stopped} idle=${st.idle}`);
-    // Rebuild the SAME card: clicked button → ✓done+disabled, other → still live.
-    return JSON.parse(buildOverloadAlertCard(st));
-  }
-  // ─── 过载告警卡：重启浏览器（overload_restart_browser）────────────────────
-  // owner 强闸门 + 按 bundleId 分开的一次性 nonce 核销（可分别重启 Arc/Chrome/Edge，
-  // 各一次）。重启在本机 daemon 直接执行（浏览器就跑在本机），不跨 daemon 扇出。
-  if (value?.action === OVERLOAD_ACTION_RESTART_BROWSER && larkAppId) {
-    const owner = getOwnerOpenId(larkAppId);
-    if (!operatorOpenId || operatorOpenId !== owner) {
-      logger.info(`Overload browser-restart blocked for non-owner: ${operatorOpenId}`);
-      return { toast: { type: 'error', content: '仅 owner 可操作' } };
-    }
-    const bundleId = typeof value.bundleId === 'string' ? value.bundleId : '';
-    if (!bundleId) return { toast: { type: 'error', content: '按钮缺少 bundleId' } };
-    let st: OverloadCardState;
-    try { st = JSON.parse(value.st ?? ''); } catch { return JSON.parse(buildOverloadExpiredCard()); }
-    if (!st?.nonce) return JSON.parse(buildOverloadExpiredCard());
-    // Fail-closed against config drift: the button lives
-    // on a card that stays clickable for the nonce's 1h TTL, but the config's
-    // enabled targets can change underneath it (a target disabled via
-    // `enabled:false` or removed entirely). Before we quit a real host browser,
-    // require the bundleId to be present BOTH on this card's `st.browsers` (it
-    // was a rendered button, not a forged value) AND in the live resolved
-    // enabled targets (it's still an allowed target right now). Either miss →
-    // refuse without touching the browser, so a stale card can't kill a browser
-    // the operator has since taken off the allow-list.
-    const target = (st.browsers ?? []).find(b => b.bundleId === bundleId);
-    let liveTargets: ReturnType<typeof resolveBrowserTargets> = [];
-    try {
-      const alertCfg = (readGlobalConfig().hostOverloadAlert ?? {}) as { browserRestartTargets?: unknown };
-      liveTargets = resolveBrowserTargets(alertCfg.browserRestartTargets);
-    } catch { /* resolver is pure over config; treat a throw as "no live targets" → fail-closed below */ }
-    const liveTarget = liveTargets.find(t => t.bundleId === bundleId);
-    if (!target || !liveTarget) {
-      logger.info(`[overload] restart browser refused (config drift): bundleId=${bundleId} onCard=${!!target} liveEnabled=${!!liveTarget}`);
-      return JSON.parse(buildOverloadExpiredCard('该浏览器的重启配置已变更或卡片已过期，未执行。'));
-    }
-    const label = target.label ?? liveTarget.label ?? bundleId;
-    // One-shot per (nonce, bundleId): each browser button burns its own claim so
-    // the owner can bounce several browsers on one card, but none twice.
-    const claimKey = `${OVERLOAD_ACTION_RESTART_BROWSER}:${bundleId}`;
-    if (!claimOverloadNonce(st.nonce, claimKey)) {
-      return JSON.parse(buildOverloadExpiredCard('这个按钮已点过，或该告警卡已过期。'));
-    }
-    const openArgs = liveTarget.openArgs;
-    let result;
-    try {
-      result = await restartBrowser({ bundleId, ...(openArgs ? { openArgs } : {}) });
-    } catch (err) {
-      logger.warn(`[overload] restart browser ${label} threw: ${err instanceof Error ? err.message : String(err)}`);
-      releaseOverloadNonce(st.nonce, claimKey);
-      // Return a VISIBLE card, not a toast: the handler can
-      // run up to ~12s (quit-wait), which exceeds the 2.5s card-ACK window — a
-      // toast-only result after that ACK is silently dropped by the dispatcher.
-      // buildOverloadBrowserFailureCard renders a patchable card carrying the
-      // rebuilt alert `st`, so the owner actually sees the failure + can retry.
-      return JSON.parse(buildOverloadBrowserFailureCard(st, label, '重启失败，请稍后重试'));
-    }
-    if (!result.ok) {
-      // Quit never happened (e.g. unsaved-changes dialog) — nothing was killed;
-      // release the claim so the owner can retry after handling the dialog. Same
-      // reasoning as above: deliver via a patchable card, never a toast.
-      logger.warn(`[overload] restart browser ${label} not ok: ${result.error ?? 'unknown'}`);
-      releaseOverloadNonce(st.nonce, claimKey);
-      return JSON.parse(buildOverloadBrowserFailureCard(st, label, result.error ?? '重启失败'));
-    }
-    if (!result.relaunched) {
-      // Quit succeeded but relaunch failed: the browser is
-      // now DOWN, not restarted. Do NOT mark it「✓已重启」and do NOT burn the
-      // claim — release it so the owner can retry the reopen. Report the true
-      // state (已退出未重开) on a patchable card.
-      logger.warn(`[overload] browser ${label} quit but relaunch failed: ${result.error ?? 'unknown'}`);
-      releaseOverloadNonce(st.nonce, claimKey);
-      return JSON.parse(buildOverloadBrowserFailureCard(st, label, `已退出但重开失败：${result.error ?? '未知错误'}。可再点一次重试重开`));
-    }
-    // Mark this browser done on the card (button → ✓已重启, disabled).
-    st.restartedBrowsers = [...new Set([...(st.restartedBrowsers ?? []), bundleId])];
-    logger.info(`[overload] browser ${label} restarted by owner ${operatorOpenId} (relaunched=${result.relaunched})`);
-    return JSON.parse(buildOverloadAlertCard(st));
+  // ─── 机器过载告警卡（overload_*）───────────────────────────────────────────
+  // 不绑 session。owner 闸门、nonce 一次性核销、卡片状态合并都在 overload-card-actions 里。
+  if (value && isOverloadCardAction(value.action) && larkAppId) {
+    return handleOverloadCardAction(
+      { value, larkAppId, operatorOpenId, messageId: cardMessageId },
+      { countSessions: countHostOverload, sweepSessions: sweepHostOverload },
+    );
   }
   if (value?.action === CLI_RUNTIME_UPGRADE_ACTION && larkAppId) {
     return handleCliRuntimeUpgradeClick({
