@@ -84,7 +84,7 @@ import { createGeniusAdapter } from '../src/adapters/cli/genius.js';
 import { createOpenCodeAdapter } from '../src/adapters/cli/opencode.js';
 import { createMtrAdapter } from '../src/adapters/cli/mtr.js';
 import { createHermesAdapter } from '../src/adapters/cli/hermes.js';
-import { createMiraAdapter } from '../src/adapters/cli/mira.js';
+import { createDshAdapter } from '../src/adapters/cli/dsh.js';
 import { createPiAdapter } from '../src/adapters/cli/pi.js';
 import { createKimiAdapter } from '../src/adapters/cli/kimi.js';
 import { createGrokAdapter } from '../src/adapters/cli/grok.js';
@@ -247,7 +247,7 @@ const OPENCODE_ADAPTER: AdapterEntry = ['opencode', createOpenCodeAdapter('/bin/
 /** Node runner adapters use a one-line base64 control protocol so multiline
  *  content cannot be split by terminal Enter semantics. */
 const APP_RUNNER_ADAPTERS: AdapterEntry[] = [
-  ['mira', createMiraAdapter()],
+  ['dsh', createDshAdapter('/bin/dsh')],
 ];
 
 /** Claude Code: explicit bracketed paste when supported, else keyed soft-newline typing. */
@@ -399,7 +399,7 @@ describe('writeInput: single-line, tmux mode', () => {
     const pty = makeTmuxPty();
     await adapter.writeInput(pty, 'hello world');
     const line = pty.sendText.mock.calls[0]?.[0] ?? '';
-    expect(decodeRunnerLine(line, '::botmux-mira:')).toEqual({ type: 'message', content: 'hello world' });
+    expect(decodeRunnerLine(line, '::botmux-dsh:')).toEqual({ type: 'message', content: 'hello world' });
     expect(pty.sendSpecialKeys).toHaveBeenCalledWith('Enter');
     expect(pty.pasteText).not.toHaveBeenCalled();
   });
@@ -427,7 +427,7 @@ describe('writeInput: single-line, non-tmux mode', () => {
     const pty = makeRawPty();
     await adapter.writeInput(pty, 'hello world');
     const allWritten = pty.write.mock.calls.map(c => c[0]).join('');
-    expect(decodeRunnerLine(allWritten, '::botmux-mira:')).toEqual({ type: 'message', content: 'hello world' });
+    expect(decodeRunnerLine(allWritten, '::botmux-dsh:')).toEqual({ type: 'message', content: 'hello world' });
     expect(allWritten.endsWith('\r')).toBe(true);
   });
 });
@@ -497,7 +497,7 @@ describe('writeInput: multiline, tmux mode', () => {
     const pty = makeTmuxPty();
     await adapter.writeInput(pty, MULTILINE);
     const line = pty.sendText.mock.calls[0]?.[0] ?? '';
-    expect(decodeRunnerLine(line, '::botmux-mira:')).toEqual({ type: 'message', content: MULTILINE });
+    expect(decodeRunnerLine(line, '::botmux-dsh:')).toEqual({ type: 'message', content: MULTILINE });
     expect(pty.sendSpecialKeys).toHaveBeenCalledWith('Enter');
     expect(pty.pasteText).not.toHaveBeenCalled();
   });

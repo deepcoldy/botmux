@@ -266,7 +266,7 @@ describe('Antigravity ACP opt-in', () => {
     expect(runnerFinalOutcome('antigravity', 'execution_failed').status).toBe('failed');
     expect(runnerFinalOutcome('antigravity', 'cancelled').status).toBe('cancelled');
     expect(runnerFinalOutcome('antigravity', undefined).status).toBe('completed');
-    expect(runnerFinalOutcome('mira', 'execution_failed').status).toBe('completed');
+    expect(runnerFinalOutcome('dsh', 'execution_failed').status).toBe('completed');
   });
 
   it.each(['terminal', 'acp'] as const)('keeps %s history authoritative across cold restarts and rejects a mode switch without rewriting its marker', transport => {

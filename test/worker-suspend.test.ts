@@ -45,7 +45,6 @@ const CLI_IDS: CliId[] = [
   'antigravity',
   'mtr',
   'hermes',
-  'mira',
   'traex',
   'pi',
   'copilot',

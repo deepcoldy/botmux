@@ -251,7 +251,7 @@ describe('native gateway identity', () => {
     expect(named).not.toContain(APP);
   });
 
-  it.each(['codex-app', 'mir', 'mira', 'dsh'])('%s runner gets no internal id and no open_id', (cli) => {
+  it.each(['codex-app', 'dsh'])('%s runner gets no internal id and no open_id', (cli) => {
     const args = (botName: string) => createCliAdapterSync(cli as any).buildArgs({
       sessionId: SID, resume: false, workingDir: '/tmp', botName, botOpenId: `bot_${APP}`, larkAppId: APP, locale: 'zh',
     } as any) as string[];

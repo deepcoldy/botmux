@@ -864,7 +864,6 @@ describe('resolveCliId', () => {
     expect(resolveCliId('9')).toBe('mtr');
     expect(resolveCliId('10')).toBe('hermes');
     expect(resolveCliId('11')).toBe('codex-app');
-    expect(resolveCliId('12')).toBe('mira');
     expect(resolveCliId('13')).toBe('seed');
     expect(resolveCliId('14')).toBe('traex');
     expect(resolveCliId('15')).toBe('pi');
@@ -886,16 +885,17 @@ describe('resolveCliId', () => {
     expect(resolveCliId('mtr')).toBe('mtr');
     expect(resolveCliId('hermes')).toBe('hermes');
     expect(resolveCliId('ebsd')).toBe('ebsd');
-    expect(resolveCliId('mira')).toBe('mira');
     expect(resolveCliId('pi')).toBe('pi');
     expect(resolveCliId('copilot')).toBe('copilot');
     expect(resolveCliId('grok')).toBe('grok');
     expect(resolveCliId('kiro-cli')).toBe('kiro-cli');
   });
 
-  it('throws on typos so they do not leak into bots.json', () => {
+  it('throws on typos and retired setup indices so they do not leak into bots.json', () => {
     expect(() => resolveCliId('claud-code')).toThrow(/Unknown CLI 适配器 "claud-code"/);
     expect(() => resolveCliId('99')).toThrow(/Unknown CLI 适配器 "99"/);
+    expect(() => resolveCliId('12')).toThrow(/Unknown CLI 适配器 "12"/);
+    expect(() => resolveCliId('19')).toThrow(/Unknown CLI 适配器 "19"/);
   });
 });
 

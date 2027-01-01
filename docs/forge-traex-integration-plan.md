@@ -55,7 +55,7 @@ forge run --agent traex --agent-args "<traex adapter args>"
 
 - 普通 CLI 检查 adapter 对应 binary；
 - `wrapperCli` 检查 wrapper 的首 token；
-- `riff` / `mira` 这类 API backend 不要求本机 binary。
+- `riff` 这类 API backend 不要求本机 binary。
 
 `Forge x TraeX` 不是单 binary 依赖，它至少需要 `forge` 和 `traex` 两个命令，并且 `forge doctor` 要通过。
 

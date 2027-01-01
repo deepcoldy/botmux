@@ -378,11 +378,11 @@ describe('remote CLI id classification', () => {
   });
 });
 
-describe('mojo requires a local binary (unlike riff/mira)', () => {
+describe('mojo requires a local binary (unlike riff)', () => {
   it('declares `mojo` so setup fails fast on a missing install', () => {
     // MojoBackend spawns the binary once per turn, so a missing install is a
-    // real, user-visible failure — it must NOT be treated like riff/mira, which
-    // are pure HTTP and legitimately have no local command.
+    // real, user-visible failure — it must NOT be treated like riff, which is
+    // pure HTTP and legitimately has no local command.
     expect(rawCliExecutable('mojo')).toBe('mojo');
     expect(rawCliExecutable('riff')).toBeUndefined();
   });

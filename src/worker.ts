@@ -41830,8 +41830,8 @@ async function handleTrustedCodexAppMarker(
       // exactly one extra logical slot but keeps awaiting=true / never publishes
       // ready; only the real final clears awaiting. See the post-commit block.
     } else {
-      // Mira/Mir/OnlyLoops retain their terminal OSC control path and do not use
-      // the Codex App serial dispatch FIFO.
+      // OnlyLoops and other terminal-OSC runner CLIs retain their control path
+      // and do not use the Codex App serial dispatch FIFO.
       const identity = resolveCodexAppFinalTurnIdentity(
         payload,
         currentBotmuxTurnId,
@@ -42465,7 +42465,7 @@ function handleAppRunnerOscMarker(body: string): void {
   if (!payload || typeof payload !== 'object') return;
   // PR #597 routes every runner marker (thread/state/diagnostic/activity/final
   // and master's lifecycle/steer) through the single trusted handler; codex-app
-  // reaches it over the signed socket, mira/mir over this terminal-OSC path.
+  // reaches it over the signed socket, terminal-OSC runners over this path.
   void handleTrustedCodexAppMarker(kind, payload);
 }
 
@@ -57844,8 +57844,8 @@ async function spawnCliBody(
     log(`Re-attaching to existing ${effectiveBackendType} session: ${persistentSessionName} (requested CLI: ${cliAdapter.resolvedBin})`);
   } else {
     // Pre-flight the ACTUAL launch dependency, not merely adapter.resolvedBin:
-    // wrapperCli replaces that binary, while Codex App / Mir use a bundled Node
-    // runner that starts codex / mircli one level later.  Returning here used to
+    // wrapperCli replaces that binary, while Codex App / bundled runner adapters
+    // start their real CLI one level later.  Returning here used to
     // make init continue and emit a false `ready`; throwing routes the failure
     // through the daemon's user-visible init-error path and prevents an orphaned
     // "starting" card with no CLI behind it.

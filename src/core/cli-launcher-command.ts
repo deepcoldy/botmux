@@ -49,7 +49,7 @@ export function supportsLocalLauncher(
   antigravityTransport: 'terminal' | 'acp' = 'terminal',
   doubaoTransport: 'terminal' | 'acp' = 'terminal',
 ): boolean {
-  return !['mira', 'riff', 'codex-app'].includes(cliId)
+  return !['riff', 'codex-app'].includes(cliId)
     && !(cliId === 'antigravity' && antigravityTransport === 'acp')
     && !(cliId === 'doubao' && doubaoTransport === 'acp');
 }

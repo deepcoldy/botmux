@@ -769,10 +769,10 @@ describe('compact_session card action', () => {
   // ── defense-in-depth: 按钮路径不得重新打开 router 故意关掉的通道 ──────────
   // /compact 走 raw_input 把**字面量**写进 PTY，绕过 runner 的
   // `::botmux-<id>:<base64>` 帧协议：dsh 打 `ignoring non-frame input` 静默丢弃，
-  // mira/mir 把它当**普通用户消息**发给模型白烧一个 turn。router
+  // ebsd 等无 raw 面 CLI 把它当**普通用户消息**发给模型白烧一个 turn。router
   // （resolvePassthroughCommands）对这些 CLI 返回空集，handler 也必须拒——否则
   // 卡片侧闸门一旦再漏，这条路又会被打开（本次缺陷正是这么发生的）。
-  it.each(['mira', 'mir', 'dsh', 'ebsd'])(
+  it.each(['dsh', 'ebsd'])(
     'refuses for %s (no raw passthrough surface) instead of writing a literal /compact',
     async (cliId) => {
       const ds = makeDs({ sessionOverrides: { cliId } as any });
@@ -1185,7 +1185,7 @@ describe('toggle_idle_compact card action', () => {
   });
 
   it('refuses unsupported CLIs without touching the session', async () => {
-    for (const cliId of ['gemini', 'mira']) {
+    for (const cliId of ['gemini', 'riff']) {
       const ds = makeDs({ sessionOverrides: { cliId } as any });
       const result = await handleCardAction(toggle('on'), depsWith(ds), LARK_APP_ID);
       expect(result.toast.type, cliId).toBe('warning');

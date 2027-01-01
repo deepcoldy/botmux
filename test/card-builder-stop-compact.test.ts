@@ -272,7 +272,7 @@ describe('buildStreamingCard: compact button (compact_session)', () => {
   // ── 闸门必须调谓词，不能手写 cliId 字面量 ────────────────────────────────
   // /compact 走 raw_input 把**字面量**写进 PTY，绕过 runner 的
   // `::botmux-<id>:<base64>` 帧协议：dsh 打 `ignoring non-frame input` 静默丢弃，
-  // mira/mir 把 `/compact` 当**普通用户消息**发给模型白烧一个 turn。打字发 /compact
+  // ebsd 等无 raw 面 CLI 把 `/compact` 当**普通用户消息**发给模型白烧一个 turn。打字发 /compact
   // 本就被 router（resolvePassthroughCommands 对这些 CLI 返回空集）拦住，按钮不得把
   // 那条路重新打开。
   //
@@ -292,8 +292,8 @@ describe('buildStreamingCard: compact button (compact_session)', () => {
     expect(ALL_CLI_IDS.filter(c => cliHasNoRawPassthroughSurface(c)).length).toBeGreaterThanOrEqual(5);
   });
 
-  it('is hidden for the runner CLIs specifically (mira/mir/dsh/ebsd — /compact would be dropped or sent as a user message)', () => {
-    for (const cliId of ['mira', 'mir', 'dsh', 'ebsd']) {
+  it('is hidden for the runner CLIs specifically (dsh/ebsd — /compact would be dropped or sent as a user message)', () => {
+    for (const cliId of ['dsh', 'ebsd']) {
       const card = build({ status: 'working', cliId, usage: { context: { percentUsed: 45 } } });
       expect(findButton(headerActions(card), 'compact_session'), `cliId=${cliId}`).toBeFalsy();
     }
@@ -319,7 +319,7 @@ describe('buildStreamingCard: compact button (compact_session)', () => {
   });
 
   it('does not let dshRuntime leak into an unrelated runner CLI', () => {
-    const card = build({ status: 'working', cliId: 'mir', dshRuntime: 'tui' });
+    const card = build({ status: 'working', cliId: 'ebsd', dshRuntime: 'tui' });
     expect(findButton(headerActions(card), 'compact_session')).toBeFalsy();
   });
 });

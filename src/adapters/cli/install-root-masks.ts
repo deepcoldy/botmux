@@ -133,7 +133,7 @@ export function resolveSandboxInstallLayout(input: {
  *
  * In standalone form the binary is granted as the EXACT installRoot file (see
  * {@link resolveSandboxInstallLayout}). Several adapters set
- * `resolvedBin = process.execPath` (codex-app/dsh/mir/… self-running runners);
+ * `resolvedBin = process.execPath` (codex-app/dsh/… self-running runners);
  * leaving that entry in the exec-dir list makes the worker grant
  * `dirname(realpath(execPath))` — the binary's parent directory — which exposes
  * unrelated sibling files in a custom install location, defeating the exact

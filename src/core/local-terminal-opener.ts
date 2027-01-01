@@ -113,8 +113,7 @@ function defaultLocalExecutable(cliId: CliId, adapterResolvedBin: string, cliPat
   if (cliId === 'codex-app') return 'codex';
   if (cliId === 'atomcode') return 'atomcode';
   if (cliId === 'qodercli') return 'qodercli';
-  if (cliId === 'mira' || cliId === 'dsh') return null;
-  if (cliId === 'mir') return 'mircli';
+  if (cliId === 'dsh') return null;
   if (cliId === 'linbo') return 'linbo';
   if (cliId === 'arkloop') return 'arkloop';
   return adapterResolvedBin;

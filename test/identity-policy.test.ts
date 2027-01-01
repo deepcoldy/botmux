@@ -621,7 +621,7 @@ describe('wrappers: a switched-off capability runs the real binary natively', ()
       ['bytedcli', ['config', 'set', 'login']],
       ['bytedcli', ['tce', 'list', 'login']], ['bitscli', ['codebase', 'search', 'login']],
       ['bitscli', ['pipeline', 'login']], ['bitscli', ['slardar-app', 'login']], ['bitscli', ['slardar-pc', 'login']],
-      ['bytedcli', ['lark', 'login']], ['bytedcli', ['insearch', 'login']], ['bytedcli', ['mira', 'login']],
+      ['bytedcli', ['lark', 'login']], ['bytedcli', ['insearch', 'login']],
     ] as const)('%s %j: `login` that is no auth/meego login is an ordinary argument and runs as the person', (name, args) => {
       publishPerson();
       const out = run(installFor(name), [...args], { PATH: `${fakeBotmux(3)}:/usr/bin:/bin` }).out;

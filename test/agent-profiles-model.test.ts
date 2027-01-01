@@ -153,7 +153,6 @@ describe('agent profile normalization', () => {
       version: 1,
       agents: [
         { id: 'ag_linbo', name: 'linbo old pty', exec: { cliId: 'linbo' }, backend: { backendType: 'pty' } },
-        { id: 'ag_mira', name: 'mira old pty', exec: { cliId: 'mira' }, backend: { backendType: 'pty' } },
         { id: 'ag_antig', name: 'antigravity old pty', exec: { cliId: 'antigravity' }, backend: { backendType: 'pty' } },
         { id: 'ag_doubao', name: 'doubao old pty', exec: { cliId: 'doubao' }, backend: { backendType: 'pty' } },
         { id: 'ag_alias41', name: 'numeric alias 41', exec: { cliId: '41' }, backend: { backendType: 'pty' } },

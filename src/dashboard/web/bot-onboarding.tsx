@@ -243,7 +243,7 @@ export function isOnboardingSubmitDisabled(
  * - Keep `currentCliId` when it is present and available.
  * - Otherwise auto-select the first detected local CLI executable (`Boolean(option.command)`),
  *   so users with e.g. Codex installed (without Claude) are not blocked on `claude-code`,
- *   while API-only entries without a local binary (`mira`/`riff`) are never silently chosen.
+ *   while API-only entries without a local binary (`riff`) are never silently chosen.
  * - If no local CLI is installed yet, stay on `currentCliId` so the install hint is shown.
  */
 export function selectDefaultOnboardingCliId(

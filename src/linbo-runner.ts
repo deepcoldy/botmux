@@ -145,7 +145,7 @@ class LinboRunnerClient {
       let stderr = '';
       // A multibyte character can be split across two pipe chunks; per-chunk
       // toString('utf8') would replace the halves with U+FFFD and corrupt
-      // non-ASCII replies. Stream the decode like mira-runner/dsh-runner.
+      // non-ASCII replies. Stream the decode like dsh-runner.
       const stdoutDecoder = new StringDecoder('utf8');
       const stderrDecoder = new StringDecoder('utf8');
 
