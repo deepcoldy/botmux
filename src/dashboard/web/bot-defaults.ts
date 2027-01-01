@@ -1003,10 +1003,13 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
     reason: 'quota_fallback_cycle';
     cycle: string[];
   } | {
-    /** cliId of a removed CLI (gemini): the Bot is not started until it changes. */
+    /** A removed CLI: the Bot is not started until its cliId changes. */
     reason: 'retired_cli';
     cliId: string;
-    replacement: string;
+    /** Display label; unlike a recovery placeholder this always describes the retired CLI. */
+    label: string;
+    /** Direct successor when one exists; absent means the owner must choose a supported CLI. */
+    replacement?: string;
   };
   summaryRange?: { limit?: number; sinceHours?: number };
   summaryMemory?: boolean;

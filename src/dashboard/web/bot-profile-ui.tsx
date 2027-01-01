@@ -47,9 +47,12 @@ export function StartupBlockedNotice(props:{block:NonNullable<BotDefaultsRow['st
  const tr=useT();
  const className=['bd-startup-blocked',props.className].filter(Boolean).join(' ');
  if(props.block.reason==='retired_cli'){
+  const {cliId,label,replacement}=props.block;
   return <div className={className} role="alert" data-startup-blocked>
-    <strong>{tr('botDefaults.retiredCliTitle',{cliId:props.block.cliId})}</strong>
-    <span>{tr('botDefaults.retiredCliHelp',{cliId:props.block.cliId,replacement:props.block.replacement})}</span>
+    <strong>{tr('botDefaults.retiredCliTitle',{cliId,label})}</strong>
+    <span>{replacement
+      ? tr('botDefaults.retiredCliHelp',{cliId,label,replacement})
+      : tr('botDefaults.retiredCliHelpNoReplacement',{cliId,label})}</span>
   </div>;
  }
  return <div className={className} role="alert" data-startup-blocked>

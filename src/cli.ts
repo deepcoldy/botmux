@@ -754,7 +754,7 @@ function preflightQuotaFallbackTopology(
   return blocked;
 }
 
-/** Bots on a removed CLI (gemini) are skipped by the fleet; say why and how to fix. */
+/** Bots on a removed CLI are skipped by the fleet; say why and how to fix. */
 function preflightRetiredClis(bots: any[], action: 'start' | 'restart'): Set<string> {
   const retired = findRetiredCliBots(bots);
   if (retired.length > 0) {
