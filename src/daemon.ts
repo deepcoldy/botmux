@@ -30559,6 +30559,14 @@ function releaseQueuedActivationReservation(ds: DaemonSession, acknowledgedToken
   return runSessionTurn(ds.session.sessionId, () => releaseQueuedActivationReservationNow(ds, acknowledgedToken));
 }
 
+/** Hand the followers buffered behind a cold start without an adapter receipt to
+ * its worker, in arrival order. Returns whether the start must keep its claim:
+ * the first follower is now the head, and only the receipt of a claimed head
+ * hands over the next one. */
+async function handOverColdStartFollowers(ds: DaemonSession): Promise<boolean> {
+  return !(await releaseQueuedActivationReservation(ds)) || ds.session.queuedActivationPending === true;
+}
+
 /** The release itself. Only for a caller already running on the session's turn
  * queue (a follower admission that found the route released); every other
  * caller goes through {@link releaseQueuedActivationReservation}. */
@@ -42868,9 +42876,7 @@ async function handleThreadReplyAdmittedInner(
       // resume decision with lastCliInput for a command that never launched.
       rememberLastCliInput(ds, dormantRaw.commandContent, dormantRaw.commandContent, parsed.messageId);
       sessionStore.updateSession(ds.session);
-      if (ownsInitialStartClaim()) {
-        retainInitialStartClaim = !(await releaseQueuedActivationReservation(ds));
-      }
+      if (ownsInitialStartClaim()) retainInitialStartClaim = await handOverColdStartFollowers(ds);
       return;
     }
 
@@ -43419,7 +43425,7 @@ async function handleThreadReplyAdmittedInner(
         // Ordinary cold reforks have no adapter-submission ACK. The child owns
         // the opening init after forkWorker returns, so hand any concurrently
         // buffered followers to its IPC queue now in exact arrival order.
-        retainInitialStartClaim = !(await releaseQueuedActivationReservation(ds));
+        retainInitialStartClaim = await handOverColdStartFollowers(ds);
       }
     }
   }
