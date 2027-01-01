@@ -735,7 +735,11 @@ export function keepPublishedTaskProgress(rendered: string, published: string | 
     if (!progress.length) return rendered;
     // Same place as before: ahead of the first element that followed it and still exists.
     const followers = before.slice(before.indexOf(progress.at(-1)!) + 1).map(element => element.element_id).filter(Boolean);
-    const index = elements.findIndex(element => followers.includes(element.element_id));
+    // The unified card renders recap/next-step ahead of the collapsed activity
+    // panel, and a later render may add chrome the old snapshot lacked. Anchor
+    // the carried plan before that chrome too, or it would land below it.
+    const anchors = new Set([...followers, NEXT_STEP_ELEMENT_ID, TURN_RECAP_ELEMENT_ID]);
+    const index = elements.findIndex(element => element.element_id && anchors.has(element.element_id));
     elements.splice(index < 0 ? elements.length : index, 0, ...progress);
     return JSON.stringify(card);
   } catch {
