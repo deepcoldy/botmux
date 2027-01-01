@@ -279,6 +279,40 @@ describe('parseAskBody — mentionedOpenId (--mention)', () => {
   });
 });
 
+describe('parseAskBody — intoRootMessageId (--into)', () => {
+  const explicit = (over: Record<string, unknown> = {}) => validBody({ requestId: 'r1', originKind: 'explicit', ...over });
+
+  it.each(['om_topicRoot001', 'om_a-b_01'])('显式 ask 接受合法 om_ 话题根：%s', (rootId) => {
+    expect(parseAskBody(explicit({ intoRootMessageId: rootId }))).toMatchObject({ intoRootMessageId: rootId });
+  });
+
+  it('只有显式 ask 能传 intoRootMessageId：hook / 无 origin 的请求被拒', () => {
+    expect(parseAskBody(validBody({ intoRootMessageId: 'om_topicRoot001' }))).toEqual({ error: 'bad_intoRootMessageId' });
+    expect(parseAskBody(validBody({ requestId: 'r1', originKind: 'hook', intoRootMessageId: 'om_topicRoot001' })))
+      .toEqual({ error: 'bad_intoRootMessageId' });
+  });
+
+  it('缺省时 intoRootMessageId 为 undefined', () => {
+    const out = parseAskBody(explicit());
+    expect('error' in out).toBe(false);
+    if (!('error' in out)) expect(out.intoRootMessageId).toBeUndefined();
+  });
+
+  it.each([
+    ['群聊 id', 'oc_chat001'],
+    ['thread_id', 'omt_thread001'],
+    ['open_id', 'ou_user001'],
+    ['无后缀', 'om_'],
+    ['空串', ''],
+    ['带空格', 'om_topic 1'],
+    ['超长', `om_${'x'.repeat(129)}`],
+    ['数字', 12345],
+    ['null', null],
+  ])('拒绝非法 intoRootMessageId（%s）', (_label, value) => {
+    expect(parseAskBody(explicit({ intoRootMessageId: value }))).toEqual({ error: 'bad_intoRootMessageId' });
+  });
+});
+
 describe('verifiedAskMention', () => {
   const human = async (openId: string) => openId === 'ou_human';
 
