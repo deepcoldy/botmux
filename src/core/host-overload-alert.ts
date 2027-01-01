@@ -1129,8 +1129,10 @@ export interface OverloadCardState {
   /** The last process sample failed or timed out: `topProcs` is older or missing,
    *  which is not the same as "nothing is using the host". */
   procSampleFailed?: boolean;
-  /** ms timestamp of the last in-place refresh; absent on the original card. */
+  /** ms timestamp of the last in-place refresh; absent on the original card. Display only. */
   refreshedAt?: number;
+  /** Monotonic capture-start order in this daemon; never derived from wall time. */
+  refreshOrder?: number;
   /** Outcomes of the clicks on this card, oldest first. Part of the state because
    *  any later rebuild (another click, a daemon patch) would otherwise erase them. */
   results?: OverloadCardResult[];
@@ -1255,6 +1257,7 @@ function normalizeCardStateForSerialization(st: OverloadCardState): {
   const failedDaemons = optionalNonNegative(raw.failedDaemons);
   const totalDaemons = optionalNonNegative(raw.totalDaemons);
   const refreshedAt = optionalNonNegative(raw.refreshedAt);
+  const refreshOrder = optionalNonNegative(raw.refreshOrder);
   const results = normalizeResults(raw.results);
 
   const topProcs: OverloadCardProcess[] = [];
@@ -1316,6 +1319,7 @@ function normalizeCardStateForSerialization(st: OverloadCardState): {
       ...(topProcs.length ? { topProcs } : {}),
       ...(raw.procSampleFailed === true ? { procSampleFailed: true } : {}),
       ...(refreshedAt === undefined ? {} : { refreshedAt }),
+      ...(refreshOrder === undefined ? {} : { refreshOrder: Math.trunc(refreshOrder) }),
     };
   };
 
@@ -1400,21 +1404,31 @@ export function withOverloadResult(st: OverloadCardState, result: OverloadCardRe
   return withoutGoneProcesses({ ...st, results: [...others, result].slice(-MAX_CARD_RESULTS) });
 }
 
+export interface OverloadRefreshCapture {
+  reading?: HostReading;
+  topProcs: OverloadCardProcess[] | null;
+  /** Wall-clock time for the card's "refreshed at" line only. */
+  at: number;
+  /** Capture-start sequence. Optional only for legacy callers and test fixtures. */
+  order?: number;
+}
+
 /**
  * Put a fresh sample on an existing card, keeping its nonce, results and trigger
  * dimensions (those describe why the alert fired, not the current reading).
- * Ignores a sample older than what the card shows, and keeps the previous process
- * list (marked as such) when this one failed.
+ * Capture-start order, not completion time, rejects an older overlapping sample.
+ * Wall time remains a fallback for legacy callers. A failed process sample keeps
+ * the previous list and marks it stale.
  */
-export function withOverloadRefresh(
-  st: OverloadCardState,
-  fresh: { reading?: HostReading; topProcs: OverloadCardProcess[] | null; at: number },
-): OverloadCardState {
-  if (st.refreshedAt !== undefined && fresh.at < st.refreshedAt) return st;
+export function withOverloadRefresh(st: OverloadCardState, fresh: OverloadRefreshCapture): OverloadCardState {
+  if (fresh.order !== undefined && st.refreshOrder !== undefined) {
+    if (fresh.order < st.refreshOrder) return st;
+  } else if (st.refreshedAt !== undefined && fresh.at < st.refreshedAt) return st;
   const next = withoutGoneProcesses({
     ...st,
     topProcs: fresh.topProcs ?? st.topProcs,
     procSampleFailed: fresh.topProcs === null,
+    ...(fresh.order === undefined ? {} : { refreshOrder: fresh.order }),
     ...(fresh.reading || fresh.topProcs ? { refreshedAt: fresh.at } : {}),
   });
   if (!fresh.reading) return next;

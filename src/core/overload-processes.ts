@@ -28,6 +28,7 @@ import {
   type HostReading,
   type OverloadCardProcess,
   type OverloadReason,
+  type OverloadRefreshCapture,
 } from './host-overload-alert.js';
 import { createHostCpuSampler, readOverloadHostReading } from './overload-host-reading.js';
 import { processDisplayName, processLockReason, type ProcessFacts, type ProtectionContext } from './overload-process-guard.js';
@@ -35,7 +36,7 @@ import { botmuxHome } from './plugins/paths.js';
 import { readPluginSupervisorState } from './plugins/supervisor-store.js';
 import { attributeProcessSessions } from './resource-monitor/attribution.js';
 import { readCliPidMarkersAsync } from './resource-monitor/cli-markers.js';
-import { readDarwinCommandLine, readDarwinProcessTable } from './resource-monitor/darwin.js';
+import { readDarwinCommandLine, readDarwinProcessStartToken, readDarwinProcessTable } from './resource-monitor/darwin.js';
 import { sampleProcfsAsync } from './resource-monitor/procfs.js';
 
 /** One process, in the same shape on Linux and macOS. */
@@ -65,6 +66,8 @@ export interface OverloadProcessDeps {
   /** Display label per pid, only where ownership is certain. Stops once aborted. */
   owners(pids: readonly number[], table: readonly HostProcess[], signal: AbortSignal): Promise<Map<number, string>>;
   readStartToken(pid: number): string | undefined;
+  /** Async alternative for platforms whose birth token otherwise needs sync ps. */
+  readStartTokenAsync?(pid: number): Promise<string | undefined>;
   /** Exited, or a zombie that only waits to be reaped. */
   isGone(pid: number): boolean;
   signal(pid: number, signal: NodeJS.Signals): void;
@@ -100,16 +103,16 @@ async function withTimeout<T>(work: Promise<T>, ms: number, fallback: T): Promis
  * Wrap a read that can hang for minutes: each call gives up after `timeoutMs`, and
  * at most `max` reads are ever outstanding, hung ones included.
  */
-export function createBoundedRead<T>(read: (pid: number) => Promise<T>, max: number, timeoutMs: number): (pid: number) => Promise<T | undefined> {
+export function createBoundedRead<T, I = number>(read: (input: I) => Promise<T>, max: number, timeoutMs: number): (input: I) => Promise<T | undefined> {
   let inFlight = 0;
-  return async (pid) => {
+  return async (input) => {
     const attempt = async (): Promise<T | undefined> => {
       for (let waited = 0; inFlight >= max; waited += 25) {
         if (waited >= timeoutMs) return undefined;
         await sleep(25);
       }
       inFlight++;
-      try { return await read(pid); } catch { return undefined; } finally { inFlight--; }
+      try { return await read(input); } catch { return undefined; } finally { inFlight--; }
     };
     return withTimeout<T | undefined>(attempt(), timeoutMs, undefined);
   };
@@ -162,19 +165,29 @@ async function readDarwinTable(): Promise<HostProcess[]> {
   }));
 }
 
-const readCommandLine = createBoundedRead(
-  async pid => (await readFile(`/proc/${pid}/cmdline`, 'utf8')).split('\0').filter(Boolean),
-  2,
-  FACT_TIMEOUT_MS,
-);
+interface LinuxFactRequest {
+  pid: number;
+  kind: 'argv' | 'executable' | 'uid';
+}
+
+/** One shared budget for every procfs fact read: two stuck operations still leave
+ * two libuv workers for the daemon. A timed-out read keeps its slot until the
+ * underlying Promise settles, so repeated refreshes cannot accumulate behind it. */
+const readLinuxFact = createBoundedRead(async ({ pid, kind }: LinuxFactRequest): Promise<string[] | string | number> => {
+  if (kind === 'argv') return (await readFile(`/proc/${pid}/cmdline`, 'utf8')).split('\0').filter(Boolean);
+  if (kind === 'executable') return readlink(`/proc/${pid}/exe`);
+  return stat(`/proc/${pid}`).then(s => s.uid);
+}, 2, FACT_TIMEOUT_MS);
 
 async function readLinuxFacts(proc: HostProcess): Promise<ProcessFacts> {
-  const quiet = <T>(work: Promise<T>) => withTimeout(work.catch(() => undefined), FACT_TIMEOUT_MS, undefined);
-  const [argv, executable, uid] = await Promise.all([
-    readCommandLine(proc.pid),
-    quiet(readlink(`/proc/${proc.pid}/exe`)),
-    quiet(stat(`/proc/${proc.pid}`).then(s => s.uid)),
+  const [argvValue, executableValue, uidValue] = await Promise.all([
+    readLinuxFact({ pid: proc.pid, kind: 'argv' }),
+    readLinuxFact({ pid: proc.pid, kind: 'executable' }),
+    readLinuxFact({ pid: proc.pid, kind: 'uid' }),
   ]);
+  const argv = Array.isArray(argvValue) ? argvValue : undefined;
+  const executable = typeof executableValue === 'string' ? executableValue : undefined;
+  const uid = typeof uidValue === 'number' ? uidValue : undefined;
   return { pid: proc.pid, comm: proc.comm, kernelThread: proc.kernelThread, argv, executable, uid };
 }
 
@@ -273,6 +286,10 @@ async function readOwners(pids: readonly number[], table: readonly HostProcess[]
 
 const collapse = (value: string | undefined) => value?.trim().replace(/\s+/g, ' ') || undefined;
 
+function liveStartToken(deps: OverloadProcessDeps, pid: number): Promise<string | undefined> {
+  return deps.readStartTokenAsync?.(pid) ?? Promise.resolve(deps.readStartToken(pid));
+}
+
 export const hostProcessDeps: OverloadProcessDeps = {
   platform: process.platform,
   readTable: windowMs => {
@@ -284,6 +301,9 @@ export const hostProcessDeps: OverloadProcessDeps = {
   protection: readProtection,
   owners: readOwners,
   readStartToken: pid => collapse(readProcessStartIdentity(pid)),
+  ...(process.platform === 'darwin'
+    ? { readStartTokenAsync: (pid: number) => readDarwinProcessStartToken(pid, FACT_TIMEOUT_MS) }
+    : {}),
   isGone: pid => !pidNotProvablyGone(pid) || isLinuxZombie(pid),
   signal: (pid, signal) => { process.kill(pid, signal); },
   sleep,
@@ -336,9 +356,10 @@ async function captureTopProcesses(reasons: readonly OverloadReason[], deps: Ove
       new Map<number, string>(),
     ).finally(() => ownerLookup.abort()),
   ]);
+  const startTokens = await Promise.all(top.map(p => liveStartToken(deps, p.pid)));
   return top.flatMap((p, i) => {
     // The facts were read after the table: make sure they describe the same process.
-    if (deps.readStartToken(p.pid) !== p.startToken) return [];
+    if (startTokens[i] !== p.startToken) return [];
     const lock = context ? processLockReason(facts[i], context, deps.platform) : UNVERIFIED;
     const owner = owners.get(p.pid);
     return [{
@@ -367,20 +388,27 @@ export async function sampleOverloadProcesses(
   return withTimeout<OverloadCardProcess[] | null>(work, CAPTURE_TIMEOUT_MS, null);
 }
 
-/** A fresh reading and process list for rebuilding a card that is already out. */
+let overloadCaptureOrder = 0;
+
+/** A fresh reading and process list for rebuilding a card that is already out.
+ *  Sequence is assigned at capture START; wall time is display-only. */
 export async function captureOverloadRefresh(
   reasons: readonly OverloadReason[],
-): Promise<{ reading?: HostReading; topProcs: OverloadCardProcess[] | null; at: number }> {
+  deps: OverloadProcessDeps = hostProcessDeps,
+  readReading?: () => HostReading,
+): Promise<OverloadRefreshCapture> {
+  const order = ++overloadCaptureOrder;
+  const at = Date.now();
   const hostCpu = createHostCpuSampler();
   hostCpu();
-  const topProcs = await sampleOverloadProcesses(reasons);
+  const topProcs = await sampleOverloadProcesses(reasons, deps);
   let reading: HostReading | undefined;
   try {
-    reading = { ...readOverloadHostReading({ includeMemoryPsi: true }), cpuPct: hostCpu() };
+    reading = readReading?.() ?? { ...readOverloadHostReading({ includeMemoryPsi: true }), cpuPct: hostCpu() };
   } catch (err) {
     logger.warn(`[overload] refresh reading failed: ${err instanceof Error ? err.message : String(err)}`);
   }
-  return { reading, topProcs, at: Date.now() };
+  return { reading, topProcs, at, order };
 }
 
 // ─── Ending a process ───────────────────────────────────────────────────────
@@ -409,21 +437,22 @@ export async function endOverloadProcess(
   const { pid, startToken } = target;
   if (!Number.isSafeInteger(pid) || pid <= 1 || !startToken) return { status: 'refused', lock: UNVERIFIED };
   /** undefined ⇒ still the process on the card. */
-  const identityProblem = (): EndProcessResult | undefined => {
+  const identityProblem = async (): Promise<EndProcessResult | undefined> => {
     if (deps.isGone(pid)) return { status: 'already_exited' };
-    const live = deps.readStartToken(pid);
+    let live: string | undefined;
+    try { live = await liveStartToken(deps, pid); } catch { return { status: 'refused', lock: UNVERIFIED }; }
     if (live === startToken) return undefined;
     return live ? { status: 'reused' } : { status: 'refused', lock: UNVERIFIED };
   };
 
-  const before = identityProblem();
+  const before = await identityProblem();
   if (before) return before;
   let lock: string | undefined;
   let name: string | undefined;
   try {
     const table = await withTimeout(deps.readTable(0), TABLE_TIMEOUT_MS, undefined);
     const proc = table?.find(p => p.pid === pid);
-    if (!table || !proc) return identityProblem() ?? { status: 'refused', lock: UNVERIFIED };
+    if (!table || !proc) return await identityProblem() ?? { status: 'refused', lock: UNVERIFIED };
     const facts = await deps.readFacts(proc);
     lock = processLockReason(facts, deps.protection(table), deps.platform);
     name = processDisplayName(facts);
@@ -433,7 +462,7 @@ export async function endOverloadProcess(
   if (lock) return { status: 'refused', lock };
 
   if (target.name !== undefined && name !== undefined && name !== target.name) return { status: 'changed', name };
-  const after = identityProblem();
+  const after = await identityProblem();
   if (after) return after;
   try {
     deps.signal(pid, 'SIGTERM');
@@ -446,8 +475,8 @@ export async function endOverloadProcess(
   const deadline = deps.now() + EXIT_GRACE_MS;
   while (deps.now() < deadline) {
     await deps.sleep(EXIT_POLL_MS);
-    // Liveness only: on macOS every start token costs a synchronous `ps`. A pid
-    // reused this quickly is caught by the table below.
+    // Liveness only: avoid another birth-token probe per poll. A pid reused this
+    // quickly is caught by the table below.
     if (deps.isGone(pid)) return { status: 'ended' };
   }
   const table = await withTimeout(deps.readTable(0).catch(() => undefined), TABLE_TIMEOUT_MS, undefined);

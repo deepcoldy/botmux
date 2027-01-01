@@ -12,6 +12,7 @@ import {
   findOnlineDaemon,
   listOnlineDaemons,
   parseDaemonIpcPort,
+  readDaemonDiscovery,
   resolveDaemonIpcPort,
 } from '../src/utils/daemon-discovery.js';
 
@@ -58,11 +59,18 @@ describe('daemon discovery', () => {
     write('cli_fresh', process.pid, 0);
     write('cli_stuck', process.pid, 5 * 60_000);
     write('cli_dead', 2 ** 30, 5 * 60_000);
+    write('cli_dead_leftover', 2 ** 30, 24 * 60 * 60_000);
     write('cli_leftover', process.pid, 24 * 60 * 60_000);
 
     const ids = (opts?: Parameters<typeof listOnlineDaemons>[1]) => listOnlineDaemons(dir, opts).map(d => d.larkAppId).sort();
     expect(ids()).toEqual(['cli_fresh']);
     expect(ids({ includeUnresponsive: true })).toEqual(['cli_fresh', 'cli_stuck']);
+    const discovery = readDaemonDiscovery(dir);
+    expect(discovery.online.map(d => d.larkAppId)).toEqual(['cli_fresh']);
+    expect(discovery.unresponsive.map(d => d.larkAppId)).toEqual(['cli_stuck']);
+    // A live pid keeps even a 31+ minute descriptor unknown rather than complete 0;
+    // a provably dead leftover does not hold the card open forever.
+    expect(discovery.unresolved.map(d => d.larkAppId)).toEqual(['cli_leftover']);
   });
 
   it('keeps friendly bot labels from daemon descriptors', () => {

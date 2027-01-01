@@ -11,7 +11,10 @@ const { alert, updateMessage, restartBrowser } = vi.hoisted(() => ({
   updateMessage: vi.fn(async (_appId: string, _messageId: string, _card: string) => undefined),
   restartBrowser: vi.fn(),
 }));
-vi.mock('../src/utils/daemon-discovery.js', () => ({ listOnlineDaemons: () => [] }));
+vi.mock('../src/utils/daemon-discovery.js', () => ({
+  listOnlineDaemons: () => [],
+  readDaemonDiscovery: () => ({ online: [], unresponsive: [], unresolved: [] }),
+}));
 vi.mock('../src/global-config.js', async () => ({
   ...await vi.importActual<typeof import('../src/global-config.js')>('../src/global-config.js'),
   readGlobalConfig: () => ({ hostOverloadAlert: alert }),

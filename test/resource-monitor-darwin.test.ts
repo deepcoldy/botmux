@@ -5,6 +5,7 @@ import {
   applyFootprints,
   createSampleBudget,
   hostCpuTicks,
+  parseDarwinStartToken,
   parsePsBirthStamps,
   parsePsCpuTime,
   parsePsLine,
@@ -37,6 +38,12 @@ describe('darwin resource parsers', () => {
       { pid: 777, ppid: 501, uid: 0, rssBytes: 1024 * 1024, cpuPct: 0.3, state: 'D', lstart: 'Tue Jul 21 02:59:26 2026',
         executable: '/usr/sbin/mds' },
     ]);
+  });
+
+  it('normalizes only a complete ps lstart birth token', () => {
+    expect(parseDarwinStartToken('  Tue Jul  1 22:59:26 2026\n')).toBe('Tue Jul 1 22:59:26 2026');
+    expect(parseDarwinStartToken('Tue Jul 1 22:59:26 2026 trailing')).toBeUndefined();
+    expect(parseDarwinStartToken('not-a-birth-token')).toBeUndefined();
   });
 
   it('never takes a name from a title that a macOS program wrote over its argv[0]', () => {

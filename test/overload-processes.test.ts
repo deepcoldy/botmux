@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import {
   ancestorPids,
+  captureOverloadRefresh,
   createBoundedRead,
   endOverloadProcess,
   hostProcessDeps,
@@ -12,6 +13,7 @@ import {
   type OverloadProcessDeps,
 } from '../src/core/overload-processes.js';
 import type { ProcessFacts } from '../src/core/overload-process-guard.js';
+import { withOverloadRefresh, type OverloadCardState } from '../src/core/host-overload-alert.js';
 
 const MB = 1024 ** 2;
 const proc = (pid: number, over: Partial<HostProcess> = {}): HostProcess => ({
@@ -113,6 +115,45 @@ describe('top-process sampling', () => {
       expect((await noOwner)?.map(p => p.pid)).toEqual([10]);
       expect(gaveUp?.aborted).toBe(true);
     } finally { vi.useRealTimers(); }
+  });
+
+  it('lets the capture timeout win while asynchronous Darwin identity reads are outstanding', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = host([proc(10, { cpuPct: 300 }), proc(20, { cpuPct: 200 }), proc(30, { cpuPct: 100 })], {
+        platform: 'darwin',
+        readStartTokenAsync: pid => new Promise(resolve => { setTimeout(() => resolve(`t${pid}`), 5_000); }),
+      });
+      const sampled = sampleOverloadProcesses(['load'], h.deps);
+      await vi.advanceTimersByTimeAsync(4_000);
+      await expect(sampled).resolves.toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('orders overlapping refreshes by capture start, not completion wall time', async () => {
+    const h = host([]);
+    let releaseOld!: (rows: HostProcess[]) => void;
+    const oldTable = new Promise<HostProcess[]>(resolve => { releaseOld = resolve; });
+    h.deps.readTable = vi.fn()
+      .mockImplementationOnce(() => oldTable)
+      .mockResolvedValueOnce([proc(20, { cpuPct: 200 })]);
+    h.deps.readStartToken = pid => `t${pid}`;
+    const reading = { load15: 1, memTotalBytes: 100, memFreeBytes: 50 };
+    const older = captureOverloadRefresh(['load'], h.deps, () => reading);
+    const newer = await captureOverloadRefresh(['load'], h.deps, () => reading);
+    releaseOld([proc(10, { cpuPct: 300 })]);
+    const olderResult = await older;
+    expect(olderResult.order).toBeLessThan(newer.order!);
+    // Even a later wall timestamp cannot make the older capture newer.
+    olderResult.at = newer.at + 1_000;
+    const base: OverloadCardState = {
+      nonce: 'n', load15: 1, cpu: 1, mem: 0, reasons: ['load'], stopped: 0, idle: 0, cleanedN: -1, suspendedN: -1,
+    };
+    const afterNewer = withOverloadRefresh(base, newer);
+    const afterOlder = withOverloadRefresh(afterNewer, olderResult);
+    expect(afterNewer.topProcs?.map(p => p.pid)).toEqual([20]);
+    expect(afterOlder.topProcs?.map(p => p.pid)).toEqual([20]);
+    expect(afterOlder.refreshOrder).toBe(newer.order);
   });
 
   it('never has more than the allowed reads outstanding, hung ones included', async () => {
@@ -224,6 +265,25 @@ describe('ending a process', () => {
     const fail = (code: string) => host([proc(10)], { signal: vi.fn(() => { throw Object.assign(new Error(code), { code }); }) });
     expect((await end(fail('EPERM'))).result.status).toBe('failed');
     expect((await end(fail('ESRCH'))).result.status).toBe('already_exited');
+  });
+
+  it('uses asynchronous Darwin identity checks both before the reads and immediately before SIGTERM', async () => {
+    const readStartTokenAsync = vi.fn(async (_pid: number) => 't10');
+    const h = host([proc(10)], { platform: 'darwin', readStartTokenAsync });
+    const { result, signals } = await end(h);
+    expect(result).toEqual({ status: 'ended' });
+    expect(signals).toEqual([[10, 'SIGTERM']]);
+    expect(readStartTokenAsync).toHaveBeenCalledTimes(2);
+  });
+
+  it('fails closed when the asynchronous Darwin identity read fails', async () => {
+    const h = host([proc(10)], {
+      platform: 'darwin',
+      readStartTokenAsync: async () => { throw new Error('ps failed'); },
+    });
+    const { result, signals } = await end(h);
+    expect(result).toEqual({ status: 'refused', lock: '无法核实身份' });
+    expect(signals).toEqual([]);
   });
 
   it('works on a real process: refuses a wrong start token, then ends it', async () => {

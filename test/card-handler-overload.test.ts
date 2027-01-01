@@ -1,12 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { listOnlineDaemonsMock, fetchDaemonIpcMock } = vi.hoisted(() => ({
+const { listOnlineDaemonsMock, readDaemonDiscoveryMock, fetchDaemonIpcMock } = vi.hoisted(() => ({
   listOnlineDaemonsMock: vi.fn(),
+  readDaemonDiscoveryMock: vi.fn(),
   fetchDaemonIpcMock: vi.fn(),
 }));
 
 vi.mock('../src/utils/daemon-discovery.js', () => ({
   listOnlineDaemons: (...args: any[]) => listOnlineDaemonsMock(...args),
+  readDaemonDiscovery: (...args: any[]) => readDaemonDiscoveryMock(...args),
 }));
 
 vi.mock('../src/core/daemon-ipc-auth.js', () => ({
@@ -54,8 +56,10 @@ function errorResponse(status: number, body: unknown = {}): Response {
 beforeEach(() => {
   _resetOverloadNoncesForTest();
   listOnlineDaemonsMock.mockReset();
+  readDaemonDiscoveryMock.mockReset();
   fetchDaemonIpcMock.mockReset();
   listOnlineDaemonsMock.mockReturnValue(daemons);
+  readDaemonDiscoveryMock.mockReturnValue({ online: daemons, unresponsive: [], unresolved: [] });
 });
 
 describe('host-overload card actions across bot-scoped daemons', () => {
@@ -83,8 +87,7 @@ describe('host-overload card actions across bot-scoped daemons', () => {
 
   it('does not report a sweep as done while a stuck daemon was never asked', async () => {
     const stuck = { larkAppId: 'cli_stuck', ipcPort: 7103 };
-    listOnlineDaemonsMock.mockImplementation((_dir: unknown, opts?: { includeUnresponsive?: boolean }) => (
-      opts?.includeUnresponsive ? [...daemons, stuck] : daemons));
+    readDaemonDiscoveryMock.mockReturnValue({ online: daemons, unresponsive: [stuck], unresolved: [] });
     fetchDaemonIpcMock.mockImplementation(async (port: number, path: string) => {
       if (port === stuck.ipcPort) throw new Error('timeout');
       return response(path.endsWith('/sweep') ? { ok: true, affected: 1 } : { ok: true, stopped: 0, idle: 0 });
@@ -98,6 +101,29 @@ describe('host-overload card actions across bot-scoped daemons', () => {
     ) as any;
     const actions = card.elements.flatMap((e: any) => e.actions ?? []).map((b: any) => b.value.action);
     expect(actions).toContain(OVERLOAD_ACTION_CLEAN_STOPPED);
+  });
+
+  it('keeps an old live descriptor unknown without contacting it or completing the sweep', async () => {
+    const stale = { larkAppId: 'cli_stale', ipcPort: 7199 };
+    readDaemonDiscoveryMock.mockReturnValue({ online: [daemons[0]], unresponsive: [], unresolved: [stale] });
+    fetchDaemonIpcMock.mockImplementation(async () => response({ ok: true, stopped: 1, idle: 0 }));
+    await expect(countHostOverload()).resolves.toEqual({ stopped: 1, idle: 0, failedDaemons: 1, totalDaemons: 2 });
+    expect(fetchDaemonIpcMock.mock.calls.map(([port]) => port)).toEqual([7101]);
+
+    fetchDaemonIpcMock.mockClear();
+    fetchDaemonIpcMock.mockImplementation(async (_port: number, path: string) => response(
+      path.endsWith('/sweep') ? { ok: true, affected: 1 } : { ok: true, stopped: 0, idle: 0 },
+    ));
+    registerOverloadNonce('nonce-unresolved');
+    const st = { nonce: 'nonce-unresolved', load15: 1, cpu: 1, mem: 0, reasons: [], stopped: 1, idle: 0, cleanedN: -1, suspendedN: -1 };
+    const card = await handleCardAction(
+      { operator: { open_id: 'ou_owner' }, action: { value: { action: OVERLOAD_ACTION_CLEAN_STOPPED, st: JSON.stringify(st) } } } as any,
+      { activeSessions: new Map(), sessionReply: vi.fn(), lastRepoScan: new Map() } as any,
+      'cli_alert',
+    ) as any;
+    const actions = card.elements.flatMap((e: any) => e.actions ?? []).map((b: any) => b.value.action);
+    expect(actions).toContain(OVERLOAD_ACTION_CLEAN_STOPPED);
+    expect(fetchDaemonIpcMock.mock.calls.some(([port]) => port === stale.ipcPort)).toBe(false);
   });
 
   it('gives up on a daemon that never answers', async () => {

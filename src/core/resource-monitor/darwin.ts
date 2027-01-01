@@ -465,3 +465,23 @@ export function readDarwinCommandLine(pid: number, timeoutMs: number): Promise<s
     }, (err, stdout) => resolve(err ? undefined : stdout.trim() || undefined));
   });
 }
+
+export function parseDarwinStartToken(raw: string): string | undefined {
+  const token = raw.trim().replace(/\s+/g, ' ');
+  return PS_LSTART_RE.test(token) ? token : undefined;
+}
+
+/** Birth token for the overload card, asynchronously and in the same pinned
+ * locale/timezone as readDarwinProcessTable. No synchronous ps on the daemon. */
+export function readDarwinProcessStartToken(pid: number, timeoutMs: number): Promise<string | undefined> {
+  const ps = firstExisting(PS_BINS);
+  if (!ps || !Number.isSafeInteger(pid) || pid <= 1) return Promise.resolve(undefined);
+  return new Promise(resolve => {
+    execFile(ps, ['-ww', '-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      maxBuffer: 64 * 1024,
+      env: { PATH: '/usr/bin:/bin', LANG: 'C' },
+    }, (err, stdout) => resolve(err ? undefined : parseDarwinStartToken(stdout)));
+  });
+}

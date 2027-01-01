@@ -120,7 +120,7 @@ import { normalizeGrantDurationOption, normalizeGrantQuotaOption } from '../../s
 import { handleOverloadCardAction, isOverloadCardAction } from './overload-card-actions.js';
 import type { OverloadSessionCounts } from '../../core/host-overload-alert.js';
 import { handleSessionTagCardAction, SESSION_TAG_ACTIONS } from '../../services/session-tag.js';
-import { listOnlineDaemons } from '../../utils/daemon-discovery.js';
+import { listOnlineDaemons, readDaemonDiscovery } from '../../utils/daemon-discovery.js';
 import { fetchDaemonIpc } from '../../core/daemon-ipc-auth.js';
 import { recordObservedBots, listObservedBots } from '../../services/observed-bots-store.js';
 import type { V3GateCardHandlerDeps } from './v3-gate-card-handler.js';
@@ -2358,10 +2358,12 @@ export async function runAutoWorktreeCommit(deps: {
  * "the daemon holding the zombies failed" instead of "the first daemon had none".
  */
 async function sweepHostOverload(mode: 'clean_stopped' | 'suspend_idle'): Promise<{ affected: number; skipped: number }> {
-  const daemons = listOnlineDaemons();
+  const discovery = readDaemonDiscovery();
+  const daemons = discovery.online;
   // Stuck daemons would only hang the sweep, but the caller must know about them:
   // they are in the counts, so their sessions are still waiting to be swept.
-  const skipped = Math.max(0, listOnlineDaemons(undefined, { includeUnresponsive: true }).length - daemons.length);
+  // An older unresolved descriptor is never contacted, but is just as incomplete.
+  const skipped = discovery.unresponsive.length + discovery.unresolved.length;
   if (daemons.length === 0) throw new Error(`sweep ${mode}: no online daemon`);
 
   const postSweep = async (d: { ipcPort: number; larkAppId: string }): Promise<number | null> => {
@@ -2398,12 +2400,14 @@ const OVERLOAD_COUNT_TIMEOUT_MS = 3_000;
 /**
  * Machine-wide counts for the overload alert preview. Each daemon reports its
  * bot-scoped stopped sessions and its own live workers, so both fields must be
- * summed. Best-effort: a daemon that does not answer in time is counted in
- * `failedDaemons`, because on an overloaded host "no answer" is common and must
- * not read as "0 sessions".
+ * summed. Best-effort: a daemon that does not answer in time, or an old live
+ * descriptor that cannot safely be contacted, is counted in `failedDaemons`,
+ * because on an overloaded host "no answer" is common and must not read as
+ * "0 sessions".
  */
 export async function countHostOverload(): Promise<Required<OverloadSessionCounts>> {
-  const daemons = listOnlineDaemons(undefined, { includeUnresponsive: true });
+  const discovery = readDaemonDiscovery();
+  const daemons = [...discovery.online, ...discovery.unresponsive];
   const answers = await Promise.all(daemons.map(async (d) => {
     try {
       const res = await fetchDaemonIpc(d.ipcPort, '/api/host-overload/counts', {
@@ -2424,8 +2428,8 @@ export async function countHostOverload(): Promise<Required<OverloadSessionCount
   return {
     stopped: ok.reduce((sum, a) => sum + a.stopped, 0),
     idle: ok.reduce((sum, a) => sum + a.idle, 0),
-    failedDaemons: daemons.length - ok.length,
-    totalDaemons: daemons.length,
+    failedDaemons: daemons.length - ok.length + discovery.unresolved.length,
+    totalDaemons: daemons.length + discovery.unresolved.length,
   };
 }
 
