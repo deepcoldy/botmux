@@ -116,6 +116,46 @@ describe('inbound trusted caller union-id repair', () => {
       expect(caller?.requestUserUnionId).toBeUndefined();
     }
   });
+  it('preserves a stamped sender appId only for bot callers', async () => {
+    for (const senderIsBot of [true, false, undefined] as const) {
+      const caller = await trustedCallerFromInbound({
+        larkAppId: 'cli_receiver',
+        senderOpenId: 'ou_sender',
+        senderUnionId: 'on_sender',
+        senderIsBot,
+        senderAppId: 'cli_sender',
+      }, { resolveMessageSenderUnionId: async () => null });
+      expect(caller?.senderAppId).toBe(senderIsBot === true ? 'cli_sender' : undefined);
+    }
+  });
+  it('preserves narrowed operate context independently of the raw bot sender type', async () => {
+    const caller = await trustedCallerFromInbound({
+      larkAppId: 'cli_receiver',
+      senderOpenId: 'ou_crossref_peer',
+      senderUnionId: 'on_crossref_peer',
+      senderIsBot: true,
+      daemonCommandOperate: { botSender: false, trustUnionId: undefined },
+    }, { resolveMessageSenderUnionId: async () => null });
+    expect(caller).toMatchObject({
+      senderType: 'bot',
+      daemonCommandOperate: { botSender: false },
+    });
+    expect(caller?.daemonCommandOperate?.trustUnionId).toBeUndefined();
+  });
+  it('preserves a positively identified app-only bot caller and its operate context', async () => {
+    const caller = await trustedCallerFromInbound({
+      larkAppId: 'cli_receiver',
+      senderIsBot: true,
+      senderAppId: 'cli_app_only',
+      daemonCommandOperate: { botSender: true },
+    }, { resolveMessageSenderUnionId: async () => null });
+    expect(caller).toMatchObject({
+      requestLarkAppId: 'cli_receiver',
+      senderType: 'bot',
+      senderAppId: 'cli_app_only',
+      daemonCommandOperate: { botSender: true },
+    });
+  });
 });
 
 describe('message sender union-id response parser', () => {

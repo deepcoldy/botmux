@@ -45,6 +45,9 @@ export interface ProcfsSampleOptions {
   pssRoots?: Iterable<number>;
   /** Hard cap on `smaps_rollup` reads per sweep; the largest-RSS eligible processes win. */
   maxPssProcesses?: number;
+  /** Also report state, comm and the kernel-thread flag. They come from the same
+   *  `stat` line, so this costs no extra read; the dashboard has no use for them. */
+  processDetail?: boolean;
 }
 
 const DEFAULT_MAX_PSS_PROCESSES = 512;
@@ -60,6 +63,7 @@ interface ProcStatRow {
   cpuTicks: number;
   startTicks: number;
   rssPages: number;
+  detail?: NonNullable<ProcessResourceSample['detail']>;
 }
 
 export function unsupportedSample(sampledAt: number): ProcfsSample {
@@ -129,6 +133,22 @@ export function parseProcessStat(raw: string): { pid: number; ppid: number; cpuT
   return { pid, ppid, cpuTicks: utime + stime, startTicks, rssPages };
 }
 
+/** `PF_KTHREAD` in field 9 (`flags`) of /proc/<pid>/stat. */
+const PF_KTHREAD = 0x0020_0000;
+
+/** The identity half of a `stat` line: what the process is, not what it uses. */
+export function parseProcessStatDetail(raw: string): { comm: string; state: string; kernelThread: boolean } | null {
+  const open = raw.indexOf('(');
+  const close = raw.lastIndexOf(')');
+  const fields = procStatFieldsAfterComm(raw);
+  if (open < 0 || close < open || !fields) return null;
+  return {
+    comm: raw.slice(open + 1, close),
+    state: fields[0] ?? '',
+    kernelThread: (Number(fields[6]) & PF_KTHREAD) !== 0,
+  };
+}
+
 /**
  * Which pids get the expensive PSS read.
  *
@@ -174,12 +194,16 @@ function toProcessSample(row: ProcStatRow, pssBytes: number | null): ProcessReso
     rssBytes: pssBytes ?? row.rssPages * PAGE_SIZE_BYTES,
     cpuTicks: row.cpuTicks,
     startTicks: row.startTicks,
+    ...(row.detail ? { detail: row.detail } : {}),
   };
 }
 
-function readStatRow(pid: string): ProcStatRow | null {
+function readStatRow(pid: string, withDetail = false): ProcStatRow | null {
   try {
-    return parseProcessStat(readFileSync(`/proc/${pid}/stat`, 'utf8'));
+    const raw = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const row = parseProcessStat(raw);
+    const detail = row && withDetail ? parseProcessStatDetail(raw) : null;
+    return row && detail ? { ...row, detail: { ...detail, readAtMs: performance.now() } } : row;
   } catch {
     return null; // exited between readdir and read
   }
@@ -232,7 +256,7 @@ export function sampleProcfs(nowMs = Date.now(), opts: ProcfsSampleOptions = {})
   try {
     const rows: ProcStatRow[] = [];
     for (const pid of pids) {
-      const row = readStatRow(pid);
+      const row = readStatRow(pid, opts.processDetail);
       if (row) rows.push(row);
     }
     const pssPids = selectPssPids(rows, opts);
@@ -267,7 +291,7 @@ export async function sampleProcfsAsync(nowMs = Date.now(), opts: ProcfsSampleOp
     const rows: ProcStatRow[] = [];
     for (let i = 0; i < pids.length; i += STAT_CHUNK) {
       for (const pid of pids.slice(i, i + STAT_CHUNK)) {
-        const row = readStatRow(pid);
+        const row = readStatRow(pid, opts.processDetail);
         if (row) rows.push(row);
       }
       await yieldToEventLoop();

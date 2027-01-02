@@ -696,6 +696,13 @@ function handle(request) {
     respond(request.id, { thread });
     return;
   }
+  // Session hooks as the real server lists them, from its own `-c hooks.…` argument.
+  if (request.method === 'hooks/list') {
+    const command = process.env.FAKE_IGNORE_HOOKS ? undefined
+      : process.argv.map(arg => /^hooks\.PreToolUse=.*?command=("(?:[^"\\]|\\.)*")/.exec(arg)?.[1]).find(Boolean);
+    respond(request.id, { data: [{ hooks: command ? [{ key: 'guard-key', command: JSON.parse(command), source: 'sessionFlags', currentHash: 'guard-hash', trustStatus: 'untrusted', enabled: true }] : [] }] });
+    return;
+  }
   if (request.method === 'thread/compact/start') {
     const threadId = request.params.threadId;
     const turnId = 'compact-test';
@@ -946,7 +953,7 @@ function handle(request) {
       reject(request.id, -32000, 'interrupt unavailable');
       return;
     }
-    const { threadId, turnId } = activeTurn;
+    const { threadId, turnId, cot } = activeTurn;
     if (behavior === 'operator-interrupt-late') {
       // Never answer the request, but abort the turn after the runner's 8s RPC
       // timeout: the stop reached the server even though no response arrived.
@@ -970,7 +977,19 @@ function handle(request) {
       return;
     }
     activeTurn = undefined;
-    notify('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } });
+    if (cot && process.env.FAKE_INTERRUPT_COT_LATE === 'batch') {
+      const item = cot.kind === 'reasoning'
+        ? { id: cot.id, type: 'reasoning', summary: [cot.text] }
+        : { id: cot.id, type: 'agentMessage', phase: 'commentary', text: cot.text };
+      // A single socket batch runs before the runner's finalization microtask:
+      // item/completed settles the deferred stream first, so final drain must be empty.
+      writeBatch([
+        { method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'interrupted' } } },
+        { method: 'item/completed', params: { threadId, turnId, item } },
+      ]);
+    } else {
+      notify('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } });
+    }
     respond(request.id, {});
     return;
   }
@@ -1399,9 +1418,19 @@ function handle(request) {
   if (behavior.startsWith('operator-interrupt')) {
     const { threadId } = request.params;
     const turnId = `turn-fake-${turnAttempt}`;
-    activeTurn = { threadId, turnId };
+    const cotKind = process.env.FAKE_INTERRUPT_COT_KIND;
+    const cot = cotKind === 'reasoning' || cotKind === 'commentary'
+      ? { kind: cotKind, id: `public-${cotKind}-${turnAttempt}`, text: turnAttempt === 1 ? 'Working!' : 'Next?' }
+      : undefined;
+    activeTurn = { threadId, turnId, cot };
     respond(request.id, { turn: { id: turnId } });
     notify('turn/started', { threadId, turn: { id: turnId } });
+    if (cot?.kind === 'reasoning') {
+      notify('item/reasoning/summaryTextDelta', { threadId, turnId, itemId: cot.id, delta: cot.text });
+    } else if (cot?.kind === 'commentary') {
+      notify('item/started', { threadId, turnId, item: { id: cot.id, type: 'agentMessage', phase: 'commentary' } });
+      notify('item/agentMessage/delta', { threadId, turnId, itemId: cot.id, delta: cot.text });
+    }
     notify('item/agentMessage/delta', { threadId, turnId, itemId: 'partial-answer', delta: 'partial response' });
     return;
   }

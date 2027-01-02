@@ -58,6 +58,7 @@ import { globalSessionEnvChangeError, type ZeroPromptCandidateEntry } from './se
 import { readPromptCacheConfig, type PromptCacheConfig } from './services/prompt-cache-policy.js';
 import { readProviderRecoveryConfig, type ProviderRecoveryConfig } from './services/provider-recovery-policy.js';
 import { readIdleAutoCompactConfig, type IdleAutoCompactConfig } from './services/idle-auto-compact-policy.js';
+import { AUTO_COMPACT_NOTIFY_MODES, type AutoCompactNotifyMode } from './services/auto-compact-policy.js';
 import { normalizeMcpGatewayMaxToolTimeoutMs } from './core/plugins/mcp/runtime-options.js';
 import { canonicalScheduleBotGrant, isScheduleBotGrant } from './core/schedule-bot-grant.js';
 import { canonicalScheduleBotTurnFollowUpGrant, isScheduleBotTurnFollowUpGrant } from './core/schedule-bot-turn-follow-up.js';
@@ -809,6 +810,8 @@ export interface DashboardGlobalConfig {
   /** Absolute used-token cap that fires the same idle compaction, ORed with
    *  autoCompactThreshold. Absent = no cap; the percent threshold still applies. */
   autoCompactMaxTokens?: number;
+  /** Whether that compaction posts a status card to the topic. Absent = `all`. */
+  autoCompactNotify?: AutoCompactNotifyMode;
   /** Machine-wide opt-in for idle, debounced native context compaction. */
   autoCompactEnabled?: boolean;
   /** 机器级总开关：是否在回复卡片页脚渲染品牌签名（默认 botmux 链接 / 各 bot 自定义
@@ -1034,6 +1037,9 @@ function readDashboard(raw: unknown): DashboardGlobalConfig | undefined {
     && Number.isSafeInteger(d.autoCompactMaxTokens)
     && d.autoCompactMaxTokens > 0) {
     out.autoCompactMaxTokens = d.autoCompactMaxTokens;
+  }
+  if (AUTO_COMPACT_NOTIFY_MODES.includes(d.autoCompactNotify as AutoCompactNotifyMode)) {
+    out.autoCompactNotify = d.autoCompactNotify as AutoCompactNotifyMode;
   }
   // Round-trip an explicit boolean either way. Absent stays absent — the live
   // reader (bot-registry.ts `isCardBrandLabelEnabled`) treats absent as ON, so a stored

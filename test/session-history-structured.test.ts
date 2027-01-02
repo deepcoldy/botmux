@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { decideDashboardAuth, decideWorkbenchH5Auth } from '../src/dashboard/auth.js';
 import { ResourceTooLargeError } from '../src/im/lark/resource-range-download.js';
-import { InvalidSessionHistoryCursorError } from '../src/im/lark/client.js';
+import { InvalidSessionHistoryCursorError, type LarkMessageReactionItem } from '../src/im/lark/client.js';
 import { resolveMergedCardContent as resolveMergedCardContentWithDetail } from '../src/im/lark/message-parser.js';
 import {
   SessionHistoryCardCache,
@@ -40,6 +40,10 @@ import {
   type SessionHistoryRouteDeps,
   type SessionHistorySessionRecord,
 } from '../src/dashboard/session-history-structured.js';
+
+function completeReactionPage(items: LarkMessageReactionItem[] = []) {
+  return { items, reactionsComplete: true };
+}
 
 function makeMockRes() {
   let statusCode = 0;
@@ -862,10 +866,10 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
       await new Promise(r => setTimeout(r, 5));
       inFlight -= 1;
       if (mid === 'om_h1_2') throw new Error('scope_missing');
-      return [
+      return completeReactionPage([
         { emojiType: 'THUMBSUP', operatorId: 'ou_owner', operatorType: 'user' },
         { emojiType: 'THUMBSUP', operatorId: 'ou_peer', operatorType: 'user' },
-      ];
+      ]);
     });
 
     const registry = new SessionHistoryAccessRegistry();
@@ -915,6 +919,8 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
       expect(data.messages[0].reactions).toEqual([
         { emojiType: 'THUMBSUP', count: 2, operators: [{ id: 'ou_owner', type: 'user' }, { id: 'ou_peer', type: 'user' }] },
       ]);
+      expect(data.messages[0].reactionsComplete).toBe(true);
+      expect(data.messages[1].reactionsComplete).toBe(false);
       // Second message got cached Schema 2.0 card AND degraded failed reaction cleanly to []
       expect(data.messages[1].card?.schema).toBe('2.0');
       expect(data.messages[1].card?.header?.title).toBe('分析结果');
@@ -975,9 +981,9 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
       ],
       hasMore: false,
     }));
-    const reactionSpy = vi.fn(async (_appId: string, mid: string) => [
+    const reactionSpy = vi.fn(async (_appId: string, mid: string) => completeReactionPage([
       { emojiType: 'THUMBSUP', operatorId: `OPERATOR_SECRET_${mid}`, operatorType: 'user' },
-    ]);
+    ]));
     const deps: SessionHistoryRouteDeps = {
       findSessionRecord: id => (id === 'sess-protect-rx' ? session : undefined),
       resolveAppId: s => s.larkAppId,
@@ -1040,9 +1046,9 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
       ],
       hasMore: false,
     }));
-    const reactionSpy = vi.fn(async (_appId: string, mid: string) => [
+    const reactionSpy = vi.fn(async (_appId: string, mid: string) => completeReactionPage([
       { emojiType: 'THUMBSUP', operatorId: `OPERATOR_SECRET_${mid}`, operatorType: 'user' },
-    ]);
+    ]));
     const deps: SessionHistoryRouteDeps = {
       findSessionRecord: id => (id === 'sess-fence-rx' ? session : undefined),
       resolveAppId: s => s.larkAppId,
@@ -1158,7 +1164,7 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
       await resolveGate;
       return { text: 'card', structuredContent: JSON.stringify({ schema: '2.0', body: { elements: [] } }) };
     });
-    const reactionSpy = vi.fn(async () => [{ emojiType: 'OK', operatorId: 'LATE_OPERATOR_SECRET' }]);
+    const reactionSpy = vi.fn(async () => completeReactionPage([{ emojiType: 'OK', operatorId: 'LATE_OPERATOR_SECRET' }]));
     let fenceActive = false;
     const chatFenceActive = vi.fn(async () => fenceActive);
     // Synchronous authoritative redactor mirroring the real store: masks every
@@ -1554,7 +1560,7 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     let releaseResolve: () => void = () => undefined;
     const gate = new Promise<void>(resolve => { releaseResolve = resolve; });
     const resolveSpy = vi.fn(async () => { await gate; return { text: 'c', structuredContent: JSON.stringify({ schema: '2.0', body: { elements: [] } }) }; });
-    const reactionSpy = vi.fn(async () => [{ emojiType: 'OK', operatorId: 'DURABLE_LATE_OPERATOR_om_durable_late' }]);
+    const reactionSpy = vi.fn(async () => completeReactionPage([{ emojiType: 'OK', operatorId: 'DURABLE_LATE_OPERATOR_om_durable_late' }]));
     let durable = false;
     const redactMessage = vi.fn((raw: any) => {
       if (!durable) return raw;
@@ -1649,7 +1655,7 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
       }],
       hasMore: false,
     }));
-    const reactionSpy = vi.fn(async () => []);
+    const reactionSpy = vi.fn(async () => completeReactionPage());
     const deps: SessionHistoryRouteDeps = {
       findSessionRecord: id => (id === 'sess-no-rx' ? session : undefined),
       resolveAppId: s => s.larkAppId, isTransportEnabled: () => true,
@@ -1704,9 +1710,9 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     registry.recordMessages(session.sessionId, session.chatId, [
       'om_protected_default', 'om_open_default',
     ]);
-    const reactionSpy = vi.fn(async (_appId: string, mid: string) => [
+    const reactionSpy = vi.fn(async (_appId: string, mid: string) => completeReactionPage([
       { emojiType: 'THUMBSUP', operatorId: `OPERATOR_${mid}`, operatorType: 'user' },
-    ]);
+    ]));
     // Deliberately NO historyCache dep: mirrors production sessionHistoryRouteDeps.
     const deps: SessionHistoryRouteDeps = {
       findSessionRecord: id => (id === session.sessionId ? session : undefined),
@@ -1758,9 +1764,9 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
 
     const registry = new SessionHistoryAccessRegistry();
     registry.recordMessages(session.sessionId, session.chatId, ['om_sec3_protected']);
-    const reactionSpy = vi.fn(async () => [
+    const reactionSpy = vi.fn(async () => completeReactionPage([
       { emojiType: 'THUMBSUP', operatorId: 'OPERATOR_SECRET_STORE', operatorType: 'user' },
-    ]);
+    ]));
     const deps: SessionHistoryRouteDeps = {
       findSessionRecord: id => (id === session.sessionId ? session : undefined),
       resolveAppId: s => s.larkAppId,
@@ -1806,13 +1812,13 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
         await new Promise(r => setTimeout(r, 8));
         active -= 1;
         if (id.endsWith('3')) throw new Error('boom');
-        return [{ emojiType: 'HEART', operatorId: 'ou_x', operatorType: 'user' }];
+        return completeReactionPage([{ emojiType: 'HEART', operatorId: 'ou_x', operatorType: 'user' }]);
       },
       { concurrency: 3, totalBudgetMs: 5_000 },
     );
     expect(peak).toBeLessThanOrEqual(3);
-    expect(map.get('om_batch_0')?.[0]?.emojiType).toBe('HEART');
-    expect(map.get('om_batch_3')).toEqual([]);
+    expect(map.get('om_batch_0')?.reactions[0]?.emojiType).toBe('HEART');
+    expect(map.get('om_batch_3')).toEqual({ reactions: [], reactionsComplete: false });
   });
 
   it('expands merge_forward messages after verifying session ownership and authorizes nested child media', async () => {
@@ -2533,7 +2539,7 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     };
     const registry = new SessionHistoryAccessRegistry();
     const listPage = vi.fn();
-    const reactionSpy = vi.fn(async () => []);
+    const reactionSpy = vi.fn(async () => completeReactionPage());
     const deps: SessionHistoryRouteDeps = {
       findSessionRecord: () => session,
       resolveAppId: () => session.larkAppId,

@@ -15,6 +15,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolveBotmuxDataDir } from '../core/data-dir.js';
 import { DAEMON_HEARTBEAT_STALE_MS } from './daemon-heartbeat.js';
+import { pidNotProvablyGone } from './process-alive.js';
 import { parseLarkConnectionHealth, type LarkConnectionHealth } from '../im/lark/transport/connection-health.js';
 import { parseLarkMonthlyQuotaHealth, type LarkMonthlyQuotaHealth } from '../im/lark/monthly-quota-health.js';
 
@@ -89,16 +90,40 @@ export function resolveDaemonIpcPort(
   return parseDaemonIpcPort(discovered) ?? parseDaemonIpcPort(injected);
 }
 
-/** List every daemon whose descriptor file is fresh (heartbeat within STALE_MS). */
-/** `strict`: an unlistable registry dir throws instead of reading as "nobody
- *  online" — for callers that must not mistake an unreadable registry for an
- *  empty one. Malformed individual descriptors are skipped either way. */
-export function listOnlineDaemons(dataDir?: string, opts: { strict?: boolean } = {}): OnlineDaemonInfo[] {
+/** Past this a stale descriptor is a leftover whose pid may have been recycled. */
+const UNRESPONSIVE_MAX_AGE_MS = 30 * 60_000;
+
+function isUnresponsive(d: Partial<OnlineDaemonInfo>, ageMs: number): boolean {
+  return ageMs <= UNRESPONSIVE_MAX_AGE_MS
+    && Number.isSafeInteger(d.pid) && (d.pid as number) > 1 && pidNotProvablyGone(d.pid as number);
+}
+
+function hasLivePid(d: Partial<OnlineDaemonInfo>): boolean {
+  return Number.isSafeInteger(d.pid) && (d.pid as number) > 1 && pidNotProvablyGone(d.pid as number);
+}
+
+export interface DaemonDiscoverySnapshot {
+  /** Fresh enough to contact for a destructive sweep. */
+  online: OnlineDaemonInfo[];
+  /** Alive but stale: safe to probe for counts, never swept synchronously. */
+  unresponsive: OnlineDaemonInfo[];
+  /** Too old to trust for IPC while its pid still exists: unknown, never zero. */
+  unresolved: OnlineDaemonInfo[];
+}
+
+type Availability = keyof DaemonDiscoverySnapshot;
+interface RegistryEntry { info: OnlineDaemonInfo; availability: Availability }
+
+function scanDaemonRegistry(
+  dataDir: string | undefined,
+  opts: { strict?: boolean; includeUnresponsive?: boolean },
+  includeUnresolved: boolean,
+): RegistryEntry[] {
   const dir = registryDir(dataDir);
   // No existsSync pre-check: it also answers false on EACCES, which strict
   // mode must surface. A registry that was never created (ENOENT) is empty.
   const now = Date.now();
-  const out: OnlineDaemonInfo[] = [];
+  const out: RegistryEntry[] = [];
   let names: string[] = [];
   try { names = readdirSync(dir); } catch (err) {
     if (opts.strict && (err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
@@ -110,10 +135,16 @@ export function listOnlineDaemons(dataDir?: string, opts: { strict?: boolean } =
       const raw = readFileSync(join(dir, f), 'utf-8');
       const d = JSON.parse(raw) as Partial<OnlineDaemonInfo>;
       if (typeof d.ipcPort !== 'number' || typeof d.larkAppId !== 'string') continue;
-      if (now - (d.lastHeartbeat ?? 0) > DAEMON_HEARTBEAT_STALE_MS) continue;
+      const ageMs = now - (d.lastHeartbeat ?? 0);
+      let availability: Availability = 'online';
+      if (ageMs > DAEMON_HEARTBEAT_STALE_MS) {
+        if (opts.includeUnresponsive && isUnresponsive(d, ageMs)) availability = 'unresponsive';
+        else if (includeUnresolved && hasLivePid(d)) availability = 'unresolved';
+        else continue;
+      }
       const larkConnection = parseLarkConnectionHealth(d.larkConnection);
       const larkMonthlyQuota = parseLarkMonthlyQuotaHealth(d.larkMonthlyQuota);
-      out.push({
+      const info: OnlineDaemonInfo = {
         ...(larkConnection !== undefined ? { larkConnection } : {}),
         ...(larkMonthlyQuota !== undefined ? { larkMonthlyQuota } : {}),
         larkAppId: d.larkAppId,
@@ -149,10 +180,38 @@ export function listOnlineDaemons(dataDir?: string, opts: { strict?: boolean } =
         ...(typeof d.cliId === 'string' && d.cliId.trim() ? { cliId: d.cliId.trim() } : {}),
         pid: d.pid,
         lastHeartbeat: d.lastHeartbeat,
-      });
+      };
+      out.push({ info, availability });
     } catch { /* malformed — skip */ }
   }
   return out;
+}
+
+/** One registry read for overload accounting: unresolved is not contactable, but
+ *  it still makes the machine-wide count incomplete. */
+export function readDaemonDiscovery(dataDir?: string, opts: { strict?: boolean } = {}): DaemonDiscoverySnapshot {
+  const out: DaemonDiscoverySnapshot = { online: [], unresponsive: [], unresolved: [] };
+  for (const entry of scanDaemonRegistry(dataDir, { ...opts, includeUnresponsive: true }, true)) {
+    out[entry.availability].push(entry.info);
+  }
+  return out;
+}
+
+/** List every daemon whose descriptor file is fresh (heartbeat within STALE_MS).
+ *  `strict`: an unlistable registry dir throws instead of reading as "nobody
+ *  online" — for callers that must not mistake an unreadable registry for an
+ *  empty one. Malformed individual descriptors are skipped either way.
+ *  `includeUnresponsive`: also list daemons whose heartbeat went stale while
+ *  their process still exists — on an overloaded host that is a stuck daemon,
+ *  not an offline one. */
+export function listOnlineDaemons(
+  dataDir?: string,
+  opts: { strict?: boolean; includeUnresponsive?: boolean } = {},
+): OnlineDaemonInfo[] {
+  return scanDaemonRegistry(dataDir, opts, false).flatMap(entry =>
+    entry.availability === 'online' || (opts.includeUnresponsive && entry.availability === 'unresponsive')
+      ? [entry.info]
+      : []);
 }
 
 /** Find a specific online daemon by larkAppId. Returns null if offline / not found. */

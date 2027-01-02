@@ -26,7 +26,7 @@ describe('bridgeSpecFor (static lookup) vs adapter.bridgeSpec', () => {
   });
 
   it('SQLite-backed hermes / mtr and non-bridge CLIs declare no spec', () => {
-    for (const id of ['hermes', 'mtr', 'claude-code', 'opencode', 'codex-app', 'mira'] as CliId[]) {
+    for (const id of ['hermes', 'mtr', 'claude-code', 'opencode', 'codex-app'] as CliId[]) {
       expect(bridgeSpecFor(id)).toBeUndefined();
       expect(createCliAdapterSync(id, FAKE_BIN).bridgeSpec).toBeUndefined();
     }
@@ -112,8 +112,8 @@ describe('spec.drain threads driver state', () => {
     expect(result.state).toBeDefined();
   });
 
-  it('stateless drivers (traex / pi / grok / coco) return no state to commit', () => {
-    for (const id of ['traex', 'pi', 'grok', 'coco'] as const) {
+  it('stateless drivers (traex / pi / coco) return no state to commit', () => {
+    for (const id of ['traex', 'pi', 'coco'] as const) {
       const spec = bridgeSpecFor(id)!;
       expect(spec.stateCommit, id).toBeUndefined();
       expect(spec.drain(join(dir, 'nope.jsonl'), 0, { adoptMode: false, state: undefined }).state, id).toBeUndefined();

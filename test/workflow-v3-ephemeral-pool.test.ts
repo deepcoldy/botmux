@@ -22,6 +22,7 @@ import { findV3EphemeralLarkIdentity } from '../src/workflows/v3/ephemeral-lark-
 import { prepareLarkToolEnv } from '../src/core/lark-tool-binding.js';
 import { sessionIdentityBinDir } from '../src/core/cli-identity.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
+import { processLockReason } from '../src/core/overload-process-guard.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import type { PersistentBackendTarget } from '../src/adapters/backend/types.js';
 
@@ -2182,6 +2183,15 @@ describe('v3 default worker factory (spawnWorkerFactory) across runtime shapes',
     expect(modulePath).toBe(join(distDir, 'worker.js'));
     expect(args).toEqual([]);
     expect(opts).toMatchObject({ cwd: '/work/repo' });
+    // The real argv must carry the same explicit marker as ordinary workers:
+    // worker.js alone is also used by Vitest/Jest and is not proof of ownership.
+    const execArgv = (opts as { execArgv?: string[] }).execArgv ?? [];
+    expect(processLockReason({
+      pid: 9000, uid: 0, comm: 'node', executable: process.execPath,
+      argv: [process.execPath, ...execArgv, modulePath as string],
+    }, {
+      selfPid: 500, selfUid: 0, ancestors: new Set(), fleetPids: new Set(), pluginPids: new Set(),
+    })).toBe('Botmux 会话 worker');
     // The IPC channel the pool talks over must be present.
     expect((opts as { stdio?: unknown[] }).stdio).toContain('ipc');
     // The handle proxies the child so the pool's send/kill/pid all work.

@@ -40,7 +40,7 @@ export type BotmuxEntry =
   // an adapter spawns one as the CLI session itself (`resolvedBin` is
   // process.execPath and the runner is argv[0]). They need the same treatment for
   // the same reason — see RUNNER_ENTRIES below.
-  | 'codex-app-runner' | 'dsh-runner' | 'mira-runner' | 'mir-runner'
+  | 'codex-app-runner' | 'dsh-runner'
   | 'minimax-runner' | 'atomcode-runner' | 'qoder-runner' | 'antigravity-runner' | 'onlyloops-runner' | 'linbo-runner' | 'arkloop-runner' | 'doubao-runner' | 'lark-tool-runner' | 'cli-identity-runner'
   | 'bytedcli-exec-runner' | 'bytedcli-audit-runner' | 'bytedcli-process-supervisor' | 'oncall-trace-bytedcli-runner' | 'trae-login-runner';
 
@@ -63,8 +63,6 @@ const ENTRY_SUBCOMMAND: Record<BotmuxEntry, string> = {
   'reply-file-sanitizer': '__reply-file-sanitizer',
   'codex-app-runner': '__codex-app-runner',
   'dsh-runner': '__dsh-runner',
-  'mira-runner': '__mira-runner',
-  'mir-runner': '__mir-runner',
   'minimax-runner': '__minimax-runner',
   'atomcode-runner': '__atomcode-runner',
   'qoder-runner': '__qoder-runner',
@@ -101,8 +99,6 @@ export const ENTRY_SCRIPT: Record<BotmuxEntry, string> = {
   'reply-file-sanitizer': 'reply-file-sanitizer.js',
   'codex-app-runner': 'codex-app-runner.js',
   'dsh-runner': 'dsh-runner.js',
-  'mira-runner': 'mira-runner.js',
-  'mir-runner': 'mir-runner.js',
   'minimax-runner': 'minimax-runner.js',
   'atomcode-runner': 'atomcode-runner.js',
   'qoder-runner': 'qoder-runner.js',
@@ -142,7 +138,7 @@ export const RUNTIME_ENTRY_SCRIPTS: readonly string[] = Object.values(ENTRY_SCRI
  * → dist filename) rather than checking one and assuming the rest.
  */
 export const RUNNER_ENTRIES: readonly BotmuxEntry[] = [
-  'codex-app-runner', 'dsh-runner', 'mira-runner', 'mir-runner', 'minimax-runner',
+  'codex-app-runner', 'dsh-runner', 'minimax-runner',
   'atomcode-runner', 'qoder-runner', 'antigravity-runner', 'onlyloops-runner', 'linbo-runner', 'arkloop-runner', 'doubao-runner', 'lark-tool-runner', 'cli-identity-runner',
 ] as const;
 
@@ -150,8 +146,8 @@ export const RUNNER_ENTRIES: readonly BotmuxEntry[] = [
  * The FIRST argv entry an adapter must pass so `resolvedBin` (= process.execPath)
  * becomes the given runner.
  *
- * Compiled binary: the hidden token — `<binary> __mira-runner …`.
- * Node: the script path as the caller resolved it — `<node> …/mira-runner.js …`.
+ * Compiled binary: the hidden token — `<binary> __codex-app-runner …`.
+ * Node: the script path as the caller resolved it — `<node> …/codex-app-runner.js …`.
  *
  * A single function instead of four inline ternaries: the adapters are otherwise
  * identical here, and four copies of one predicate is exactly how the three

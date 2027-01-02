@@ -710,6 +710,153 @@ describe('SafeInsightReport', () => {
     });
   });
 
+  it('keeps each turn prompt, errors and tail events when turnAware sampling exceeds the limit', () => {
+    const from = Date.parse('2026-06-17T00:00:00Z');
+    const path = join(dir, 'claude-signal-turn.jsonl');
+    const lines: string[] = [
+      JSON.stringify({ type: 'user', timestamp: new Date(from).toISOString(), message: { role: 'user', content: 'PROMPT_MARKER investigate' } }),
+    ];
+    for (let i = 0; i < 300; i++) {
+      lines.push(JSON.stringify({
+        type: 'assistant', timestamp: new Date(from + (i * 2 + 1) * 1000).toISOString(),
+        message: { role: 'assistant', content: [{ type: 'tool_use', id: `t${i}`, name: 'Bash', input: { command: `echo step-${i}` } }] },
+      }));
+      lines.push(JSON.stringify({
+        type: 'user', timestamp: new Date(from + (i * 2 + 2) * 1000).toISOString(),
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `t${i}`, is_error: i === 5,
+          content: i === 5 ? 'EARLY_FAILURE_MARKER' : i === 299 ? 'FINAL_CONCLUSION_MARKER' : `ok-${i}` }] },
+      }));
+    }
+    writeFileSync(path, lines.join('\n') + '\n', 'utf-8');
+    resolvedPath = path;
+    const q = { cliId: 'claude-code', sessionId: 'signal-turn', cwd: '/tmp/project' };
+    const activityWindow = { from, to: from + 3600_000, contextTurns: 0 };
+    const sampled = buildSafeInsightConversation(q, { limit: 50, turnAware: true, activityWindow });
+    const sampledText = JSON.stringify(sampled.messages);
+    expect(sampled.messages.length).toBeLessThanOrEqual(50);
+    expect(sampled.hasMore).toBe(true);
+    expect(sampled.nextOffset).toBeUndefined();
+    expect(sampledText).toContain('PROMPT_MARKER');
+    expect(sampledText).toContain('EARLY_FAILURE_MARKER');
+    expect(sampledText).toContain('FINAL_CONCLUSION_MARKER');
+  });
+
+  it('keeps every turn prompt, narration and first failure when many turns exceed the turnAware limit', () => {
+    const from = Date.parse('2026-06-17T00:00:00Z');
+    const path = join(dir, 'claude-many-turns.jsonl');
+    const lines: string[] = [];
+    let clock = 0;
+    const stamp = () => new Date(from + (++clock) * 1000).toISOString();
+    for (let turn = 0; turn < 30; turn++) {
+      lines.push(JSON.stringify({
+        type: 'user', timestamp: stamp(), message: { role: 'user', content: `PROMPT_${turn} investigate` },
+      }));
+      lines.push(JSON.stringify({
+        type: 'assistant', timestamp: stamp(),
+        message: { role: 'assistant', content: [{ type: 'text', text: `SAY_${turn} narration` }] },
+      }));
+      for (let step = 0; step < 10; step++) {
+        const id = `tool_${turn}_${step}`;
+        lines.push(JSON.stringify({
+          type: 'assistant', timestamp: stamp(),
+          message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command: `echo ${turn}-${step}` } }] },
+        }));
+        lines.push(JSON.stringify({
+          type: 'user', timestamp: stamp(),
+          message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: true,
+            content: `ERROR_${turn}_${step}` }] },
+        }));
+      }
+    }
+    writeFileSync(path, lines.join('\n') + '\n', 'utf-8');
+    resolvedPath = path;
+    const q = { cliId: 'claude-code', sessionId: 'many-turns', cwd: '/tmp/project' };
+    const activityWindow = { from, to: from + 10_000_000, contextTurns: 0 };
+    const sampled = buildSafeInsightConversation(q, { limit: 200, turnAware: true, activityWindow });
+    const sampledText = JSON.stringify(sampled.messages);
+    expect(sampled.messages.length).toBeLessThanOrEqual(200);
+    expect(sampled.hasMore).toBe(true);
+    for (let turn = 0; turn < 30; turn++) {
+      expect(sampledText).toContain(`PROMPT_${turn} investigate`);
+      expect(sampledText).toContain(`SAY_${turn} narration`);
+      expect(sampledText).toContain(`ERROR_${turn}_0`);
+    }
+  });
+
+  it('keeps tool errors when many narrated turns exceed the turnAware limit', () => {
+    const from = Date.parse('2026-06-17T00:00:00Z');
+    const path = join(dir, 'claude-narrated-turns.jsonl');
+    const lines: string[] = [];
+    let clock = 0;
+    const stamp = () => new Date(from + (++clock) * 1000).toISOString();
+    for (let turn = 0; turn < 100; turn++) {
+      lines.push(JSON.stringify({
+        type: 'user', timestamp: stamp(), message: { role: 'user', content: `NARRATED_PROMPT_${turn} investigate` },
+      }));
+      lines.push(JSON.stringify({
+        type: 'assistant', timestamp: stamp(),
+        message: { role: 'assistant', content: [{ type: 'text', text: `NARRATION_${turn} looking at logs` }] },
+      }));
+      const id = `narrated_tool_${turn}`;
+      lines.push(JSON.stringify({
+        type: 'assistant', timestamp: stamp(),
+        message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command: `echo ${turn}` } }] },
+      }));
+      lines.push(JSON.stringify({
+        type: 'user', timestamp: stamp(),
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: true,
+          content: `NARRATED_ERROR_${turn}` }] },
+      }));
+    }
+    writeFileSync(path, lines.join('\n') + '\n', 'utf-8');
+    resolvedPath = path;
+    const q = { cliId: 'claude-code', sessionId: 'narrated-turns', cwd: '/tmp/project' };
+    const activityWindow = { from, to: from + 10_000_000, contextTurns: 0 };
+    const sampled = buildSafeInsightConversation(q, { limit: 200, turnAware: true, activityWindow });
+    expect(sampled.messages.length).toBeLessThanOrEqual(200);
+    const errorTurns = new Set(sampled.messages.filter(message => message.event?.status === 'error').map(message => message.turnIndex));
+    const promptTurns = new Set(sampled.messages.filter(message => message.text?.startsWith('NARRATED_PROMPT_')).map(message => message.turnIndex));
+    expect(errorTurns).toEqual(new Set(Array.from({ length: 100 }, (_, turn) => turn)));
+    expect(promptTurns).toEqual(new Set(Array.from({ length: 100 }, (_, turn) => turn)));
+  });
+
+  it('prioritizes each turn\'s latest successful event before narration and older tail events', () => {
+    const from = Date.parse('2026-06-17T00:00:00Z');
+    const turnCount = 20;
+    const eventCount = 20;
+    const lines: string[] = [];
+    let clock = 0;
+    const stamp = () => new Date(from + (++clock) * 1000).toISOString();
+    for (let turn = 0; turn < turnCount; turn++) {
+      lines.push(JSON.stringify({ type: 'user', timestamp: stamp(), message: { role: 'user', content: `PROMPT_${turn}` } }));
+      lines.push(JSON.stringify({
+        type: 'assistant', timestamp: stamp(), message: { role: 'assistant', content: [{ type: 'text', text: `SAY_${turn}` }] },
+      }));
+      for (let event = 0; event < eventCount; event++) {
+        const id = `tool_${turn}_${event}`;
+        lines.push(JSON.stringify({
+          type: 'assistant', timestamp: stamp(),
+          message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command: `echo ${turn}-${event}` } }] },
+        }));
+        lines.push(JSON.stringify({
+          type: 'user', timestamp: stamp(),
+          message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: `RESULT_${turn}_${event}` }] },
+        }));
+      }
+    }
+    resolvedPath = join(dir, 'claude-successful-turns.jsonl');
+    writeFileSync(resolvedPath, lines.join('\n') + '\n');
+    const sampled = buildSafeInsightConversation(
+      { cliId: 'claude-code', sessionId: 'successful-turns', cwd: '/tmp/project' },
+      { limit: turnCount * 2, turnAware: true, activityWindow: { from, to: from + 10_000_000, contextTurns: 0 } },
+    );
+    const eventOutputs = sampled.messages.map(message => message.event?.evidence?.output?.text)
+      .filter((text): text is string => typeof text === 'string');
+    expect(new Set(eventOutputs)).toEqual(new Set(Array.from({ length: turnCount }, (_, turn) => `RESULT_${turn}_${eventCount - 1}`)));
+    const promptTurns = new Set(sampled.messages.filter(message => message.text?.startsWith('PROMPT_')).map(message => message.turnIndex));
+    expect(promptTurns).toEqual(new Set(Array.from({ length: turnCount }, (_, turn) => turn)));
+  });
+
   it.each(['model response', 'tool result'])('includes an Antigravity turn active after local midnight (%s)', activity => {
     const from = Date.parse('2026-06-17T00:00:00+08:00');
     const entry = (offset: number, source: string, type: string, content: string) => ({

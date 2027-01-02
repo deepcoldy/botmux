@@ -51,7 +51,7 @@ describe('group unprefixed owner misfire guard', () => {
       nativeGroup: true as const,
     };
 
-    // Owner ordinary unprefixed message in nativeGroup must be rejected as sender_ignored.
+    // Owner ordinary unprefixed native-group speech fails the mandatory prefix gate.
     expect(evaluatePersonalSubstituteGate({
       mode: nativeGroupMode,
       chatType: 'group',
@@ -62,9 +62,9 @@ describe('group unprefixed owner misfire guard', () => {
       targetMentioned: false,
       manualPaused: false,
       now: NOW,
-    })).toMatchObject({ ok: false, reason: 'sender_ignored' });
+    })).toMatchObject({ ok: false, reason: 'prefix_required' });
 
-    // Even trustedSenderOpenIds or self-mention cannot reopen unprefixed owner speech.
+    // trustedSenderOpenIds and self-mention cannot waive the native-group prefix.
     expect(evaluatePersonalSubstituteGate({
       mode: makeMode({
         transport: 'platform',
@@ -80,7 +80,7 @@ describe('group unprefixed owner misfire guard', () => {
       targetMentioned: true,
       manualPaused: false,
       now: NOW,
-    })).toMatchObject({ ok: false, reason: 'sender_ignored' });
+    })).toMatchObject({ ok: false, reason: 'prefix_required' });
 
     // Owner explicit prefixed question in nativeGroup still works.
     expect(evaluatePersonalSubstituteGate({
@@ -95,7 +95,8 @@ describe('group unprefixed owner misfire guard', () => {
       now: NOW,
     })).toMatchObject({ ok: true, promptText: '帮我总结会议纪要', explicitPrefix: true });
 
-    // Colleague unprefixed message in nativeGroup when requireMention=false & groupRequirePrefix=false still works.
+    // Colleague unprefixed native-group messages stay closed even when the
+    // ordinary Bot WS group preference disables its prefix requirement.
     expect(evaluatePersonalSubstituteGate({
       mode: nativeGroupMode,
       chatType: 'group',
@@ -106,9 +107,9 @@ describe('group unprefixed owner misfire guard', () => {
       targetMentioned: false,
       manualPaused: false,
       now: NOW,
-    })).toMatchObject({ ok: true, promptText: '请帮我查一下接口', explicitPrefix: false });
+    })).toMatchObject({ ok: false, reason: 'prefix_required' });
 
-    // Non-platform plugin bridge group also blocks unprefixed owner speech.
+    // Non-platform plugin bridge groups cannot prove Bot membership either.
     const pluginMode = makeMode({
       transport: 'plugin',
       requireMention: false,
@@ -125,7 +126,7 @@ describe('group unprefixed owner misfire guard', () => {
       targetMentioned: false,
       manualPaused: false,
       now: NOW,
-    })).toMatchObject({ ok: false, reason: 'sender_ignored' });
+    })).toMatchObject({ ok: false, reason: 'prefix_required' });
 
     // Bare platformPlugin group rejects forged isSelf even when openId differs.
     const bareGroupMode = makeMode({
@@ -145,6 +146,20 @@ describe('group unprefixed owner misfire guard', () => {
       manualPaused: false,
       now: NOW,
     })).toMatchObject({ ok: false, reason: 'sender_ignored' });
+
+    // A well-formed synchronized bare-group request still cannot bypass the
+    // bridge-group prefix boundary on either the explicit plugin or auto route.
+    expect(evaluatePersonalSubstituteGate({
+      mode: bareGroupMode,
+      chatType: 'group',
+      chatId: 'oc_group',
+      bridge: { external: false, chatMode: 'group', leadingMention: true, unprefixedRequest: true },
+      sender: { openId: 'ou_other', senderType: 'user', isSelf: false },
+      text: '普通消息',
+      targetMentioned: true,
+      manualPaused: false,
+      now: NOW,
+    })).toMatchObject({ ok: false, reason: 'prefix_required' });
   });
 
   it('preserves bare self-chat DM and owner bang trigger alongside the owner misfire guard', () => {

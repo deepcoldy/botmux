@@ -81,6 +81,7 @@ function createWatchdogWiring(opts: {
   markers?: BridgeSendMarker[];
   cliAlive?: boolean;
   programStatusHeldBusy?: boolean;
+  pendingTurnAgents?: number;
   bridgeIngestFn?: () => void;
 } = {}) {
   const queue = new BridgeTurnQueue();
@@ -121,7 +122,7 @@ function createWatchdogWiring(opts: {
     cliAdapter: { readyPattern: /❯/, busyPattern: /esc to interrupt/ },
     backendScreenEvidenceIsAuthoritativeForMutation: () => false,
     captureBackendScreen: () => '',
-    backgroundTaskTracker: { pendingTurnAgents: () => 0 },
+    backgroundTaskTracker: { pendingTurnAgents: () => opts.pendingTurnAgents ?? 0 },
     idleDetector: {
       reset: vi.fn(),
       fireIdle: vi.fn(() => { redrives++; }),
@@ -666,6 +667,29 @@ describe('worker Claude open-turn wiring regressions (#3702 adversarial fixes)',
     vi.advanceTimersByTime(5_000);
     expect(h.released).toEqual([{ turnId: 'om_durable_open', source: 'screen' }]);
     expect(h.releaseActions).toEqual(['release-timeout']);
+    h.disarm();
+  });
+
+  it('a pending background agent no longer pauses the open-turn watchdog bounds', () => {
+    const h = createWatchdogWiring({ bareQuietMs: 3_000, pendingTurnAgents: 1 });
+    h.queue.mark('om_agent_pending', makeFingerprint('agent pending'), 100, 'agent pending');
+    h.queue.ingest([mkUser('u1', 'agent pending')], '/t/s.jsonl');
+    expect(h.hold('screen')).toBe(true);
+    vi.advanceTimersByTime(61_000);
+    expect(h.watchdog.getPhase()).toBe('idle');
+    expect(h.released).toEqual([{ turnId: 'om_agent_pending', source: 'screen' }]);
+    expect(h.releaseActions).toEqual(['release-timeout']);
+    h.disarm();
+  });
+
+  it('a stale OSC working report still pauses the open-turn watchdog with a pending background agent', () => {
+    const h = createWatchdogWiring({ bareQuietMs: 3_000, pendingTurnAgents: 1, programStatusHeldBusy: true });
+    h.queue.mark('om_agent_osc_busy', makeFingerprint('agent osc busy'), 100, 'agent osc busy');
+    h.queue.ingest([mkUser('u1', 'agent osc busy')], '/t/s.jsonl');
+    expect(h.hold('screen')).toBe(true);
+    vi.advanceTimersByTime(120_000);
+    expect(h.watchdog.getPhase()).toBe('holding');
+    expect(h.released).toEqual([]);
     h.disarm();
   });
 

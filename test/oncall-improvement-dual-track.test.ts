@@ -628,7 +628,7 @@ describe('Oncall self-improvement dual-track wiki inbox routing', () => {
       expect(proposal.state).toBe('pending');
       expect(listInboxFiles()).toHaveLength(0);
 
-      // Feishu approval card surfaces wikiNotes preview, Dashboard disclaimer, and rollback note (no blind approve button on wiki-only).
+      // Feishu approval card surfaces wikiNotes preview, Dashboard disclaimer, rollback note, and an explicit wiki-apply button.
       const cardBefore = JSON.parse(buildOncallImprovementCard(store.readProposal(proposal.id)!, true, 'https://dashboard.example.test/#/review'));
       const cardMarkdown = cardBefore.elements
         .filter((el: { tag: string }) => el.tag === 'markdown')
@@ -639,8 +639,9 @@ describe('Oncall self-improvement dual-track wiki inbox routing', () => {
       expect(JSON.stringify(cardBefore)).toContain('0 change(s) and 1 wiki inbox note(s)');
       expect(JSON.stringify(cardBefore)).toContain('summary previews only');
       expect(JSON.stringify(cardBefore)).toContain('not deleted automatically on rollback');
-      const cardActions = cardBefore.elements.flatMap((el: { actions?: Array<{ value?: { decision?: string } }> }) => el.actions ?? []);
-      expect(cardActions.some((action: { value?: { decision?: string } }) => action.value?.decision === 'approve')).toBe(false);
+      const cardActions = cardBefore.elements.flatMap((el: { actions?: Array<{ value?: { decision?: string; includeWikiNotes?: boolean } }> }) => el.actions ?? []);
+      const wikiApprove = cardActions.find((action: { value?: { decision?: string; includeWikiNotes?: boolean } }) => action.value?.decision === 'approve');
+      expect(wikiApprove?.value).toMatchObject({ includeWikiNotes: true, proposalId: proposal.id, nonce: store.readProposal(proposal.id)!.nonce });
       expect(cardActions.some((action: { value?: { decision?: string } }) => action.value?.decision === 'reject')).toBe(true);
 
       // Legacy clients omitting `includeWikiNotes` cannot blindly approve a wiki-only proposal.
@@ -826,22 +827,46 @@ describe('Oncall self-improvement dual-track wiki inbox routing', () => {
       // Omitting includeWikiNotes on mixed proposal approves edits only (includeWikiNotes === false).
       expect(rt.decide({ id: 'p-rt-mixed', version: 'vm1', owner, decision: 'approve', selected: ['team-role'] })).toBe('approved');
       expect(store.readProposal('p-rt-mixed')?.includeWikiNotes).toBe(false);
+      expect(rt.decideWithOutcome({ id: 'p-rt-mixed', version: 'vm1', owner, decision: 'approve', selected: ['team-role'] }))
+        .toEqual({ state: 'approved', changed: false });
       // Mixed proposal with selected: [] and includeWikiNotes omitted is rejected.
       expect(rt.decide({ id: 'p-rt-mixed-2', version: 'vm2', owner, decision: 'approve', selected: [] })).toBe('wiki_notes_confirmation_required');
       // Mixed proposal with selected: [] and includeWikiNotes: true approves wiki-only!
       expect(rt.decide({ id: 'p-rt-mixed-2', version: 'vm2', owner, decision: 'approve', selected: [], includeWikiNotes: true })).toBe('approved');
       expect(store.readProposal('p-rt-mixed-2')?.includeWikiNotes).toBe(true);
+      expect(store.readProposal('p-rt-mixed-2')?.selected).toEqual([]);
     } finally {
       rt.stop();
     }
 
-    // Feishu card for mixed proposal clearly labels edits-only approve and explains preview/rollback in zh and en.
-    const mixedCardZh = buildOncallImprovementCard(seed({ id: 'p-card-mixed', state: 'pending', edits: [roleEdit], wikiNotes: [validNote] }), false);
-    expect(mixedCardZh).toContain('仅应用改动');
-    expect(mixedCardZh).toContain('仅显示摘要预览');
-    expect(mixedCardZh).toContain('不会随回滚自动删除');
-    const mixedCardEn = buildOncallImprovementCard(store.readProposal('p-card-mixed')!, true);
-    expect(mixedCardEn).toContain('Approve edits only');
+    // Feishu card for mixed proposal exposes edits-only and edits+wiki decisions in zh and en.
+    const mixedSeed = seed({ id: 'p-card-mixed', state: 'pending', edits: [roleEdit], wikiNotes: [validNote] });
+    const decisionButtons = (json: string) => {
+      const buttons: Array<Record<string, unknown>> = [];
+      const walk = (node: unknown): void => {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) { node.forEach(walk); return; }
+        const record = node as Record<string, unknown>;
+        if (record.tag === 'button' && record.value && typeof record.value === 'object'
+          && (record.value as Record<string, unknown>).action === 'oncall_improvement_decision') {
+          buttons.push(record.value as Record<string, unknown>);
+        }
+        for (const value of Object.values(record)) walk(value);
+      };
+      walk(JSON.parse(json));
+      return buttons;
+    };
+    for (const english of [false, true]) {
+      const buttons = decisionButtons(buildOncallImprovementCard(mixedSeed, english));
+      expect(buttons).toHaveLength(4);
+      expect(buttons[0]).toMatchObject({ decision: 'approve', proposalId: 'p-card-mixed' });
+      expect(buttons[0]!.includeWikiNotes).toBeUndefined();
+      expect(buttons[0]!.selected).toBeUndefined();
+      expect(buttons[1]).toMatchObject({ decision: 'approve', includeWikiNotes: true, selected: [], proposalId: 'p-card-mixed' });
+      expect(buttons[2]).toMatchObject({ decision: 'approve', includeWikiNotes: true, proposalId: 'p-card-mixed' });
+      expect(buttons[2]!.selected).toBeUndefined();
+      expect(buttons[3]).toMatchObject({ decision: 'reject', proposalId: 'p-card-mixed' });
+    }
     expect(droppedEditsSummary([{ targetId: 'wiki-note', reason: 'duplicate_fact' }], false)).toContain('重复');
     expect(droppedEditsSummary([{ targetId: 'wiki-note', reason: 'duplicate_fact' }], true)).toContain('duplicated');
 

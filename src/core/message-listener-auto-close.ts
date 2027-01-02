@@ -4,6 +4,7 @@ import type { WorkerToDaemon } from '../types.js';
 import { waitForTurnFinalOutputDeliveryDrain } from './final-output-delivery-drain.js';
 import { waitAllWithin } from './producer-quiescence.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
+import { hasBackgroundActivity } from './background-activity.js';
 
 /** Prefer the submitted input identity; opening turns need not have a presentation marker. */
 function isCurrentMessageListenerTurn(ds: DaemonSession, turnId: string): boolean {
@@ -39,8 +40,9 @@ export function canAutoCloseMessageListenerSession(ds: DaemonSession, turnId: st
     && ds.lastScreenStatus === 'idle'
     // Background work dies with the CLI. A turn that ended while a background
     // task keeps running is idle (the model processes nothing), so the idle
-    // screen alone must not close the session out from under that task.
-    && !(ds.backgroundTaskCount && ds.backgroundTaskCount > 0)
+    // screen alone must not close the session out from under that task. The
+    // zero-count cotHold channel covers a bounded Monitor / suppressed wake.
+    && !hasBackgroundActivity(ds)
     && !ds.activeInteractiveTurn
     && !ds.agentAttention
     && !ds.pendingRawInput

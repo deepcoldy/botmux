@@ -57,7 +57,7 @@ export interface CardClickTurnRuntimeDeps {
   ): { allowed: boolean; reason?: string };
   canOperate(larkAppId: string, chatId: string, openId: string, unionId?: string): boolean;
   grantCommandRestriction(larkAppId: string, chatId: string, openId: string, chatType?: 'group' | 'p2p'): { blocked: boolean };
-  findSession(larkAppId: string, claims: CardClickTurnClaims): CardClickBoundSession | undefined;
+  findSession(larkAppId: string, claims: CardClickTurnClaims, operatorOpenId: string): CardClickBoundSession | undefined;
   createSession(
     larkAppId: string,
     claims: CardClickTurnClaims,
@@ -69,7 +69,7 @@ export interface CardClickTurnRuntimeDeps {
   workingDirReady(dir: string): boolean;
   setWorkingDir(session: CardClickBoundSession, dir: string): void;
   /** `principal_lane` wins over `cross_principal` when both apply. */
-  sessionBlockedShape?(session: CardClickBoundSession | undefined): 'ok' | 'principal_lane' | 'cross_principal';
+  sessionBlockedShape?(session: CardClickBoundSession | undefined, operatorOpenId: string): 'ok' | 'principal_lane' | 'cross_principal' | 'owner_session';
   nextStepCurrent?(session: CardClickBoundSession, turnId: string): boolean;
   /** 个人助理模式不允许多人群时：这个群现在能不能干活（恰好只有主人一个真人）。没注入 = 不限。 */
   assistantGroupAdmitted?(larkAppId: string, chatId: string, chatType: 'group' | 'p2p'): Promise<boolean>;
@@ -130,6 +130,7 @@ export type CardClickTurnFailure =
   | 'delivery_unknown'
   | 'principal_lane'
   | 'cross_principal'
+  | 'owner_session'
   | 'assistant_group';
 
 function memberUnionId(unionId: string | undefined): string | undefined {
@@ -166,7 +167,7 @@ export async function acceptCardClickTurn(
   if (!openId) return { ok: false, reason: 'no_identity' };
   if (deps.isBotOrApp(input.larkAppId, openId, input.operatorUnionId)) return { ok: false, reason: 'bot_or_app' };
 
-  let session = deps.findSession(input.larkAppId, claims);
+  let session = deps.findSession(input.larkAppId, claims, openId);
   if (claims.sessionId && !session) return { ok: false, reason: 'session_not_found' };
   if (session && claims.chatType && claims.chatType !== session.chatType) {
     return { ok: false, reason: 'chat_type_mismatch' };
@@ -218,7 +219,7 @@ export async function acceptCardClickTurn(
   if (session && claims.workingDir && session.workingDir && pathsDiffer(claims.workingDir, session.workingDir)) {
     return { ok: false, reason: 'working_dir_mismatch' };
   }
-  const blockedShape = deps.sessionBlockedShape?.(session) ?? 'ok';
+  const blockedShape = deps.sessionBlockedShape?.(session, openId) ?? 'ok';
   if (blockedShape !== 'ok') return { ok: false, reason: blockedShape };
   // 已有会话和新建会话都要过：群变成多人、或主人已不在群里时，不能再借卡片进主人的会话。
   if (chatType === 'group' && deps.assistantGroupAdmitted) {

@@ -1,15 +1,19 @@
 import type { BotConfig } from '../../bot-registry.js';
 import { validateOncallTraceDir, withStoredOncallTrace } from '../oncall-trace.js';
 import { readTraceSummary } from '../oncall-trace-report.js';
-import { scrubSecrets } from '../insight/scrub.js';
 import { buildSafeInsightConversation } from '../insight/report.js';
 import { evaluateOwnerGroupFollowFilter, type OwnerGroupFollowConfig } from '../owner-group-follow-policy.js';
 import { listOwnerFollowChatItems, ownerFollowChatPages } from '../owner-group-follow-runtime.js';
 import type { ProtectedResultStore } from '../protected-result-store.js';
-import { messageMentionsBot } from '../../im/lark/message-parser.js';
+import { messageMentionsBot, isPlaceholderOnlyText } from '../../im/lark/message-parser.js';
+import { extractInteractiveCardReplyText, isSuppressedCardElement } from '../../im/lark/card-reply-text.js';
 import { IMPROVEMENT_ANALYZER_INPUT_LIMIT, REVIEW_ENVELOPE_BYTES, improvementEvidenceJson } from './input-budget.js';
 import type { Session } from '../../types.js';
+import type { SessionTurnReply } from '../session-turns.js';
 import { sha256, type EvidenceRef, type ImprovementCoverage } from './store.js';
+import { cleanEvidenceText, evidenceText } from '../insight/evidence-text.js';
+
+export { evidenceText };
 
 export type Evidence = EvidenceRef & { text: string; context?: true; archivedTrace?: true };
 export type ReadLark = (resource: 'messages' | 'message' | 'chats', parameters: URLSearchParams) => Promise<any>;
@@ -27,21 +31,161 @@ function historyGap(error: unknown, fallback: string): string {
 // Keep the existing page safety bound while allowing every eligible group on those pages.
 export const IMPROVEMENT_CHAT_EXPANSION_PAGE_LIMIT = 100;
 
-export function evidenceText(raw: string): string {
-  const cleaned = raw
-    .replace(/<attachments\b[^>]*>[\s\S]*?<\/attachments>/gi, '')
-    .replace(/\[(?:image|file|attachment|card):[^\]]*\]/gi, '')
-    .replace(/\b(?:Bearer|Basic)\s+[\w.+/=:-]{8,}/gi, '[redacted]')
-    .replace(/\b(?:u|t|sk)-(?:[\w-]{12,})\b/g, '[redacted]');
-  return scrubSecrets(cleaned).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim().slice(0, 1200);
+// Long bot conclusions (final card replies or `botmux send` text) exceed the
+// single-evidence cap. Split them into a bounded number of chunks instead of
+// raising the cap or shipping unbounded text to the analyzer.
+const EVIDENCE_CHUNK_CHARS = 1200;
+const MAX_EVIDENCE_CHUNKS = 4;
+function codePointSafeCut(text: string, cut: number): number {
+  if (cut <= 0 || cut >= text.length) return cut;
+  const code = text.charCodeAt(cut - 1);
+  return code >= 0xd800 && code <= 0xdbff ? cut - 1 : cut;
+}
+
+function evidenceChunks(raw: string): { chunks: string[]; truncated: boolean } {
+  const all: string[] = [];
+  let rest = raw;
+  while (rest) {
+    if (rest.length <= EVIDENCE_CHUNK_CHARS) { all.push(rest); break; }
+    let cut = rest.lastIndexOf('\n', EVIDENCE_CHUNK_CHARS);
+    if (cut < EVIDENCE_CHUNK_CHARS / 2) cut = EVIDENCE_CHUNK_CHARS;
+    cut = codePointSafeCut(rest, cut);
+    all.push(rest.slice(0, cut));
+    rest = rest.slice(cut).replace(/^\n+/, '');
+  }
+  if (all.length <= MAX_EVIDENCE_CHUNKS) return { chunks: all, truncated: false };
+  // Long conclusions often end with the verdict; keep both ends instead of
+  // dropping the tail.
+  const head = Math.ceil(MAX_EVIDENCE_CHUNKS / 2);
+  return { chunks: [...all.slice(0, head), ...all.slice(-(MAX_EVIDENCE_CHUNKS - head))], truncated: true };
+}
+
+const CARD_TEXT_LIMIT = 64_000;
+const MAX_CARD_NODES = 5_000;
+const CARD_JSON_LIMIT = 256_000;
+function cardText(body: any): string {
+  const parts: string[] = [];
+  let size = 0;
+  let nodes = 0;
+  const push = (value: unknown) => {
+    if (typeof value !== 'string' || size >= CARD_TEXT_LIMIT) return;
+    const piece = value.trim();
+    if (!piece) return;
+    const clipped = piece.slice(0, CARD_TEXT_LIMIT - size);
+    parts.push(clipped);
+    size += clipped.length + 1;
+  };
+  const walk = (node: any, depth: number) => {
+    if (!node || typeof node !== 'object' || depth > 16 || size >= CARD_TEXT_LIMIT || nodes >= MAX_CARD_NODES) return;
+    if (Array.isArray(node)) { for (const child of node) walk(child, depth + 1); return; }
+    nodes++;
+    if (isSuppressedCardElement(node)) return;
+    if (['action', 'button', 'img', 'hr', 'at', 'person', 'select_static', 'input', 'form'].includes(node.tag)) return;
+    if (typeof node.content === 'string') push(node.content);
+    if (typeof node.text === 'string') push(node.text);
+    else if (node.text && typeof node.text === 'object' && typeof node.text.content === 'string') push(node.text.content);
+    if (typeof node.title === 'string') push(node.title);
+    else if (node.title && typeof node.title === 'object' && typeof node.title.content === 'string') push(node.title.content);
+    if (typeof node.subtitle === 'string') push(node.subtitle);
+    if (typeof node.display_name === 'string') push(node.display_name);
+    if (node.i18n_elements && typeof node.i18n_elements === 'object') {
+      const localized = node.i18n_elements.zh_cn ?? node.i18n_elements.en_us
+        ?? Object.values(node.i18n_elements)[0];
+      walk(localized, depth + 1);
+    }
+    if (Array.isArray(node.rows)) {
+      for (const row of node.rows) {
+        if (row && typeof row === 'object') {
+          for (const value of Object.values(row)) {
+            if (typeof value === 'string') push(value);
+            else walk(value, depth + 1);
+          }
+        }
+      }
+    }
+    walk(node.fields, depth + 1);
+    walk(node.columns, depth + 1);
+    walk(node.elements, depth + 1);
+    walk(node.body, depth + 1);
+  };
+  walk(body?.header, 0);
+  walk(body?.body, 0);
+  walk(body?.elements, 0);
+  // Template cards carry their rendered conclusion in `data.template_variable`
+  // rather than header/elements; walk the bounded variable tree for text leaves
+  // while skipping interactive controls and template metadata.
+  const skipTemplateKeys = new Set([
+    'actions', 'url', 'href', 'img_key', 'file_key', 'image_key', 'template_id',
+    'tag', 'element_id', 'action_id',
+  ]);
+  const walkTemplateValue = (value: unknown, depth: number) => {
+    if (depth > 16 || size >= CARD_TEXT_LIMIT || nodes >= MAX_CARD_NODES) return;
+    if (typeof value === 'string') { push(value); return; }
+    if (Array.isArray(value)) {
+      for (const child of value) {
+        if (nodes >= MAX_CARD_NODES) break;
+        walkTemplateValue(child, depth + 1);
+      }
+      return;
+    }
+    if (!value || typeof value !== 'object') return;
+    nodes++;
+    if (isSuppressedCardElement(value as Record<string, unknown>)) return;
+    const tag = (value as { tag?: unknown }).tag;
+    if (typeof tag === 'string' && CARD_UI_TAGS.has(tag)) return;
+    for (const [key, child] of Object.entries(value)) {
+      if (skipTemplateKeys.has(key)) continue;
+      walkTemplateValue(child, depth + 1);
+    }
+  };
+  const templateVariables = body?.data?.template_variable;
+  if (templateVariables && typeof templateVariables === 'object') walkTemplateValue(templateVariables, 0);
+  return parts.join('\n');
+}
+
+const CARD_UI_TAGS = new Set(['action', 'button', 'img', 'hr', 'at', 'person', 'select_static', 'multi_select_static', 'overflow', 'input', 'form']);
+/** Drop interactive controls before reusing the renderer's text extractor:
+ *  button labels and form chrome are UI, not conclusion evidence. */
+function stripCardControls(root: unknown): unknown {
+  let nodes = 0;
+  const prune = (node: any, depth: number): any => {
+    if (!node || typeof node !== 'object' || depth > 16 || nodes >= MAX_CARD_NODES) return node;
+    nodes++;
+    if (Array.isArray(node)) {
+      const out: unknown[] = [];
+      for (const child of node) {
+        if (nodes >= MAX_CARD_NODES) break;
+        if (child && typeof child === 'object' && !Array.isArray(child) && CARD_UI_TAGS.has(child.tag)) continue;
+        out.push(prune(child, depth + 1));
+      }
+      return out;
+    }
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(node)) {
+      if (key === 'actions' && typeof node.tag === 'string') continue;
+      out[key] = prune(node[key], depth + 1);
+    }
+    return out;
+  };
+  return prune(root, 0);
 }
 
 function messageText(message: any): string {
-  if (message.deleted || !['text', 'post'].includes(message.msg_type) || typeof message.body?.content !== 'string'
-    || message.body.content.length > 40_000) return '';
+  if (message.deleted || !['text', 'post', 'interactive'].includes(message.msg_type) || typeof message.body?.content !== 'string') return '';
+  const content = message.body.content;
+  if (content.length > (message.msg_type === 'interactive' ? CARD_JSON_LIMIT : 40_000)) return '';
   try {
-    const body = JSON.parse(message.body.content);
+    const body = JSON.parse(content);
     if (message.msg_type === 'text') return typeof body.text === 'string' ? body.text : '';
+    if (message.msg_type === 'interactive') {
+      // Reuse the renderer's extractor for placeholder/UI-card filtering and
+      // table/i18n support; fall back to the bounded walker for template cards
+      // or shapes the renderer does not recognize.
+      const extracted = extractInteractiveCardReplyText(stripCardControls(body));
+      if (extracted) return extracted.slice(0, CARD_TEXT_LIMIT);
+      const fallback = cardText(body).slice(0, CARD_TEXT_LIMIT);
+      return fallback && !isPlaceholderOnlyText(fallback) ? fallback : '';
+    }
     const post = body.content ? body : body.zh_cn ?? body.en_us;
     if (!Array.isArray(post?.content)) return '';
     return post.content.flatMap((line: unknown) => Array.isArray(line) ? line.flatMap(part =>
@@ -62,7 +206,9 @@ function sessionConversation(session: Session, from: number, to: number, traeHom
     cliId: session.cliLaunchSnapshot?.cliId ?? session.cliId, cliSessionId: session.cliSessionId, cwd: session.workingDir,
     ...(session.backendType ? { backendType: session.backendType } : {}),
     ...(traeHome ? { traeHome } : {}) },
-  { limit: 100, activityWindow: { from, to, contextTurns: 2 } });
+  // Signal-first bounded selection: every turn keeps its prompt, errors and
+  // latest tool events, so long turns do not push earlier failures out.
+  { limit: 200, turnAware: true, activityWindow: { from, to, contextTurns: 2 }, evidenceMode: true });
 }
 
 export type ImprovementExpansion = OwnerGroupFollowConfig | { kind: 'all'; excludeChatIds?: string[] };
@@ -299,6 +445,10 @@ export async function collectImprovementEvidence(input: {
   protection: Pick<ProtectedResultStore, 'redactMessage' | 'sessionHasProtection'>;
   selectExpansionChats?: (payload: string) => Promise<unknown[] | undefined>;
   conversation?: typeof sessionConversation;
+  /** Latest persisted final replies for a session in [from, to]; bounded by the implementation.
+   *  May report overflow when more eligible finals exist beyond the returned window. */
+  sessionReplies?: (sessionId: string, from: number, to: number) =>
+    SessionTurnReply[] | { replies: SessionTurnReply[]; truncated?: boolean };
   /** Live daemon-attested TraeX homes; persisted-only runs omit this and retain
    *  the ordinary best-effort current-config fallback. */
   traeHomes?: ReadonlyMap<string, string>;
@@ -337,20 +487,69 @@ export async function collectImprovementEvidence(input: {
     return { entry, bytes: Buffer.byteLength(improvementEvidenceJson(entry)) + 1, order: order++ };
   }
 
+  const addedMessageIds = new Set<string>();
+  // Every sized item added under a messageId, so a session copy added before
+  // the group scan can be promoted to that group's anchor slot when the group
+  // message turns out to be the same Lark message.
+  const messageIdItems = new Map<string, SizedEvidence[]>();
   function add(ref: Omit<EvidenceRef, 'id'>, identity: string, raw: string, context?: true) {
-    const item = sizeEvidence(ref, identity, raw, context);
-    if (!item) return;
-    const { bytes } = item;
-    const chatId = ref.chatId;
-    if (chatId && !groupsWithEvidence.has(chatId)) {
-      if (anchorBytes + bytes > budget) { truncateChat(chatId, 'evidence_budget'); return; }
-      anchorBytes += bytes;
-      selectedEvidence.push(item);
-      groupsWithEvidence.add(chatId);
-    } else {
-      if (otherBytes + bytes > budget) { truncateChat(chatId ?? '', 'evidence_budget'); return; }
-      otherBytes += bytes;
-      otherEvidence.push(item);
+    if (seen.has(identity)) return;
+    if (ref.messageId && addedMessageIds.has(ref.messageId)) {
+      if (ref.chatId && !groupsWithEvidence.has(ref.chatId)) {
+        const items = messageIdItems.get(ref.messageId) ?? [];
+        // Only promote copies still in the non-anchor pool: an item already
+        // anchoring another chat must not move out of its own slot.
+        if (items.length && items.every(item => otherEvidence.includes(item))) {
+          const promotedItems = items.map(item => {
+            const entry: Evidence = { ...item.entry, source: ref.source, at: ref.at, chatId: ref.chatId,
+              ...(ref.threadId ? { threadId: ref.threadId } : {}) };
+            delete entry.sessionId;
+            delete entry.turnIndex;
+            delete entry.context;
+            return { item, entry, bytes: Buffer.byteLength(improvementEvidenceJson(entry)) + 1 };
+          });
+          const promotedTotal = promotedItems.reduce((sum, row) => sum + row.bytes, 0);
+          if (anchorBytes + promotedTotal > budget) { truncateChat(ref.chatId, 'evidence_budget'); return; }
+          for (const { item, entry, bytes } of promotedItems) {
+            const index = otherEvidence.indexOf(item);
+            if (index !== -1) otherEvidence.splice(index, 1);
+            otherBytes -= item.bytes;
+            item.entry = entry;
+            item.bytes = bytes;
+            selectedEvidence.push(item);
+          }
+          anchorBytes += promotedTotal;
+          groupsWithEvidence.add(ref.chatId);
+        }
+      }
+      return;
+    }
+    const { chunks, truncated } = evidenceChunks(cleanEvidenceText(raw));
+    if (!chunks.length) return;
+    if (truncated) coverage.truncated = true;
+    for (let index = 0; index < chunks.length; index++) {
+      const chunkIdentity = chunks.length > 1 ? `${identity}#${index}` : identity;
+      const item = sizeEvidence(ref, chunkIdentity, chunks[index]!, context);
+      if (!item) continue;
+      const { bytes } = item;
+      const chatId = ref.chatId;
+      if (chatId && !groupsWithEvidence.has(chatId)) {
+        if (anchorBytes + bytes > budget) { truncateChat(chatId, 'evidence_budget'); return; }
+        anchorBytes += bytes;
+        selectedEvidence.push(item);
+        groupsWithEvidence.add(chatId);
+      } else {
+        if (otherBytes + bytes > budget) { truncateChat(chatId ?? '', 'evidence_budget'); return; }
+        otherBytes += bytes;
+        otherEvidence.push(item);
+      }
+      seen.add(chunkIdentity);
+      if (ref.messageId) {
+        const items = messageIdItems.get(ref.messageId) ?? [];
+        items.push(item);
+        messageIdItems.set(ref.messageId, items);
+        addedMessageIds.add(ref.messageId);
+      }
     }
     seen.add(identity);
   }
@@ -498,6 +697,147 @@ export async function collectImprovementEvidence(input: {
     }
   }
 
+  // Collect session evidence before group history so long final conclusions
+  // land first in the non-anchor pool and are not crowded out by group noise.
+  const sessions = scopedSessions.filter(s => !input.expansion || s.chatType !== 'group'
+    || (s.headless && !s.headless.boundChatId) || chats.has(s.headless?.boundChatId ?? s.chatId));
+  if (sessions.length > 150) coverage.truncated = true;
+  for (const session of sessions.slice(0, 150)) {
+    input.signal.throwIfAborted();
+    // A local transcript can contain the same result as a protected delivery.
+    try {
+      if (session.protectedResults === true || input.protection.sessionHasProtection(input.appId, session.sessionId)) { coverage.sessionsSkipped++; continue; }
+    } catch { coverage.sessionsSkipped++; continue; }
+    const result = (input.conversation ?? sessionConversation)(session, input.from, input.to, input.traeHomes?.get(session.sessionId));
+    // Final replies keep their full text in the turn store; the transcript
+    // projection only carries capped tool previews. Read the latest bounded
+    // replies so long conclusions reach the analyzer intact, even when the
+    // projection is unavailable or its last event predates the window.
+    let replies: SessionTurnReply[] = [];
+    let repliesTruncated = false;
+    let repliesReadFailed = false;
+    if (input.sessionReplies) {
+      try {
+        const result = input.sessionReplies(session.sessionId, input.from, input.to);
+        if (Array.isArray(result)) replies = result;
+        else { replies = result.replies; repliesTruncated = result.truncated === true; }
+      } catch {
+        replies = [];
+        repliesReadFailed = true;
+      }
+    }
+    const eligibleReplies = replies.filter(reply => reply.responseKind === 'final'
+      && typeof reply.text === 'string' && reply.text.trim()
+      && reply.at >= input.from && reply.at <= input.to);
+    if (repliesTruncated || repliesReadFailed || eligibleReplies.length > 10) coverage.truncated = true;
+    const finalReplies = eligibleReplies.slice(-10);
+    const transcriptMessages = result.status === 'ok' ? result.messages : [];
+    // The turn store keeps the full final reply; the transcript projection may
+    // carry the same answer (often truncated with an ellipsis). Pair each
+    // persisted reply with at most one transcript narration so the narration
+    // copy is skipped instead of spending the evidence budget twice, while a
+    // natural ellipsis in ordinary narration is never mistaken for truncation.
+    const narrationMatches = (narration: { text: string; truncated: boolean }, replyText: string): boolean =>
+      narration.text === replyText
+      || (narration.truncated && narration.text.endsWith('…') && replyText.startsWith(narration.text.slice(0, -1)));
+    const narrationCandidates = transcriptMessages.flatMap(message => {
+      if (message.role !== 'agent' || message.event || typeof message.text !== 'string') return [];
+      const text = cleanEvidenceText(message.text);
+      if (!text) return [];
+      return [{ id: message.id, turnIndex: message.turnIndex, text, truncated: message.truncated === true }];
+    });
+    const pairedNarrationIds = new Set<string>();
+    const replyTurnIndexes = new Map<SessionTurnReply, number>();
+    // Attribute a persisted reply to its turn by delivery time. The bounded
+    // projection can omit a newer turn entirely (e.g. an event-only turn), so
+    // same-text matching alone would let that reply steal an older narration.
+    const turnActivity = (result.turnActivity?.length
+      ? result.turnActivity
+      : (() => {
+          const latest = new Map<number, number>();
+          for (const message of transcriptMessages) {
+            if (message.turnAtMs === undefined || !Number.isFinite(message.turnAtMs)) continue;
+            latest.set(message.turnIndex, Math.max(latest.get(message.turnIndex) ?? -Infinity, message.turnAtMs));
+          }
+          return [...latest.entries()].map(([turnIndex, at]) => ({ turnIndex, at }));
+        })())
+      .filter(entry => Number.isFinite(entry.at))
+      .slice()
+      .sort((a, b) => a.at - b.at || a.turnIndex - b.turnIndex);
+    const turnIndexForReplyAt = (at: number): number | undefined => {
+      let latestAt = -Infinity;
+      let candidates: number[] = [];
+      for (const entry of turnActivity) {
+        if (entry.at > at) break;
+        if (entry.at > latestAt) {
+          latestAt = entry.at;
+          candidates = [entry.turnIndex];
+        } else if (entry.at === latestAt) {
+          candidates.push(entry.turnIndex);
+        }
+      }
+      // Tied activity timestamps cannot identify a single turn; leave the
+      // reply unattributed rather than guessing.
+      return candidates.length === 1 ? candidates[0] : undefined;
+    };
+    // Pair newest-to-newest within the reply's own turn: the latest-10 reply
+    // window can start mid-session, and a narration from another turn is never
+    // an acceptable substitute.
+    for (let replyIndex = finalReplies.length - 1; replyIndex >= 0; replyIndex--) {
+      const reply = finalReplies[replyIndex]!;
+      const replyText = cleanEvidenceText(reply.text!);
+      if (!replyText) continue;
+      const replyTurnIndex = turnIndexForReplyAt(reply.at);
+      if (replyTurnIndex === undefined) continue;
+      let match: (typeof narrationCandidates)[number] | undefined;
+      for (let index = narrationCandidates.length - 1; index >= 0; index--) {
+        const candidate = narrationCandidates[index]!;
+        if (candidate.turnIndex === replyTurnIndex
+          && !pairedNarrationIds.has(candidate.id)
+          && narrationMatches(candidate, replyText)) {
+          match = candidate;
+          break;
+        }
+      }
+      if (!match) continue;
+      pairedNarrationIds.add(match.id);
+      replyTurnIndexes.set(reply, match.turnIndex);
+    }
+    const hasWindowMessages = result.status === 'ok'
+      && transcriptMessages.some(message => (message.turnAtMs ?? 0) >= input.from);
+    if (result.status !== 'ok' && !finalReplies.length) { coverage.sessionsSkipped++; continue; }
+    if (!hasWindowMessages && !finalReplies.length) {
+      // A failed or capped reply read must not disappear as a silent empty result.
+      if (repliesReadFailed || repliesTruncated) coverage.sessionsSkipped++;
+      continue;
+    }
+    coverage.sessionsRead++;
+    // Final replies go in before the transcript projection: long sessions can
+    // otherwise consume the whole non-anchor budget with prompts and tool
+    // previews and drop the session's own conclusion.
+    for (const reply of finalReplies) {
+      // A prior session scan already captured this message; keep one bounded
+      // copy instead of spending the budget twice.
+      if (messageId.test(reply.messageId) && addedMessageIds.has(reply.messageId)) continue;
+      const turnIndex = replyTurnIndexes.get(reply);
+      add({ source: 'session', at: reply.at, sessionId: session.sessionId,
+        ...(turnIndex !== undefined ? { turnIndex } : {}),
+        ...(messageId.test(reply.messageId) ? { messageId: reply.messageId } : {}) },
+      `session-reply:${session.sessionId}:${reply.messageId}`, reply.text!);
+    }
+    if (result.status === 'ok') {
+      coverage.truncated ||= result.hasMore;
+      for (const message of transcriptMessages) {
+        if (message.turnAtMs === undefined) continue;
+        if (pairedNarrationIds.has(message.id)) continue;
+        const text = message.role !== 'system' ? message.text
+          ?? (message.event?.status === 'error' ? `Tool failure: ${message.event.label.id}` : '') : '';
+        add({ source: 'session', at: message.turnAtMs, sessionId: session.sessionId, turnIndex: message.turnIndex },
+          `session:${session.sessionId}:${message.id}`, text ?? '', message.turnAtMs < input.from ? true : undefined);
+      }
+    }
+  }
+
   // Give groups their first page in priority order before spending the
   // remaining API budget on more pages and threads.
   const mainScans = new Map<string, { scan: ChatScan; source: ChatSource }>();
@@ -544,28 +884,6 @@ export async function collectImprovementEvidence(input: {
     } catch (error) {
       input.signal.throwIfAborted();
       gap(chatId, historyGap(error, 'history_unavailable'));
-    }
-  }
-  const sessions = scopedSessions.filter(s => !input.expansion || s.chatType !== 'group'
-    || (s.headless && !s.headless.boundChatId) || chats.has(s.headless?.boundChatId ?? s.chatId));
-  if (sessions.length > 150) coverage.truncated = true;
-  for (const session of sessions.slice(0, 150)) {
-    input.signal.throwIfAborted();
-    // A local transcript can contain the same result as a protected delivery.
-    try {
-      if (session.protectedResults === true || input.protection.sessionHasProtection(input.appId, session.sessionId)) { coverage.sessionsSkipped++; continue; }
-    } catch { coverage.sessionsSkipped++; continue; }
-    const result = (input.conversation ?? sessionConversation)(session, input.from, input.to, input.traeHomes?.get(session.sessionId));
-    if (result.status !== 'ok') { coverage.sessionsSkipped++; continue; }
-    if (!result.messages.some(message => (message.turnAtMs ?? 0) >= input.from)) continue;
-    coverage.sessionsRead++;
-    coverage.truncated ||= result.hasMore;
-    for (const message of result.messages) {
-      if (message.turnAtMs === undefined) continue;
-      const text = message.role !== 'system' ? message.text
-        ?? (message.event?.status === 'error' ? `Tool failure: ${message.event.label.id}` : '') : '';
-      add({ source: 'session', at: message.turnAtMs, sessionId: session.sessionId, turnIndex: message.turnIndex },
-        `session:${session.sessionId}:${message.id}`, text ?? '', message.turnAtMs < input.from ? true : undefined);
     }
   }
 

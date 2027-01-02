@@ -829,6 +829,59 @@ describe('expandMergeForward: mention metadata', () => {
     expect(mentions[0]).toMatchObject({ id: 'ou_a', name: 'Alice' });
     expect(mentions.some((m: any) => m.key === '@_user_1')).toBe(false);
   });
+
+  it('preserves table column alignment, zero values, option labels, and escaped mentions in forwarded cards without leaking persons IDs', async () => {
+    const tableCard = {
+      schema: '2.0',
+      header: { title: { tag: 'plain_text', content: '值班表' } },
+      body: {
+        elements: [{
+          tag: 'table',
+          columns: [
+            { name: 'svc', display_name: 'Service', data_type: 'text' },
+            { name: 'owner', display_name: 'Owner', data_type: 'lark_md' },
+            { name: 'people', display_name: 'People', data_type: 'persons' },
+            { name: 'alerts', display_name: 'Alerts', data_type: 'number' },
+            { name: 'state', display_name: 'State', data_type: 'options' },
+          ],
+          rows: [
+            {
+              state: [{ text: 'Active', color: 'green' }, { text: 'P0 | Crit', color: 'red' }],
+              alerts: 0,
+              people: ['ou_hidden_fwd_person'],
+              owner: '<at id=ou_sender_maya></at>',
+              svc: 'gateway',
+              extra: 'hidden_fwd_extra',
+            },
+            {
+              alerts: 2,
+              state: 'Pending',
+            },
+          ],
+        }],
+      },
+    };
+    getMessageDetailMock.mockResolvedValueOnce({
+      items: [{
+        message_id: 'om_fwd_table',
+        upper_message_id: 'om_root',
+        msg_type: 'interactive',
+        sender: { id: 'ou_alice', sender_type: 'user', sender_name: 'Alice' },
+        mentions: [{ key: '@_user_1', id: 'ou_reader_maya', id_type: 'open_id', name: 'Maya | Ops' }],
+        body: { content: JSON.stringify(tableCard) },
+      }],
+    });
+    getMessageDetailMock.mockResolvedValueOnce({ items: [] });
+
+    const parsed = fakeParsed();
+    await expandMergeForward('app_test', 'om_root', parsed);
+
+    expect(parsed.content).toContain('| Service | Owner | Alerts | State |');
+    expect(parsed.content).toContain('| gateway | @Maya \\| Ops | 0 | Active, P0 \\| Crit |');
+    expect(parsed.content).toContain('|  |  | 2 | Pending |');
+    expect(parsed.content).not.toContain('ou_hidden_fwd_person');
+    expect(parsed.content).not.toContain('hidden_fwd_extra');
+  });
 });
 
 describe('expandMergeForward: failure paths', () => {

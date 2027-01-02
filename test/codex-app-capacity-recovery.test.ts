@@ -17,7 +17,7 @@ describe('Codex App structured capacity failure', () => {
     expect(codexAppSettlementOutcome({ turnFailed: true, turnFailureCode: code })).toEqual({ status: 'failed', errorCode: code });
     expect(codexAppTurnFailureCode({ status: 'completed' })).toBeUndefined();
     expect(codexAppTurnFailureCode({ status: 'completed', error })).toBeUndefined();
-    expect(runnerFinalOutcome('mira', code)).toEqual({ status: 'completed' });
+    expect(runnerFinalOutcome('dsh', code)).toEqual({ status: 'completed' });
     expect(codexAppTurnFailureCode({ status: 'failed', error: { code: 'rate_limit_exceeded', message: error.message } })).not.toBe(code);
   });
 

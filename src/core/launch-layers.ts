@@ -28,6 +28,10 @@ const DEFAULT_PROBES: LaunchLayerProbes = {
   scopePayloadOf: pid => sessionScopePayloadPid(pid),
 };
 
+/** macOS ps prints this for an exited, unreaped process; there is no /proc for
+ *  {@link isZombieProcess} to read. */
+const DARWIN_ZOMBIE_COMM = '<defunct>';
+
 export interface UnwrappedLaunchLayers {
   /** Deepest pid reached: the CLI, or a wrapperCli launcher in front of it. */
   pid: number;
@@ -53,7 +57,7 @@ export function canBindDeferredRelayPayload(resolved: UnwrappedLaunchLayers, saw
  * The relay stays outermost: its launch shim is a shell script with `$VAR`
  * references, which systemd-run would expand. Each layer is recognised only by
  * its exact argv and must have exactly one child (the relay's transient `stty`
- * and exited, unreaped children do not count); anything else ends the walk
+ * and children that have exited, reaped or not, do not count); anything else ends the walk
  * where it is. So a layer that has
  * not forked or exec'd yet stops the walk short — callers that launched it poll
  * until `layers` holds everything they launched.
@@ -78,9 +82,13 @@ export function unwrapBotmuxLaunchLayers(
   const nativeEvidence = native ? { nativeRelay: 'verified' as const } : {};
   if (native || (opts.relay && isProgramStatusRelayArgv(argv))) {
     // An unreaped zombie is no payload: the pane's login shell may have left
-    // one (a backgrounded rc hook) before it exec'd into the relay.
-    const children = probes.childrenOf(pid)
-      .filter(child => probes.commOf(child) !== 'stty' && !probes.isZombie(child));
+    // one (a backgrounded rc hook) before it exec'd into the relay. Neither is
+    // a child that was gone by the time its name was read: the relay's `stty`
+    // lives a few milliseconds, less than the process listing that found it.
+    const children = probes.childrenOf(pid).filter(child => {
+      const comm = probes.commOf(child);
+      return comm !== undefined && comm !== 'stty' && comm !== DARWIN_ZOMBIE_COMM && !probes.isZombie(child);
+    });
     if (children.length !== 1) return { pid, layers, chain, ...nativeEvidence };
     pid = children[0];
     layers.push('program-status-relay');

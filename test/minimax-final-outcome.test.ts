@@ -70,7 +70,7 @@ describe('MiniMax final marker downstream settlement', () => {
     expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ turnFailed: true, turnFailureCode: 'turn_budget_exhausted' }));
   });
 
-  it.each(['minimax', 'dsh', 'mira'])('preserves ordinary %s success', async cli => {
+  it.each(['minimax', 'dsh'])('preserves ordinary %s success', async cli => {
     const worker = runner(cli);
     // A trusted final settles the turn: it must leave replay tracking (a later
     // CLI exit must not carry this input into a fresh session). The filter is

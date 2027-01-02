@@ -36,7 +36,7 @@ export type ReservedCommandKind = 'daemon' | 'passthrough' | 'force-topic';
  *
  * @param extraPassthrough  按 bot 的**实际 CLI** 解析出的透传命令集
  *   （`resolvePassthroughCommands(larkAppId)`）。adapter 会往里追加自己的命令，
- *   且 codex-app/mira/dsh 这类无裸输入面的 CLI 会返回空集 —— 所以判定必须按 bot
+ *   且 codex-app/dsh 这类无裸输入面的 CLI 会返回空集 —— 所以判定必须按 bot
  *   求值，不能只用静态常量。省略时退回静态集（仍是 fail-closed 的下界）。
  */
 export function reservedCommandKind(

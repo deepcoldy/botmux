@@ -625,6 +625,7 @@ describe('unified replies with an independent native CoT channel', () => {
         ownsLifecycleMutation: () => true, ownsWorkerSession: () => true, isSessionTransferring: () => false,
         sessionController: undefined, managedAuxUiSuppressed: () => false,
         processFinalOutput: async () => { throw new OutputDeliveryTerminalError(internalRejection); },
+        interruptedOwnerReply: () => undefined,
         assertFrozenImDeliveryAllowed: vi.fn(), classifyFinalPublicationError: (error: unknown) => error,
         raiseDaemonAttention: () => false, publishAttentionPatch: vi.fn(), publishScopedImDeliveryStatus: vi.fn(),
         shouldDropMismatchedFinalOutput: () => false, shouldDropMismatchedHermesFinalOutput: () => false,

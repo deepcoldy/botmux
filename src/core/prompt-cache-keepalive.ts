@@ -26,6 +26,7 @@ import {
 } from '../services/statusline-snapshot.js';
 import { dashboardEventBus } from './dashboard-events.js';
 import { BUSY_RUNTIME_STATUSES } from './session-task-status.js';
+import { hasBackgroundActivity } from './background-activity.js';
 import {
   KEEPALIVE_IN_FLIGHT_STALE_MS,
   buildPromptCacheKeepalivePrompt,
@@ -61,8 +62,9 @@ export function promptCacheKeepaliveIneligibility(ds: DaemonSession): string | u
   if (!LOCAL_BACKENDS.has(init.backendType)) return 'remote_backend';
   if (ds.lastScreenStatus !== 'idle') return 'not_idle';
   // Background tasks report back into the conversation on their own; a
-  // keep-alive turn would only interleave with them.
-  if (ds.backgroundTaskCount) return 'background_tasks';
+  // keep-alive turn would only interleave with them. The zero-count cotHold
+  // channel covers a bounded Monitor / suppressed monitor wake.
+  if (hasBackgroundActivity(ds)) return 'background_tasks';
   // A failed turn waits for the provider and its continuation refreshes the
   // cache. A keep-alive turn finishing in that wait would read as someone
   // taking over in the web terminal, and cancel the continuation.
@@ -117,8 +119,22 @@ export function runPromptCacheKeepaliveSweep(
   const now = date.getTime();
   const minuteOfDay = date.getHours() * 60 + date.getMinutes();
   let sent = 0;
+  // A corrupt wait record makes the directory scan throw before the process-local
+  // index is installed. Without sharing that failure across this sweep, every
+  // session would re-run the same synchronous readdir/parse for its own check.
+  // Skip the rest of this round after the first failure; the next timer retries.
+  let waitRecordsUnreadable = false;
   for (const ds of sessions) {
-    if (new InternalParentWaitStore(opts.dataDir).sessionWaiting(ds.larkAppId, ds.session.sessionId)) continue;
+    if (waitRecordsUnreadable) continue;
+    let waiting: boolean;
+    try {
+      waiting = new InternalParentWaitStore(opts.dataDir).sessionWaiting(ds.larkAppId, ds.session.sessionId);
+    } catch (error) {
+      waitRecordsUnreadable = true;
+      opts.log(`[prompt-cache] internal wait records unreadable this round; skipping keep-alive: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
+    if (waiting) continue;
     if (promptCacheKeepaliveIneligibility(ds)) continue;
     const sessionId = ds.session.sessionId;
     const verdict = decidePromptCacheKeepalive(policy, {

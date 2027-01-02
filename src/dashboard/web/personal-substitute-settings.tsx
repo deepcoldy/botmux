@@ -36,6 +36,7 @@ import { botDefaultsHref } from './bot-defaults.js';
 import { mergeVerifiedPersonalSubstituteOwnerUnionId } from '../personal-substitute-owner-identity.js';
 import {
   applyGuestToolPolicyToPersonalSubstitute,
+  GUEST_TOOL_POLICIES,
   loosensGuestAccess,
   widensPersonalSubstituteAudience,
   type GuestToolPolicy,
@@ -44,7 +45,13 @@ import { PersonalSubstituteSenderIdentities } from './personal-substitute-sender
 
 const GUEST_POLICY_TEXT_KEYS: Record<GuestToolPolicy, string> = {
   off: 'settings.personalSubstituteGuestPolicyOff',
+  guarded: 'settings.personalSubstituteGuestPolicyGuarded',
   readonly: 'settings.personalSubstituteGuestPolicyReadonly',
+};
+const GUEST_POLICY_HELP_KEYS: Record<GuestToolPolicy, string> = {
+  off: 'settings.personalSubstituteGuestPolicyOffWarning',
+  guarded: 'settings.personalSubstituteGuestPolicyGuardedHelp',
+  readonly: 'settings.personalSubstituteGuestPolicyReadonlyHelp',
 };
 
 export interface PersonalSubstituteBotOption {
@@ -54,6 +61,8 @@ export interface PersonalSubstituteBotOption {
   online: boolean;
   legacyReplyAsOwner: boolean;
   readOnlySupported: boolean;
+  /** Absent from an older server; the save is validated there anyway. */
+  guestGuardSupported?: boolean;
   guestToolPolicy?: import('../../core/guest-tool-policy.js').ResolvedGuestToolPolicy;
   sandbox?: string | boolean;
   ownerGroupFollow: { enabled: boolean };
@@ -165,8 +174,9 @@ function parseBotOptions(raw: unknown): PersonalSubstituteBotOption[] {
       online: source.online === true,
       legacyReplyAsOwner: source.legacyReplyAsOwner === true,
       readOnlySupported: source.readOnlySupported === true,
+      ...(typeof source.guestGuardSupported === 'boolean' ? { guestGuardSupported: source.guestGuardSupported } : {}),
       ...(source.guestToolPolicy && typeof source.guestToolPolicy === 'object'
-        && ['off', 'readonly'].includes((source.guestToolPolicy as Record<string, unknown>).mode as string)
+        && (GUEST_TOOL_POLICIES as readonly unknown[]).includes((source.guestToolPolicy as Record<string, unknown>).mode)
         ? { guestToolPolicy: {
             mode: (source.guestToolPolicy as Record<string, unknown>).mode as GuestToolPolicy,
             source: ['configured', 'legacy-substitute', 'legacy-sandbox', 'default'].includes(String((source.guestToolPolicy as Record<string, unknown>).source))
@@ -604,8 +614,7 @@ export function PersonalSubstituteSettingsEditor(props: {
     if (!p || draft.allowExternal) return true;
     return (requested.dmScope === 'all_internal_human' && p.dmScope !== requested.dmScope)
       || (requested.groupScope === 'all_internal' && p.groupScope !== requested.groupScope)
-      || (p.triggerPrefixes.length > 0 && ((!requested.groupRequirePrefix && requested.groupScope !== 'disabled')
-        || (!requested.dmRequirePrefix && candidate.enableDm)
+      || (p.triggerPrefixes.length > 0 && ((!requested.dmRequirePrefix && candidate.enableDm)
         || requested.triggerPrefixes.some(prefix => !p.triggerPrefixes.includes(prefix))));
   };
   const pluginInbound = personalSubstituteInboundRoute(draft, 'group') === 'plugin'
@@ -939,9 +948,9 @@ export function PersonalSubstituteSettingsEditor(props: {
     if (first) patch({ activeHours: { ...hours, ...first, additional: additional.length ? additional : undefined } });
   };
   const invalidHours = !validPersonalSubstituteHours(hours);
-  const effectiveGuestPolicy: GuestToolPolicy = withTargetPolicy(candidate, draft).readOnlyTools !== false
-    ? 'readonly'
-    : 'off';
+  const targetPolicy = withTargetPolicy(candidate, draft);
+  const effectiveGuestPolicy: GuestToolPolicy = targetPolicy.effectiveGuestToolPolicy
+    ?? (targetPolicy.readOnlyTools !== false ? 'readonly' : 'off');
   const pluginError = unprefixedPluginError(candidate);
   const validation = pluginError ? 'pluginError' : invalidHours ? 'hours'
     : !openIdsValid
@@ -958,6 +967,8 @@ export function PersonalSubstituteSettingsEditor(props: {
               ? 'targets'
               : candidate.enabled && effectiveGuestPolicy === 'readonly' && selectedBot?.readOnlySupported === false
                 ? 'readOnly'
+                : candidate.enabled && effectiveGuestPolicy === 'guarded' && selectedBot?.guestGuardSupported === false
+                ? 'guestGuard'
                 : candidate.enabled && candidate.transport !== 'platform' && candidate.nativeP2pEnabled && !nativeP2pOwnerOpenId
                   ? 'nativeOwner'
                   : nativeP2pEmojiInvalid
@@ -1000,7 +1011,9 @@ export function PersonalSubstituteSettingsEditor(props: {
   const hasDmTriggerPrefixes = parsePersonalSubstitutePrefixText(draft.dmTriggerPrefixes.join('\n')).length > 0;
   const groupPrefixEffective = hasGroupTriggerPrefixes && draft.groupRequirePrefix;
   const dmPrefixEffective = hasDmTriggerPrefixes && draft.dmRequirePrefix;
-  const pluginMentionRequired = independentInbound && !groupPrefixEffective;
+  // Groups without the Bot are read natively and follow this switch, even when
+  // the plugin is the primary reader; only plugin-only intake forces the mention.
+  const pluginMentionRequired = independentInbound && !groupPrefixEffective && !nativeGroupActive;
   const advancedSummary = [
     tr(draft.replyMode === 'quote'
       ? 'settings.personalSubstituteReplyModeQuote'
@@ -1341,9 +1354,7 @@ export function PersonalSubstituteSettingsEditor(props: {
         policy: tr(GUEST_POLICY_TEXT_KEYS[effectiveGuestPolicy]),
       })}</strong>
       <p>
-        {effectiveGuestPolicy === 'off'
-          ? tr('settings.personalSubstituteGuestPolicyOffWarning')
-          : tr('settings.personalSubstituteGuestPolicyReadonlyHelp')}
+        {tr(GUEST_POLICY_HELP_KEYS[effectiveGuestPolicy])}
       </p>
       {selectedBot?.guestToolPolicy && selectedBot.guestToolPolicy.source !== 'configured' ? (
         <p data-testid="personal-substitute-guest-policy-legacy">{tr('settings.personalSubstituteGuestPolicyLegacy')}</p>
@@ -1352,6 +1363,9 @@ export function PersonalSubstituteSettingsEditor(props: {
         <p data-testid="personal-substitute-policy-capability">
           {selectedBot.readOnlySupported ? tr('settings.personalSubstituteReadOnlySupported') : tr('settings.personalSubstituteReadOnlyUnsupported')}
         </p>
+      ) : null}
+      {effectiveGuestPolicy === 'guarded' && selectedBot?.guestGuardSupported === false ? (
+        <p data-testid="personal-substitute-policy-capability">{tr('settings.personalSubstituteGuestGuardUnsupported')}</p>
       ) : null}
       {draft.targetBotAppId ? (
         <a
@@ -1751,7 +1765,7 @@ export function PersonalSubstituteSettingsEditor(props: {
           <legend>{tr('settings.personalSubstituteGroupRules')}</legend>
           <p className="settings-help">{tr('settings.personalSubstituteGroupRulesHelp')}</p>
           <ToggleRow title={tr('settings.personalSubstituteEnableGroup')} checked={draft.enableGroup} disabled={controlsDisabled} dataAction="personal-substitute-enable-group" onChange={enableGroup => patch({ enableGroup })} />
-          <ToggleRow title={tr('settings.personalSubstituteRequireMention')} checked={draft.requireMention || pluginMentionRequired} disabled={controlsDisabled || pluginMentionRequired} dataAction="personal-substitute-require-mention" onChange={requireMention => patch({ requireMention })} />
+          <ToggleRow title={tr('settings.personalSubstituteRequireMention')} help={tr('settings.personalSubstituteRequireMentionHelp')} checked={draft.requireMention || pluginMentionRequired} disabled={controlsDisabled || pluginMentionRequired} dataAction="personal-substitute-require-mention" onChange={requireMention => patch({ requireMention })} />
           {draft.transport === 'platform' && draft.inboundTransport === undefined
             && listField('ownerBangChats', tr('settings.ownerBangChats'), tr('settings.ownerBangChatsHelp'), 'all-internal')}
           {listField('groupTriggerPrefixes', tr('settings.personalSubstituteGroupPrefixes'), tr('settings.personalSubstituteGroupPrefixesHelp'), '/ai\n!ai')}
@@ -1759,7 +1773,11 @@ export function PersonalSubstituteSettingsEditor(props: {
             title={tr('settings.personalSubstituteGroupPrefix')}
             checked={groupPrefixEffective}
             disabled={controlsDisabled || !hasGroupTriggerPrefixes}
-            description={hasGroupTriggerPrefixes ? undefined : tr('settings.personalSubstitutePrefixToggleEmptyHelp')}
+            description={!groupPrefixEffective
+              ? tr(hasGroupTriggerPrefixes
+                ? 'settings.personalSubstituteGroupPrefixOptionalHelp'
+                : 'settings.personalSubstituteGroupPrefixEmptyHelp')
+              : undefined}
             dataAction="personal-substitute-group-prefix"
             onChange={groupRequirePrefix => patch({ groupRequirePrefix })}
           />

@@ -1,6 +1,6 @@
 import { adaptiveRepliesEnabled } from './im/lark/adaptive-reply.js';
 import { normalizeP2pDeniedReply } from './services/p2p-denied-reply.js';
-import { normalizeGuestToolPolicy } from './core/guest-tool-policy.js';
+import { GUEST_TOOL_POLICIES, isGuestRestrictingPolicy, normalizeGuestToolPolicy, resolveGuestToolPolicy, type GuestToolPolicy } from './core/guest-tool-policy.js';
 import { tracePromptOverrides, type TracePrompts } from './utils/oncall-trace-prompts.js';
 import { antigravityTransport } from './services/antigravity-transport.js';
 import { validInternalTaskHostConfig } from './services/internal-agent-registry.js';
@@ -42,7 +42,7 @@ import { normalizeVcMeetingListenerChatPolicy, type VcMeetingListenerChatPolicy 
 import { normalizeReplyFooter, parseReplyFooterEnv, type ReplyFooterPreferences } from './services/reply-footer.js';
 import { parseGroupCreationDefaults, type GroupCreationDefaults } from './services/group-creation-options.js';
 import { parseInviteConfig, type InviteConfig } from './services/invite-config.js';
-import { readGlobalConfigBestEffort } from './global-config.js';
+import { readGlobalConfig, readGlobalConfigBestEffort } from './global-config.js';
 import { getTurnResultRuntime } from './core/turn-result-runtime.js';
 import { parseSandboxNetworkPolicy } from './core/sandbox-network-policy.js';
 import { isProtectedResultToolsConfig } from './core/plugins/mcp/protected-result-policy.js';
@@ -94,6 +94,7 @@ import {
 import { createLarkUploadHttpPool } from './utils/lark-http-pool.js';
 import { isLocale, setBotLookup, type Locale } from './i18n/index.js';
 import { HIDE_LOCAL_ADDRESSES_ENV, setHideLocalAddressesResolver } from './im/lark/local-address-switch.js';
+import { GUEST_TOOL_POLICY_ENV, setVisitorPolicyResolver } from './core/guest-guard/visitor-policy-switch.js';
 import type { VoiceConfig } from './services/voice/types.js';
 import { parseVolcengineConfig } from './services/voice/volcengine-config.js';
 import { normalizeTraceFollowup, type TraceFollowupSettings } from './core/oncall-trace-followup.js';
@@ -1982,7 +1983,8 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * the machine-wide `dashboard.autoCompact*` fields in config.json;
    * unset fields inherit them (services/auto-compact-policy.ts).
    * `maxTokens: 0` or `null` disables a global absolute cap for this bot
-   * without falling back to it. Missing on both layers = off.
+   * without falling back to it. `notify: 'none'` compacts without posting
+   * the status card. Missing on both layers = off.
    */
   autoCompact?: AutoCompactConfig;
   /**
@@ -2751,6 +2753,10 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   replyFooterUsage?: boolean;
   /** Show session cumulative token counts and cache hit rate in reply footers. Default off; display only. */
   replyFooterTokens?: boolean;
+  /** Display 5h/7d account quota in reply footers as remaining percentage (`100 - used`) instead of used percentage. Default off; display only. */
+  replyFooterQuotaRemaining?: boolean;
+  /** Append compact reset countdowns (e.g. `(4h17m)`) beside 5h/7d account quota in reply footers when reset timestamps are available. Default off; display only. */
+  replyFooterQuotaReset?: boolean;
   /** Custom template for reply-card footers (supports `{model}`, `{cost}`, `{tokens}`, `{tokensRaw}`, `{cacheHit}`, `{cacheHitPct}`, `{waiting}`, `{duration}`, `{extra}`, etc.). Recipients always stay last. */
   replyFooterTemplate?: string;
   replyFooterCost?: import('./services/reply-turn-cost.js').ReplyFooterCost;
@@ -3396,6 +3402,7 @@ export function __testOnly_resetBotRegistry(): void {
 // a hard import cycle between `i18n` and `bot-registry`.
 setBotLookup((id) => bots.get(id));
 setHideLocalAddressesResolver(resolveHideLocalAddresses);
+setVisitorPolicyResolver(hasVisitorReplyPolicy);
 
 /** Path of the bot config file we loaded (so `/oncall` can persist bindings back). */
 let loadedConfigPath: string | undefined;
@@ -3486,6 +3493,25 @@ export function formatLarkError(v: any): string | null {
   if (typeof code === 'number') parts.push(`code=${code}`);
   if (typeof msg === 'string' && msg) parts.push(`"${msg}"`);
   if (logId) parts.push(`log_id=${logId}`);
+  const headers = v.response?.headers;
+  const readHeader = (name: string): string | undefined => {
+    const value = typeof headers?.get === 'function'
+      ? headers.get(name)
+      : headers && Object.entries(headers).find(([key]) => key.toLowerCase() === name)?.[1];
+    return typeof value === 'string' ? value : undefined;
+  };
+  const lscCode = readHeader('x-lsc-code');
+  if (lscCode && /^\d{1,9}$/.test(lscCode)) parts.push(`x_lsc_code=${lscCode}`);
+  const decision = readHeader('x-lsc-decision');
+  const decisionCode = decision?.match(/(?:^|[\s,{])"?code"?\s*[:=]\s*"?(\d{1,9})(?=["\s,}]|$)/)?.[1];
+  if (decisionCode) parts.push(`lsc_decision_code=${decisionCode}`);
+  if (httpStatus === 403 && decisionCode === '210001' && /Risk control blocked/i.test(decision ?? '')) {
+    parts.push('risk_control=blocked');
+  }
+  const traceId = readHeader('x-tt-logid');
+  if (traceId && /^[a-f\d-]{16,128}$/i.test(traceId)) {
+    parts.push(`trace_id=${traceId.slice(0, 8)}…${traceId.slice(-4)}`);
+  }
   // Without an HTTP response, the transport code/message is the only useful
   // signal. Keep it while still excluding config, headers, and stack.
   if (httpStatus == null && typeof code !== 'number') {
@@ -4521,6 +4547,44 @@ export function resolveHideLocalAddresses(larkAppId: string): boolean {
   return process.env.BOTMUX_LARK_APP_ID === larkAppId && process.env[HIDE_LOCAL_ADDRESSES_ENV] === '1';
 }
 
+/** The visitor policy in force for a Bot, read like {@link resolveHideLocalAddresses}:
+ * registry, then bots.json, then the snapshot an isolated `botmux send` carries. */
+export function resolveEffectiveGuestToolPolicy(larkAppId: string): GuestToolPolicy {
+  const personal = (() => {
+    try { return readGlobalConfig().personalSubstitute; } catch { return undefined; }
+  })();
+  const inMem = bots.get(larkAppId);
+  if (inMem) return resolveGuestToolPolicy(inMem.config, personal).mode;
+  const path = loadedConfigPath ?? botsConfigDiskPath();
+  if (path) {
+    try {
+      const entry = selectDiskBotEntry(path, larkAppId);
+      if (entry) {
+        return resolveGuestToolPolicy({
+          larkAppId,
+          sandbox: entry.sandbox as BotConfig['sandbox'],
+          substituteMode: entry.substituteMode as BotConfig['substituteMode'],
+          guestToolPolicy: normalizeGuestToolPolicy(entry.guestToolPolicy),
+        }, personal).mode;
+      }
+    } catch { /* isolated send: disk is intentionally unreadable */ }
+  }
+  const snapshot = process.env.BOTMUX_LARK_APP_ID === larkAppId ? process.env[GUEST_TOOL_POLICY_ENV] : undefined;
+  return GUEST_TOOL_POLICIES.find(policy => policy === snapshot) ?? 'off';
+}
+
+/** Reply redaction follows every visitor restriction that survives config
+ * precedence. An explicit off tool policy does not undo sandbox=readonly. */
+function hasVisitorReplyPolicy(larkAppId: string): boolean {
+  if (isGuestRestrictingPolicy(resolveEffectiveGuestToolPolicy(larkAppId))) return true;
+  const inMem = bots.get(larkAppId);
+  if (inMem) return inMem.config.sandbox === 'readonly';
+  const path = loadedConfigPath ?? botsConfigDiskPath();
+  if (!path) return false;
+  try { return selectDiskBotEntry(path, larkAppId)?.sandbox === 'readonly'; }
+  catch { return false; }
+}
+
 /**
  * Resolve the per-bot usage-display mode (default `'streaming'`). A freshly
  * loaded registry wins over the spawn-time env so long-lived panes observe
@@ -4789,6 +4853,35 @@ export function loadBotConfigs(): BotConfig[] {
   const synthetic = maybeSynthesizeCoreOnlyConfig();
   if (synthetic) return synthetic;
   return parseBotConfigFile(resolveBotConfigPath());
+}
+
+export type BotConfigSnapshot = {
+  configs: readonly BotConfig[];
+  raw: any[];
+  botIndexByConfig: ReadonlyMap<BotConfig, number>;
+};
+
+/** One registry generation for consumers that need raw rows AND parsed configs.
+ * Core-only follows the exact synthetic/ambient-isolation branch as the normal
+ * loader. File mode resolves the authoritative path first, then reads once, so
+ * pinned-missing and default-absent errors keep their registry classification. */
+export function readBotConfigSnapshot(readText?: () => string): BotConfigSnapshot {
+  const synthetic = maybeSynthesizeCoreOnlyConfig();
+  if (synthetic) {
+    return {
+      configs: synthetic,
+      raw: synthetic.map(config => ({ ...config })),
+      botIndexByConfig: new Map(synthetic.map((config, rawIndex) => [config, rawIndex] as const)),
+    };
+  }
+  const text = readText ? readText() : readFileSync(resolveBotConfigPath(), 'utf8');
+  const raw = JSON.parse(text);
+  if (!Array.isArray(raw)) throw new Error('Bot config file must contain a JSON array');
+  const botIndexByConfig = new Map<BotConfig, number>();
+  const configs = parseBotConfigsFromText(text, (config, rawIndex) => {
+    botIndexByConfig.set(config, rawIndex);
+  });
+  return { configs, raw, botIndexByConfig };
 }
 
 /**
@@ -5261,13 +5354,20 @@ export function loadBotConfigsCached(options: { strictRead?: boolean } = {}): re
   return configs;
 }
 
-/** Pure parser: bots.json text → BotConfig[]. Exported for testing & reuse. */
+/**
+ * Pure parser: bots.json text → BotConfig[]. Exported for testing & reuse.
+ * `onConfig` receives the exact returned object and its unfiltered raw slot, so
+ * a caller reading one text snapshot never has to reconstruct indexes by appId.
+ */
 // Uncached config loads re-parse bots.json several times per turn; warn once
 // per bot and value for the life of the process.
 const warnedInvalidSubstituteAppIds = new Set<string>();
 const warnedInvalidTraceScopes = new Set<string>();
 
-export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
+export function parseBotConfigsFromText(
+  jsonText: string,
+  onConfig?: (config: BotConfig, rawIndex: number) => void,
+): BotConfig[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(jsonText);
@@ -5294,12 +5394,14 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // surfaces use this array position as the stable BOTMUX_BOT_INDEX. A
       // disabled row is never launched, so its stale secret/CLI/transport
       // details must not make the rest of the registry fail to parse.
-      configs.push({
+      const config = {
         ...entry,
         larkAppSecret: typeof entry.larkAppSecret === 'string' ? entry.larkAppSecret : '',
         cliId: typeof entry.cliId === 'string' && entry.cliId ? entry.cliId : LEGACY_DEFAULT_CLI_ID,
         disabled: true,
-      } as BotConfig);
+      } as BotConfig;
+      configs.push(config);
+      onConfig?.(config, i);
       continue;
     }
     // This is a safety switch: a typo must not silently degrade to fail-open.
@@ -5370,7 +5472,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     ) {
       continue;
     }
-    // A removed CLI (gemini): the row stays in bots.json for the owner to fix,
+    // A removed CLI: the row stays in bots.json for the owner to fix,
     // but the Bot is not loaded, so nothing builds an adapter for it. The
     // fleet skips it the same way (fleet-runtime) and start/restart/Dashboard
     // show the notice.
@@ -6623,6 +6725,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
           : 'invalid';
     parsedNativeSubagentRuntimeStatus.set(config, nativeSubagentRuntimeStatus);
     configs.push(config);
+    onConfig?.(config, i);
   }
   validateCodexInstanceRoster(configs);
   return configs;

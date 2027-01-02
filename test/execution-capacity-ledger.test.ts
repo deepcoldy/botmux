@@ -14,13 +14,13 @@ import { registerBot, parseBotConfigsFromText } from '../src/bot-registry.js';
 import * as store from '../src/services/session-store.js';
 import { resolveExecutionConcurrencyPolicy, normalizeExecutionConcurrencyConfig } from '../src/core/execution-capacity-policy.js';
 import {
-  admitExecutionCapacity, dequeueExecutionCapacity, markExecutionCapacityDispatch, settleExecutionCapacityTurn,
+  admitExecutionCapacity, dequeueExecutionCapacity, markExecutionCapacityDispatch, markExecutionCapacitySpawn, settleExecutionCapacityTurn,
   observeExecutionCapacityScreen, observeExecutionCapacityInput, cancelWaitingExecutionCapacity,
-  failExecutionCapacityStart, reconcileExecutionCapacity, releaseExecutionCapacityAfterTeardown,
+  failExecutionCapacityStart, reconcileExecutionCapacity, releaseExecutionCapacityAfterTeardown, rollbackExecutionCapacityPreparedInput,
   claimExecutionCapacityQueueNotice, finishExecutionCapacityQueueNotice,
   flushExecutionCapacityTerminals, reconcileExecutionCapacityStaleSlots,
-  executionCapacityRecoveryReceipt, beginExecutionCapacityRecovery,
-  type CapacityRequest,
+  executionCapacityRecoveryReceipt, beginExecutionCapacityRecovery, abandonUnheldExecutionCapacity, giveUpInputsBehindHeldSlot,
+  type CapacityRequest, type ExecutionCapacityRuntimeInspection,
 } from '../src/services/execution-capacity.js';
 import { attentionSummary } from '../src/dashboard/web/agent-workbench-model.js';
 import { deriveKanbanColumn, isOffBoardDormant, isOffBoardIdle } from '../src/dashboard/web/kanban-model.js';
@@ -217,6 +217,22 @@ describe('durable execution-capacity component', () => {
     expect(admit(row, 'same', p).kind).toBe('duplicate');
     expect(state().records[row.sessionId].pending).toHaveLength(1);
   });
+  it('takes an input that never started again while the session runs another, unless it was edited', () => {
+    const row = session(0);
+    dispatch(row, 'running');
+    const arriving = (second: number, text = 'again') => ({ ...request('again', text), payload: { content: text,
+      rerouteEnvelope: { turnId: 'again', text, userPrompt: text, createdAt: new Date(second * 1000).toISOString() } } });
+    const first = admit(row, 'again', policy(), arriving(1));
+    if (first.kind !== 'dispatch') throw new Error('dispatch fixture rejected');
+    rollbackExecutionCapacityPreparedInput(APP, row.sessionId, first.token, 'again', 'not_saved');
+    expect(admit(row, 'again', policy(), arriving(2, 'edited'))).toEqual({ kind: 'rejected', reason: 'input_id_conflict' });
+    // Whatever it takes to start it by now, not what it took the first time.
+    expect(admit(row, 'again', policy(), { ...arriving(2), kind: 'fork' }).kind).toBe('dispatch');
+    expect(state().records[row.sessionId].inFlight.map(input => [input.id, input.kind])).toEqual([['running', 'input'], ['again', 'fork']]);
+    markExecutionCapacityDispatch(APP, row.sessionId, first.token, 'again', 1);
+    finish(row, 'again');
+    expect(admit(row, 'again', policy(), arriving(2)).kind).toBe('duplicate');
+  });
   it('rejects changed payloads for a reused request ID before every duplicate or retry path', () => {
     const p = policy({ totalPerBot: 1, defaultPerInitiator: 1 });
     const executing = session(0), waiting = session(1), retryable = session(2);
@@ -246,6 +262,24 @@ describe('durable execution-capacity component', () => {
     expect(admit(retryable, 'shared-id', p, request('shared-id', 'edited before retry')))
       .toEqual({ kind: 'rejected', reason: 'input_id_conflict' });
     expect(admit(retryable, 'shared-id', p, request('shared-id', 'original retryable')).kind).toBe('dispatch');
+  });
+  it('takes what never started as it is delivered again, but not what was given up, while the session runs another', () => {
+    const row = session(0);
+    dispatch(row, 'running');
+    const again = (id: string, content: string, redelivers = true) => admitExecutionCapacity({ botId: APP, sessionId: row.sessionId,
+      request: request(id, content), policy: policy(), bootId: 'boot-1', redelivers });
+    const first = admit(row, 'again');
+    if (first.kind !== 'dispatch') throw new Error('dispatch fixture rejected');
+    rollbackExecutionCapacityPreparedInput(APP, row.sessionId, first.token, 'again', 'not_saved');
+    expect(again('again', 'built anew', false)).toEqual({ kind: 'rejected', reason: 'input_id_conflict' });
+    expect(again('again', 'built anew').kind).toBe('dispatch');
+    const record = state().records[row.sessionId];
+    expect(record.inFlight.map(input => input.payload.content)).toEqual(['running', 'built anew']);
+    expect(record.history.map(input => input.id)).not.toContain('again');
+    markExecutionCapacityDispatch(APP, row.sessionId, first.token, 'again', 1);
+    store.mutateExecutionCapacity(APP, ledger => { ledger.records[row.sessionId].pending.push(request('dropped')); });
+    expect(giveUpInputsBehindHeldSlot(APP, row.sessionId)).toEqual(['dropped']);
+    expect(again('dropped', 'dropped').kind).toBe('duplicate');
   });
   it('cancels a waiter without replaying its old input on a later new task', () => {
     const p = policy({ totalPerBot: 1 });
@@ -430,6 +464,43 @@ describe('durable execution-capacity component', () => {
     expect(held()).toHaveLength(0);
     expect(state().records[row.sessionId].phase).toBe('reconciliation_required');
     expect(dequeue()).toBeUndefined();
+  });
+  it.each(['not started', 'prepared', 'attempted', 'done'])('gives up a lost CLI without sending its inputs again (the one it had: %s)', had => {
+    const p = policy({ totalPerBot: 1 });
+    const row = session(1);
+    // Recent ones: nothing here is dropped for having waited too long.
+    const recent = (id: string) => ({ ...request(id), admittedAt: Date.now() });
+    const first = admit(row, 'had', p, recent('had'));
+    if (first.kind !== 'dispatch') throw new Error('dispatch fixture rejected');
+    if (had !== 'not started') markExecutionCapacitySpawn(APP, row.sessionId, first.token, 1);
+    if (had === 'attempted' || had === 'done') markExecutionCapacityDispatch(APP, row.sessionId, first.token, 'had', 1);
+    if (had === 'done') settleExecutionCapacityTurn(APP, row.sessionId, 'had', 1);
+    store.mutateExecutionCapacity(APP, ledger => { ledger.records[row.sessionId].pending.push(recent('behind')); });
+    expect(giveUpInputsBehindHeldSlot(APP, row.sessionId)).toEqual(['behind']);
+    expect(held()).toHaveLength(1);
+    for (const hours of [1, 48]) reconcileExecutionCapacityStaleSlots({ botId: APP, policy: p, bootId: 'boot-1', now: Date.now() + hours * 3_600_000,
+      inspect: () => ({ hasLiveWorker: false, workerPidGone: true, backingProbe: 'missing' }) });
+    expect(held()).toEqual([]);
+    expect(dequeue(p, Date.now())).toBeUndefined();
+    expect(store.getSessionFresh(row.sessionId)?.executionCapacity).not.toMatchObject({ phase: 'waiting_for_capacity' });
+    abandonUnheldExecutionCapacity(APP, row.sessionId);
+    expect(admit(row, 'next', p).kind).toBe('dispatch');
+  });
+  it.each<[string, Pick<ExecutionCapacityRuntimeInspection, 'backingProbe' | 'nonPersistentBackend'>]>([
+    ['its terminal is gone', { backingProbe: 'missing' }],
+    ['it has no terminal that could outlive the daemon', { nonPersistentBackend: true }],
+  ])('once %s, what an earlier daemon left behind can be given up and the session admits again', (_why, gone) => {
+    const row = session(1);
+    dispatch(row, 'old');
+    const receipt = beginExecutionCapacityRecovery(APP, row.sessionId, executionCapacityRecoveryReceipt(state().records[row.sessionId], row), 'boot-2')!;
+    reconcileExecutionCapacity(APP, row.sessionId, 'unknown', 'boot-2', receipt.token, { receipt, kind: 'unknown' });
+    expect(abandonUnheldExecutionCapacity(APP, row.sessionId)).toEqual([]);
+    reconcileExecutionCapacityStaleSlots({ botId: APP, policy: policy(), bootId: 'boot-2', now: Date.now() + 24 * 3_600_000,
+      inspect: () => ({ hasLiveWorker: false, workerPidGone: true, ...gone }) });
+    expect(held()).toEqual([]);
+    expect(admit(row, 'next').kind).toBe('rejected');
+    expect(abandonUnheldExecutionCapacity(APP, row.sessionId)).toEqual(['old']);
+    expect(admit(row, 'next').kind).toBe('dispatch');
   });
   it('atomically rolls back both the real SQLite ledger and its session projection on write failure', () => {
     const row = session(0);

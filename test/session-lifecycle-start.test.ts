@@ -70,6 +70,7 @@ vi.mock('node:child_process', async (importOriginal) => {
 
 vi.mock('../src/services/hook-runner.js', () => ({
   emitHookEvent: (...args: unknown[]) => emitHookEventMock(...args),
+  hasOutboundHook: () => false,
 }));
 
 const offerSessionTagOnSpawnMock = vi.hoisted(() => vi.fn());

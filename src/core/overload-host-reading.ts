@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { freemem, loadavg, totalmem } from 'node:os';
+import { cpus, freemem, loadavg, totalmem } from 'node:os';
 import type { HostReading, MemoryPsi } from './host-overload-alert.js';
-import { parseVmStat } from './resource-monitor/darwin.js';
-import { parseMeminfo } from './resource-monitor/procfs.js';
+import { hostCpuTicks, parseVmStat } from './resource-monitor/darwin.js';
+import { parseMeminfo, parseSystemCpuTimes } from './resource-monitor/procfs.js';
 
 export interface OverloadHostReadingDeps {
   platform?: NodeJS.Platform;
@@ -37,13 +37,42 @@ function readMemoryPsi(read: () => string): MemoryPsi | undefined {
   return { someAvg60, fullAvg60 };
 }
 
+interface CpuTicks { total: number; idle: number }
+
+function readHostCpuTicks(): CpuTicks {
+  // os.cpus() drops iowait, which must count as idle here: a host stuck on IO
+  // has to read as "CPU not busy", or the card blames the wrong resource.
+  return process.platform === 'linux'
+    ? parseSystemCpuTimes(readFileSync('/proc/stat', 'utf8'))
+    : hostCpuTicks(cpus());
+}
+
+/**
+ * Host CPU utilization (0..100) over the time since the previous call. The first
+ * call, a failed read and a zero-length window return undefined: callers leave
+ * the number out instead of showing a made-up 0%.
+ */
+export function createHostCpuSampler(read: () => CpuTicks = readHostCpuTicks): () => number | undefined {
+  let previous: CpuTicks | undefined;
+  return () => {
+    const before = previous;
+    try { previous = read(); } catch { previous = undefined; }
+    if (!before || !previous) return undefined;
+    const total = previous.total - before.total;
+    const idle = Math.max(0, previous.idle - before.idle);
+    return total > 0 ? Math.max(0, Math.min(100, ((total - idle) / total) * 100)) : undefined;
+  };
+}
+
 /** Cheap host counters only: reuse the dashboard's available-memory parsers,
  * without its process sweep. A failed native read throws so the caller keeps
  * its previous overload state; substituting os.freemem() for one tick would
  * change the metric and manufacture an alert or recovery. */
 export function readOverloadHostReading(deps: OverloadHostReadingDeps = {}): HostReading {
+  const [load1, , load15] = (deps.loadavg ?? loadavg)();
   const reading: HostReading = {
-    load15: (deps.loadavg ?? loadavg)()[2] ?? 0,
+    load1,
+    load15: load15 ?? 0,
     memTotalBytes: (deps.totalmem ?? totalmem)(),
     memFreeBytes: (deps.freemem ?? freemem)(),
   };

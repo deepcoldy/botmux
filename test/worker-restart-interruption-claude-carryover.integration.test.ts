@@ -340,4 +340,19 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
     expect(w.processInput(3) ?? '').not.toContain(previous);
     expect(w.logs.join('')).not.toContain('Re-queued 1 started input(s) for the fresh CLI');
   }, 180_000);
+
+  it('names the started turns nobody continues after a crash, but not the one the note continues', async () => {
+    const w = startClaudeWorker([], { recordTurns: true });
+    await waitUntil(() => w.readies() > 0, w.logs, STARTUP_MS);
+    const abandoned = () => w.messages.flatMap(message => message.type === 'turns_abandoned' ? message.turnIds : []);
+    for (const turnId of ['om_first', 'om_last']) {
+      child!.send({ type: 'message', content: `question ${turnId}`, turnId } satisfies DaemonToWorker);
+      await waitUntil(() => readFileSync(w.transcript, 'utf8').includes(`question ${turnId}`), w.logs);
+    }
+    await new Promise(done => setTimeout(done, 1_500));
+    await w.crashAndResume();
+    await waitUntil(() => abandoned().length > 0, w.logs);
+    await waitUntil(() => (w.processInput(1) ?? '').includes(TURN_NOTE), w.logs);
+    expect(abandoned()).toEqual(['om_first']);
+  }, 120_000);
 });

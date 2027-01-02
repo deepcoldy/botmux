@@ -1,8 +1,11 @@
-import ts from 'typescript';
+import type ts from 'typescript';
+import { isAbsolute } from 'node:path';
 import { scheduledSessionRun, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { clearWebhookToolCredential, forgetWebhookGitPreDispatchProcesses } from '../../src/core/webhook-tool-credential.js';
-import { getWorkerPoolSourceFile, loadWorkerPoolFunction } from './worker-pool-function-harness.js';
+import { loadWorkerPoolFunction, workerPoolSlice } from './worker-pool-function-harness.js';
+import { typescript } from './source-slices.js';
+import { checkOutboundText } from '../../src/core/outbound-check.js';
 import { readHistoricalSink, interruptSupersededTurnReplyCard } from '../../src/core/turn-reply-card.js';
 import { isSupersededByNewerInputFailure } from '../../src/services/turn-failure-notice.js';
 import {
@@ -31,6 +34,7 @@ import {
 } from '../../src/services/qoder-live-notifications.js';
 import { rememberHostedTurnSource } from '../../src/core/hosted-turn-provenance.js';
 import { sessionAnchorId } from '../../src/core/types.js';
+import { rememberTurnNativeSessionId, rememberTurnNativeTurnId } from '../../src/core/turn-native-anchor.js';
 import { shouldEmitAntigravityBackgroundReply } from '../../src/services/antigravity-background-reply.js';
 import { sessionPromptInjection } from '../../src/core/prompt-injection.js';
 import { effectiveReplyDelivery } from '../../src/core/reply-delivery.js';
@@ -72,6 +76,7 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('config' in scope)) scope.config = { terminalEffortWriteback: false };
   if (!('collectSessionTurnGarbage' in scope)) scope.collectSessionTurnGarbage = () => {};
   if (!('cb' in scope)) scope.cb = {};
+  if (!('isAbsolute' in scope)) scope.isAbsolute = isAbsolute;
   // setupWorkerHandlers owns this per-worker controller. Unrelated sliced IPC
   // cases need a no-op default; tests asserting trigger timing inject a spy.
   if (!('cliAutoTitlePoller' in scope)) scope.cliAutoTitlePoller = { trigger: () => {}, dispose: () => {} };
@@ -86,6 +91,8 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // The absorbed_reply background-delivery identity keys on the same anchor the
   // worker received at init; sliced clauses cannot see worker-pool's import.
   if (!('sessionAnchorId' in scope)) scope.sessionAnchorId = sessionAnchorId;
+  if (!('rememberTurnNativeTurnId' in scope)) scope.rememberTurnNativeTurnId = rememberTurnNativeTurnId;
+  if (!('rememberTurnNativeSessionId' in scope)) scope.rememberTurnNativeSessionId = rememberTurnNativeSessionId;
   if (!('shouldEmitAntigravityBackgroundReply' in scope)) scope.shouldEmitAntigravityBackgroundReply = shouldEmitAntigravityBackgroundReply;
   if (!('sessionPromptInjection' in scope)) scope.sessionPromptInjection = sessionPromptInjection;
   if (!('effectiveReplyDelivery' in scope)) scope.effectiveReplyDelivery = effectiveReplyDelivery;
@@ -104,6 +111,11 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
     scope.getBotBrand = resolveHarnessBotBrand();
   }
   if (!('deliverAntigravityBackgroundCarriers' in scope)) scope.deliverAntigravityBackgroundCarriers = loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
+  if (!('checkOutboundText' in scope)) scope.checkOutboundText = checkOutboundText;
+  // Background progress now reserves its worker-message epoch even without a
+  // hook. Execute the real ordering helpers with this fixture's isolated maps.
+  if (!('beginProgressDelivery' in scope)) scope.beginProgressDelivery = loadWorkerPoolFunction('beginProgressDelivery', scope);
+  if (!('progressDeliveryIsCurrent' in scope)) scope.progressDeliveryIsCurrent = loadWorkerPoolFunction('progressDeliveryIsCurrent', scope);
   if (!('settleScheduledSessionRun' in scope)) scope.settleScheduledSessionRun = settleScheduledSessionRun;
   // The sliced branches run under a raw `with (scope)`: module-level imports in
   // worker-pool.ts are not in scope, so every free binding the branch references
@@ -204,6 +216,12 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // and cannot see module-scope declarations, so wire the real implementation.
   if (!('clearRemoteTurnTiming' in scope)) scope.clearRemoteTurnTiming = loadWorkerPoolFunction('clearRemoteTurnTiming', scope);
   if (!('observeCapacity' in scope)) scope.observeCapacity = loadWorkerPoolFunction('observeCapacity', scope);
+  // The shared activation ACK records the caller's accepting generation. The
+  // sliced clause has no setupWorkerHandlers closure, so recover that exact
+  // fixture generation from ds unless the test supplies it explicitly.
+  if (!('workerGeneration' in scope)) {
+    scope.workerGeneration = (scope.ds as { workerGeneration?: number } | undefined)?.workerGeneration ?? 0;
+  }
   // PR #5462's screen/terminal/final clauses evaluate activity stamping, the
   // input-pending probe, policy lookup and exact-ledger verification eagerly,
   // and call the outcome/final-delivery capacity writers inside the
@@ -357,8 +375,10 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
       end: () => {},
       endWorkerTurn: () => {},
       endSession: () => {},
+      track: () => {},
     };
   }
+  if (!('retireStoppedSubstitute' in scope)) scope.retireStoppedSubstitute = () => false;
   if (!('personalFinalFormat' in scope)) scope.personalFinalFormat = () => undefined;
   if (!('personalReplyPolicy' in scope)) scope.personalReplyPolicy = (policy: unknown) => policy;
   if (!('isPersonalSubstituteTurn' in scope)) scope.isPersonalSubstituteTurn = () => false;
@@ -385,17 +405,19 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('terminalSubstituteOwnerSendFailure' in scope)) {
     scope.terminalSubstituteOwnerSendFailure = () => false;
   }
-  const pool = getWorkerPoolSourceFile();
-  const clauses: string[] = [];
-  function visit(node: ts.Node) {
-    if (ts.isCaseClause(node) && ts.isStringLiteral(node.expression) && names.includes(node.expression.text)) clauses.push(node.getText(pool));
-    ts.forEachChild(node, visit);
-  }
-  visit(pool);
-  if (clauses.length !== names.length) throw new Error('pool IPC handler missing');
-  const code = ts.transpileModule(`${asynchronous ? 'async ' : ''}function handle(msg: any) { switch (msg.type) { ${clauses.join('\n')} } }`, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-  }).outputText;
+  const code = workerPoolSlice(`messages:${JSON.stringify([asynchronous, names])}`, pool => {
+    const ts = typescript();
+    const clauses: string[] = [];
+    function visit(node: ts.Node) {
+      if (ts.isCaseClause(node) && ts.isStringLiteral(node.expression) && names.includes(node.expression.text)) clauses.push(node.getText(pool));
+      ts.forEachChild(node, visit);
+    }
+    visit(pool);
+    if (clauses.length !== names.length) throw new Error('pool IPC handler missing');
+    return ts.transpileModule(`${asynchronous ? 'async ' : ''}function handle(msg: any) { switch (msg.type) { ${clauses.join('\n')} } }`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+    }).outputText;
+  });
   // The generated wrapper is deterministic for a given clause set; reuse the
   // compiled factory across calls while still invoking it per scope so the
   // returned handler closes over that call's fixture scope.

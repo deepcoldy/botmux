@@ -1,6 +1,7 @@
 import { canPickDormantRoute, markRoutePin } from '../../core/codex-model-route.js';
 import { bindSessionWorkingDir } from '../../core/session-working-dir.js';
 import { sessionCliPathOverride } from '../../core/cli-selection-snapshot.js';
+import { hasBackgroundActivity } from '../../core/background-activity.js';
 import { ONCALL_IMPROVEMENT_ACTION, ONCALL_IMPROVEMENT_PAIR_ACTION } from './oncall-improvement-card.js';
 import { BOT_MEMORY_PROPOSAL_ACTION, buildBotMemoryProposalCard } from './bot-memory-card.js';
 import { takeNamedPicker } from '../../services/codex-named-adopt.js';
@@ -117,21 +118,10 @@ import {
   updatePendingGrantLimits,
 } from './grant-pending.js';
 import { normalizeGrantDurationOption, normalizeGrantQuotaOption } from '../../services/grant-policy.js';
-import { claimOverloadNonce, releaseOverloadNonce } from './overload-nonce.js';
-import {
-  buildOverloadAlertCard,
-  buildOverloadExpiredCard,
-  OVERLOAD_ACTION_CLEAN_STOPPED,
-  OVERLOAD_ACTION_SUSPEND_IDLE,
-  OVERLOAD_ACTION_RESTART_BROWSER,
-  OVERLOAD_ACTION_NOOP,
-  buildOverloadBrowserFailureCard,
-  type OverloadCardState,
-} from '../../core/host-overload-alert.js';
-import { restartBrowser, resolveBrowserTargets } from '../../core/browser-restart.js';
-import { readGlobalConfig } from '../../global-config.js';
+import { handleOverloadCardAction, isOverloadCardAction } from './overload-card-actions.js';
+import type { OverloadSessionCounts } from '../../core/host-overload-alert.js';
 import { handleSessionTagCardAction, SESSION_TAG_ACTIONS } from '../../services/session-tag.js';
-import { listOnlineDaemons } from '../../utils/daemon-discovery.js';
+import { listOnlineDaemons, readDaemonDiscovery } from '../../utils/daemon-discovery.js';
 import { fetchDaemonIpc } from '../../core/daemon-ipc-auth.js';
 import { recordObservedBots, listObservedBots } from '../../services/observed-bots-store.js';
 import type { V3GateCardHandlerDeps } from './v3-gate-card-handler.js';
@@ -190,6 +180,7 @@ import { sessionReasoningControl, updateCodexAppEffort, updateCodexCliEffort, to
 import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.js';
 import {
   authorizePersonalSubstituteOwnerDmCardAction,
+  currentPersonalSubstituteOwnerDmTurnId,
   PERSONAL_SUBSTITUTE_OWNER_DM_ACTION_MARKER,
 } from '../../core/personal-substitute-owner-dm-card.js';
 import { cancelQuotaFallbackChainSwitch } from '../../core/quota-fallback-switch-cancel.js';
@@ -222,11 +213,13 @@ import { activeSessionKey, sessionKey, sessionAnchorId, runtimeSessionAnchorId, 
 import type { DaemonSession } from '../../core/types.js';
 import { readPrincipalLaneTurnBinding } from '../../core/principal-lane-turn.js';
 import { buildTerminalUrl, platformTerminalReadEntryActive } from '../../core/terminal-url.js';
+import { ownerDmCardTerminalUrlFor, personalOwnerDmSsoTerminalUrl } from '../../core/owner-dm-terminal-url.js';
 import { nativeSessionWebLink } from '../../core/native-session-web.js';
 import { sendableCardLink } from './local-address-context.js';
 import type { ProjectInfo } from '../../services/project-scanner.js';
 import { createRepoWorktree, isValidBranchName, readWorktreeCurrentBranch, removeRepoWorktree, restoreDeletedWorktree, dirSuffixForBranch, pushWorktreeBranch, worktreeTargetPath } from '../../services/git-worktree.js';
 import { repinSessionWorkingDir } from '../../core/session-cwd.js';
+import { reportUnstartedQuestions } from '../../core/personal-substitute-start-failure.js';
 import { answerRestartWithoutWorkingDir, missingStartDir, reclaimUnstartedOpening, recoveryCardForm, workingDirRecoveryPending } from '../../core/working-dir-recovery.js';
 import { withCodexAppContext } from '../../utils/codex-app-context.js';
 import { configWriteFailureText, createSlashGroup, handleCommand, resolveBotDisabledPassthroughCommands, slashGroupReceiptText } from '../../core/command-handler.js';
@@ -273,8 +266,9 @@ import { busyCloseRefreshToast } from './close-busy-confirm.js';
 import { setSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
 import { resolveEffectiveSubstituteMode } from '../../core/personal-substitute-runtime.js';
 import { blocksAdoptRestart, cardAdoptMode, isSharedAdoptSession } from '../../core/shared-adopt.js';
-import { cancelQueuedWorkerTurn } from '../../core/worker-pool.js';
+import { cancelQueuedWorkerTurn, discardUnstartedTurns, unstartedTurnIds } from '../../core/worker-pool.js';
 import { codexAppFollowUpModeState } from '../../core/trusted-session-controller.js';
+import { GUEST_APPROVAL_ACTION } from './guest-approval-card.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────
 
@@ -311,6 +305,8 @@ export interface CardHandlerDeps {
   /** Provider-neutral external actor authorization cards. */
   externalAuthorizationCardAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
   secretaryReviewAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
+  /** Owner's answer to a guest's tool call (core/guest-guard); checks the operator itself. */
+  guestApprovalAction?: (data: CardActionData, larkAppId: string) => unknown;
   /** 授权成功后重放之前被拦截的消息，让用户无需再 @ 一遍。 */
   replayGrantedMessage?: (data: any, larkAppId: string) => void;
   /** Durable/awaitable bot-round held message replay (primary enqueues into Durable Inbox; standalone awaits processMessageEvent and returns explicit admission outcome). */
@@ -1804,7 +1800,7 @@ export async function commitRepoSelection(
           dirLabel,
           current.chatType,
           current.scope,
-          { source: 'ordinary-feishu' },
+          { source: 'ordinary-feishu', replaces: oldSession },
         );
         current.session = session;
         current.lastUserPrompt = undefined;
@@ -1954,7 +1950,10 @@ export async function runAutoWorktreeCommit(deps: {
   targetSubdir?: string;
   prepareTurn?: (ds: DaemonSession, turnId: string) => Promise<void> | undefined;
 }): Promise<void> {
-  const { ds, anchor, larkAppId, baseDir, title, prompt, operatorOpenId, activeSessions, notify, prepareTurn, force, worktreePath, branch, reuseExisting, targetSubdir } = deps;
+  const { ds, anchor, larkAppId, baseDir, title, prompt, operatorOpenId, activeSessions, prepareTurn, force, worktreePath, branch, reuseExisting, targetSubdir } = deps;
+  // A substitute whose Bot is not in the chat cannot post there.
+  const unattended = ds.session.substitutePersonalBridge === true;
+  const notify = unattended ? () => undefined : deps.notify;
   ds.worktreeCreating = true;
   // #4961: decide the audience privacy posture ONCE for this commit. Group/topic
   // chats are public regardless of the operator; a private chat keeps raw
@@ -2104,7 +2103,7 @@ export async function runAutoWorktreeCommit(deps: {
       ds.session.autoWorktreeFallbackDir = baseDir;
       sessionStore.updateSession(ds.session);
     }
-    await runDetachedBotTurnAdmission(larkAppId, () => commitRepoSelection(
+    const committed = await runDetachedBotTurnAdmission(larkAppId, () => commitRepoSelection(
       {
         ds, rootId: anchor, larkAppId, operatorOpenId, activeSessions,
         // Never reached under suppressConfirmReply for a pendingRepo session.
@@ -2115,7 +2114,27 @@ export async function runAutoWorktreeCommit(deps: {
       pathBasename(targetDir),
       { suppressConfirmReply: true },
     ));
+    if (unattended && !committed && ds.pendingRepo) throw new Error('CLI start was refused');
   } catch (e) {
+    if (unattended && ds.pendingRepo && ds.session.status === 'active') {
+      // Nobody in that chat can pick another directory. Waiting here would
+      // swallow every later question, so close the session: the next question
+      // starts over with a worktree of its own.
+      logger.error(`[${tag(ds)}] auto-worktree start failed, session closed: ${e instanceof Error ? e.message : String(e)}`);
+      // Once closed, these never run again, whether or not clearing them was saved.
+      const unstarted = unstartedTurnIds(ds);
+      discardUnstartedTurns(ds);
+      ds.pendingRepo = false;
+      const key = activeSessionKey(ds);
+      if (activeSessions.get(key) === ds) activeSessions.delete(key);
+      try { sessionStore.closeSession(ds.session.sessionId); } catch { /* already closed */ }
+      publishClosedSessionPatch(
+        ds.session.sessionId,
+        ds.session.closedAt ? Date.parse(ds.session.closedAt) : undefined,
+      );
+      reportUnstartedQuestions(ds, unstarted, e);
+      return;
+    }
     if (e instanceof AutoWorktreeFailClosedError) {
       // Fail-closed: the spawn would run under the LOCAL oncall file sandbox
       // and the auto-worktree could not be created. Starting in the real
@@ -2365,8 +2384,13 @@ export async function runAutoWorktreeCommit(deps: {
  * exact "显示 0、实际没清" symptom this fix exists to kill — just triggered by
  * "the daemon holding the zombies failed" instead of "the first daemon had none".
  */
-async function sweepHostOverload(mode: 'clean_stopped' | 'suspend_idle'): Promise<number> {
-  const daemons = listOnlineDaemons();
+async function sweepHostOverload(mode: 'clean_stopped' | 'suspend_idle'): Promise<{ affected: number; skipped: number }> {
+  const discovery = readDaemonDiscovery();
+  const daemons = discovery.online;
+  // Stuck daemons would only hang the sweep, but the caller must know about them:
+  // they are in the counts, so their sessions are still waiting to be swept.
+  // An older unresolved descriptor is never contacted, but is just as incomplete.
+  const skipped = discovery.unresponsive.length + discovery.unresolved.length;
   if (daemons.length === 0) throw new Error(`sweep ${mode}: no online daemon`);
 
   const postSweep = async (d: { ipcPort: number; larkAppId: string }): Promise<number | null> => {
@@ -2394,29 +2418,46 @@ async function sweepHostOverload(mode: 'clean_stopped' | 'suspend_idle'): Promis
   if (failed > 0) {
     throw new Error(`sweep ${mode}: ${failed}/${daemons.length} daemon(s) did not ack — retriable`);
   }
-  return results.reduce((sum: number, n) => sum + (n ?? 0), 0);
+  return { affected: results.reduce((sum: number, n) => sum + (n ?? 0), 0), skipped };
 }
+
+/** Long enough for a busy daemon, short enough not to hold up the alert. */
+const OVERLOAD_COUNT_TIMEOUT_MS = 3_000;
 
 /**
  * Machine-wide counts for the overload alert preview. Each daemon reports its
  * bot-scoped stopped sessions and its own live workers, so both fields must be
- * summed. Best-effort: an unreachable daemon just contributes 0.
+ * summed. Best-effort: a daemon that does not answer in time, or an old live
+ * descriptor that cannot safely be contacted, is counted in `failedDaemons`,
+ * because on an overloaded host "no answer" is common and must not read as
+ * "0 sessions".
  */
-export async function countHostOverload(): Promise<{ stopped: number; idle: number }> {
-  const daemons = listOnlineDaemons();
-  let stopped = 0;
-  let idle = 0;
-  await Promise.all(daemons.map(async (d) => {
+export async function countHostOverload(): Promise<Required<OverloadSessionCounts>> {
+  const discovery = readDaemonDiscovery();
+  const daemons = [...discovery.online, ...discovery.unresponsive];
+  const answers = await Promise.all(daemons.map(async (d) => {
     try {
-      const res = await fetchDaemonIpc(d.ipcPort, '/api/host-overload/counts', { method: 'GET' });
-      const body: any = await res.json().catch(() => ({}));
-      if (res.ok && body?.ok) {
-        if (typeof body.stopped === 'number') stopped += body.stopped;
-        if (typeof body.idle === 'number') idle += body.idle;
+      const res = await fetchDaemonIpc(d.ipcPort, '/api/host-overload/counts', {
+        method: 'GET',
+        signal: AbortSignal.timeout(OVERLOAD_COUNT_TIMEOUT_MS),
+      });
+      const body: any = await res.json();
+      if (res.ok && body?.ok && typeof body.stopped === 'number' && typeof body.idle === 'number') {
+        return { stopped: body.stopped as number, idle: body.idle as number };
       }
-    } catch { /* unreachable daemon contributes 0 */ }
+      logger.warn(`[overload-count] daemon ${d.larkAppId} returned ${res.status}`);
+    } catch (err) {
+      logger.warn(`[overload-count] daemon ${d.larkAppId} did not answer: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return undefined;
   }));
-  return { stopped, idle };
+  const ok = answers.filter(a => a !== undefined);
+  return {
+    stopped: ok.reduce((sum, a) => sum + a.stopped, 0),
+    idle: ok.reduce((sum, a) => sum + a.idle, 0),
+    failedDaemons: daemons.length - ok.length + discovery.unresolved.length,
+    totalDaemons: daemons.length + discovery.unresolved.length,
+  };
 }
 
 /** Resolve a card's actual visible placement from Lark, not action.value
@@ -2612,6 +2653,7 @@ function cardClickTurnToastKey(reason: string): string {
     case 'handled': return 'card.click_turn.handled';
     case 'principal_lane': return 'card.click_turn.principal_lane';
     case 'cross_principal': return 'card.click_turn.cross_principal';
+    case 'owner_session': return 'card.click_turn.owner_session';
     case 'assistant_group': return 'card.click_turn.assistant_group';
     default: return 'card.click_turn.rejected';
   }
@@ -2784,6 +2826,27 @@ export function noteCardStopBeforeAdmission(
   return cancelQuotaFallbackChainSwitch(ds, { worker: ds.worker });
 }
 
+export function parseOncallImprovementDecision(value: any): {
+  proposalId: string;
+  version: string;
+  decision: 'approve' | 'reject';
+  includeWikiNotes?: boolean;
+  selected?: string[];
+} | undefined {
+  if (typeof value?.proposalId !== 'string' || typeof value.version !== 'string'
+    || (value.decision !== 'approve' && value.decision !== 'reject')) return undefined;
+  if (value.includeWikiNotes !== undefined && typeof value.includeWikiNotes !== 'boolean') return undefined;
+  if (value.selected !== undefined
+    && (!Array.isArray(value.selected) || !value.selected.every((id: unknown) => typeof id === 'string'))) return undefined;
+  return {
+    proposalId: value.proposalId,
+    version: value.version,
+    decision: value.decision,
+    ...(typeof value.includeWikiNotes === 'boolean' ? { includeWikiNotes: value.includeWikiNotes } : {}),
+    ...(Array.isArray(value.selected) ? { selected: value.selected as string[] } : {}),
+  };
+}
+
 export async function handleCardAction(input: unknown, deps: CardHandlerDeps, larkAppId?: string): Promise<any> {
   const data = normalizeCardActionData(input);
   logCardActionDiagnostics('handler', input, data);
@@ -2815,6 +2878,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
 
   if (value?.action === 'secretary_review' && deps.secretaryReviewAction && larkAppId) {
     return deps.secretaryReviewAction(data, larkAppId);
+  }
+  if (value?.action === GUEST_APPROVAL_ACTION && deps.guestApprovalAction && larkAppId) {
+    return deps.guestApprovalAction(data, larkAppId);
   }
   if (value?.action?.startsWith('external_actor_authorization_') && deps.externalAuthorizationCardAction && larkAppId) {
     return deps.externalAuthorizationCardAction(data, larkAppId);
@@ -2924,11 +2990,18 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (!runtime.confirmDashboardPair(operatorOpenId, cardMessageId, value.nonce)) return refused;
       return { toast: { type: 'success', content: english ? 'Dashboard verified' : 'Dashboard 已验证' } };
     }
-    if (typeof value.proposalId !== 'string' || typeof value.version !== 'string'
-      || (value.decision !== 'approve' && value.decision !== 'reject')) return refused;
-    const result = runtime.decide({ id: value.proposalId, version: value.version, owner: operatorOpenId,
-      decision: value.decision, card: { nonce: value.nonce, messageId: cardMessageId } });
+    const parsed = parseOncallImprovementDecision(value);
+    if (!parsed) return refused;
+    const outcome = runtime.decideWithOutcome({ id: parsed.proposalId, version: parsed.version, owner: operatorOpenId,
+      decision: parsed.decision,
+      ...(parsed.includeWikiNotes !== undefined ? { includeWikiNotes: parsed.includeWikiNotes } : {}),
+      ...(parsed.selected !== undefined ? { selected: parsed.selected } : {}),
+      card: { nonce: value.nonce, messageId: cardMessageId } });
+    const result = outcome.state;
     if (result === 'invalid_proposal' || result === 'superseded') return refused;
+    if (result === 'invalid_targets') {
+      return { toast: { type: 'warning', content: english ? 'Card is out of date; refresh and retry' : '卡片已过期，请刷新后重试' } };
+    }
     if (result === 'wiki_notes_confirmation_required') {
       return {
         toast: {
@@ -2936,6 +3009,15 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           content: english
             ? 'Review the full Wiki Markdown and approve in Dashboard'
             : '请在 Dashboard 查看完整 Wiki 笔记 Markdown 后再批准',
+        },
+      };
+    }
+    if (!outcome.changed) {
+      return {
+        toast: { type: 'warning', content: english ? 'This proposal was already handled' : '提案已处理，无需重复操作' },
+        afterAck: async () => {
+          if (result === 'approved') runtime.processApplies();
+          await runtime.refreshCard(parsed.proposalId);
         },
       };
     }
@@ -3068,134 +3150,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return { toast: { type: 'error', content: '预览动作处理失败' } };
     }
   }
-  // ─── 机器过载告警卡动作（overload_clean_stopped / overload_suspend_idle / noop）──
-  // 不绑 session。owner 强闸门 + nonce 一次性核销（每按钮各一次，防重复点/超时重投/旧卡）。
-  // 点完不替换成死卡：重建同一张卡，把点过的按钮标 done+数量并 disabled，另一个仍可点。
-  if (value?.action === OVERLOAD_ACTION_NOOP) {
-    // 已完成的按钮（disabled 兜底）——个别客户端仍会回调，给个 toast 不做任何事。
-    return { toast: { type: 'info', content: '该操作已执行过' } };
-  }
-  if (value?.action && (value.action === OVERLOAD_ACTION_CLEAN_STOPPED || value.action === OVERLOAD_ACTION_SUSPEND_IDLE) && larkAppId) {
-    const owner = getOwnerOpenId(larkAppId);
-    if (!operatorOpenId || operatorOpenId !== owner) {
-      logger.info(`Overload action "${value.action}" blocked for non-owner: ${operatorOpenId}`);
-      return { toast: { type: 'error', content: '仅 owner 可操作' } };
-    }
-    // Parse the card state carried on the button. Missing/corrupt → treat as a
-    // stale card (daemon restart drops the nonce too).
-    let st: OverloadCardState;
-    try { st = JSON.parse(value.st ?? ''); } catch { return JSON.parse(buildOverloadExpiredCard()); }
-    if (!st?.nonce) return JSON.parse(buildOverloadExpiredCard());
-    // One-shot per (nonce, action): the OTHER button on the same card stays
-    // clickable (different action), but this button can't re-fire.
-    if (!claimOverloadNonce(st.nonce, value.action)) {
-      return JSON.parse(buildOverloadExpiredCard('这个按钮已点过，或该告警卡已过期。'));
-    }
-    const mode = value.action === OVERLOAD_ACTION_CLEAN_STOPPED ? 'clean_stopped' : 'suspend_idle';
-    let affected: number;
-    try {
-      affected = await sweepHostOverload(mode);
-    } catch (err) {
-      logger.warn(`[overload] ${value.action} failed: ${err instanceof Error ? err.message : String(err)}`);
-      // Only the destructive sweep is guarded here: roll back the claim so a
-      // transient sweep failure doesn't permanently burn the button — the owner
-      // can click it again to retry. (The post-sweep count refresh below is
-      // deliberately outside this try: once the sweep has run, its failure must
-      // not re-open the button for a second destructive run.)
-      releaseOverloadNonce(st.nonce, value.action);
-      return { toast: { type: 'error', content: '执行失败，请稍后重试或用 CLI 手动处理' } };
-    }
-    if (mode === 'clean_stopped') st.cleanedN = affected; else st.suspendedN = affected;
-    // Refresh the machine-wide candidate counts so the still-live button and
-    // the header reflect what's left after this sweep. Best-effort: the sweep
-    // already succeeded, so a count failure must not roll back the nonce.
-    try {
-      const counts = await countHostOverload();
-      st.stopped = counts.stopped;
-      st.idle = counts.idle;
-    } catch (err) {
-      logger.warn(`[overload] post-sweep count refresh failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    logger.info(`[overload] ${value.action} by owner ${operatorOpenId}: affected=${affected}, remaining stopped=${st.stopped} idle=${st.idle}`);
-    // Rebuild the SAME card: clicked button → ✓done+disabled, other → still live.
-    return JSON.parse(buildOverloadAlertCard(st));
-  }
-  // ─── 过载告警卡：重启浏览器（overload_restart_browser）────────────────────
-  // owner 强闸门 + 按 bundleId 分开的一次性 nonce 核销（可分别重启 Arc/Chrome/Edge，
-  // 各一次）。重启在本机 daemon 直接执行（浏览器就跑在本机），不跨 daemon 扇出。
-  if (value?.action === OVERLOAD_ACTION_RESTART_BROWSER && larkAppId) {
-    const owner = getOwnerOpenId(larkAppId);
-    if (!operatorOpenId || operatorOpenId !== owner) {
-      logger.info(`Overload browser-restart blocked for non-owner: ${operatorOpenId}`);
-      return { toast: { type: 'error', content: '仅 owner 可操作' } };
-    }
-    const bundleId = typeof value.bundleId === 'string' ? value.bundleId : '';
-    if (!bundleId) return { toast: { type: 'error', content: '按钮缺少 bundleId' } };
-    let st: OverloadCardState;
-    try { st = JSON.parse(value.st ?? ''); } catch { return JSON.parse(buildOverloadExpiredCard()); }
-    if (!st?.nonce) return JSON.parse(buildOverloadExpiredCard());
-    // Fail-closed against config drift: the button lives
-    // on a card that stays clickable for the nonce's 1h TTL, but the config's
-    // enabled targets can change underneath it (a target disabled via
-    // `enabled:false` or removed entirely). Before we quit a real host browser,
-    // require the bundleId to be present BOTH on this card's `st.browsers` (it
-    // was a rendered button, not a forged value) AND in the live resolved
-    // enabled targets (it's still an allowed target right now). Either miss →
-    // refuse without touching the browser, so a stale card can't kill a browser
-    // the operator has since taken off the allow-list.
-    const target = (st.browsers ?? []).find(b => b.bundleId === bundleId);
-    let liveTargets: ReturnType<typeof resolveBrowserTargets> = [];
-    try {
-      const alertCfg = (readGlobalConfig().hostOverloadAlert ?? {}) as { browserRestartTargets?: unknown };
-      liveTargets = resolveBrowserTargets(alertCfg.browserRestartTargets);
-    } catch { /* resolver is pure over config; treat a throw as "no live targets" → fail-closed below */ }
-    const liveTarget = liveTargets.find(t => t.bundleId === bundleId);
-    if (!target || !liveTarget) {
-      logger.info(`[overload] restart browser refused (config drift): bundleId=${bundleId} onCard=${!!target} liveEnabled=${!!liveTarget}`);
-      return JSON.parse(buildOverloadExpiredCard('该浏览器的重启配置已变更或卡片已过期，未执行。'));
-    }
-    const label = target.label ?? liveTarget.label ?? bundleId;
-    // One-shot per (nonce, bundleId): each browser button burns its own claim so
-    // the owner can bounce several browsers on one card, but none twice.
-    const claimKey = `${OVERLOAD_ACTION_RESTART_BROWSER}:${bundleId}`;
-    if (!claimOverloadNonce(st.nonce, claimKey)) {
-      return JSON.parse(buildOverloadExpiredCard('这个按钮已点过，或该告警卡已过期。'));
-    }
-    const openArgs = liveTarget.openArgs;
-    let result;
-    try {
-      result = await restartBrowser({ bundleId, ...(openArgs ? { openArgs } : {}) });
-    } catch (err) {
-      logger.warn(`[overload] restart browser ${label} threw: ${err instanceof Error ? err.message : String(err)}`);
-      releaseOverloadNonce(st.nonce, claimKey);
-      // Return a VISIBLE card, not a toast: the handler can
-      // run up to ~12s (quit-wait), which exceeds the 2.5s card-ACK window — a
-      // toast-only result after that ACK is silently dropped by the dispatcher.
-      // buildOverloadBrowserFailureCard renders a patchable card carrying the
-      // rebuilt alert `st`, so the owner actually sees the failure + can retry.
-      return JSON.parse(buildOverloadBrowserFailureCard(st, label, '重启失败，请稍后重试'));
-    }
-    if (!result.ok) {
-      // Quit never happened (e.g. unsaved-changes dialog) — nothing was killed;
-      // release the claim so the owner can retry after handling the dialog. Same
-      // reasoning as above: deliver via a patchable card, never a toast.
-      logger.warn(`[overload] restart browser ${label} not ok: ${result.error ?? 'unknown'}`);
-      releaseOverloadNonce(st.nonce, claimKey);
-      return JSON.parse(buildOverloadBrowserFailureCard(st, label, result.error ?? '重启失败'));
-    }
-    if (!result.relaunched) {
-      // Quit succeeded but relaunch failed: the browser is
-      // now DOWN, not restarted. Do NOT mark it「✓已重启」and do NOT burn the
-      // claim — release it so the owner can retry the reopen. Report the true
-      // state (已退出未重开) on a patchable card.
-      logger.warn(`[overload] browser ${label} quit but relaunch failed: ${result.error ?? 'unknown'}`);
-      releaseOverloadNonce(st.nonce, claimKey);
-      return JSON.parse(buildOverloadBrowserFailureCard(st, label, `已退出但重开失败：${result.error ?? '未知错误'}。可再点一次重试重开`));
-    }
-    // Mark this browser done on the card (button → ✓已重启, disabled).
-    st.restartedBrowsers = [...new Set([...(st.restartedBrowsers ?? []), bundleId])];
-    logger.info(`[overload] browser ${label} restarted by owner ${operatorOpenId} (relaunched=${result.relaunched})`);
-    return JSON.parse(buildOverloadAlertCard(st));
+  // ─── 机器过载告警卡（overload_*）───────────────────────────────────────────
+  // 不绑 session。owner 闸门、nonce 一次性核销、卡片状态合并都在 overload-card-actions 里。
+  if (value && isOverloadCardAction(value.action) && larkAppId) {
+    return handleOverloadCardAction(
+      { value, larkAppId, operatorOpenId, messageId: cardMessageId },
+      { countSessions: countHostOverload, sweepSessions: sweepHostOverload },
+    );
   }
   if (value?.action === CLI_RUNTIME_UPGRADE_ACTION && larkAppId) {
     return handleCliRuntimeUpgradeClick({
@@ -3815,7 +3776,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           'stale_next_step', 'expired', 'blocked', 'not_allowed', 'grant_blocked',
           'chat_mismatch', 'quota_denied', 'session_not_found', 'working_dir_mismatch',
           'working_dir_required', 'working_dir_missing', 'chat_type_mismatch',
-          'principal_lane', 'cross_principal', 'assistant_group',
+          'principal_lane', 'cross_principal', 'owner_session', 'assistant_group',
         ]);
         const failureReason = failed && result && typeof result === 'object' && 'reason' in result
           ? String(result.reason) : undefined;
@@ -6074,7 +6035,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           // Anything that a reload would break leaves it saved for next launch.
           if (!ds.worker || ds.worker.killed) return 'claude_saved' as const;
           if (!sessionReasoningControl(ds)?.pending) return 'claude_unchanged' as const;
-          if ((ds.backgroundTaskCount ?? 0) > 0) return 'claude_saved_background' as const;
+          // A reload would kill live background work too, including a bounded
+          // Monitor held via the zero-count cotHold channel.
+          if (hasBackgroundActivity(ds)) return 'claude_saved_background' as const;
           if (!ds.session.cliSessionId || isSessionRestartInFlight(ds) || missingStartDir(ds)) return 'claude_saved' as const;
           // A command typed a moment ago (or a passthrough cascade) has not
           // settled yet: a reload now would cut it off.
@@ -6604,13 +6567,23 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
                   staleCardId,
                   (cardJson, uuid) => sessionReply(rootId, cardJson, 'interactive', undefined, uuid ? { uuid } : undefined),
                 );
-                if (reconciled.status !== 'committed') return;
+                // A real lifecycle race still owns silence. A preserved owner-DM
+                // card instead means resumeSession already succeeded: acknowledge
+                // that recovery without claiming a public repost or withdrawal.
+                if (reconciled.status === 'superseded') return;
                 if (resumeMsg) {
                   await deliverEphemeralOrReply(resumedDs, operatorOpenId, resumeMsg, 'text', () => sessionReply(rootId, resumeMsg));
                 }
                 // 日志措辞要反映是否真的发了文本回执：仅普通恢复且开关开启时 resumeMsg
                 // 为 undefined（静默）；默认回执、新会话提醒、远端进度仍会发文本。
                 const receiptSuffix = resumeMsg ? ' + text' : '';
+                if (reconciled.status === 'preserved') {
+                  logger.info(
+                    `[${targetSessionId.substring(0, 8)}] Resumed via card button `
+                    + `(owner-DM card preserved after identity conflict${receiptSuffix})`,
+                  );
+                  return;
+                }
                 logger.info(
                   `[${targetSessionId.substring(0, 8)}] Resumed via card button `
                   + (reconciled.reposted
@@ -6791,7 +6764,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
 
       let cardJson: string | undefined;
       if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL && workerHasInitialized(ds)) {
-        const readUrl = liveReadableTerminalUrlFor(ds);
+        const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
         const cardTitle = resolveStreamingCardTitle(
           ds.session,
           ds.currentTurnTitle,
@@ -7408,13 +7381,15 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const locDs = localeForBot(ds.larkAppId);
       const native = nativeSessionWebLink(ds);
       if (authorizedPersonalOwnerDmAction) {
-        const turnId = ds.streamCardDisplayTarget?.turnId ?? ds.currentTurnId;
-        const ssoUrl = !native && !ds.riffAccessUrl && sessionSupportsWebTerminal(ds)
-          && platformTerminalReadEntryActive() && turnId
-          && ds.session.replyTargets?.[turnId]?.substituteOwnerPolicy?.personalOwner?.unionId
-          ? buildPlatformDashboardLoginUrl(
-              `/s/${encodeURIComponent(ds.session.sessionId)}?twinTurn=${encodeURIComponent(turnId)}`,
-            )
+        const turnId = ds.streamCardDisplayTarget?.turnId ?? ds.currentTurnId
+          ?? currentPersonalSubstituteOwnerDmTurnId(ds);
+        // Strict SSO-only resolver: this legacy callback cannot fall back to a
+        // bearer URL. It also needs the same session-level route witness as a
+        // frozen card; otherwise reply "not ready" instead of issuing a link to
+        // the proxy's NOT FOUND page. New owner-DM cards hide this entry when
+        // either SSO or readiness is unavailable.
+        const ssoUrl = readableTerminalUrlFor(ds)
+          ? personalOwnerDmSsoTerminalUrl(ds, turnId)
           : undefined;
         if (ssoUrl) {
           const cardJson = JSON.stringify({
@@ -7615,7 +7590,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         opts: { canReceiveFreshFrame: boolean; serviceTierBadge: string | undefined; idleLabel: ReturnType<typeof streamCardLabel> },
       ): { cardJson: string; unavailable: boolean } => {
         const effectiveCliId = sessionCliId(ds);
-        const readUrl = liveReadableTerminalUrlFor(ds);
+        const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
         const turnTitle = resolveStreamingCardTitle(
           ds.session,
           ds.currentTurnTitle,
@@ -7925,7 +7900,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // fresh screenshot PATCH (~1s).
       if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL && workerHasInitialized(ds)) {
         const effectiveCliId = sessionCliId(ds);
-        const readUrl = liveReadableTerminalUrlFor(ds);
+        const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
         const turnTitle = resolveStreamingCardTitle(
           ds.session,
           ds.currentTurnTitle,
@@ -8128,7 +8103,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // 唯一差异是 status 参数传 'interrupted' 而非 ds.lastScreenStatus。
       if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL && workerHasInitialized(ds)) {
         const effectiveCliId = sessionCliId(ds);
-        const readUrl = liveReadableTerminalUrlFor(ds);
+        const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
         const turnTitle = resolveStreamingCardTitle(
           ds.session,
           ds.currentTurnTitle,
@@ -8200,7 +8175,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // Defense-in-depth: the router already refuses raw passthrough for CLIs with
       // no raw input surface (resolvePassthroughCommands returns an empty set), but
       // this button path previously had NO cliId gate at all — which is exactly how a
-      // builder-side gate that hand-wrote a single cliId let mira/mir/dsh/ebsd grow a
+      // builder-side gate that hand-wrote a single cliId let dsh/ebsd grow a
       // button whose /compact gets dropped as non-frame input or, worse, delivered to
       // the model as an ordinary user message. Refuse here too, so the button path can
       // never reopen a channel the router deliberately closed.
@@ -8730,7 +8705,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       }
       if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL && workerHasInitialized(ds)) {
         const effectiveCliId = sessionCliId(ds);
-        const readUrl = liveReadableTerminalUrlFor(ds);
+        const readUrl = ownerDmCardTerminalUrlFor(ds, liveReadableTerminalUrlFor(ds));
         const turnTitle = resolveStreamingCardTitle(
           ds.session,
           ds.currentTurnTitle,

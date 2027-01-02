@@ -8069,10 +8069,12 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
           : tr('botDefaults.oncallV2FeishuTotal', { count: proposal.edits.length })}</p>
         {proposal.state === 'pending' && <div className="oncall-v2-preview-actions" aria-hidden="true">
           {wikiOnly ? <>
-            <span>{tr('botDefaults.oncallV2FeishuViewFullMarkdown')}</span>
+            <span>{tr('botDefaults.oncallV2ApplyWikiNotes')}</span>
             <span>{tr('botDefaults.oncallV2Reject')}</span>
           </> : hasWikiNotes ? <>
             <span>{tr('botDefaults.oncallV2ApplyChangesOnly')}</span>
+            <span>{tr('botDefaults.oncallV2ApplyWikiNotesOnly')}</span>
+            <span>{tr('botDefaults.oncallV2ApplyChangesAndWiki')}</span>
             <span>{tr('botDefaults.oncallV2Reject')}</span>
           </> : <>
             <span>{tr('botDefaults.oncallV2ApplyAll')}</span>
@@ -11035,7 +11037,7 @@ export function CardBehaviorSection(props: {
   const [footerPrefs, setFooterPrefs] = useState(() => normalizeReplyFooter(bot));
   const [footerTemplateDraft, setFooterTemplateDraft] = useState(() => bot.replyFooterTemplate ?? '');
   const [showTiming, setShowTiming] = useState(bot.showReplyTiming === true);
-  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterTokens, bot.replyFooterCost, bot.replyFooterTemplate, bot.replyFooterRecipients, bot.replyFooterSession, bot.replyFooterContextSharing, bot.replyFooterVoice, bot.replyFooterCompact, bot.showReplyTiming]);
+  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterTokens, bot.replyFooterQuotaRemaining, bot.replyFooterQuotaReset, bot.replyFooterCost, bot.replyFooterTemplate, bot.replyFooterRecipients, bot.replyFooterSession, bot.replyFooterContextSharing, bot.replyFooterVoice, bot.replyFooterCompact, bot.showReplyTiming]);
   // Sync the template draft only when the *saved* template changes. Keeping it
   // out of the boolean refresh effect preserves an unsaved draft when another
   // footer toggle is saved and the row is refreshed.
@@ -11722,7 +11724,7 @@ export function CardBehaviorSection(props: {
             {REPLY_FOOTER_KEYS.filter(key=>supports(key)).map(key => (
               <ToggleRow key={key} dataAction={`toggle-${key}`}
                 title={key === 'replyFooterRecipients' ? tr(copy.footerRecipientsTitle) : key === 'replyFooterModel' ? tr(copy.footerModelTitle) : tr(`botDefaults.${key}`)} checked={footerPrefs[key] ?? REPLY_FOOTER_DEFAULTS[key]}
-                help={key === 'replyFooterConsole' ? tr('botDefaults.replyFooterConsoleHelp') : key === 'replyFooterEffortSource' ? tr('botDefaults.replyFooterEffortSourceHelp') : key === 'replyFooterTokens' ? tr('botDefaults.replyFooterTokensHelp') : key === 'replyFooterCompact' ? tr('botDefaults.replyFooterCompactHelp') : key === 'replyFooterContextSharing' ? tr('botDefaults.replyFooterContextSharingHelp') : undefined}
+                help={key === 'replyFooterConsole' ? tr('botDefaults.replyFooterConsoleHelp') : key === 'replyFooterEffortSource' ? tr('botDefaults.replyFooterEffortSourceHelp') : key === 'replyFooterTokens' ? tr('botDefaults.replyFooterTokensHelp') : key === 'replyFooterQuotaRemaining' ? tr('botDefaults.replyFooterQuotaRemainingHelp') : key === 'replyFooterQuotaReset' ? tr('botDefaults.replyFooterQuotaResetHelp') : key === 'replyFooterCompact' ? tr('botDefaults.replyFooterCompactHelp') : key === 'replyFooterContextSharing' ? tr('botDefaults.replyFooterContextSharingHelp') : undefined}
                 disabled={busy !== null}
                 onChange={checked => {
                   const previous = footerPrefs;

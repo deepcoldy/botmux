@@ -95,7 +95,7 @@ export const SLASH_COMMAND_SHAPE = /^\/[a-z0-9][a-z0-9:_-]*$/;
  * requires every user message to pass through its service-user envelope and
  * structured turn ledger. Raw passthrough (a literal `/compact\n` written to the
  * PTY) bypasses that framing entirely: dsh's runner logs `ignoring non-frame
- * input` and drops it, while mira/mir enqueue the line as an ordinary USER
+ * input` and drops it, while runner CLIs enqueue the line as an ordinary USER
  * MESSAGE and burn a turn asking the model about it.
  *
  * Riff has no local CLI: RiffBackend turns every write into a remote task
@@ -122,7 +122,7 @@ export const SLASH_COMMAND_SHAPE = /^\/[a-z0-9][a-z0-9:_-]*$/;
  * left 11 PTY quick-action buttons that silently did nothing. Any gate deciding
  * "can this CLI receive typed input" must call the predicate below, never
  * hand-write a member of this set. */
-const NO_RAW_PASSTHROUGH_CLI_IDS: ReadonlySet<string> = new Set(['codex-app', 'mira', 'mir', 'dsh', 'dsh-web', 'ebsd', 'minimax', 'atomcode', 'qodercli', 'riff', 'onlyloops', 'linbo', 'arkloop']);
+const NO_RAW_PASSTHROUGH_CLI_IDS: ReadonlySet<string> = new Set(['codex-app', 'dsh', 'dsh-web', 'ebsd', 'minimax', 'atomcode', 'qodercli', 'riff', 'onlyloops', 'linbo', 'arkloop']);
 
 /**
  * True for a CLI with no raw-passthrough surface (see

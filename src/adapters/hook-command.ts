@@ -269,3 +269,25 @@ export function cursorUsageHookCommand(platform: NodeJS.Platform = process.platf
     ? `if defined BOTMUX_SESSION_ID if defined SESSION_DATA_DIR ${command}`
     : `[ -z "$BOTMUX_SESSION_ID" ] || [ -z "$SESSION_DATA_DIR" ] || ${command}`;
 }
+
+/**
+ * Pre-tool hook of a guarded guest session → `botmux guest-guard <format>`.
+ * Most CLIs run the tool when a hook crashes or cannot be started, but they
+ * refuse it on exit status 2, so any failure is turned into that. Antigravity
+ * (1.6.4) runs the tool on every failing exit status, whatever was printed, and
+ * only obeys a refusal printed by a hook that succeeds.
+ */
+export function guestGuardHookCommand(format: 'pre-tool-use' | 'antigravity', scope: 'session' | 'user-file'): string {
+  const command = botmuxShellCommand(['guest-guard', format, ...(scope === 'user-file' ? ['if-guarded'] : [])], undefined, undefined, undefined, 'standalone-entry');
+  const refuse = format === 'antigravity'
+    ? `echo '{"decision":"deny","reason":"Botmux guest guard could not check this call, so it was not run."}'`
+    : 'exit 2';
+  // Sessions outside Botmux must not notice a hook in a user-wide file, not even
+  // after Botmux was removed.
+  return scope === 'session' ? `${command} || ${refuse}` : `[ -z "$BOTMUX_GUEST_GUARD" ] || ${command} || ${refuse}`;
+}
+
+/** The same check for CLIs whose hook is JavaScript: they run it themselves. */
+export function guestGuardHookCommandParts(): { cmd: string; args: string[] } {
+  return botmuxInvocation(['guest-guard', 'plain'], undefined, undefined, undefined, 'standalone-entry');
+}

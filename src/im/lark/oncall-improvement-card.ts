@@ -57,12 +57,30 @@ export function droppedEditsSummary(dropped: ImprovementProposal['dropped'], eng
 export function buildOncallImprovementCard(proposal: ImprovementProposal, english: boolean, dashboardUrl?: string): string {
   const v = proposal.coverage;
   const refs = new Map(proposal.evidence.map(ref => [ref.id, ref]));
-  const items = proposal.edits.map(edit => {
+  const state = proposal.state;
+  const wikiInbox = proposal.wikiInbox;
+  const noteCount = proposal.wikiNotes?.length ?? 0;
+  // Approved/terminal cards only show edits that were actually selected for
+  // applying; a Wiki-only approval stores selected: [] and leaves role/skill
+  // files untouched.
+  const selectionScoped = state === 'approved' || state === 'applied'
+    || state === 'applying' || state === 'rolled_back';
+  const selectedIds = proposal.selected;
+  const appliedEdits = selectionScoped && selectedIds
+    ? proposal.edits.filter(edit => selectedIds.includes(edit.targetId))
+    : proposal.edits;
+  const unappliedEditCount = proposal.edits.length - appliedEdits.length;
+  const evidenceLocator = (ref: EvidenceRef | undefined, fallback: string): string => {
+    if (ref?.messageId) return ref.messageId;
+    if (!ref?.sessionId) return fallback;
+    return ref.turnIndex === undefined ? ref.sessionId : `${ref.sessionId} · #${ref.turnIndex + 1}`;
+  };
+  const items = appliedEdits.map(edit => {
     const label = edit.target.kind === 'role' ? (english ? 'Default role' : '默认角色') : basename(dirname(edit.target.path)) + '/SKILL.md';
     const references = edit.evidenceIds.map(id => {
       const ref = refs.get(id);
       const link = ref && improvementEvidenceLink(ref);
-      const locator = ref?.messageId ?? (ref?.sessionId ? `${ref.sessionId} · #${(ref.turnIndex ?? 0) + 1}` : id);
+      const locator = evidenceLocator(ref, id);
       return link ? `[${markdown(locator)}](${link})` : markdown(locator);
     });
     const diff = edit.diff.slice(0, 260);
@@ -73,22 +91,58 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
     const references = note.evidenceIds.map(id => {
       const ref = refs.get(id);
       const link = ref && improvementEvidenceLink(ref);
-      const locator = ref?.messageId ?? (ref?.sessionId ? `${ref.sessionId} · #${(ref.turnIndex ?? 0) + 1}` : id);
+      const locator = evidenceLocator(ref, id);
       return link ? `[${markdown(locator)}](${link})` : markdown(locator);
     });
     const preview = note.body.slice(0, 220);
     return `**${markdown(label)} · ${markdown(note.entity)}**\n${markdown(note.title)}\n${references.join(' · ')}\n${markdown(preview)}${note.body.length > preview.length ? '…' : ''}`;
   });
-  const noteCount = proposal.wikiNotes?.length ?? 0;
-  const wikiInbox = proposal.wikiInbox;
-  const wikiInboxStatusLine = wikiInbox && wikiInbox.status !== 'pending'
+  const wikiInboxStatusLine = wikiInbox
     ? (english
-        ? `Wiki inbox: ${wikiInbox.status} (${wikiInbox.notes.length} note(s))${wikiInbox.error ? ` · ${wikiInbox.error}` : ''}`
-        : `Wiki 收件箱：${wikiInbox.status}（${wikiInbox.notes.length} 条笔记）${wikiInbox.error ? ` · ${wikiInbox.error}` : ''}`)
+        ? `Wiki inbox: ${wikiInbox.status === 'pending' ? 'writing' : wikiInbox.status} (${wikiInbox.notes.length} note(s))${wikiInbox.error ? ` · ${wikiInbox.error}` : ''}`
+        : `Wiki 收件箱：${wikiInbox.status === 'pending' ? '写入中' : wikiInbox.status}（${wikiInbox.notes.length} 条笔记）${wikiInbox.error ? ` · ${wikiInbox.error}` : ''}`)
     : undefined;
   const wikiOnly = noteCount > 0 && proposal.edits.length === 0;
-  const state = proposal.state;
-  const stateLabel = state === 'applied' ? (english ? 'Changes applied' : '改动已应用')
+  const wikiStatus = wikiInbox?.status;
+  const wikiNotesWritten = wikiInbox?.notes.length ?? 0;
+  // pending / missing inbox means the wiki write is still waiting (e.g. lock or
+  // authority confirmation), not that it failed or was skipped.
+  const wikiOutcome: 'none' | 'not_included' | 'applied' | 'partial' | 'pending' | 'duplicate' | 'not_written' =
+    noteCount === 0 ? 'none'
+      : proposal.includeWikiNotes !== true ? 'not_included'
+      : wikiStatus === 'applied' ? 'applied'
+      : wikiStatus === 'partial' ? 'partial'
+      : wikiStatus === 'skipped' && wikiInbox?.error === 'duplicate_fact' ? 'duplicate'
+      : wikiStatus === 'skipped' || wikiStatus === 'failed' ? 'not_written'
+      : 'pending';
+  const appliedHeadline = (() => {
+    if (proposal.edits.length === 0 && noteCount > 0) {
+      if (wikiOutcome === 'applied') return english ? 'Wiki notes applied' : 'Wiki 笔记已应用';
+      if (wikiOutcome === 'partial') return english ? `Wiki notes partially applied (${wikiNotesWritten}/${noteCount})` : `Wiki 笔记部分写入（${wikiNotesWritten}/${noteCount} 条）`;
+      if (wikiOutcome === 'duplicate') return english ? 'Wiki notes already exist; nothing new written' : 'Wiki 笔记已存在，未重复写入';
+      if (wikiOutcome === 'pending') return english ? 'Writing wiki notes…' : '正在写入 Wiki 笔记…';
+      return english ? 'Wiki notes not written' : 'Wiki 笔记未写入';
+    }
+    if (appliedEdits.length === 0 && noteCount > 0) {
+      if (wikiOutcome === 'applied') return english ? 'Wiki notes applied only (edits not applied)' : '仅应用了 Wiki 笔记（改动未应用）';
+      if (wikiOutcome === 'partial') return english ? `Wiki notes partially applied only (${wikiNotesWritten}/${noteCount}; edits not applied)` : `仅部分写入 Wiki 笔记（${wikiNotesWritten}/${noteCount} 条，改动未应用）`;
+      if (wikiOutcome === 'duplicate') return english ? 'Wiki notes already exist (edits not applied)' : 'Wiki 笔记已存在（改动未应用）';
+      if (wikiOutcome === 'pending') return english ? 'Writing wiki notes (edits not applied)…' : '正在写入 Wiki 笔记（改动未应用）…';
+      return english ? 'Edits not applied; wiki notes not written' : '改动未应用，Wiki 笔记未写入';
+    }
+    if (appliedEdits.length > 0 && noteCount > 0) {
+      if (wikiOutcome === 'applied') return english ? 'Changes and wiki notes applied' : '改动和 Wiki 笔记已应用';
+      if (wikiOutcome === 'partial') return english ? `Changes applied; wiki notes partially applied (${wikiNotesWritten}/${noteCount})` : `改动已应用，Wiki 笔记部分写入（${wikiNotesWritten}/${noteCount} 条）`;
+      if (wikiOutcome === 'duplicate') return english ? 'Changes applied; wiki notes already exist' : '改动已应用，Wiki 笔记已存在';
+      if (wikiOutcome === 'pending') return english ? 'Changes applied; writing wiki notes…' : '改动已应用，正在写入 Wiki 笔记…';
+      return english ? 'Changes applied (wiki notes not written)' : '改动已应用（Wiki 笔记未写入）';
+    }
+    return english ? 'Changes applied' : '改动已应用';
+  })();
+  const stateLabel = state === 'applied' ? appliedHeadline
+    : state === 'approved' ? (english ? 'Approved; waiting to apply' : '已批准，等待应用')
+    : state === 'applying' ? (english ? 'Applying…' : '正在应用…')
+    : state === 'rolling_back' ? (english ? 'Rolling back…' : '正在回滚…')
     : state === 'rejected' ? (english ? 'Proposal rejected' : '提案已忽略')
     : state === 'conflict' ? (english ? 'Files changed. Review the Dashboard.' : '文件存在冲突，请在 Dashboard 查看。')
     : state === 'rolled_back'
@@ -96,18 +150,28 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
           ? (english ? 'Role/skill changes rolled back (Wiki inbox/ notes were retained)' : '角色/技能改动已回滚（Wiki inbox/ 笔记不会自动删除）')
           : (english ? 'Changes rolled back' : '改动已回滚'))
     : (english ? 'Proposal closed. Review the Dashboard.' : '提案已关闭，请在 Dashboard 查看。');
-  const pendingDecisions: ReadonlyArray<'approve' | 'reject'> = wikiOnly ? ['reject'] : ['approve', 'reject'];
   const approveText = noteCount > 0
     ? (english ? 'Approve edits only' : '仅应用改动')
     : (english ? 'Approve all' : '应用全部');
-  const buttons = state === 'pending' ? [{
-    tag: 'action',
-    actions: pendingDecisions.map(decision => ({
-      tag: 'button', type: decision === 'approve' ? 'primary' : 'default',
-      text: { tag: 'plain_text', content: decision === 'approve' ? approveText : (english ? 'Reject' : '忽略') },
-      value: { action: ONCALL_IMPROVEMENT_ACTION, decision, proposalId: proposal.id, version: proposal.version, nonce: proposal.nonce },
-    })),
-  }] : [];
+  const decisionButton = (type: 'primary' | 'default', content: string,
+    decision: 'approve' | 'reject', includeWikiNotes?: true, selected?: string[]) => ({
+    tag: 'button', type,
+    text: { tag: 'plain_text', content },
+    value: { action: ONCALL_IMPROVEMENT_ACTION, decision, ...(includeWikiNotes ? { includeWikiNotes: true } : {}),
+      ...(selected !== undefined ? { selected } : {}),
+      proposalId: proposal.id, version: proposal.version, nonce: proposal.nonce },
+  });
+  const decisionButtons = state === 'pending' ? [
+    ...(wikiOnly
+      ? [decisionButton('primary', english ? 'Apply wiki notes' : '应用 Wiki 笔记', 'approve', true)]
+      : [decisionButton('primary', approveText, 'approve'),
+        ...(noteCount > 0 ? [
+          decisionButton('default', english ? 'Approve wiki notes only' : '仅应用 Wiki 笔记', 'approve', true, []),
+          decisionButton('default', english ? 'Approve edits + wiki notes' : '应用改动和 Wiki 笔记', 'approve', true),
+        ] : [])]),
+    decisionButton('default', english ? 'Reject' : '忽略', 'reject'),
+  ] : [];
+  const buttons = decisionButtons.length ? [{ tag: 'action', actions: decisionButtons }] : [];
   return JSON.stringify({
     config: { wide_screen_mode: true },
     header: { template: 'blue', title: { tag: 'plain_text', content: english ? 'Oncall improvement proposal' : 'Oncall 自我改进提案' } },
@@ -121,13 +185,13 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
         ? [{ tag: 'div', text: { tag: 'plain_text', content: droppedEditsSummary(proposal.dropped, english)! } }] : []),
       { tag: 'div', text: { tag: 'plain_text', content: noteCount > 0
         ? (english
-            ? `${proposal.edits.length} change(s) and ${noteCount} wiki inbox note(s). This card shows summary previews only; review the full Markdown and confirm Wiki notes in Dashboard (Bot Defaults). Wiki inbox/ notes are not deleted automatically on rollback.`
-            : `共 ${proposal.edits.length} 项改动、${noteCount} 条 Wiki 收件箱笔记。飞书卡片仅显示摘要预览，完整 Markdown 需在 Dashboard（Bot 配置页）查看并确认。Wiki inbox/ 笔记不会随回滚自动删除。`)
+            ? `${appliedEdits.length} change(s) and ${noteCount} wiki inbox note(s).${unappliedEditCount > 0 ? ` ${unappliedEditCount} change(s) were not applied.` : ''} This card shows summary previews only; view the full Markdown in Dashboard (Bot Defaults). Wiki inbox/ notes are not deleted automatically on rollback.`
+            : `共 ${appliedEdits.length} 项改动、${noteCount} 条 Wiki 收件箱笔记。${unappliedEditCount > 0 ? `另有 ${unappliedEditCount} 项改动未应用。` : ''}飞书卡片仅显示摘要预览，完整 Markdown 可在 Dashboard（Bot 配置页）查看。Wiki inbox/ 笔记不会随回滚自动删除。`)
         : (english
-            ? `${proposal.edits.length} change(s). Full diff and rollback in Bot Defaults.`
-            : `共 ${proposal.edits.length} 项改动。可在 Bot 配置页查看完整差异并回滚。`) } },
+            ? `${appliedEdits.length} change(s).${unappliedEditCount > 0 ? ` ${unappliedEditCount} change(s) were not applied.` : ''} Full diff and rollback in Bot Defaults.`
+            : `共 ${appliedEdits.length} 项改动。${unappliedEditCount > 0 ? `另有 ${unappliedEditCount} 项改动未应用。` : ''}可在 Bot 配置页查看完整差异并回滚。`) } },
       ...(dashboardUrl ? [{ tag: 'action', actions: [{
-        tag: 'button', type: wikiOnly && state === 'pending' ? 'primary' : 'default', url: dashboardUrl,
+        tag: 'button', type: 'default', url: dashboardUrl,
         text: { tag: 'plain_text', content: noteCount > 0
           ? (english ? 'View full Markdown & diff' : '查看完整 Markdown 与差异')
           : (english ? 'View full diff' : '查看完整差异') },

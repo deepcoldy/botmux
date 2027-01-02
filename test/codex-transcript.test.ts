@@ -1566,6 +1566,39 @@ describe('drainCodexRollout', () => {
     expect(failed.terminalErrorSummary).toContain('input[0].tools[0].description');
   });
 
+  it('classifies an explicit gateway compliance 409 without exposing the model list', () => {
+    const error = {
+      code: 'stream_error',
+      codex_error_info: 'internal_server_error',
+      message: 'unexpected status 409 Conflict: 当前模型因隐私合规要求不可用，请手动切换到以下一方模型（方舟部署）后继续执行：example-alpha、example-rate-limit',
+    };
+    writeFileSync(path, ev({
+      type: 'event_msg',
+      payload: { type: 'task_complete', turn_id: 'model-policy', error },
+    }));
+    const terminal = drainCodexRollout(path, 0).events.find(e => e.kind === 'assistant_final');
+    expect(terminal).toMatchObject({
+      sourceTurnId: 'model-policy',
+      terminalStatus: 'failed',
+      terminalErrorCode: 'codex_model_policy_rejected',
+    });
+    expect(terminal?.terminalErrorSummary).toBeUndefined();
+    expect(terminal?.terminalLimitKind).toBeUndefined();
+    expect(codexRolloutFailureCode(error.message)).toBe('codex_model_policy_rejected');
+    expect(codexRolloutFailureCode({ message: JSON.stringify({ error }) }))
+      .toBe('codex_model_policy_rejected');
+  });
+
+  it.each([
+    [{ message: 'unexpected status 409 Conflict: resource changed' }, 'codex_task_failed'],
+    [{ message: '工具输出 unexpected status 409 Conflict: 当前模型因隐私合规要求不可用' }, 'codex_task_failed'],
+    [{ message: '当前模型因隐私合规要求不可用' }, 'codex_task_failed'],
+    [{ message: 'unexpected status 503 Service Unavailable: 当前模型因隐私合规要求不可用' }, 'codex_upstream_error'],
+    [{ status: 429, message: 'unexpected status 409 Conflict: 当前模型因隐私合规要求不可用' }, 'codex_rate_limited'],
+  ])('keeps unrelated 409s, quoted diagnostics and explicit status codes unchanged (%j)', (error, expected) => {
+    expect(codexRolloutFailureCode(error)).toBe(expected);
+  });
+
   it.each(['model_not_found', 'model_not_available', 'model_unavailable'])(
     'distinguishes a structured %s rejection from a generic bad request',
     (code) => {

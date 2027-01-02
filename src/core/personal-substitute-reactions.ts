@@ -37,6 +37,8 @@ interface Turn extends Target {
   stopped: boolean;
   delivered: boolean;
   interrupted?: boolean;
+  /** Questions its CLI took into this turn; they get no answer of their own. */
+  folded?: Turn[];
   expiry?: NodeJS.Timeout;
 }
 
@@ -196,8 +198,8 @@ export class PersonalSubstituteReactions {
     const input = target(appId, chatId, messageId, policy);
     if (!input || this.turns.has(key(appId, chatId, input.messageId))) return;
     const reaction = this.resolveReaction(input);
-    if (!reaction.enabled) return;
     const turn = this.remember(input, reaction, sessionId, turnId);
+    if (!reaction.enabled) return;
     turn.tail = turn.tail.then(async () => {
       if (!turn.stopped) await this.issueAdd(turn, turn.reaction.processingEmoji, true);
     });
@@ -224,10 +226,13 @@ export class PersonalSubstituteReactions {
     const input = target(appId, chatId, messageId, policy);
     if (!input) return;
     const existing = this.turns.get(key(appId, chatId, input.messageId));
-    const reaction = existing?.reaction ?? this.resolveReaction(input);
-    if (!existing && !reaction.enabled) return;
-    const turn = existing ?? this.remember(input, reaction);
-    if (turn.delivered || turn.interrupted || turn.ownerOpenId !== input.ownerOpenId) return;
+    const turn = existing ?? this.remember(input, this.resolveReaction(input));
+    if (turn.ownerOpenId === input.ownerOpenId) this.settleDelivered(turn);
+  }
+
+  private settleDelivered(turn: Turn): void {
+    if (turn.delivered || turn.interrupted) return;
+    for (const member of turn.folded ?? []) this.settleDelivered(member);
     if (!turn.reaction.enabled) {
       this.stop(turn);
       turn.delivered = true;
@@ -275,6 +280,65 @@ export class PersonalSubstituteReactions {
     // awaiting sendOwner(); the delivery callback settles either delivered() or stop().
     if (turn.deliveryInFlight > 0) return;
     this.stop(turn);
+  }
+
+  /** Whether this daemon has seen the turn, finished or not. */
+  isKnown(ds: DaemonSession, turnId: string): boolean {
+    return this.findWorkerTurn(ds, turnId) !== undefined;
+  }
+
+  /** The answer of `hostTurnId`, sent already or not, is the answer of these too. */
+  fold(ds: DaemonSession, hostTurnId: string, turnIds: readonly string[]): void {
+    const host = this.findWorkerTurn(ds, hostTurnId);
+    if (!host) return;
+    host.folded = turnIds.map(turnId => this.findWorkerTurn(ds, turnId))
+      .filter((turn): turn is Turn => !!turn && turn !== host && !turn.folded);
+    if (host.delivered) for (const member of host.folded) this.settleDelivered(member);
+  }
+
+  foldedTurnIds(ds: DaemonSession, hostTurnId: string): string[] {
+    return (this.findWorkerTurn(ds, hostTurnId)?.folded ?? []).map(turn => turn.turnId ?? turn.messageId);
+  }
+
+  /** `sending` also counts an answer that is on its way out. */
+  isAnswered(ds: DaemonSession, turnId: string, sending = false): boolean {
+    const source = ds.session.replyTargets?.[turnId]?.substituteOwnerPolicy?.personalBridge?.source;
+    const turn = this.turns.get(key(ds.larkAppId, ds.chatId, source?.messageId ?? turnId));
+    return turn?.delivered === true || (sending && !!turn?.deliveryInFlight);
+  }
+
+  /** The CLI says which turn it is on. One accepted before this daemon started is
+   * not known here until then. `waiting`: the next worker is about to write it,
+   * so it is open again although the worker that took it ended. */
+  track(ds: DaemonSession, turnId: string, waiting = false): void {
+    const policy = ds.session.replyTargets?.[turnId]?.substituteOwnerPolicy;
+    const input = target(ds.larkAppId, ds.chatId, policy?.personalBridge?.source?.messageId ?? turnId, policy);
+    if (!input) return;
+    const known = this.turns.get(key(input.appId, input.chatId, input.messageId));
+    if (known && !(waiting && known.stopped && !known.delivered && !known.interrupted)) return;
+    clearTimeout(known?.expiry);
+    this.remember(input, this.resolveReaction(input), ds.session.sessionId, turnId);
+  }
+
+  /** Its CLI failed it and is given it once more. */
+  reopen(ds: DaemonSession, turnId: string): void {
+    const turn = this.findWorkerTurn(ds, turnId);
+    if (!turn) { this.track(ds, turnId); return; }
+    if (turn.delivered) return;
+    turn.stopped = false;
+    turn.interrupted = undefined;
+    clearTimeout(turn.expiry);
+    turn.expiry = setTimeout(() => this.stop(turn), 23 * 3600_000);
+    turn.expiry.unref();
+  }
+
+  /** Turns this session accepted and has not finished: neither answered, nor
+   * being answered right now, nor ended by its CLI. Read it before the worker is
+   * retired, which ends them all. */
+  unanswered(ds: DaemonSession): string[] {
+    return [...this.turns.values()]
+      .filter(turn => turn.sessionId === ds.session.sessionId && !turn.stopped && !turn.delivered && turn.deliveryInFlight === 0)
+      .map(turn => turn.turnId ?? turn.messageId);
   }
 
   endSession(sessionId: string): void {

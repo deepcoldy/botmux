@@ -88,7 +88,12 @@ async function acquireLaneBrowser(laneKey: string, own: (lane: LaneBrowser) => v
     })();
     try {
       await lane.ready;
-      return lane;
+      scenarioSignal()?.throwIfAborted();
+      if (!lane.closed && !lane.context?.isClosed?.()) return lane;
+      // A fresh context can close while its ready promise is settling. Handing
+      // that generation to createPage makes the retry fail immediately with
+      // Target closed; detach it and finish cleanup before acquiring another.
+      await closeLaneBrowser(laneKey, lane);
     } catch (error) {
       markLaneClosed(laneKey, lane);
       await lane.browser?.close().catch(() => {});

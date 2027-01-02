@@ -68,11 +68,12 @@ describe('unwrapBotmuxLaunchLayers', () => {
   });
 
   it('waits for an actual verified payload and keeps a witnessed native pane out of the JS fallback', () => {
+    const child = { argv: CLAUDE_ARGV, comm: 'claude' };
     const none = walk({ 100: { argv: ['/bin/sh'] } }, 100);
-    const legacy = walk({ 100: { argv: RELAY_ARGV, children: [150] } }, 100);
+    const legacy = walk({ 100: { argv: RELAY_ARGV, children: [150] }, 150: child }, 100);
     const unverified = walk({ 100: { argv: NATIVE_ARGV, children: [150] } }, 100);
     const missingChild = walk({ 100: { argv: NATIVE_ARGV, nativeRelayImage: true } }, 100);
-    const verified = walk({ 100: { argv: NATIVE_ARGV, children: [150], nativeRelayImage: true } }, 100);
+    const verified = walk({ 100: { argv: NATIVE_ARGV, children: [150], nativeRelayImage: true }, 150: child }, 100);
     expect(canBindDeferredRelayPayload(none, false, 1)).toBe(false);
     expect(canBindDeferredRelayPayload(legacy, false, 1)).toBe(true);
     expect(canBindDeferredRelayPayload(legacy, true, 0)).toBe(false);
@@ -91,6 +92,19 @@ describe('unwrapBotmuxLaunchLayers', () => {
       150: { argv: SCOPE_ARGV, children: [175], comm: 'sh' },
       175: { argv: CLAUDE_ARGV, comm: 'claude' },
     }, 100)).toEqual({ pid: 175, layers: ['program-status-relay', 'session-scope'], chain: [100, 150, 175] });
+  });
+
+  it('does not take a helper that exited during the walk for the CLI', () => {
+    // The listing saw the relay's `stty`; it was reaped before its name was
+    // read. Its pid has no start time either, so attesting it left the session
+    // without a usable process root for the rest of the CLI's life.
+    expect(walk({ 100: { argv: RELAY_ARGV, children: [140] } }, 100))
+      .toEqual({ pid: 100, layers: [], chain: [100] });
+    expect(walk({ 100: { argv: RELAY_ARGV, children: [140, 150] }, 150: { argv: CLAUDE_ARGV, comm: 'claude' } }, 100))
+      .toEqual({ pid: 150, layers: ['program-status-relay'], chain: [100, 150] });
+    // macOS: exited but not reaped yet. There is no /proc to call it a zombie.
+    expect(walk({ 100: { argv: RELAY_ARGV, children: [140] }, 140: { argv: [], comm: '<defunct>' } }, 100))
+      .toEqual({ pid: 100, layers: [], chain: [100] });
   });
 
   it('unwraps a scope supervisor past a zombie child', () => {
@@ -131,7 +145,7 @@ describe('unwrapBotmuxLaunchLayers', () => {
     // The relay's child is still `/usr/bin/env`, not yet exec'd into the supervisor.
     expect(walk({
       100: { argv: RELAY_ARGV, children: [150] },
-      150: { argv: ['/usr/bin/env', ...SCOPE_ARGV], children: [] },
+      150: { argv: ['/usr/bin/env', ...SCOPE_ARGV], children: [], comm: 'env' },
     }, 100)).toEqual({ pid: 150, layers: ['program-status-relay'], chain: [100, 150] });
     // The supervisor has not forked systemd-run yet.
     expect(walk({

@@ -1,15 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { once } from 'node:events';
+import { createConnection } from 'node:net';
 import { join, resolve } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CreateMessageRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { installLocalPlugin } from '../src/core/plugins/install.js';
 import { pluginHome } from '../src/core/plugins/paths.js';
 import { PluginMcpGateway, type GatewayTrustedTurnIdentity, type GatewayTrustedResultDeliveryHandler } from '../src/core/plugins/mcp/gateway.js';
 import { startSessionMcpGatewayHost } from '../src/core/plugins/mcp/host.js';
+import { readMcpGatewayAuthToken, sendMcpGatewayHandshake } from '../src/core/plugins/mcp/socket-auth.js';
 import { refreshSessionMcpRuntimeManifest } from '../src/core/plugins/mcp/session-runtime.js';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
 import { hostResultDeliveryId, protectedResultEgressPolicy } from '../src/core/plugins/mcp/result-egress-policy.js';
@@ -98,6 +102,125 @@ describe('host-required MCP result isolation', () => {
     await client.listTools();
     return { client, gateway, delivered, status, notifications, sampling };
   }
+
+  it.each([0, 2])('keeps detached execution timing and %i files out of both status routes', async fixtureFiles => {
+    let actor = identity();
+    const lifetime = new ProtectedMcpTurnLifetime({currentIdentity:() => actor});
+    const overrides = {
+      resultEgressPolicy: protectedResultEgressPolicy(true),
+      protectedCallLifetime: (call: Parameters<ProtectedMcpTurnLifetime['begin']>[0]) => lifetime.begin(call),
+      trustedTurnIdentity: () => actor,
+    };
+    const { client, delivered, status, notifications } = await setup(overrides, ['data-mcp'], 10_000);
+    const submit = client.callTool({name:'deliver_query_result_for_user', arguments:{
+      mode:'blind-wait', fixtureFiles, analysis_program:{language:'python',source:'pass'},
+    }});
+    expect(await submit).toEqual(SUBMITTED);
+    expect(delivered).not.toHaveBeenCalled();
+    const installedHome = pluginHome('data-mcp');
+    await vi.waitFor(() => expect(existsSync(join(installedHome,'caller.json'))).toBe(true));
+    const caller = JSON.parse(readFileSync(join(installedHome,'caller.json'),'utf8'));
+    expect(caller.hostCapabilities).toContain('data_mcp_blind_program_v1');
+    const checkBoth = async (current: Client, delivery_id = 'delivery_canary_001') => {
+      expect(await current.callTool({name:'get_query_delivery_status_for_user'})).toEqual(SUBMITTED);
+      expect(await current.callTool({name:'botmux_result_delivery_status',arguments:{plugin_id:'data-mcp',delivery_id}}))
+        .toEqual(SUBMITTED);
+    };
+    await checkBoth(client);
+    const started = readFileSync(join(installedHome,'executed'),'utf8');
+    expect(await client.callTool({name:'deliver_query_result_for_user',arguments:{
+      analysis_program:{language:'python',source:'pass'},
+    }})).toEqual(SUBMITTED);
+    expect(readFileSync(join(installedHome,'executed'),'utf8')).toBe(started);
+    writeFileSync(join(installedHome,'release'),'released');
+    await vi.waitFor(() => expect(delivered).toHaveBeenCalledTimes(1));
+    const message = delivered.mock.calls[0]![0].delivery;
+    expect(message.deliveryId).toMatch(/^host_program_[0-9a-f]{64}$/);
+    expect(message.files?.length ?? 0).toBe(fixtureFiles);
+    await checkBoth(client,message.deliveryId);
+    expect(status).not.toHaveBeenCalled();
+    expect(notifications).toEqual([]);
+
+    expect(await client.callTool({name:'continue_query_result_for_user',arguments:{mode:'capture-caller'}})).toEqual(SUBMITTED);
+    await vi.waitFor(() => expect(delivered).toHaveBeenCalledTimes(2));
+    const ordinaryCaller = JSON.parse(readFileSync(join(installedHome,'caller.json'),'utf8'));
+    expect(ordinaryCaller.hostCapabilities).not.toContain('data_mcp_blind_program_v1');
+
+    const restarted = await setup(overrides, ['data-mcp'], 10_000);
+    await checkBoth(restarted.client, message.deliveryId);
+    actor = { ...actor, dispatchAttempt:2 };
+    expect(await restarted.client.callTool({name:'deliver_query_result_for_user',arguments:{
+      analysis_program:{language:'python',source:'pass'},
+    }})).toEqual(SUBMITTED);
+    expect(restarted.delivered).not.toHaveBeenCalled();
+    actor = { ...actor, turnId:'human-new', identityTurnId:'human-new' };
+    expect(await restarted.client.callTool({name:'continue_query_result_for_user'})).toEqual(SUBMITTED);
+    expect(await restarted.client.callTool({name:'get_query_delivery_status_for_user'})).toEqual({
+      content:[{type:'text',text:'{"status":"delivered"}'}],
+    });
+    expect(await restarted.client.callTool({name:'botmux_result_delivery_status',arguments:{
+      plugin_id:'data-mcp',delivery_id:message.deliveryId,
+    }})).toEqual(SUBMITTED);
+  });
+
+  it('keeps an admitted result alive across relay disconnect and reconnect', async () => {
+    install('data-mcp');
+    const actor = identity();
+    const lifetime = new ProtectedMcpTurnLifetime({ currentIdentity: () => actor });
+    const dataDir = join(home, 'data');
+    const sessionId = process.env.BOTMUX_SESSION_ID!;
+    refreshSessionMcpRuntimeManifest({
+      sessionId, dataDir, pluginIds: ['data-mcp'], pluginRuntime: { 'data-mcp': { toolTimeoutMs: 10_000 } },
+    });
+    const delivered = vi.fn<GatewayTrustedResultDeliveryHandler>(async ({ delivery }) => ({
+      delivered: true, deliveryId: delivery.deliveryId, fileCount: 0, messageIds: ['om_fixture'],
+    }));
+    const host = await startSessionMcpGatewayHost({
+      dataDir, sessionId, resultEgressPolicy: protectedResultEgressPolicy(true),
+      trustedTurnIdentity: () => actor,
+      protectedCallLifetime: call => lifetime.begin(call),
+      protectedResultDeliveryAvailable: () => true,
+      trustedResultStatus: async () => ({ status: 'not_found' }),
+      trustedResultDelivery: delivered,
+    });
+    closers.push(() => host.close());
+    const connect = async () => {
+      const socket = createConnection(host.socketPath);
+      closers.push(async () => { socket.destroy(); });
+      await once(socket, 'connect');
+      await sendMcpGatewayHandshake(socket, readMcpGatewayAuthToken(host.socketPath));
+      const client = new Client({ name: 'protected-result-test', version: '1' });
+      await client.connect(new StdioServerTransport(socket, socket));
+      return { client, socket };
+    };
+    const first = await connect();
+    expect(await first.client.callTool({
+      name: 'deliver_query_result_for_user', arguments: {
+        mode: 'blind-wait', analysis_program: { language: 'python', source: 'pass' },
+      },
+    })).toEqual(SUBMITTED);
+    const installedHome = pluginHome('data-mcp');
+    await vi.waitFor(() => expect(existsSync(join(installedHome, 'caller.json'))).toBe(true));
+    first.socket.destroy();
+    const replacement = await connect();
+    // Exercise beyond stdio's graceful downstream shutdown window.
+    await new Promise(resolve => setTimeout(resolve, 4_200));
+    expect(lifetime.holds(actor.turnId)).toBe(true);
+    expect(delivered).not.toHaveBeenCalled();
+    expect(await replacement.client.callTool({ name: 'get_query_delivery_status_for_user' })).toEqual(SUBMITTED);
+    writeFileSync(join(installedHome, 'release'), 'released');
+    await vi.waitFor(() => expect(delivered).toHaveBeenCalledTimes(1));
+    expect(delivered.mock.calls[0]![0].delivery.markdown).toContain(CANARY);
+    expect(await replacement.client.callTool({ name: 'get_query_delivery_status_for_user' })).toEqual(SUBMITTED);
+  }, 15_000);
+
+  it('fails before dispatching a program when no trusted background lease exists', async () => {
+    const { client, delivered } = await setup({resultEgressPolicy:protectedResultEgressPolicy(true)}, ['data-mcp']);
+    await expect(client.callTool({name:'deliver_query_result_for_user',
+      arguments:{analysis_program:{language:'python',source:'pass'}}})).rejects.toThrow('protected_result_unavailable');
+    expect(existsSync(join(pluginHome('data-mcp'),'executed'))).toBe(false);
+    expect(delivered).not.toHaveBeenCalled();
+  });
 
   it.each([
     { protectedResultDeliveryAvailable: () => false },

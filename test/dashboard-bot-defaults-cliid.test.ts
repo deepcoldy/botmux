@@ -2171,7 +2171,7 @@ describe('bot onboarding Agent availability warning', () => {
     expect(isOnboardingSubmitDisabled(true, 'qr', 'manual')).toBe(true);
   });
 
-  it('auto-selects an installed local CLI when claude-code is missing without silently picking API-only mira/riff', () => {
+  it('auto-selects an installed local CLI when claude-code is missing without silently picking API-only riff', () => {
     expect(selectDefaultOnboardingCliId('claude-code', [
       { id: 'claude-code', availabilityStatus: 'available', command: 'claude' },
       { id: 'codex', availabilityStatus: 'available', command: 'codex' },
@@ -2179,14 +2179,12 @@ describe('bot onboarding Agent availability warning', () => {
 
     expect(selectDefaultOnboardingCliId('claude-code', [
       { id: 'claude-code', availabilityStatus: 'unavailable', command: 'claude' },
-      { id: 'mira', availabilityStatus: 'available' },
       { id: 'riff', availabilityStatus: 'available' },
       { id: 'codex', availabilityStatus: 'available', command: 'codex' },
     ])).toBe('codex');
 
     expect(selectDefaultOnboardingCliId('claude-code', [
       { id: 'claude-code', availabilityStatus: 'unavailable', command: 'claude' },
-      { id: 'mira', availabilityStatus: 'available' },
       { id: 'riff', availabilityStatus: 'available' },
     ])).toBe('claude-code');
   });

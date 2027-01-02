@@ -614,6 +614,8 @@ vi.mock('../src/core/session-manager.js', () => ({
     const sessionId = 'sess-task';
     activeSessions.set(`${args.chatId}::${args.larkAppId}`, {
       session: { sessionId, queued: true, status: 'active' },
+      chatId: args.chatId,
+      larkAppId: args.larkAppId,
       worker: null,
       pendingRepo: false,
       initialStartPending: false,
@@ -1782,7 +1784,7 @@ describe('/list-slash-command discovery', () => {
     expect(call.adapterDefaults).toContain('/goal');
   });
 
-  it.each(['mira', 'mir', 'dsh'] as const)('shows NO passthrough for runner CLI %s', async (cliId) => {
+  it.each(['dsh'] as const)('shows NO passthrough for runner CLI %s', async (cliId) => {
     const ds = makeDaemonSession({
       larkAppId: LARK_APP_ID,
       session: makeSession({ cliId }),
@@ -2866,10 +2868,8 @@ describe('PASSTHROUGH_COMMANDS set', () => {
     // points at Codex App, while the inverse must stay structured.
     expect(resolvePassthroughCommands(CODEX_APP_ID, 'codex').has('/model')).toBe(true);
     expect([...resolvePassthroughCommands(LARK_APP_ID, 'codex-app')]).toEqual(['/compact']);
-    // Runner adapters (mira/mir/dsh) only accept framed input; raw slash
+    // Runner adapters (dsh) only accept framed input; raw slash
     // passthrough would be rejected by the runner and wedge the session.
-    expect(resolvePassthroughCommands(LARK_APP_ID, 'mira').size).toBe(0);
-    expect(resolvePassthroughCommands(LARK_APP_ID, 'mir').size).toBe(0);
     expect(resolvePassthroughCommands(LARK_APP_ID, 'dsh').size).toBe(0);
     expect(cliHasNoRawPassthroughSurface('minimax')).toBe(true);
     expect(resolvePassthroughCommands(LARK_APP_ID, 'minimax').size).toBe(0);
@@ -9228,7 +9228,7 @@ describe('handleCommand', () => {
       expect(closeWorkerPoolSession).toHaveBeenCalledWith('sess-001');
       expect(sessionStore.createSession).toHaveBeenCalledWith(
         CHAT_ID, ROOT_ID, 'project-b (dev)', 'group', undefined,
-        { source: 'ordinary-feishu' },
+        { source: 'ordinary-feishu', replaces: expect.objectContaining({ sessionId: 'sess-001' }) },
       );
       expect(ds.session.sessionId).toBe('new-session-123');
       expect(ds.hasHistory).toBe(false);
@@ -9300,7 +9300,7 @@ describe('handleCommand', () => {
 
       expect(sessionStore.createSession).toHaveBeenCalledWith(
         CHAT_ID, originalRoot, 'project-a (main)', 'group', 'chat',
-        { source: 'ordinary-feishu' },
+        { source: 'ordinary-feishu', replaces: expect.objectContaining({ sessionId: 'sess-001' }) },
       );
       expect(ds.session.scope).toBe('chat');
       expect(ds.session.rootMessageId).toBe(originalRoot);
@@ -9808,7 +9808,7 @@ describe('handleCommand', () => {
       expect(ds.workingDir).toBe('/home/testuser/payments');
       expect(sessionStore.createSession).toHaveBeenCalledWith(
         CHAT_ID, ROOT_ID, 'payments (main)', 'group', undefined,
-        { source: 'ordinary-feishu' },
+        { source: 'ordinary-feishu', replaces: expect.objectContaining({ sessionId: 'sess-001' }) },
       );
       expect(forkWorker).toHaveBeenCalledWith(ds, '', false);
       // the pending repo-selection card must be withdrawn after resolving
@@ -14770,7 +14770,7 @@ describe('handleCommand', () => {
       if (expected === 'current') {
         expect(ds.session.cliSessionId).toBe(expected);
         expect(ds.session.existingAppServerEndpoint).toBe(endpoint);
-        expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+        expect(forkWorker).toHaveBeenCalledWith(ds, '', true, { lifecycleEmptyStart: true });
       } else {
         expect(forkWorker).not.toHaveBeenCalled();
         expect(deps.sessionReply).toHaveBeenCalledTimes(1);
@@ -14873,7 +14873,7 @@ describe('handleCommand', () => {
       expect(ds.session.cliSessionId).toBe('019e-thread-full');
       expect(ds.session.adoptedFrom).toBeUndefined();
       expect(sessionStore.updateSession).toHaveBeenCalledWith(ds.session);
-      expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+      expect(forkWorker).toHaveBeenCalledWith(ds, '', true, { lifecycleEmptyStart: true });
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('已继续 Codex App 对话');
       expect(replyContent).toContain('Fix botmux');
@@ -14977,7 +14977,7 @@ describe('handleCommand', () => {
       expect(ds.session.wrapperCli).toBeUndefined();
       expect(ds.session.serviceTier).toBe('inherit');
       expect(ds.session.agentFrozen).toBeUndefined();
-      expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+      expect(forkWorker).toHaveBeenCalledWith(ds, '', true, { lifecycleEmptyStart: true });
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('已共享接入现有 Codex App 对话');
       expect(replyContent).toContain('不会新建或停止开发机 App Server');

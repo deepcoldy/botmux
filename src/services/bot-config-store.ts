@@ -209,7 +209,9 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'replyFooterEffortSource', configKey: 'replyFooterEffortSource', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚与流式卡推理强度来源后缀 on|off（默认 on）；off 隐藏已选/最近执行，保留模型名、推理强度与后台来源数据' },
   { key: 'replyFooterUsage', configKey: 'replyFooterUsage', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚用量信息 on|off（默认 on）；总开关关闭时保留各信息块配置' },
   { key: 'replyFooterTokens', configKey: 'replyFooterTokens', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复页脚显示会话累计 token 消耗与缓存命中率 on|off（默认 off）；与 usageDisplay 独立，不泄露上下文占用或账号额度' },
-  { key: 'replyFooterTemplate', configKey: 'replyFooterTemplate', kind: 'string', effect: 'immediate', clearable: true, maxLen: REPLY_FOOTER_TEMPLATE_MAX_CHARS, hint: '自定义回复页脚模板（≤256 字符），支持占位符 {model} {cost} {tokens} {tokensRaw} {inputTokens} {outputTokens} {cacheHit} {cacheHitPct} {context} {quota} {credits} {extension} {waiting} {duration} {timing} {usage} {session} {contextSharing} {brand} {console} {trace} {extra}；空值段与空括号自动折叠，收件人固定在末尾；unset 恢复默认' },
+  { key: 'replyFooterQuotaRemaining', configKey: 'replyFooterQuotaRemaining', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复页脚的 5h / 7d 账号额度改为显示剩余百分比（如 5h 剩98% · 7d 剩17%）on|off（默认 off，按已用百分比显示）' },
+  { key: 'replyFooterQuotaReset', configKey: 'replyFooterQuotaReset', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复页脚的 5h / 7d 账号额度后追加重置倒计时（如 5h 2% (4h17m) · 7d 83% (2d)）on|off（默认 off）；需底层上报重置时间戳' },
+  { key: 'replyFooterTemplate', configKey: 'replyFooterTemplate', kind: 'string', effect: 'immediate', clearable: true, maxLen: REPLY_FOOTER_TEMPLATE_MAX_CHARS, hint: '自定义回复页脚模板（≤256 字符），支持占位符 {model} {cost} {tokens} {tokensRaw} {inputTokens} {outputTokens} {cacheHit} {cacheHitPct} {context} {quota} {quotaRemaining} {quota5hPct} {quota5hRemainingPct} {quota5hReset} {quota7dPct} {quota7dRemainingPct} {quota7dReset} {credits} {extension} {waiting} {duration} {timing} {usage} {session} {contextSharing} {brand} {console} {trace} {extra}；空值段与空括号自动折叠，收件人固定在末尾；unset 恢复默认' },
   { key: 'replyFooterRecipients', configKey: 'replyFooterRecipients', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚收件人及其 @ 通知 on|off（默认 on）；总开关关闭时保留各信息块配置' },
   { key: 'replyFooterSession', configKey: 'replyFooterSession', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复页脚显示会话名，没有会话名时显示会话 ID 前 8 位 on|off（默认 off）' },
   { key: 'replyFooterContextSharing', configKey: 'replyFooterContextSharing', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚和实时状态卡是否显示本机器人在本群的漏读提示与历史查阅状态（/context-sharing 为 on/strict 时才显示，off 自动隐藏）on|off（默认 on；仅控制展示，不改变群设置）' },
@@ -301,7 +303,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'botLoopBreaker', configKey: 'botLoopBreaker', kind: 'json', effect: 'immediate', clearable: true, hint: 'Bot↔Bot 互@熔断的单 Bot 覆盖：{"enabled":true,"limit":100}；默认开启、每发送方 30 分钟上限 100（1–10000），计数按发送方隔离；逐字段覆盖全局 config.json botLoopBreaker，unset 回落全局；关闭用 enabled:false，不用 limit:0' },
   { key: 'groupChatPolicy', configKey: 'groupChatPolicy', kind: 'json', effect: 'immediate', clearable: true, hint: '本 Bot 普通群与话题群默认自由对话与智能体往返策略：{"humans":"open"|"restricted","bots":"open"|"restricted","botRounds":{"mode":"unlimited"|"confirm"|"pause","maxRounds":10}}；单群覆盖在 Dashboard 群管理设置且优先；仅授对话权不扩管理权，不影响私聊与会话群，unset 恢复默认' },
   { key: 'idleAutoCompact', configKey: 'idleAutoCompact', kind: 'json', effect: 'immediate', clearable: true, hint: '闲置自动压缩（/idlecompact）的 bot 默认值与通知：{"enabled":true,"minutes":50,"notify":"compacted"}；enabled/minutes 只作用于没单独设置过的会话（会话里 /idlecompact on|off 或卡片按钮优先，含显式 off），minutes 1–59 默认 55；notify=all（默认，每条都发）|compacted（不发「上下文太小跳过」，压缩完成与失败照发）|none（只写日志）；逐字段覆盖全局 idleAutoCompact，unset 回落全局，都没设=默认关' },
-  { key: 'autoCompact', configKey: 'autoCompact', kind: 'json', effect: 'immediate', clearable: true, hint: '空闲时按上下文百分比或绝对 token 上限自动投递 /compact（与 55 分钟闲置压缩是两条独立触发，都在空闲时执行）：{"enabled":true,"threshold":75,"maxTokens":250000}；enabled 逐字段覆盖全局 dashboard.autoCompactEnabled，threshold（1–100）覆盖 autoCompactThreshold，maxTokens（正整数）是绝对用量上限，任一触发即压缩；maxTokens 设 0 或 null 时关闭全局上限；unset 回落全局，都没设=默认关' },
+  { key: 'autoCompact', configKey: 'autoCompact', kind: 'json', effect: 'immediate', clearable: true, hint: '空闲时按上下文百分比或绝对 token 上限自动投递 /compact（与 55 分钟闲置压缩是两条独立触发，都在空闲时执行）：{"enabled":true,"threshold":75,"maxTokens":250000,"notify":"all"}；enabled 逐字段覆盖全局 dashboard.autoCompactEnabled，threshold（1–100）覆盖 autoCompactThreshold，maxTokens（正整数）是绝对用量上限，任一触发即压缩；maxTokens 设 0 或 null 时关闭全局上限；notify=all（默认，压缩时在话题里发一张状态卡）|none（照常压缩，不发状态卡；流式卡仍由 disableStreamingCard / noCardChats 控制），覆盖 autoCompactNotify；unset 回落全局，都没设=默认关' },
   { key: 'promptInjection', configKey: 'promptInjection', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['default', 'none'], enumDefault: 'default', hint: '零 botmux 注入：none=仅传任务与附件，自动回传最终回复；default=恢复原有提示/技能配置。支持可自动获取最终回复的本地 CLI；新会话完整生效，已有历史不清除' },
   { key: 'topicUnavailablePolicy', configKey: 'topicUnavailablePolicy', kind: 'enum', effect: 'immediate', clearable: true, enumValues: ['legacy', 'stop'], enumDefault: () => 'legacy', hint: '原话题不可用时：legacy=保持原有发送和兜底行为（默认）｜stop=停止发送，查询异常暂停且不改发；unset 回 legacy' },
   { key: 'replyDelivery', configKey: 'replyDelivery', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['send', 'transcript'], enumDefault: cfg => defaultReplyDeliveryFor(cfg.cliId), hint: '最终回复投递方式：send=模型自己执行 botmux send（除 doubao 外所有 CLI 的默认）｜transcript=自动转发最终回复，由 botmux 从 CLI 会话记录自动取本轮最后一段回答发回飞书（默认关闭，需显式 set transcript 开启；仅 doubao 缺省 transcript）；支持 claude-code、atomcode、codex、traex、coco、hermes、mtr、pi、oh-my-pi、ebsd、grok、cursor、doubao、nca、codebuddy、qodercli、onlyloops、opencode、opencode2，当前沙盒读不到会话记录时运行时回落 send（scratch 下仅 claude-code、atomcode、codex、traex、qodercli、onlyloops 可用，oncall 下 hermes 回落 send）；系统提示与转发方式在 /restart 或 CLI 重新拉起后换新值，逐轮信封立即生效；unset 回该 CLI 默认' },
@@ -2084,16 +2086,17 @@ export function coerceConfigValue(spec: ConfigFieldSpec, raw: unknown): CoerceRe
           if ((parsed as { enabled?: unknown }).enabled !== true) return { ok: true, value: { enabled: false } };
           try {
             const policy = normalizeFeedbackPolicy(parsed);
-            // The full normalizer drops default values (`left` / `standalone`),
+            // The full normalizer drops default values (`left` / `standalone` / `button`),
             // but this value is stored as the bot layer: explicit defaults must
             // survive so they can override a non-default team-level policy.
-            const raw = parsed as { buttonAlign?: unknown; buttonPlacement?: unknown };
+            const raw = parsed as { buttonAlign?: unknown; buttonPlacement?: unknown; buttonVariant?: unknown };
             return {
               ok: true,
               value: {
                 ...policy,
                 ...(raw.buttonAlign === 'left' ? { buttonAlign: 'left' as const } : {}),
                 ...(raw.buttonPlacement === 'standalone' ? { buttonPlacement: 'standalone' as const } : {}),
+                ...(raw.buttonVariant === 'button' ? { buttonVariant: 'button' as const } : {}),
               },
             };
           }

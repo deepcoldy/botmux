@@ -362,16 +362,19 @@ export interface ImUserBridgeUserInfo {
   /**
    * Identifier of the authenticated user in the bridge plugin's own identity
    * namespace. For the generic Open Lark user-side bridge this is the numeric
-   * Lark userId returned by `/agent/v1/me`, not an `ou_` open_id. History
-   * reaction operators are `ou_` open_ids scoped to the Dashboard's Lark Bot
-   * App, so the two namespaces are not guaranteed to match. The Dashboard
-   * only treats an `ou_`-shaped bridge id as directly comparable to history
-   * operators; otherwise add/remove toggles are reconciled with component-local
-   * round tracking rather than guessing ownership.
+   * Lark userId returned by `/agent/v1/me`, not an `ou_` open_id.
    */
   id: string;
   name: string;
   avatarUrl?: string;
+  /**
+   * App that issued an `ou_` id. The Dashboard compares this with the session
+   * Bot's app before deriving `reactionOpenId`; an `ou_` prefix alone is not
+   * cross-application identity evidence.
+   */
+  openIdAppId?: string;
+  /** Dashboard-only output; plugin input is never trusted to supply this. */
+  reactionOpenId?: string;
 }
 
 export interface ImUserBridgeRuntimeEndpoints {
@@ -564,6 +567,14 @@ export interface ImUserBridgeInboundMention extends ImUserBridgeInboundIdentity 
   isSelf?: boolean;
 }
 
+export interface ImUserBridgeQuotedMessageContext {
+  messageId: string;
+  chatId: string;
+  text: string;
+  senderOpenId?: string;
+  senderName?: string;
+}
+
 export interface ImUserBridgeInboundMessage {
   /** True for a relay/forward, irrespective of its rendered body. */
   forwarded?: boolean;
@@ -581,12 +592,18 @@ export interface ImUserBridgeInboundMessage {
   /** Present only for an explicitly opted-in, provider-verified self DM. */
   ownerSelfChat?: { chatId: string; peerOpenId: string };
   p2pPeer?: { chatId: string; peerOpenId: string; isOwnerSelfChat: boolean; isExternal: boolean };
-  /** Wire post for pre-claim echo detection only. Never sent to the model. */
+  /** Wire post for pre-claim echo and opening-address evidence. Never sent to the model. */
   postContent?: string;
   chatName?: string;
   isExternal: boolean;
   rootMessageId?: string;
   parentMessageId?: string;
+  /** Host-only visible quote ID preserved before native topic-root routing
+   * normalization. Generic plugin wire deliberately drops this field. */
+  nativeQuotedMessageId?: string;
+  /** Internal native user-token, same-chat quote summary. Generic plugin wire
+   * deliberately drops this field; only the host poller may attach it. */
+  quotedMessage?: ImUserBridgeQuotedMessageContext;
   threadId?: string;
   /** Internal native-poller proof that this message is the verified topic root.
    * Generic bridge wire and Bot WS events never supply this marker. */
@@ -872,8 +889,14 @@ export function parseImUserBridgeStatusResponse(
     const id = sanitizeBridgeText(raw.user.id, 128, secretsToRedact);
     const name = sanitizeBridgeText(raw.user.name, 128, secretsToRedact);
     const avatarUrl = sanitizeAvatarUrl(raw.user.avatarUrl, secretsToRedact);
+    const rawOpenIdAppId = sanitizeBridgeText(raw.user.openIdAppId, 128, secretsToRedact);
+    const openIdAppId = rawOpenIdAppId && /^cli_[A-Za-z0-9_-]+$/.test(rawOpenIdAppId)
+      ? rawOpenIdAppId
+      : undefined;
     if (id && name) {
-      user = { id, name, ...(avatarUrl ? { avatarUrl } : {}) };
+      // reactionOpenId is deliberately not parsed from plugin input. The
+      // Dashboard derives it only after comparing openIdAppId with the session.
+      user = { id, name, ...(avatarUrl ? { avatarUrl } : {}), ...(openIdAppId ? { openIdAppId } : {}) };
     }
   }
 
@@ -1133,7 +1156,10 @@ export function parseImUserBridgeInboundMessage(
     chatMode: record.chatMode as 'group' | 'topic' | 'direct',
     ...(ownerSelfChat ? { ownerSelfChat } : {}),
     ...(p2pPeer ? { p2pPeer } : {}),
-    ...(senderRecord.isSelf && typeof record.postContent === 'string' ? { postContent: record.postContent } : {}),
+    // Opening-at order is also required when the sender is authenticated by a
+    // matching owner openId rather than the bridge's isSelf marker. The bounded
+    // bridge response already caps this field; it is never exposed to the model.
+    ...(typeof record.postContent === 'string' ? { postContent: record.postContent } : {}),
     ...(chatName ? { chatName } : {}),
     isExternal: record.isExternal as boolean,
     ...(record.forwarded === true ? { forwarded: true } : {}),

@@ -38,8 +38,8 @@ export class PluginInboundSource implements PersonalSubstituteInboundSource {
     const requireSend = personalSubstituteTransport(config) === 'plugin';
     const ready = snapshot.bridges.filter(entry => enabled.includes(entry.pluginId) && entry.ready && entry.authenticated
       && entry.capabilities.includes('inbound') && (!requireSend || entry.capabilities.includes('send')));
-    if (ready.length !== 1) return { count: ready.length };
-    return { count: 1, source: new PluginInboundSource(ready[0].pluginId, gateway, enabled,
+    if (ready.length !== 1) return { count: ready.length, installed: snapshot.bridges.length > 0 };
+    return { count: 1, installed: true, source: new PluginInboundSource(ready[0].pluginId, gateway, enabled,
       ready[0].policy ? pluginInboundPolicy(config) : undefined, ready[0].policy?.hasSelfChat) };
   }
 
@@ -81,7 +81,11 @@ export function inboundPolicy(config: InboundPolicyConfig): ImUserBridgeEffectiv
       ...(config.enableDm === false ? [] : dm),
     ])],
     ...(split ? { groupTriggerPrefixes: group, dmTriggerPrefixes: dm } : {}),
-    groupRequirePrefix: group.length > 0 && config.groupRequirePrefix !== false,
+    // A bridge group cannot prove Bot membership. Always require a valid group
+    // prefix at the reader too; with no prefixes this fails closed instead of
+    // turning the group into an unprefixed subscription. Bot WS groups do not
+    // use this policy and retain groupRequirePrefix=false / empty-list opt-outs.
+    groupRequirePrefix: true,
     dmRequirePrefix: dm.length > 0 && config.dmRequirePrefix !== false,
   };
 }

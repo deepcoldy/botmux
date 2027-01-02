@@ -26,12 +26,41 @@ import { lookupTurnNativeTurnId } from './turn-native-anchor.js';
  * moved on to a queued turn, so a mismatch must not be indexed under it. The worst a
  * session can do is mis-index its own current turn, which a non-isolated CLI
  * can already do by writing the store directly. No feedback policy or base
- * card is accepted from the body. An opt-in separate surface may use a
- * host-materialized policy while the original card remains without controls.
+ * card is accepted from the body. The only presentation input is the narrow,
+ * validated downgrade actually applied by the CLI; the daemon replays it on
+ * the host-materialized policy so the stored card keeps the sent appearance.
+ * An opt-in separate surface may use a host-materialized policy while the
+ * original card remains without controls.
  */
 export const RELAYED_TURN_DELIVERY_ROUTE = 'turn-delivery';
 /** Larger than any Lark message body; the store keeps only a content hash. */
 export const RELAYED_TURN_DELIVERY_MAX_BYTES = 1024 * 1024;
+
+/** Presentation downgrades the CLI already applied to the card it sent. */
+export interface FeedbackDeliveryDowngrade {
+  buttonPlacement?: 'standalone';
+  buttonVariant?: 'button';
+}
+
+function parseFeedbackDeliveryDowngrade(raw: unknown): FeedbackDeliveryDowngrade {
+  if (raw === undefined) return {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid_feedback_downgrade');
+  const value = raw as Record<string, unknown>;
+  if (Object.keys(value).some(key => key !== 'buttonPlacement' && key !== 'buttonVariant')) throw new Error('invalid_feedback_downgrade');
+  if (value.buttonPlacement !== undefined && value.buttonPlacement !== 'standalone') throw new Error('invalid_feedback_downgrade');
+  if (value.buttonVariant !== undefined && value.buttonVariant !== 'button') throw new Error('invalid_feedback_downgrade');
+  return {
+    ...(value.buttonPlacement !== undefined ? { buttonPlacement: value.buttonPlacement } : {}),
+    ...(value.buttonVariant !== undefined ? { buttonVariant: value.buttonVariant } : {}),
+  };
+}
+
+function replayFeedbackDeliveryDowngrade(policy: FeedbackPolicy, downgrade: FeedbackDeliveryDowngrade): FeedbackPolicy {
+  const replayed = { ...policy };
+  if (downgrade.buttonPlacement === 'standalone') delete replayed.buttonPlacement;
+  if (downgrade.buttonVariant === 'button') delete replayed.buttonVariant;
+  return replayed;
+}
 
 const MESSAGE_ID = /^om_[A-Za-z0-9_-]{1,128}$/;
 
@@ -55,6 +84,10 @@ export async function recordRelayedTurnDelivery(input: {
       || typeof content !== 'string' || !content) {
     return { ok: false, status: 400, error: 'invalid_turn_delivery' };
   }
+  const downgrade = parseFeedbackDeliveryDowngrade(body.feedbackDowngrade);
+  const feedback = input.feedback
+    ? { ...input.feedback, policy: replayFeedbackDeliveryDowngrade(input.feedback.policy, downgrade) }
+    : undefined;
   // The turn is the one the presented capability was minted for — never a
   // client-supplied id, so a session cannot index into another of its turns.
   const turnId = ds.managedTurnOrigin?.turnId;
@@ -92,10 +125,10 @@ export async function recordRelayedTurnDelivery(input: {
     cardMode: 'card',
     status: 'delivered',
     webhookDestinations: input.webhookDestinations,
-    ...(input.feedback ? {
-      policy: input.feedback.policy,
-      requesterSubjectId: input.feedback.requesterSubjectId,
-      baseCard: { schema: '2.0', body: { elements: [buildFeedbackElement(input.feedback.policy)] } },
+    ...(feedback ? {
+      policy: feedback.policy,
+      requesterSubjectId: feedback.requesterSubjectId,
+      baseCard: { schema: '2.0', body: { elements: [buildFeedbackElement(feedback.policy)] } },
     } : {}),
     context: input.teamId ? { teamId: input.teamId } : {},
   });

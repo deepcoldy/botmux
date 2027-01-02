@@ -21,13 +21,13 @@ import {
 import {
   mockLlmEnabled,
   openChat,
-  openThreadForMessage,
   recordTextEvidence,
   reopenTopic,
   sendMessage,
   waitForReplyLine,
 } from './helpers.js';
 import { openFeishuSession, releaseFeishuSession, type FeishuSession } from './feishu-session.js';
+import { openTopicWithNativeFallback } from './topic-opening.js';
 
 export const SANDBOX_BOT = 'ClaudeSandbox';
 
@@ -86,7 +86,7 @@ export function registerMidsceneSuites(): void {
       const { tag, message } = sandboxProbeMessage();
 
       await sendMessage(live.agent, message, live.page);
-      await openThreadForMessage(live.agent, { timeoutMs: 120_000, msgHint: message, page: live.page });
+      await openTopicWithNativeFallback(live.agent, live.page, message);
       const expected = `ACK-${tag} SBX ${SANDBOX_PROBE_EXPECTED}`;
       try {
         await waitForReplyLine(live.page, expected, { agent: live.agent, reopen: reopenTopic(live.agent, live.page, message) });

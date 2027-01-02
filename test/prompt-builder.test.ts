@@ -127,6 +127,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
 // ─── Imports ──────────────────────────────────────────────────────────────
 
 import { buildNewTopicPrompt, buildNewTopicCliInput, buildFollowUpContent, buildFollowUpCliInput, buildReforkCliInput, prepareFollowUpReforkInput, rememberLastCliInput, renderSenderTag, renderCursorSenderNote, renderBufferedSenderBlock, buildSilentScheduleHint } from '../src/core/session-manager.js';
+import { PERSONAL_SUBSTITUTE_ANSWER_INSTRUCTION } from '../src/core/personal-substitute-prompt.js';
 import { getActiveSessionsRegistry } from '../src/core/worker-pool.js';
 import { keepSessionRules, keptSessionRules, sessionRulesIn, withSessionRules } from '../src/services/codex-session-rules.js';
 import { updateSession } from '../src/services/session-store.js';
@@ -892,6 +893,28 @@ describe('buildFollowUpContent', () => {
     },
   );
 
+  it('个人 AI 分身的 inline 信封省略冗余 <target>，旧群配置替身仍保留有效 target', () => {
+    for (const chatType of ['p2p', 'group'] as const) {
+      const trigger = personalTrigger(chatType, '');
+      const content = buildFollowUpContent('hello', SESSION_ID, { substituteTrigger: trigger });
+      const block = substituteXmlBlock(content, 'substitute_trigger');
+      expect(block).toContain('<disclosure>none</disclosure>');
+      expect(block).toContain(PERSONAL_SUBSTITUTE_ANSWER_INSTRUCTION);
+      expect(block).not.toContain('<target');
+      expect(block).not.toContain('ou_owner');
+      expect(block).not.toContain('on_owner');
+    }
+
+    const legacy = {
+      target: { name: 'Alice', openId: 'ou_alice', unionId: 'on_alice' },
+      disclosure: 'prefix' as const,
+    };
+    const legacyContent = buildFollowUpContent('hello', SESSION_ID, { substituteTrigger: legacy });
+    const legacyBlock = substituteXmlBlock(legacyContent, 'substitute_trigger');
+    expect(legacyBlock).toContain('<target name="Alice" open_id="ou_alice" union_id="on_alice" />');
+    expect(legacyBlock).toContain('<disclosure>prefix</disclosure>');
+  });
+
   it('keeps the automatic signature hint for a non-empty personal signature', () => {
     const trigger = personalTrigger('group', '— AI signature');
     const content = buildFollowUpContent('hello', SESSION_ID, { substituteTrigger: trigger });
@@ -958,6 +981,7 @@ describe('buildFollowUpContent', () => {
     });
     const policyValue = codex.codexAppInput?.additionalContext?.botmux_substitute_policy?.value ?? '';
     const policyBlock = substituteXmlBlock(policyValue, 'substitute_policy');
+    expect(policyBlock).toContain('<match>personal_global_trigger</match>');
     expect(policyBlock).toContain('<disclosure>none</disclosure>');
     expect(policyBlock).toContain('答案正文');
     expect(policyBlock).not.toContain('clearly disclose that you are answering for them');
@@ -1018,7 +1042,7 @@ describe('buildFollowUpContent', () => {
   it('routes Hermes through the shared anti-resend branch when noVisibleOutputHint is ON', () => {
     // Codex-review guard for #653: prove Hermes really lands in the shared
     // noVisibleOutputHint branch (not a special-cased bypass), so the toggle
-    // reaches it just like every other non-Mira CLI.
+    // reaches it just like every other CLI.
     (config as { noVisibleOutputHint?: boolean }).noVisibleOutputHint = true;
     try {
       const content = buildFollowUpContent('hello', SESSION_ID, { cliId: 'hermes' });
@@ -1062,17 +1086,6 @@ describe('buildFollowUpContent', () => {
     });
     expect(content).not.toContain('<session_id>');
     expect(content).toContain('path="/tmp/img.jpg"');
-  });
-
-  it('omits botmux_reminder for Mira follow-ups', () => {
-    const content = buildFollowUpContent('继续', SESSION_ID, {
-      isAdoptMode: false,
-      cliId: 'mira',
-    });
-
-    expect(content).not.toContain('<botmux_reminder>');
-    expect(content).not.toContain('<botmux_formatting>');
-    expect(content).not.toContain('botmux send');
   });
 
   it('injects <sender_note> for cursor follow-ups carrying a sender', () => {
@@ -1192,14 +1205,6 @@ describe('buildReforkCliInput', () => {
     const out = buildReforkCliInput(ds, 'hello', { cliId: 'pi' }).content;
     expect(out).not.toContain('<session_id>');
     expect(out).toContain('<user_message>');
-  });
-
-  it('omits botmux_reminder for Mira re-fork prompts', () => {
-    const ds = makeDs();
-    const out = buildReforkCliInput(ds, 'hello', { cliId: 'mira' }).content;
-    expect(out).toContain('<user_message>');
-    expect(out).not.toContain('<session_id>');
-    expect(out).not.toContain('<botmux_reminder>');
   });
 
   it('places the whiteboard hint after <botmux_reminder> and before <user_message> on re-fork', () => {
@@ -1770,7 +1775,6 @@ describe('replyDelivery=transcript envelope', () => {
     });
     expect(claudeSysTranscript).toContain(emphasis);
     expect(buildBotmuxSystemPromptText({ locale: 'zh', noTransport: true, cliId: 'claude-code' })).not.toContain(emphasis);
-    expect(buildBotmuxSystemPromptText({ locale: 'zh', cliId: 'mira' })).not.toContain(emphasis);
 
     const codexOpenTranscript = buildNewTopicPrompt('开场', 'sid-m3', 'codex', undefined, undefined, undefined, undefined, undefined,
       { name: 'Bot', openId: 'ou_bot' }, 'zh', sender, { larkAppId: 'app_test', chatId: 'oc_1' });

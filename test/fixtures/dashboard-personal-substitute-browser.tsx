@@ -37,7 +37,7 @@ const nativeGroupReady = nativeP2pScenario
   ? fixtureParams.get('scenario') === 'native-ready'
   : platformScenario && platformReady;
 const guestPolicyParam = fixtureParams.get('policy');
-const guestPolicy = guestPolicyParam === 'off' || guestPolicyParam === 'readonly'
+const guestPolicy = guestPolicyParam === 'off' || guestPolicyParam === 'guarded' || guestPolicyParam === 'readonly'
   ? { mode: guestPolicyParam, source: 'configured' as const } : undefined;
 const ownerScenarioParam = fixtureParams.get('ownerScenario');
 const ownerScenario = ownerScenarioParam === 'revoked' || ownerScenarioParam === 'conflict'

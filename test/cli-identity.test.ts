@@ -1129,6 +1129,25 @@ describe('renderIdentityWrapper', () => {
     expect(out).toBe(`${expected}||${args.join(' ')}`);
   });
 
+  it('preserves the TCC destination and sends only one selected cloud credential', () => {
+    const wrapperPath = join(dir, 'bytedcli');
+    const tool = join(dir, 'check-tcc-env.sh');
+    writeFileSync(tool, '#!/bin/sh\nprintf "%s\\n" "$*"\nenv | grep -E "^(BYTEDCLI_USER_CLOUD_JWT|BOTMUX_IDENTITY_CLOUD_JWT)"\n', { mode: 0o755 });
+    writeFileSync(wrapperPath, renderIdentityWrapper('bytedcli', tool));
+    writeSessionIdentity(dir, SESSION, {
+      tool: 'bytedcli', cloudJwt: 'row-fake', regionalCloudJwts: { i18n: 'row-fake', cn: 'cn-fake', tx: 'other-fake' },
+    }, 'single');
+    const args = ['--site', 'i18n-tt', 'bits', 'develop', 'import-tcc-configs', '--dev-id', '123'];
+    const out = runWrapper(wrapperPath, {
+      SESSION_DATA_DIR: dir, BOTMUX_SESSION_ID: SESSION,
+      BYTEDCLI_USER_CLOUD_JWT_CN: 'inherited', BYTEDCLI_USER_CLOUD_JWT_I18N_TT: 'inherited',
+      BYTEDCLI_USER_CLOUD_JWT_EU_TTP: 'inherited', BYTEDCLI_USER_CLOUD_JWT_US_TTP: 'inherited',
+      BYTEDCLI_USER_CLOUD_JWT_BOE: 'inherited', BYTEDCLI_USER_CLOUD_JWT_ROW: 'inherited',
+      BYTEDCLI_USER_CLOUD_JWT_BOE_I18N: 'inherited', BYTEDCLI_USER_CLOUD_JWT_TTP_US: 'inherited',
+    }, args);
+    expect(out.trim().split('\n')).toEqual([args.join(' '), 'BYTEDCLI_USER_CLOUD_JWT=cn-fake']);
+  });
+
   function bytedcliSiteToken(args: string[], env: Record<string, string> = {}): string {
     const tool = join(dir, 'site-token.sh');
     writeFileSync(tool, '#!/bin/sh\nprintf "%s" "$BYTEDCLI_USER_CLOUD_JWT"\n');

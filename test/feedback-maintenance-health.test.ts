@@ -68,6 +68,21 @@ describe('feedback maintenance session activity', () => {
     }))).toBe(true);
   });
 
+  it('keeps a live worker busy on the zero-count Monitor hold channel against an idle screen', () => {
+    expect(hasFeedbackMaintenanceSessionWork(session({
+      worker: { killed: false }, lastScreenStatus: 'idle', lastScreenCotHoldForBackground: true,
+    }))).toBe(true);
+  });
+
+  it('does not treat the hold flag alone as busy after local worker loss', () => {
+    expect(hasFeedbackMaintenanceSessionWork(session({
+      worker: null, lastScreenStatus: 'idle', lastScreenCotHoldForBackground: true,
+    }))).toBe(false);
+    expect(hasFeedbackMaintenanceSessionWork(session({
+      worker: { killed: true }, lastScreenStatus: 'idle', lastScreenCotHoldForBackground: true,
+    }))).toBe(false);
+  });
+
   it('treats a stale background-task count after local worker loss as dormant', () => {
     // Regression: the background leg ignored worker liveness, so a worker that
     // crashed while background tasks were running wedged maintenance until the

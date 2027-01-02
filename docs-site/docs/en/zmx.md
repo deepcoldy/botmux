@@ -10,7 +10,7 @@ First, check whether it fits:
 | botmux's in-browser Web Terminal | No, use [tmux](/en/tmux) |
 | `/adopt` an existing terminal session | No, use tmux / Herdr / Zellij |
 | A file sandbox (`sandbox`) | No, use tmux / PTY |
-| Run `codex-app`, `mira`, `mir`, or `dsh` | No, use tmux / PTY |
+| Run `codex-app` or `dsh` | No, use tmux / PTY |
 
 ZMX is **explicit opt-in**: botmux does not install it, and finding `zmx` on `PATH` never makes botmux pick it automatically.
 
@@ -115,7 +115,7 @@ The ZMX lifecycle is close to tmux, but what botmux gets from ZMX is a **plain-t
 For these combinations botmux refuses at startup and tells you in the topic what to change:
 
 - **`/adopt`**: ZMX sessions cannot be scanned or adopted. To adopt an existing external session, use tmux / Herdr / Zellij.
-- **`codex-app`, `mira`, `mir`, `dsh`**: these CLIs tell botmux "this turn is done" through hidden terminal control sequences, which are lost in a plain-text screen. Use tmux / PTY for them.
+- **`codex-app`, `dsh`**: these CLIs tell botmux "this turn is done" through hidden terminal control sequences, which are lost in a plain-text screen. Use tmux / PTY for them.
 - **File sandbox**: the CLI inside a ZMX session is not started directly by botmux, so botmux cannot wrap it in its file sandbox. Any time `backendType: "zmx"` meets `sandbox: true`, global `BOTMUX_SANDBOX=1`, or the legacy `readIsolation: true`, startup is refused on every platform. If you need isolation, switch to tmux / PTY; otherwise turn the sandbox setting off. See [File sandbox](/en/sandbox).
 - **Antigravity zero-injection mode**: Antigravity cannot use `promptInjection: "none"` on ZMX. See the "Zero prompt injection" section in [bots.json configuration](/en/bots-json).
 

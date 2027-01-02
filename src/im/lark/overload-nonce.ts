@@ -10,9 +10,11 @@
  * validates, since it sent the card). Daemon restart clears it → old cards
  * expire naturally, which is the desired behaviour.
  */
+import type { OverloadCardState } from '../../core/host-overload-alert.js';
+
 const NONCE_TTL_MS = 60 * 60_000; // 1h: an alert older than this is stale; re-alert will issue a new one.
 
-interface NonceEntry { at: number; usedActions: Set<string> }
+interface NonceEntry { at: number; usedActions: Set<string>; card?: OverloadCardState }
 const nonces = new Map<string, NonceEntry>();
 let lastPrunedAt = 0;
 const PRUNE_INTERVAL_MS = 60_000;
@@ -31,6 +33,33 @@ export function registerOverloadNonce(nonce: string): void {
   const now = Date.now();
   prune(now);
   nonces.set(nonce, { at: now, usedActions: new Set() });
+}
+
+function liveEntry(nonce: string): NonceEntry | undefined {
+  const e = nonces.get(nonce);
+  return e && Date.now() - e.at < NONCE_TTL_MS ? e : undefined;
+}
+
+/** Whether the card can still be acted on at all. A failed claim on a live nonce
+ *  means "already clicked", not "expired". */
+export function isOverloadNonceLive(nonce: string): boolean {
+  return liveEntry(nonce) !== undefined;
+}
+
+/**
+ * Remember what the card shows now. Several slow clicks (and the daemon's own
+ * patches) can be in flight on one card, each holding the state its button was
+ * rendered with; building the next card from that copy would undo whatever
+ * finished in between.
+ */
+export function saveOverloadCardState(card: OverloadCardState): void {
+  const e = liveEntry(card.nonce);
+  if (e) e.card = card;
+}
+
+/** The latest saved state of this card; undefined once it expired. */
+export function latestOverloadCardState(nonce: string): OverloadCardState | undefined {
+  return liveEntry(nonce)?.card;
 }
 
 /**

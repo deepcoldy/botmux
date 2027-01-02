@@ -29,6 +29,7 @@ import { discoverRolloutSessions } from '../../services/resumable-session-discov
 import { delay, scaleMs } from '../../utils/timing.js';
 import { codexTranscriptCloseable, prepareCodexTranscriptInput, settleCodexInputBox } from '../../services/codex-transcript-input.js';
 import { codexCwdTrustOverrideArgs } from './codex-family-trust.js';
+import { CODEX_NO_INTERACTIVE_SHELL_ARGS, codexFamilyGuestGuardArgs } from './codex-family-guest-guard.js';
 import { userPromptHookCommand } from '../hook-command.js';
 import { codexVersionAtLeast, parseCodexVersion } from './codex-app-turn.js';
 
@@ -426,7 +427,7 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
       };
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, quietResume, forkSession, workingDir, resumeInWorkingDir, model, modelProviderBaseUrlOverride, reasoningEffort, serviceTier, codexProfile, disableCliBypass, bypassHookTrust, hideRateLimitModelNudge, readIsolation, remoteWsUrl, remoteThreadId, sharedThreadDefaults, shellSubprocessEnv, promptInjection, substituteReadOnly }) {
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, quietResume, forkSession, workingDir, resumeInWorkingDir, model, modelProviderBaseUrlOverride, reasoningEffort, serviceTier, codexProfile, disableCliBypass, bypassHookTrust, hideRateLimitModelNudge, readIsolation, remoteWsUrl, remoteThreadId, sharedThreadDefaults, shellSubprocessEnv, promptInjection, substituteReadOnly, guestGuard }) {
       // Native read-only still permits shell credential reads, and Codex deep-
       // merges mcp_servers overrides with config.toml. No argv-only boundary is
       // sufficient; Codex App's isolated dynamic-tool thread is the supported lane.
@@ -453,6 +454,7 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
           })()
         : [];
       if (remoteWsUrl && remoteThreadId) {
+        if (guestGuard) throw new Error('A guarded guest session cannot use a shared app-server');
         if (codexProfile) throw new Error('Codex profile is not supported by the RPC app-server/viewer');
         // -c check_for_update_on_startup=false: an RPC pane is a pure viewer with
         // NO terminal input path, so codex's interactive "Update available … Press
@@ -499,7 +501,9 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
         // is gated by its own global toggle `bypassHookTrust` (default ON, operator can
         // disable) — expressing "approvals bypassed, hook-trust review kept". Still
         // ANDed with `!disableCliBypass`: a restricted bot never gets it regardless.
-        ...(!substituteReadOnly && !disableCliBypass && bypassHookTrust ? ['--dangerously-bypass-hook-trust'] : []),
+        // The guest guard is itself such a hook: untrusted it would silently not run.
+        ...(guestGuard || (!substituteReadOnly && !disableCliBypass && bypassHookTrust) ? ['--dangerously-bypass-hook-trust'] : []),
+        ...(guestGuard ? [...codexFamilyGuestGuardArgs(), ...CODEX_NO_INTERACTIVE_SHELL_ARGS] : []),
         '--no-alt-screen',
         '-c',
         `shell_environment_policy.set.BOTMUX_SESSION_ID=${JSON.stringify(shellSubprocessEnv?.BOTMUX_SESSION_ID ?? sessionId)}`,

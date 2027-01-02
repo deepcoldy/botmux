@@ -68,13 +68,6 @@ describe('resolveDispatchLaunchIdentity target-defaults', () => {
     const resolve = () => resolveDispatchLaunchIdentity(botConfig({ cliId, backendType: 'tmux' }), true);
     if (isRemoteCliId(cliId)) {
       expect(resolve).toThrow();
-    } else if (cliId === 'mira') {
-      expect(resolve).toThrow();
-      // A path override supplies an otherwise missing executable, so rejection
-      // must come from the remote workspace rather than executable discovery.
-      expect(() => resolveDispatchLaunchIdentity(
-        botConfig({ cliId, backendType: 'tmux', cliPathOverride: '/bin/true' }), true,
-      )).toThrow();
     } else if (cliId === 'dsh-web') {
       // The agent runs on the external DSH Web Host; there is no local CLI
       // executable to attest in the verified host directory.

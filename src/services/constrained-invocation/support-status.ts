@@ -25,8 +25,6 @@ export const modelOnlyAssessments: Readonly<Record<CliId, ModelOnlyAssessment>> 
   antigravity: { group: 'native-print', status: 'verification_required', reason: 'matching_native_executable_unavailable', detail: '仓库目标是 Agent CLI；本次找到的同名 agy 是编辑器启动器，无法验证目标 Agent 的 print 和工具隔离协议。' },
   mtr: { group: 'policy-headless', status: 'verification_required', reason: 'matching_native_executable_unavailable', detail: '仓库目标是 OpenCode 衍生 Agent；本次找到的同名 mtr 是网络诊断工具，缺少目标程序做原生验证。' },
   hermes: { group: 'native-print', status: 'verification_required', reason: 'native_runtime_unavailable', detail: '官方源码有单次调用和 toolsets 入口；未获得可运行的 Hermes 环境，空工具集、认证及 hooks 隔离未完成原生验证。' },
-  mira: { group: 'remote-agent', status: 'interface_gap', reason: 'remote_loop_control_unproven', detail: '当前接入是云端 chat/completion；tool_list 只体现检索配置，尚无证据证明可禁用整个服务端工具与 Agent loop。' },
-  mir: { group: 'native-print', status: 'verification_required', reason: 'native_bridge_isolation_unverified', detail: '现有 print runner 依赖原生本地 MCP bridge；缺少 mircli，未验证关闭 bridge 和宿主工具后仍可推理。' },
   traex: { group: 'trae-app-server', status: 'verification_required', reason: 'native_tool_isolation_unverified', detail: '已确认原生 app-server 和工具禁用选项；TRAE_HOME、认证和工具目录与 Codex 不同，尚未证明完整空工具调用。' },
   pi: { group: 'native-print', status: 'implemented', reason: null, detail: '原生 --no-tools、禁用扩展与上下文、print/json；原生合成服务测试通过，拒绝可执行凭证 helper。' },
   copilot: { group: 'native-print', status: 'verification_required', reason: 'native_auth_isolation_unverified', detail: '原生帮助有 available-tools；OAuth 优先存入系统凭证库，文件回退混在配置中，尚未证明专用 Bot 认证不会回退宿主身份。' },

@@ -1,4 +1,4 @@
-import type { OutputDeliveryJournal, OutputDeliveryRecord, OutputReceipt, OutputProviderEffectHooks, OutputEffectOptions } from './output-delivery-journal.js';
+import type { OutputDeliveryJournal, OutputDeliveryRecord, OutputReceipt, OutputProviderEffectHooks, OutputEffectOptions, OutputTransport } from './output-delivery-journal.js';
 
 /** Structural, non-transient failure: the frozen destination can never accept
  *  this output (channel/private-reply policy changed, HTTP owner gone). The
@@ -24,8 +24,8 @@ export interface OutputDeliveryControl {
   ownerSendFailureNoticePending?: boolean;
   recordOwnerSendFailure?(code: string): boolean;
   finishOwnerFailureNotice?(): void;
-  freezeTransport(key: string, proposed: { content: string; msgType: string; providerUuid: string }): typeof proposed;
-  readTransport?(key: string): { content: string; msgType: string; providerUuid: string } | undefined;
+  freezeTransport(key: string, proposed: OutputTransport): typeof proposed;
+  readTransport?(key: string): OutputTransport | undefined;
   owns(): boolean;
   effect<T>(key: string, dispatch: (hooks: OutputProviderEffectHooks) => Promise<T>, options?: OutputEffectOptions): Promise<T>;
 }

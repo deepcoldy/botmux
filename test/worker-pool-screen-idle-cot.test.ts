@@ -107,7 +107,8 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({
   LoggerLevel: { info: 2 },
 }));
 
-import { __testOnly_setSuspendBackingVerifier, __testOnly_setupWorkerHandlers, initWorkerPool, suspendWorker } from '../src/core/worker-pool.js';
+import { __testOnly_setSuspendBackingVerifier, __testOnly_setupWorkerHandlers, initWorkerPool, settleBackgroundStateOnCliLoss, suspendWorker } from '../src/core/worker-pool.js';
+import { handleCotThinkingUpdate } from '../src/im/lark/cot-message.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 interface SetupOptions {
@@ -118,6 +119,8 @@ interface SetupOptions {
   dshRuntime?: 'official' | 'tui';
   backendType?: 'tmux' | 'remote-runner';
   scratch?: boolean;
+  workerGeneration?: number;
+  cotMaxSegments?: number;
 }
 
 function setup(opts: SetupOptions = {}) {
@@ -140,11 +143,14 @@ function setup(opts: SetupOptions = {}) {
       cliId,
       workingDir: '/repo',
       backendType: opts.backendType ?? 'tmux',
+      ...(opts.workerGeneration !== undefined ? { workerGeneration: opts.workerGeneration } : {}),
       ...(opts.scratch ? { sandbox: 'scratch' } : {}),
       ...(opts.promptInjection ? { promptInjection: opts.promptInjection } : {}),
       ...(opts.adopted ? { adoptedFrom: { source: 'tmux', paneId: '%1' } } : {}),
     },
     worker,
+    ...(opts.workerGeneration !== undefined ? { workerGeneration: opts.workerGeneration } : {}),
+    ...(opts.cotMaxSegments !== undefined ? { initConfig: { cotMaxSegments: opts.cotMaxSegments } } : {}),
     workerPort: 9999,
     workerToken: 'tok',
     larkAppId: 'app_test',
@@ -168,7 +174,7 @@ function setup(opts: SetupOptions = {}) {
     getActiveCount: () => 1,
     closeSession: vi.fn(),
   } as any);
-  __testOnly_setupWorkerHandlers(ds, worker as any);
+  __testOnly_setupWorkerHandlers(ds, worker as any, undefined, opts.workerGeneration);
   return { ds, worker };
 }
 
@@ -211,6 +217,32 @@ describe('screen_update working -> idle CoT finalization (real adapter registry)
     expect(finalizeCotMessageMock).toHaveBeenCalledTimes(1);
     expect(ds.cotForced).toBeUndefined();
     expect(ds.lastThinkingUpdate).toBeUndefined();
+  });
+
+  it('injects the daemon-attested worker generation for rollover-capable CoT', () => {
+    const { ds, worker } = setup({ cliId: 'antigravity', workerGeneration: 7, cotMaxSegments: 5 });
+    ds.currentTurnId = 'om_turn';
+    worker.emit('message', {
+      type: 'thinking_update', sessionId: 'sid-cot-idle', turnId: 'om_turn', cotWorkerGeneration: 1,
+      entries: [{ kind: 'thinking', text: 'progress' }],
+    });
+    expect(ds.workerGeneration).toBe(7);
+    expect(vi.mocked(handleCotThinkingUpdate).mock.calls).toHaveLength(1);
+    expect(vi.mocked(handleCotThinkingUpdate).mock.calls[0][0]).toBe(ds);
+    expect(vi.mocked(handleCotThinkingUpdate).mock.calls[0][1]).toMatchObject({
+      turnId: 'om_turn', cotWorkerGeneration: 7,
+    });
+    expect(ds.lastThinkingUpdate).toMatchObject({ turnId: 'om_turn', cotWorkerGeneration: 7, workerGeneration: 7 });
+  });
+
+  it('does not add a generation to non-rollover CoT', () => {
+    const { ds, worker } = setup({ cliId: 'antigravity', workerGeneration: 8 });
+    ds.currentTurnId = 'om_turn';
+    worker.emit('message', {
+      type: 'thinking_update', sessionId: 'sid-cot-idle', turnId: 'om_turn', cotWorkerGeneration: 1,
+      entries: [{ kind: 'thinking', text: 'progress' }],
+    });
+    expect(vi.mocked(handleCotThinkingUpdate).mock.calls[0][1].cotWorkerGeneration).toBeUndefined();
   });
 
   it.each<[string, SetupOptions]>([
@@ -479,8 +511,6 @@ describe('screen_update working -> idle CoT finalization (real adapter registry)
     ['genius', { cliId: 'genius' }],
     ['codex-app signed socket', { cliId: 'codex-app' }],
     ['headless dsh OSC', { cliId: 'dsh', dshRuntime: 'official' }],
-    ['mira OSC', { cliId: 'mira' }],
-    ['mir OSC', { cliId: 'mir' }],
     ['minimax runner framing', { cliId: 'minimax' }],
     ['ordinary cursor structured bridge', { cliId: 'cursor' }],
     ['opencode2 structured transcript bridge', { cliId: 'opencode2' }],
@@ -493,5 +523,66 @@ describe('screen_update working -> idle CoT finalization (real adapter registry)
     expect(finalizeCotMessageMock).not.toHaveBeenCalled();
     expect(ds.cotForced).toBe(true);
     expect(ds.lastThinkingUpdate).toBeDefined();
+  });
+});
+
+describe('cotHoldForBackground mirror lifecycle', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  function emitFrame(worker: EventEmitter, extra: Record<string, unknown>): void {
+    worker.emit('message', {
+      type: 'screen_update',
+      content: 'ready',
+      status: 'idle',
+      turnId: 'om_turn',
+      dispatchAttempt: 1,
+      ...extra,
+    });
+  }
+
+  it('mirrors the hold flag on a frame and clears it on the next frame without it', () => {
+    const { ds, worker } = setup({ cliId: 'claude-code' });
+    emitFrame(worker, { cotHoldForBackground: true });
+    expect(ds.lastScreenCotHoldForBackground).toBe(true);
+    // Worker sends the releasing idle frame once the bounded Monitor/wake ends.
+    emitFrame(worker, {});
+    expect(ds.lastScreenCotHoldForBackground).toBe(false);
+  });
+
+  it('resets the hold flag when the worker is suspended', () => {
+    const { ds, worker } = setup({ cliId: 'claude-code' });
+    emitFrame(worker, { cotHoldForBackground: true });
+    expect(ds.lastScreenCotHoldForBackground).toBe(true);
+    ds.initConfig = { backendType: 'tmux' } as DaemonSession['initConfig'];
+    __testOnly_setSuspendBackingVerifier(() => true);
+    try {
+      expect(suspendWorker(ds)).toBe(true);
+    } finally {
+      __testOnly_setSuspendBackingVerifier();
+    }
+    expect(ds.lastScreenCotHoldForBackground).toBeUndefined();
+  });
+
+  it('clears the hold flag with the background projection on CLI loss', () => {
+    const ds = {
+      backgroundTaskCount: 2,
+      lastScreenCotHoldForBackground: true,
+      backgroundOnly: true,
+    } as unknown as DaemonSession;
+    expect(settleBackgroundStateOnCliLoss(ds)).toBe(true);
+    expect(ds.backgroundTaskCount).toBeUndefined();
+    expect(ds.lastScreenCotHoldForBackground).toBeUndefined();
+    expect(ds.backgroundOnly).toBeUndefined();
+  });
+
+  it('resets the hold flag in the worker process exit handler', () => {
+    const { ds, worker } = setup({ cliId: 'claude-code' });
+    emitFrame(worker, { cotHoldForBackground: true });
+    expect(ds.lastScreenCotHoldForBackground).toBe(true);
+    worker.emit('exit', 0, null);
+    expect(ds.lastScreenCotHoldForBackground).toBeUndefined();
+    expect(ds.backgroundTaskCount).toBeUndefined();
   });
 });

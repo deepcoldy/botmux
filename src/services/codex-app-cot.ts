@@ -299,8 +299,18 @@ function readyTextBoundary(text: string, trailingWhitespace: boolean): number {
   const paragraph = text.lastIndexOf('\n');
   if (paragraph >= 0) return paragraph + 1;
   for (let index = text.length - 1; index >= 0; index--) {
-    if ('。！？!?'.includes(text[index])) return index + 1;
-    if (text[index] !== '.') continue;
+    const char = text[index];
+    if (char === '。' || char === '！' || char === '？') return index + 1;
+    // ASCII `!`/`?` occur inside tokens such as `MR!36014`, `a!=b` or a
+    // `?query` URL. Only whitespace or a non-ASCII (e.g. CJK) character proves
+    // a sentence end; a trailing one waits for the next delta (or completion)
+    // so a token split across deltas stays intact.
+    if (char === '!' || char === '?') {
+      const next = text[index + 1];
+      if (next !== undefined && (/\s/.test(next) || next.charCodeAt(0) > 0x7e)) return index + 1;
+      continue;
+    }
+    if (char !== '.') continue;
     // A delta ending in "3." may continue with "79.0". Wait for more text
     // or item completion, unless the delta already supplied a word break.
     if (index + 1 === text.length && !trailingWhitespace && /\d/.test(text[index - 1])) continue;
@@ -336,6 +346,14 @@ export class CodexAppCotCollector {
   reset(): void {
     this.streams.clear();
     this.messagePhases.clear();
+  }
+
+  /** Flush every unfinished public stream once, then clear all turn state. */
+  drain(): CotEntry[] {
+    const entries = [...this.streams.keys()].flatMap(key =>
+      this.completeStream(key, key.startsWith('reasoning:') ? 'thinking' : 'text'));
+    this.reset();
+    return entries;
   }
 
   private appendStream(key: string, delta: string): TextStreamState {

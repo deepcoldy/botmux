@@ -2594,6 +2594,26 @@ describe('Inbound card link targets across formats', () => {
     expect(out).toContain('备注：[变更记录](https://example.com/changelog)');
   });
 
+  it('drops only structurally proven feedback controls and keeps third-party id collisions', () => {
+    const cell = (element_id: string, text: string) => ({
+      tag: 'interactive_container', element_id, behaviors: [], elements: [{ tag: 'div', text: { tag: 'plain_text', content: text } }],
+    });
+    const feedback = (control: unknown) => ({
+      tag: 'column_set', element_id: 'botmux_feedback', columns: [{ tag: 'column', elements: [control] }],
+    });
+    const out = extractCardContent(JSON.stringify({ schema: '2.0', body: { elements: [
+      { tag: 'markdown', content: '正文' },
+      feedback(cell('botmux_act_fb_0', '好')),
+      feedback({ tag: 'button', text: { tag: 'plain_text', content: '好' }, behaviors: [] }),
+      cell('botmux_act_notice', 'Payment approved'),
+      { tag: 'markdown', element_id: 'botmux_feedback', content: '第三方同名正文' },
+      cell('botmux_feedback', '第三方容器正文'),
+      feedback({ tag: 'markdown', content: '同名混合正文' }),
+      cell('their_cell', '保留'),
+    ] } }));
+    expect(out).toBe('正文\nPayment approved\n第三方同名正文\n第三方容器正文\n同名混合正文\n保留');
+  });
+
   it('extracts interactive_container open_url targets without duplicating embedded URLs or leaking callback payloads', () => {
     const card = {
       schema: '2.0',
@@ -4008,6 +4028,32 @@ describe('stripBotMentions', () => {
   it('@本 bot 后直接黏 CJK 正文仍剥掉（不得用字符边界误伤）', () => {
     expect(stripBotMentions('@Claude你好 /stop', [selfMention], SELF)).toBe('你好 /stop');
   });
+
+  it('匹配表格转义后的本 bot 名字，并保留他人身份与换行形式', () => {
+    const self = { name: 'Bot|Ops', openId: 'ou_bot' };
+    const other = { name: 'Bot|Ops', openId: 'ou_other_bot' };
+    const table = (cell: string) => [
+      '| C |',
+      '| --- |',
+      `| ${cell} |`,
+    ].join('\n');
+    const input = table('@Bot\\|Ops /status');
+
+    expect(stripBotMentions(input, [self], { botOpenId: 'ou_bot' }))
+      .toBe(table('/status'));
+    expect(stripBotMentions(input, [self, other], { botOpenId: 'ou_bot' }))
+      .toBe(input);
+    expect(stripBotMentions(input, [other], { botOpenId: 'ou_bot' }))
+      .toBe(input);
+
+    for (const [name, renderedName] of [
+      ['Bot\\Ops', '@Bot\\\\Ops'],
+      ['Bot\nOps', '@Bot<br>Ops'],
+    ] as const) {
+      expect(stripBotMentions(table(`${renderedName} /status`), [{ name, openId: 'ou_bot' }], { botOpenId: 'ou_bot' }))
+        .toBe(table('/status'));
+    }
+  });
 });
 
 // ─── stripCommandLaneMentions（两条 daemon 命令入口共用的命令车道归一化）─────
@@ -4312,6 +4358,32 @@ describe('resolveMentions & card <at id=...> tags', () => {
     const result = resolveMentions(text, mentions);
     expect(result).toBe('说 @Alice 好');
     expect(result).not.toContain('Carol');
+  });
+
+  it('closes positional fallback after a named mention_key binding regardless of tag order', () => {
+    const mentions = [
+      { key: '@_user_1', name: 'Alice', openId: 'ou_A' },
+      { key: '@_user_2', name: 'Carol', openId: 'ou_C' },
+    ];
+    expect(resolveMentions('<at id=ou_A mention_key=@_user_1></at> 说 <at id=ou_unknown></at> 好', mentions))
+      .toBe('@Alice 说 好');
+    expect(resolveMentions('<at id=ou_unknown></at> 说 <at id=ou_A mention_key=@_user_1></at> 好', mentions))
+      .toBe('说 @Alice 好');
+  });
+
+  it('keeps positional fallback for unkeyed tags in cross-app keyed/unkeyed cards', () => {
+    const mentions = [
+      { key: '@_user_1', name: 'Alice', openId: 'ou_receiver_A' },
+      { key: '@_user_2', name: 'Bob', openId: 'ou_receiver_B' },
+    ];
+    expect(resolveMentions(
+      '<at id=ou_sender_A mention_key=@_user_1></at> 和 <at id=ou_sender_B></at>',
+      mentions,
+    )).toBe('@Alice 和 @Bob');
+    expect(resolveMentions(
+      '<at id=ou_sender_A></at> 和 <at id=ou_sender_B mention_key=@_user_2></at>',
+      mentions,
+    )).toBe('@Alice 和 @Bob');
   });
 
   it('strips bare <at id=ou_xxx></at> tags in interactive events when mentions key is missing (undefined) (P2-2)', () => {

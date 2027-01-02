@@ -156,8 +156,12 @@ function removeAmbiguousPids(candidates: CandidateSet[]): void {
   }
 }
 
-export function attributeResources(input: AttributionInput): AttributionResult {
-  const byPid = new Map(input.processes.map(proc => [proc.pid, proc]));
+/** Each session's process trees (worker, stamped CLI markers, adopted CLI), with
+ *  pids claimed by more than one session removed from all of them. */
+function sessionCandidates(
+  input: Pick<AttributionInput, 'processes' | 'sessions' | 'cliMarkers'>,
+  byPid: Map<number, ProcessResourceSample>,
+): CandidateSet[] {
   const children = collectChildren(input.processes);
   const markerPidsBySession = new Map<string, number[]>();
   for (const [pid, marker] of input.cliMarkers) {
@@ -195,6 +199,27 @@ export function attributeResources(input: AttributionInput): AttributionResult {
   });
 
   removeAmbiguousPids(candidates);
+  return candidates;
+}
+
+/**
+ * Which session owns each process, by the same rules as the dashboard totals. A
+ * pid absent from the result has no certain owner; callers must not guess one.
+ */
+export function attributeProcessSessions(
+  input: Pick<AttributionInput, 'processes' | 'sessions' | 'cliMarkers'>,
+): Map<number, string> {
+  const byPid = new Map(input.processes.map(proc => [proc.pid, proc]));
+  const owners = new Map<number, string>();
+  for (const candidate of sessionCandidates(input, byPid)) {
+    for (const pid of candidate.pids) owners.set(pid, candidate.session.sessionId);
+  }
+  return owners;
+}
+
+export function attributeResources(input: AttributionInput): AttributionResult {
+  const byPid = new Map(input.processes.map(proc => [proc.pid, proc]));
+  const candidates = sessionCandidates(input, byPid);
 
   const nextSessionStats = new Map<string, PreviousSessionStat>();
   const sessionPidsByBot = new Map<string, Set<number>>();

@@ -1,5 +1,5 @@
-import { normalizeFeedbackPolicy } from './feedback-policy.js';
-import { FEEDBACK_FOOTER_PLACEMENT_CAPABILITY } from './feedback-storage-types.js';
+import { COLOR_NAME, ICON_TOKEN, normalizeFeedbackPolicy } from './feedback-policy.js';
+import { FEEDBACK_STORAGE_CAPABILITIES } from './feedback-storage-types.js';
 import { FEEDBACK_TABLES } from './feedback-tables.js';
 
 export function feedbackSupabaseSchemaSql(schema: string, instanceId: string): string {
@@ -114,6 +114,7 @@ BEGIN
   IF policy ? 'audience' AND COALESCE(policy->>'audience','') NOT IN ('requester','reviewers','everyone') THEN RAISE EXCEPTION 'feedback_policy_invalid'; END IF;
   IF policy ? 'buttonAlign' AND COALESCE(policy->>'buttonAlign','') NOT IN ('left','right') THEN RAISE EXCEPTION 'feedback_policy_invalid'; END IF;
   IF policy ? 'buttonPlacement' AND COALESCE(policy->>'buttonPlacement','') NOT IN ('standalone','footer') THEN RAISE EXCEPTION 'feedback_policy_invalid'; END IF;
+  IF policy ? 'buttonVariant' AND COALESCE(policy->>'buttonVariant','') NOT IN ('button','plain') THEN RAISE EXCEPTION 'feedback_policy_invalid'; END IF;
   reviewers:=COALESCE(policy->'reviewers','[]');
   IF jsonb_typeof(reviewers)<>'array' OR jsonb_array_length(reviewers)>50 THEN RAISE EXCEPTION 'feedback_policy_invalid'; END IF;
   FOR item IN SELECT value FROM jsonb_array_elements(reviewers) LOOP
@@ -130,9 +131,11 @@ BEGIN
     IF jsonb_typeof(item)<>'object' OR jsonb_typeof(item->'key') IS DISTINCT FROM 'string' OR (item->>'key')!~'^[a-z0-9_-]+$' OR
       jsonb_typeof(item->'label') IS DISTINCT FROM 'string' OR length(item->>'label') NOT BETWEEN 1 AND 24 OR
       COALESCE(item->>'semantic',item->>'sentiment','') NOT IN ('positive','progress','negative') OR
-      (item ? 'style' AND COALESCE(item->>'style','') NOT IN ('primary','default','danger')) THEN RAISE EXCEPTION 'feedback_policy_invalid'; END IF;
+      (item ? 'style' AND COALESCE(item->>'style','') NOT IN ('primary','default','danger')) OR
+      (policy->>'buttonVariant'='plain' AND item ? 'icon' AND (jsonb_typeof(item->'icon')<>'string' OR item->>'icon'!~'${ICON_TOKEN.source}')) OR
+      (policy->>'buttonVariant'='plain' AND item ? 'color' AND (jsonb_typeof(item->'color')<>'string' OR item->>'color'!~'${COLOR_NAME.source}')) THEN RAISE EXCEPTION 'feedback_policy_invalid'; END IF;
   END LOOP;
-  SELECT jsonb_agg(jsonb_build_object('key',value->>'key','label',value->>'label','semantic',COALESCE(value->>'semantic',value->>'sentiment'),'style',COALESCE(value->>'style',CASE WHEN COALESCE(value->>'semantic',value->>'sentiment')='positive' THEN 'primary' ELSE 'default' END)) ORDER BY ordinal)
+  SELECT jsonb_agg(jsonb_build_object('key',value->>'key','label',value->>'label','semantic',COALESCE(value->>'semantic',value->>'sentiment'),'style',COALESCE(value->>'style',CASE WHEN COALESCE(value->>'semantic',value->>'sentiment')='positive' THEN 'primary' ELSE 'default' END)) || (CASE WHEN jsonb_typeof(value->'icon')='string' AND value->>'icon'~'${ICON_TOKEN.source}' THEN jsonb_build_object('icon',value->>'icon') ELSE '{}'::jsonb END) || (CASE WHEN jsonb_typeof(value->'color')='string' AND value->>'color'~'${COLOR_NAME.source}' THEN jsonb_build_object('color',value->>'color') ELSE '{}'::jsonb END) ORDER BY ordinal)
     INTO buttons FROM jsonb_array_elements(buttons) WITH ORDINALITY AS items(value,ordinal);
   IF (SELECT COUNT(*)<>COUNT(DISTINCT value->>'key') FROM jsonb_array_elements(buttons)) OR EXISTS(SELECT 1 FROM jsonb_array_elements(buttons) WHERE NOT semantics ? (value->>'semantic')) OR
     EXISTS(SELECT 1 FROM jsonb_array_elements(semantics) semantic_item WHERE NOT EXISTS(SELECT 1 FROM jsonb_array_elements(buttons) button_item WHERE button_item->'semantic'=semantic_item)) THEN RAISE EXCEPTION 'feedback_policy_invalid'; END IF;
@@ -153,6 +156,7 @@ BEGIN
     'negativeFollowup',jsonb_build_object('reasons',reasons,'comment',jsonb_build_object('enabled',comment_data->'enabled' IS DISTINCT FROM 'false'::jsonb,'required',COALESCE(comment_data->'required'='true'::jsonb,false),'placeholder',COALESCE(comment_data->>'placeholder','${JSON.stringify(normalizeFeedbackPolicy({ enabled: true }).negativeFollowup.comment.placeholder).slice(1, -1).replaceAll("'", "''")}'),'maxLength',max_length)));
   IF policy->>'buttonAlign'='right' THEN result:=result||jsonb_build_object('buttonAlign','right'); END IF;
   IF policy->>'buttonPlacement'='footer' THEN result:=result||jsonb_build_object('buttonPlacement','footer'); END IF;
+  IF policy->>'buttonVariant'='plain' THEN result:=result||jsonb_build_object('buttonVariant','plain'); END IF;
   RETURN result;
 END
 $fn$;
@@ -339,7 +343,7 @@ BEGIN
     SELECT * INTO meta FROM feedback_storage_meta WHERE singleton=1 FOR SHARE;
   END IF;
   IF meta.instance_id IS DISTINCT FROM p_instance_id OR meta.version IS DISTINCT FROM 1 THEN RAISE EXCEPTION 'feedback_storage_target_identity_conflict'; END IF;
-  IF p_operation='migration_status' THEN RETURN jsonb_build_object('version',1,'result',to_jsonb(meta) || jsonb_build_object('capabilities',jsonb_build_array('${FEEDBACK_FOOTER_PLACEMENT_CAPABILITY}'))); END IF;
+  IF p_operation='migration_status' THEN RETURN jsonb_build_object('version',1,'result',to_jsonb(meta) || jsonb_build_object('capabilities',jsonb_build_array(${FEEDBACK_STORAGE_CAPABILITIES.map(name => `'${name}'`).join(',')}))); END IF;
 
   IF p_operation LIKE 'migration_%' THEN
     IF p_args->>0 IS NULL OR (p_args->>0)!~'^[A-Za-z0-9_-]{1,100}$' THEN RAISE EXCEPTION 'feedback_migration_id_invalid'; END IF;

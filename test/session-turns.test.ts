@@ -11,6 +11,7 @@ import {
   projectLarkTurnInbound,
   readSessionTurns,
   readSessionTurn,
+  readRecentSessionTurnRepliesPage,
   readSessionTurnInbound,
   reconcileClosedSessionTurns,
   recordSessionTurnInput,
@@ -515,5 +516,103 @@ describe('structured session turns', () => {
       { messageId: 'om_after_close', responseKind: 'auxiliary', at: 2001, text: 'late' },
     ]);
     expect(fenced).toEqual({ staged: false, recorded: 0, duplicates: 0, recordedTextChars: 0 });
+  });
+
+  it('returns recent final replies with text without letting attachment-only finals consume the limit', () => {
+    stage('turn-recent');
+    recordSessionTurnInput({ dataDir, sessionId, turnId: 'turn-recent', input: 'investigate', cliId: 'claude-code', at: 1000 });
+    recordSessionTurnReplies(dataDir, sessionId, 'turn-recent', [
+      { messageId: 'om_main', responseKind: 'final', at: 2000, text: 'Root cause: config mismatch' },
+      // More textless finals than the default read limit (10): the SQL text
+      // predicate must keep the text reply reachable despite newer attachments.
+      ...Array.from({ length: 11 }, (_, index) => ({
+        messageId: `om_attach_${index + 1}`, responseKind: 'final' as const, at: 3000 + index * 400,
+      })),
+      // SQLite trim() only strips spaces; newline/control and markup-only
+      // replies must be cleaned before the LIMIT window is counted.
+      ...Array.from({ length: 10 }, (_, index) => ({
+        messageId: `om_blank_${index + 1}`, responseKind: 'final' as const, at: 8000 + index * 100,
+        text: index % 3 === 0 ? '\n\t' : index % 3 === 1 ? '[image:demo]' : '<attachments>attachment</attachments>',
+      })),
+    ]);
+    expect(readRecentSessionTurnRepliesPage(dataDir, sessionId, 1500, 10_000)).toEqual({
+      replies: [{ messageId: 'om_main', responseKind: 'final', at: 2000, text: 'Root cause: config mismatch' }],
+      truncated: false,
+    });
+    expect(readRecentSessionTurnRepliesPage(dataDir, sessionId, 2500, 7500)).toEqual({ replies: [], truncated: false });
+    expect(readRecentSessionTurnRepliesPage(dataDir, sessionId, 0, 10_000, 0)).toEqual({ replies: [], truncated: false });
+  });
+
+  it('cleans whitespace and attachment markup across candidate pages before applying the reply limit', () => {
+    stage('turn-cleanup');
+    recordSessionTurnInput({ dataDir, sessionId, turnId: 'turn-cleanup', input: 'investigate', cliId: 'claude-code', at: 1000 });
+    const substantive = { messageId: 'om_substantive', responseKind: 'final' as const, at: 2000, text: 'Root cause: config mismatch' };
+    recordSessionTurnReplies(dataDir, sessionId, 'turn-cleanup', [
+      substantive,
+      // Equal timestamps exercise both page ordering and cleanup beyond page one.
+      ...Array.from({ length: 60 }, (_, index) => ({
+        messageId: `om_empty_${index}`, responseKind: 'final' as const, at: 3000,
+        text: index % 2 === 0 ? '\n' : `<attachments><attachment id="${index}" /></attachments>`,
+      })),
+    ]);
+    expect(readRecentSessionTurnRepliesPage(dataDir, sessionId, 1500, 7500)).toEqual({ replies: [substantive], truncated: false });
+  });
+
+  it('does not report truncation when exactly the scan limit of candidates yields every eligible reply', () => {
+    stage('turn-exact-scan-limit');
+    recordSessionTurnInput({ dataDir, sessionId, turnId: 'turn-exact-scan-limit', input: 'investigate', cliId: 'claude-code', at: 1000 });
+    const substantive = { messageId: 'om_substantive', responseKind: 'final' as const, at: 2000, text: 'Conclusion' };
+    recordSessionTurnReplies(dataDir, sessionId, 'turn-exact-scan-limit', [
+      substantive,
+      ...Array.from({ length: 499 }, (_, index) => ({
+        messageId: `om_attach_${index}`, responseKind: 'final' as const, at: 3000 + index,
+        text: index % 2 === 0 ? '[image:demo]' : '<attachments>attachment</attachments>',
+      })),
+    ]);
+    expect(readRecentSessionTurnRepliesPage(dataDir, sessionId, 1500, 10_000)).toEqual({ replies: [substantive], truncated: false });
+  });
+
+  it('ignores an extra placeholder candidate beyond the previous scan cap', () => {
+    stage('turn-501-placeholder');
+    recordSessionTurnInput({ dataDir, sessionId, turnId: 'turn-501-placeholder', input: 'investigate', cliId: 'claude-code', at: 1000 });
+    const substantive = { messageId: 'om_substantive', responseKind: 'final' as const, at: 9000, text: 'Conclusion' };
+    recordSessionTurnReplies(dataDir, sessionId, 'turn-501-placeholder', [
+      substantive,
+      ...Array.from({ length: 500 }, (_, index) => ({
+        messageId: `om_attach_${index}`, responseKind: 'final' as const, at: 3000 + index,
+        text: index % 2 === 0 ? '[image:demo]' : '<attachments>attachment</attachments>',
+      })),
+    ]);
+    expect(readRecentSessionTurnRepliesPage(dataDir, sessionId, 1500, 10_000)).toEqual({ replies: [substantive], truncated: false });
+  });
+
+  it('caps placeholder scanning and marks truncation instead of walking the whole table', () => {
+    stage('turn-scan-budget');
+    recordSessionTurnInput({ dataDir, sessionId, turnId: 'turn-scan-budget', input: 'investigate', cliId: 'claude-code', at: 1000 });
+    const substantive = { messageId: 'om_substantive', responseKind: 'final' as const, at: 2000, text: 'Conclusion' };
+    recordSessionTurnReplies(dataDir, sessionId, 'turn-scan-budget', [
+      substantive,
+      ...Array.from({ length: 1500 }, (_, index) => ({
+        messageId: `om_attach_${index}`, responseKind: 'final' as const, at: 3000 + index,
+        text: index % 2 === 0 ? '[image:demo]' : '<attachments>attachment</attachments>',
+      })),
+    ]);
+    expect(readRecentSessionTurnRepliesPage(dataDir, sessionId, 1500, 10_000)).toEqual({ replies: [], truncated: true });
+  });
+
+  it('reports overflow metadata when more eligible final replies exist than the read limit', () => {
+    stage('turn-overflow');
+    recordSessionTurnInput({ dataDir, sessionId, turnId: 'turn-overflow', input: 'investigate', cliId: 'claude-code', at: 1000 });
+    recordSessionTurnReplies(dataDir, sessionId, 'turn-overflow',
+      Array.from({ length: 11 }, (_, index) => ({
+        messageId: `om_final_${index}`, responseKind: 'final' as const, at: 2000 + index * 100, text: `Reply ${index}`,
+      })));
+    const page = readRecentSessionTurnRepliesPage(dataDir, sessionId, 1500, 10_000, 10);
+    expect(page.truncated).toBe(true);
+    expect(page.replies.map(reply => reply.messageId)).toEqual(Array.from({ length: 10 }, (_, index) => `om_final_${index + 1}`));
+    expect(readRecentSessionTurnRepliesPage(dataDir, sessionId, 1500, 10_000, 20)).toMatchObject({
+      truncated: false,
+      replies: expect.arrayContaining([expect.objectContaining({ messageId: 'om_final_0' })]),
+    });
   });
 });

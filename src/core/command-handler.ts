@@ -217,7 +217,7 @@ import { setChatStreamingCardPin } from '../services/pin-streaming-card-mode-sto
 import { setCotMode } from '../services/cot-mode-store.js';
 import { updateBotCardPrefs } from '../services/card-prefs-store.js';
 import { handleCotThinkingUpdate } from '../im/lark/cot-message.js';
-import { canOperate, canOperateBotSender, canRunDaemonCommand, canTalk, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver, loginRecoveryStillAllowed } from '../im/lark/event-dispatcher.js';
+import { canOperate, canOperateBotSender, botCanRunDaemonCommand, canRunDaemonCommand, canTalk, humanCanRunDaemonCommand, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver, loginRecoveryStillAllowed } from '../im/lark/event-dispatcher.js';
 import { IDLE_AUTO_COMPACT_MIN_CONTEXT_TOKENS, applyIdleAutoCompactSetting, idleAutoCompactMinutes, isIdleAutoCompactEnabled, parseIdleAutoCompactCommand } from './idle-auto-compact.js';
 import { buildSafeInsightReport } from '../services/insight/report.js';
 import { liveTraexHomeForDaemonSession } from './dashboard-rows.js';
@@ -614,7 +614,7 @@ export function resolvePassthroughCommands(larkAppId?: string, cliIdOverride?: s
   // ledger; the model still completes the text as an ordinary turn, but the
   // worker has no pending dispatch to attribute that final to and the session
   // remains stuck. Keep these messages on the normal structured turn path.
-  // Runner adapters (codex-app/mira/mir/dsh) speak a framed stdin protocol,
+  // Runner adapters (codex-app/dsh) speak a framed stdin protocol,
   // not an interactive TUI: a slash command through raw_input bypasses the
   // turn ledger and the runner rejects non-frame input, wedging the session.
   // ebsd is interactive but still has no raw surface: service mode requires the
@@ -5449,7 +5449,50 @@ export async function handleCommand(
             break;
           }
           if (ds.session.executionCapacity?.phase === 'reconciliation_required') {
-            await sessionReply(rootId, t('worker.execution_capacity_rejected.reconciliation_required', undefined, loc));
+            const larkStampedBot = message.senderType === 'app' || message.senderType === 'bot';
+            const botSender = scheduleOperateContext?.botSender
+              ?? (larkStampedBot || isKnownPeerBot(config.session.dataDir, ds.larkAppId, message.senderId));
+            const actorOpenId = scheduleOperateContext?.openId ?? message.senderId;
+            const trustedUnion = scheduleOperateContext
+              ? scheduleOperateContext.trustUnionId
+              : botSender ? message.senderUnionId : undefined;
+            const senderAppId = scheduleOperateContext
+              ? scheduleOperateContext.trustAppId
+              : larkStampedBot ? message.senderAppId : undefined;
+            let canClose = true;
+            try {
+              canClose = botSender
+                ? botCanRunDaemonCommand({
+                    larkAppId: ds.larkAppId,
+                    chatId: ds.chatId,
+                    senderOpenId: actorOpenId,
+                    senderUnionId: trustedUnion,
+                    cmd: '/close',
+                    chatType: ds.chatType,
+                    senderAppId,
+                    larkStampedBotSender: larkStampedBot,
+                  })
+                : humanCanRunDaemonCommand(
+                    ds.larkAppId,
+                    ds.chatId,
+                    actorOpenId ?? '',
+                    message.senderUnionId,
+                    '/close',
+                    ds.chatType,
+                  );
+            } catch {
+              canClose = false;
+            }
+            await sessionReply(
+              rootId,
+              t(
+                canClose
+                  ? 'worker.execution_capacity_rejected.reconciliation_required'
+                  : 'worker.execution_capacity_rejected.reconciliation_required_contact_admin',
+                undefined,
+                loc,
+              ),
+            );
             break;
           }
           await sessionReply(rootId, t('cmd.stop.no_worker', undefined, loc));
@@ -6236,7 +6279,7 @@ export async function handleCommand(
                     session = sessionStore.createSessionWithOwnedMutation({
                       chatId: current.chatId, rootMessageId: anchor, title: displayName,
                       chatType: current.chatType, scope: current.scope,
-                      intent: { source: 'ordinary-feishu' }, ownedSessionIds: [],
+                      intent: { source: 'ordinary-feishu', replaces: oldSession }, ownedSessionIds: [],
                     }, (_, created) => {
                       setReplacementFields(created);
                       created.cliId = 'onlyloops';
@@ -6272,7 +6315,7 @@ export async function handleCommand(
                   }
                 } else {
                   session = sessionStore.createSession(current.chatId, anchor, displayName,
-                    current.chatType, current.scope, { source: 'ordinary-feishu' });
+                    current.chatType, current.scope, { source: 'ordinary-feishu', replaces: oldSession });
                   setReplacementFields(session);
                 }
                 current.session = session;
@@ -9094,9 +9137,9 @@ export async function handleCommand(
             return startGroupTask(chatId, groupTaskForwardIds(message), taskPrompt, {
               forward: (id, targetChatId) => forwardMessage(creatorAppId, id, targetChatId),
               startSession: async (targetChatId, _content) => {
-                const ds = activeSessions.get(sessionKey(targetChatId, creatorAppId));
+                const ds = [...activeSessions.values()].find(item => item.session.sessionId === expectedSessionId);
                 // Never replace a newer generation or spawn a second session.
-                if (!ds || ds.session.sessionId !== expectedSessionId) {
+                if (!ds || ds.chatId !== targetChatId || ds.larkAppId !== creatorAppId) {
                   return { ok: false, error: 'session_exists' };
                 }
                 const activated = await withBotTurnAdmission(creatorAppId,
@@ -9187,6 +9230,7 @@ export async function handleCommand(
                   ownerOpenId: taskSenderIsBot ? null : senderOpenId,
                   ownerUnionId: taskSenderIsBot ? undefined : message.senderUnionId,
                   creatorOpenId: senderOpenId,
+                  ...(taskSenderIsBot ? {} : { caller: { requestLarkAppId: creatorAppId, requestUserOpenId: senderOpenId, senderType: message.senderType } }),
                 }));
               if (!reserved.ok) throw new Error(reserved.error);
               reservedSessionId = reserved.sessionId;
@@ -9198,9 +9242,9 @@ export async function handleCommand(
           const link = result.shareLink ?? applink;
           if (autoTitle) scheduleGroupAutoTitle({ larkAppId: creatorAppId, chatId: result.chatId, userText: titleSeed });
           const taskStart = await runReservedTask(result.chatId);
-          const pendingSetup = activeSessions.get(sessionKey(result.chatId, creatorAppId))?.session.pendingRepoSetup;
-          if (!taskStart.startError && activeSessions.get(sessionKey(result.chatId, creatorAppId))?.pendingRepo) {
-            taskStart.pendingRepo = pendingSetup?.mode ?? 'picker';
+          const taskSession = [...activeSessions.values()].find(item => item.session.sessionId === reservedSessionId);
+          if (!taskStart.startError && taskSession?.pendingRepo) {
+            taskStart.pendingRepo = taskSession.session.pendingRepoSetup?.mode ?? 'picker';
           }
           logger.info(`[${logTag}] /group task chat=${result.chatId} forwardFailed=${taskStart.forwardFailed.length} startError=${taskStart.startError ?? '-'}`);
           const hints: GroupReceiptHint[] = [];
@@ -9733,7 +9777,7 @@ export async function handleCommand(
           const committedRouteRevision = leaderResult.routeRevision;
           atRelayedDestination = () => ds.session.status === 'active' && ds.session.chatId === newChatId
             && (committedRouteRevision === undefined || ds.session.projectRouteRevision === committedRouteRevision)
-            && activeSessions.get(sessionKey(newChatId, creatorAppId)) === ds;
+            && activeSessions.get(activeSessionKey(ds)) === ds;
           // Confirm the saved policy even if this daemon has an older default.
           // A failed policy write cannot undo or invalidate the completed move.
           const pin = await pinCreatedRelayChatMode(creatorAppId, newChatId, atRelayedDestination).catch(err => {
@@ -10887,7 +10931,7 @@ export async function startCodexAppThreadSession(
     const importedOpeningTakeover = captureAntigravitySharedOpeningTakeoverSnapshot(current.session);
     const importedCodexRuntime = captureCodexRuntime();
     try {
-      forkWorker(current, '', true);
+      forkWorker(current, '', true, { lifecycleEmptyStart: true });
     } catch (error) {
       const rollbackWriteOptions = antigravitySharedOpeningTakeoverWriteOptions(
         previousOpeningTakeover, importedOpeningTakeover,
@@ -11304,6 +11348,7 @@ export async function startAntigravitySharedConversationSession(
     let started: boolean;
     try {
       started = (deps.forkWorkerForSharedAdopt ?? forkWorker)(current, '', true, {
+        lifecycleEmptyStart: true,
         onAdmission: value => {
           admission = value;
           if (value === 'accepted') succeed();
@@ -11895,6 +11940,7 @@ export async function startResumeImportSession(
     let started: boolean;
     try {
       started = forkWorker(current, '', true, {
+        lifecycleEmptyStart: true,
         onAdmission: value => {
           admission = value;
           if (value === 'accepted') {

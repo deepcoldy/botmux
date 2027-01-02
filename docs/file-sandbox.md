@@ -15,7 +15,7 @@ BotMux 有**两种 OS 文件沙盒和一种工具权限模式**，统一为四�
 
 ## 四模式的配置
 
-- Dashboard 的「文件沙盒」可选关闭、白名单隔离或 scratch 一次性。访客的只读工具权限单独设置。选择 scratch 时还可以选内存或磁盘存储。
+- Dashboard 的「文件沙盒」可选关闭、白名单隔离或 scratch 一次性。访客能动用哪些工具由[访客工具权限](./guest-tool-policy.md)单独设置。选择 scratch 时还可以选内存或磁盘存储。
 - `bots.json`：`"sandbox": true`（=oncall，向后兼容）、`"sandbox": "readonly"`、`"sandbox": "oncall"`、`"sandbox": "scratch"`、省略/`false`/`"off"`。
 - 环境变量：`BOTMUX_SANDBOX=1`（=oncall，向后兼容）、`BOTMUX_SANDBOX=scratch`；未识别取值**报错拒绝启动**（绝不静默关沙盒）。`readonly` 目前只能通过 Dashboard / `bots.json` 按 Bot 配置，`BOTMUX_SANDBOX=readonly` 也属于非法值并拒绝启动。
 - 优先级：`BOTMUX_SANDBOX` 为 `1`/`oncall`/`scratch` > 旧字段 `readIsolation: true`（= oncall）> bot 自己的 `sandbox`。未设、空、`0`、`false` 都是「不强制」，按 bot 配置走，**不会关掉 bot 自己开的沙盒**——这个变量只能全局强制开，不能全局关。
@@ -539,7 +539,7 @@ fs-policy 模型下 agent 在 **readWrite 白名单区（含 workingDir）直接
 
 **不在表里的 CLI**
 
-- 闭源 / 公司内部（本次不在范围）：Seed、Relay、Aiden、CoCo、TRAE（traex）、MTR、Mira、Mir CLI、Genius、ebsd、Riff、Mojo、Remote Runner。Riff、Remote Runner 和全远端的 Mojo 不在本机执行，本地沙盒不包裹；在本机执行的 Mojo 开沙盒会拒绝启动。
+- 闭源 / 公司内部（本次不在范围）：Seed、Relay、Aiden、CoCo、TRAE（traex）、MTR、Genius、ebsd、Riff、Mojo、Remote Runner。Riff、Remote Runner 和全远端的 Mojo 不在本机执行，本地沙盒不包裹；在本机执行的 Mojo 开沙盒会拒绝启动。
 - Codex App：Linux 文件沙盒下按设计拒绝启动（runner 的控制 socket 与 bootstrap 文件在沙盒里不可见），开了白名单隔离的 bot 请改用 Codex。
 - 本机没能配通假模型、未验证：OpenCode 2（不开沙盒时假模型配置也不生效）、Hermes（本机有宿主侧的命令拦截，不开沙盒也起不来）。
 - 只能用官方账号调模型、未验证模型调用：Cursor、Copilot、Kiro。（Antigravity 2026-11-01 起已用 `modelProvider: "gemini"` + 假模型按上表实测，不再在此列。）

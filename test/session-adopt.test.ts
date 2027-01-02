@@ -1317,7 +1317,7 @@ describe('Adopt card actions', () => {
         expect(listCodexAppThreads).toHaveBeenCalledWith(expect.objectContaining({ projectCwd: query.cwd }));
         expect(ds.session.cliSessionId).toBe(row.threadId);
         expect(ds.session.existingAppServerEndpoint).toBe(endpoint);
-        expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+        expect(forkWorker).toHaveBeenCalledWith(ds, '', true, { lifecycleEmptyStart: true });
       } else {
         expect(forkWorker).not.toHaveBeenCalled();
         expect(sessionStore.updateSession).not.toHaveBeenCalled();
@@ -1343,7 +1343,7 @@ describe('Adopt card actions', () => {
       await flush();
 
       expect(forkWorker).toHaveBeenCalledTimes(1);
-      expect(forkWorker).toHaveBeenCalledWith(lane, '', true);
+      expect(forkWorker).toHaveBeenCalledWith(lane, '', true, { lifecycleEmptyStart: true });
       expect(lane.session.cliSessionId).toBe('thread-cross-lane');
       expect(legacy.session.cliSessionId).toBeUndefined();
     });
@@ -1384,7 +1384,7 @@ describe('Adopt card actions', () => {
       expect(ds.session.cliId).toBe('codex-app');
       expect(ds.session.adoptedFrom).toBeUndefined();
       expect(sessionStore.updateSession).toHaveBeenCalledWith(ds.session);
-      expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+      expect(forkWorker).toHaveBeenCalledWith(ds, '', true, { lifecycleEmptyStart: true });
       expect(deleteMessage).toHaveBeenCalledWith(APP_ID, 'om_card_msg');
     });
 
@@ -1495,7 +1495,7 @@ describe('Adopt card actions', () => {
         await handleCardAction(click, deps, APP_ID);
 
         expect(forkWorker).toHaveBeenCalledTimes(1);
-        expect(forkWorker).toHaveBeenCalledWith(lane, '', true, { onAdmission: expect.any(Function) });
+        expect(forkWorker).toHaveBeenCalledWith(lane, '', true, { lifecycleEmptyStart: true, onAdmission: expect.any(Function) });
         expect(lane.session.cliSessionId).toBe('conv-cross-lane');
         expect(legacy.session.cliSessionId).toBeUndefined();
       } finally {
@@ -1544,7 +1544,7 @@ describe('Adopt card actions', () => {
             expectedLastHumanMessageAt: undefined,
           },
         });
-        expect(forkWorker).toHaveBeenCalledWith(ds, '', true, { onAdmission: expect.any(Function) });
+        expect(forkWorker).toHaveBeenCalledWith(ds, '', true, { lifecycleEmptyStart: true, onAdmission: expect.any(Function) });
         expect(deleteMessage).toHaveBeenCalledWith(APP_ID, 'om_card_msg');
         expect(vi.mocked(deps.sessionReply).mock.calls.some(([, content]) => String(content).includes('Card shared target'))).toBe(true);
       } finally {

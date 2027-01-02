@@ -11,6 +11,7 @@ import {
   COT_TOOL_TITLE_SUBJECT_MAX_CHARS,
   boundSubjectForTitle,
   boundSubjectForTransport,
+  pathSubjectFromInputObject,
   recoverSubjectFromTruncatedJson,
   subjectFromArgsString,
   subjectFromInputObject,
@@ -37,6 +38,28 @@ describe('subjectFromInputObject', () => {
     expect(subjectFromInputObject({ Url: 'https://example.com' })).toBe('https://example.com');
     expect(subjectFromInputObject({ toolAction: 'Analyzing repository' })).toBe('Analyzing repository');
     expect(subjectFromInputObject({ toolSummary: 'Repo analysis' })).toBe('Repo analysis');
+  });
+  it('prefers explicit toolSummary over raw CommandLine/file_path while keeping path extraction intact', () => {
+    const input = {
+      CommandLine: 'export API_KEY=sk-1234567890abcdef && bun test',
+      file_path: '/workspace/src/app.ts',
+      toolSummary: '运行核心单测',
+    };
+    expect(subjectFromInputObject(input)).toBe('运行核心单测');
+    expect(pathSubjectFromInputObject(input)).toBe('/workspace/src/app.ts');
+    expect(subjectFromInputObject({ CommandLine: 'git status', toolSummary: '   ' })).toBe('git status');
+  });
+  it('picks subagent and swarm parameters (Role, name, title, Prompt, brief, action)', () => {
+    expect(subjectFromInputObject({ Role: '财务视觉质检', TypeName: 'research', Prompt: '检查图片' })).toBe('财务视觉质检');
+    expect(subjectFromInputObject({ action: 'add', name: 'billing-auditor', brief: '审计计费引擎' })).toBe('billing-auditor');
+    expect(subjectFromInputObject({ action: 'title', title: '计费排查' })).toBe('计费排查');
+    expect(subjectFromInputObject({ TypeName: 'research', Prompt: '检查图片' })).toBe('检查图片');
+    expect(subjectFromInputObject({ action: 'status' })).toBe('status');
+  });
+  it('keeps pre-existing fallback precedence ahead of Antigravity-only fields', () => {
+    expect(subjectFromInputObject({ description: '子任务', name: 'worker', action: 'add' })).toBe('子任务');
+    expect(subjectFromInputObject({ prompt: '做点事', Prompt: '大写提示', Role: '角色' })).toBe('做点事');
+    expect(subjectFromInputObject({ code: 'return 1;', action: 'status', name: 'worker' })).toBe('return 1;');
   });
   it('description / prompt / code as last resort (preserving higher-priority fields)', () => {
     expect(subjectFromInputObject({ description: '子任务', prompt: '做点事', code: 'return 1;' })).toBe('子任务');
@@ -103,9 +126,25 @@ describe('bounds', () => {
     expect(boundSubjectForTitle('ls')).toEqual({ display: 'ls', full: 'ls' });
     expect(boundSubjectForTitle('')).toEqual({ display: '', full: '' });
   });
-  it('transport: truncated at 1000 with ellipsis', () => {
+  it('transport: truncated at 1000 with ellipsis and never splits surrogate pairs', () => {
     const s = 'b'.repeat(COT_SUBJECT_MAX_CHARS + 5);
     expect(boundSubjectForTransport(s)).toBe('b'.repeat(COT_SUBJECT_MAX_CHARS) + '…');
     expect(boundSubjectForTransport('short')).toBe('short');
+    const emojiBoundary = `${'x'.repeat(COT_SUBJECT_MAX_CHARS - 1)}🚀end`;
+    const cut = boundSubjectForTransport(emojiBoundary);
+    expect(cut).toBe(`${'x'.repeat(COT_SUBJECT_MAX_CHARS - 1)}…`);
+    const beforeEllipsis = cut.charCodeAt(cut.length - 2);
+    expect(beforeEllipsis >= 0xD800 && beforeEllipsis <= 0xDBFF).toBe(false);
+  });
+  it('title: redacts sensitive parameter fragments in display while keeping full intact', () => {
+    const raw = 'curl -H "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret" https://api.test/v1?token=abc123';
+    const r = boundSubjectForTitle(raw);
+    expect(r.display).toContain('Bearer [REDACTED]');
+    expect(r.display).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+    expect(r.display).not.toContain('abc123');
+    expect(r.full).toBe(raw);
+  });
+  it('title: drops raw truncated JSON skeleton fragments in display', () => {
+    expect(boundSubjectForTitle('{"command":').display).toBe('');
   });
 });

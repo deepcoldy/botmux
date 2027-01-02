@@ -48,6 +48,8 @@ export interface IngressGapWindow {
   legacyEvidenceIncomplete?: boolean;
   /** 断点早于 24 小时上限，`since` 之前的消息没有扫。 */
   capped: boolean;
+  /** 连续扫描失败后把窗口缩窄到最近一段，`since` 之前的消息主动放弃。 */
+  narrowed?: true;
   /** 进程启动后的第一遍补收：停机再短也扫。 */
   startup?: true;
 }
@@ -59,11 +61,16 @@ export type IngressGapDecision =
   | 'bot-sender'
   | 'system'
   | 'not-mentioned'
+  | 'substitute-expired'
+  | 'substitute-elsewhere'
   | 'control-command'
   | 'already-replied'
   | 'deduped'
   | 'dedup-expired'
   | 'identity-unresolved';
+
+/** 群里给 AI 分身的提问：可以补答；太久以前、不再以机主身份回答；或由插件回答，不在这里补。 */
+export type IngressGapSubstituteQuestion = 'answerable' | 'expired' | 'elsewhere';
 
 export interface IngressGapVerdict {
   messageId: string;
@@ -210,6 +217,69 @@ export function capIngressGapWindow(window: IngressGapWindow, now: number): Ingr
   return window.since >= floor ? window : { ...window, since: floor, capped: true };
 }
 
+/** 连续因扫描上限或超时失败达到该次数后，自动缩窄补拉窗口，避免高活跃大群陷入无限重试死循环。 */
+export const INGRESS_GAP_FAILURE_NARROW_THRESHOLD = 3;
+/** 连续超时/超限后保留的最近热消息窗口（15 分钟）。 */
+export const INGRESS_GAP_NARROW_WINDOW_MS = 15 * 60_000;
+
+/** 整遍恢复看门狗触发时，活跃 worker 所处的实际阶段。 */
+export type IngressGapRecoveryActiveStage = 'scan' | 'postprocess';
+
+/** 给整遍看门狗附带结构化阶段，调用方不再凭错误文案猜测是否由窗口过宽导致。 */
+export class IngressGapRecoveryTimeoutError extends Error {
+  constructor(message: string, readonly stage: IngressGapRecoveryActiveStage) {
+    super(message);
+  }
+}
+
+/**
+ * 只有至少一个活跃 worker 仍在历史读取、且没有任何 worker 处于后处理时，整遍超时
+ * 才能作为扫描窗口过宽的证据。并发下宁可少缩窄，也不能把 union/hydrate 等停滞
+ * 误判为窗口溢出并永久放弃旧消息。
+ */
+export function primaryIngressRecoveryWatchdogStage(
+  stages: Iterable<IngressGapRecoveryActiveStage>,
+): IngressGapRecoveryActiveStage {
+  let scanning = false;
+  for (const stage of stages) {
+    if (stage === 'postprocess') return 'postprocess';
+    if (stage === 'scan') scanning = true;
+  }
+  return scanning ? 'scan' : 'postprocess';
+}
+
+export function isIngressGapWindowOverflowError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  if (/history scan limit reached/i.test(message)) return true;
+  // 单群分页超时与窗口宽度直接相关；整遍看门狗还覆盖 union/hydrate/onChatRecovered，
+  // 只有它携带来自活跃 worker 的结构化 scan 阶段时才计入窗口溢出。
+  if (/primary ingress recovery timed out after \d+ms/i.test(message)) {
+    return error instanceof IngressGapRecoveryTimeoutError && error.stage === 'scan';
+  }
+  return /primary ingress recover chat \S+ timed out after \d+ms/i.test(message);
+}
+
+/**
+ * 当超大断线窗口连续触发超时或历史扫描页数上限时，将窗口左边界前推至 `now - 15m`，
+ * 优先保证最近热消息与实时入站恢复；若窗口本身已不大于 15 分钟则返回 undefined。
+ */
+export function narrowIngressGapWindowOnFailure(
+  window: IngressGapWindow,
+  now: number,
+  narrowWindowMs: number = INGRESS_GAP_NARROW_WINDOW_MS,
+): IngressGapWindow | undefined {
+  const floor = now - narrowWindowMs;
+  if (window.since >= floor) return undefined;
+  return {
+    ...window,
+    since: floor,
+    until: Math.max(window.until, now),
+    outageFrom: Math.max(window.outageFrom, floor),
+    capped: true,
+    narrowed: true,
+  };
+}
+
 function sentByBot(event: any): boolean {
   const type = event?.sender?.sender_type;
   return type === 'app' || type === 'bot';
@@ -270,6 +340,9 @@ export function classifyIngressGapMessages(input: {
   /** 恢复期只读详情增强视图；目前用于让卡片正文里的控制命令与文本同口径。
    * 不得改写交回原入口的 event/message。 */
   messageForControlCommand?: (event: any) => any;
+  /** 原入口会按 AI 分身提问处理的群消息；它 @ 的通常是机主而不是本 bot。与免 @ 续聊、@ 本 bot
+   * 无关，先于它们判定：在本 bot 持有的话题里问分身，也只补答近期的。 */
+  substituteQuestion?: (event: any) => IngressGapSubstituteQuestion | undefined;
 }): IngressGapVerdict[] {
   const repliedBy = new Map<string, string>();
   for (const event of input.events) {
@@ -294,9 +367,12 @@ export function classifyIngressGapMessages(input: {
       && input.mayDispatchBotMessage?.(event) === true;
     if (botSender && !botCandidate) return verdict('bot-sender');
     if ((message.message_type ?? message.msg_type) === 'system') return verdict('system');
-    if (message.chat_type !== 'p2p' && !messageMentionsBot(message, input.larkAppId, input.botOpenId)
-        && !botCandidate && !input.mayContinueWithoutMention?.(message)) {
-      return verdict('not-mentioned');
+    if (message.chat_type !== 'p2p') {
+      const question = botSender ? undefined : input.substituteQuestion?.(event);
+      if (question === 'expired') return verdict('substitute-expired');
+      if (question === 'elsewhere') return verdict('substitute-elsewhere');
+      if (!question && !botCandidate && !messageMentionsBot(message, input.larkAppId, input.botOpenId)
+          && !input.mayContinueWithoutMention?.(message)) return verdict('not-mentioned');
     }
     if (isControlCommand(input.messageForControlCommand?.(event) ?? message, input.isExecutedSlashCommand)) {
       return verdict('control-command');

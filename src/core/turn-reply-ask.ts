@@ -35,10 +35,12 @@ const DRAFTLESS_PRESENTATIONS: ReadonlySet<AskPresentation> = new Set(['quick', 
 export function replyCardAskTarget(
   ds: DaemonSession | undefined,
   input: Pick<CreateAskInput, 'sessionId' | 'larkAppId' | 'chatId' | 'rootMessageId' | 'questions' | 'mentionedOpenId' | 'originKind'
-    | keyof AskCardShell>,
+    | keyof AskCardShell> & { intoRootMessageId?: string },
   origin: { originTurnId?: unknown; originDispatchAttempt?: unknown },
 ): CreateAskInput['replyCardTarget'] {
   if (input.originKind === NATIVE_STANDALONE_ASK_ORIGIN) return undefined;
+  // 显式 `--into` 指定了独立话题落点：强制独立确认卡，避免被 PATCH 进当前轮位于群顶层或其他话题的回复卡。
+  if (input.intoRootMessageId) return undefined;
   // 含「以后本 Bot 自动允许」的权限确认卡在终态需要原地保留「关闭自动允许」按钮，
   // 不能嵌进会折叠进执行过程面板的回复卡，走独立确认卡。
   if (isHookPermissionAskWithAutoApprove(input)) return undefined;
@@ -252,6 +254,11 @@ export async function publishReplyCardAsk(
       const taskProgress = readRenderableSessionTaskProgress({
         larkAppId: ask.larkAppId,
         sessionId: record.sessionId,
+        // This render rewrites the already-published Ask card, not the session's
+        // current route. Keep the query on that exact destination after a transfer
+        // or when the session row has disappeared.
+        chatId: ask.chatId,
+        rootMessageId: replyRoot,
         cliId,
         planSinceMs: replyCardPlanStart(cliId, record, hidden),
         turnStartedAtMs: replyCardTurnStartedAtMs(record),

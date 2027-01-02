@@ -18,6 +18,7 @@ import { buildRestartStatusCard, restartStatusCardNotifier } from './restart-sta
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
 import { sessionAnchorId, type DaemonSession } from './types.js';
 import { missingStartDir } from './working-dir-recovery.js';
+import { hasBackgroundActivity } from './background-activity.js';
 import {
   claudeAdvisorControl,
   findActiveBySessionId,
@@ -57,7 +58,9 @@ export function applyPendingClaudeAdvisor(
   // Without the native id a reload starts a new conversation; without the
   // start directory it is refused. The next start applies the choice.
   if (!ds.session.cliSessionId || missingStartDir(ds)) return 'none';
-  if ((ds.backgroundTaskCount ?? 0) > 0 || isSessionRestartInFlight(ds) || hasQueuedCardCommand(ds)
+  // A reload kills the CLI together with any live background work, including
+  // a bounded Monitor held via the zero-count cotHold channel.
+  if (hasBackgroundActivity(ds) || isSessionRestartInFlight(ds) || hasQueuedCardCommand(ds)
     || ds.pendingRawInput || ds.pendingFollowUpInput || hasProtectedSessionMutationOwnership(ds)
     || !liveSessionAtTurnBoundary(ds)) return 'waiting';
   const loc = localeForBot(ds.larkAppId);

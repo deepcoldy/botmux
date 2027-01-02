@@ -3,15 +3,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadDaemonFunction } from './helpers/daemon-function-harness.js';
+import * as admission from '../src/core/personal-substitute-current-admission.js';
 import * as runtime from '../src/core/personal-substitute-runtime.js';
 import * as policy from '../src/core/personal-substitute-config.js';
 import * as planning from '../src/core/personal-substitute-reply-plan.js';
 import * as stateStore from '../src/services/personal-substitute-state-store.js';
-import { legacyPersonalSubstituteOwnerOnlyForScene, personalSubstituteSessionLaneForReadOnly } from '../src/core/personal-substitute-session-lane.js';
+import { legacyPersonalSubstituteOwnerOnlyForScene, personalSubstituteSessionLaneForTurn } from '../src/core/personal-substitute-session-lane.js';
 import { supportsSubstituteDelivery } from '../src/core/personal-substitute-target-policy.js';
 import { config } from '../src/config.js';
-import { resolveBotCodexRpcInput } from '../src/services/codex-rpc-input-policy.js';
-import { substituteReadOnlySupportReason } from '../src/core/substitute-mode-policy.js';
 import { createPersonalSubstituteInboundDelivery, PersonalSubstituteMessageDedupLedger } from '../src/core/personal-substitute-inbound.js';
 import { PersonalSubstituteNativeP2pPoller } from '../src/core/personal-substitute-native-p2p-poller.js';
 import { PersonalSubstituteNativeP2pStore } from '../src/services/personal-substitute-native-p2p-store.js';
@@ -46,9 +45,9 @@ vi.mock('../src/platform/platform-http.js', () => ({ postJson: fixture.post, get
 const { app, chat, owner } = fixture;
 const now = Date.now();
 const prepare = loadDaemonFunction('prepareSubstituteModeAdmission', {
-  ...runtime, ...planning, ...policy, ...stateStore, personalSubstituteSessionLaneForReadOnly,
-  legacyPersonalSubstituteOwnerOnlyForScene, supportsSubstituteDelivery, config, resolveBotCodexRpcInput,
-  substituteReadOnlySupportReason,
+  ...runtime, ...planning, ...policy, ...stateStore, ...admission, personalSubstituteSessionLaneForTurn,
+  legacyPersonalSubstituteOwnerOnlyForScene, supportsSubstituteDelivery, config,
+  restrictedLaneUnsupportedReason: () => undefined,
   freezePersonalSubstituteOwnerDmCardContext,
   isSubstituteEnabledForChat: () => true,
 });
@@ -60,6 +59,7 @@ let detail: object[];
 let children: object[];
 let requests: URL[];
 let turns: RoutingContext[];
+let inboundEvents: unknown[];
 let errors: unknown[];
 let sessions: Set<string>;
 let previousDir: string | undefined;
@@ -91,6 +91,7 @@ beforeEach(() => {
   children = [];
   requests = [];
   turns = [];
+  inboundEvents = [];
   errors = [];
   sessions = new Set();
 });
@@ -106,6 +107,7 @@ async function tick({ chatId = chat, peerId = peer, messages = chats, reply = se
   const readMode = () => runtime.resolveEffectiveSubstituteMode(app);
   async function route(_data: unknown, ctx: RoutingContext) {
     turns.push(ctx);
+    inboundEvents.push(_data);
     const rejection = await prepare(ctx.larkAppId, ctx.chatId, ctx.substituteTrigger!,
       { cliId: 'codex-app', model: 'fixture' }, ctx.personalBridgeInbound);
     if (rejection) throw new Error(rejection);
@@ -128,6 +130,8 @@ async function tick({ chatId = chat, peerId = peer, messages = chats, reply = se
     bot: () => ({ larkAppId: app, larkAppSecret: 'fixture', brand: 'feishu' }), now: () => now,
     checkScopes: () => ({ state: 'ready', grantedScopes: scopes, missingScopes: [] }),
     resolveToken: async () => ({ accessToken: 'fixture', scopes }),
+    // The daemon records each turn it takes on.
+    hasPersistedAdmission: (_chatId, messageId) => turns.some(turn => turn.messageId === messageId),
     get: async path => {
       const url = new URL(path);
       requests.push(url);
@@ -233,6 +237,18 @@ it('finds a manually opened thread independently of the chat watermark and rejec
   expect(turns.every(t => t.anchor === 'om_root')).toBe(true);
 });
 
+it('answers a reply to a particular message of a topic in that same topic', async () => {
+  peer = 'ou_guest';
+  chats = [{ ...message('om_root', 'ordinary'), thread_id: 'omt_topic', thread_message_position: '-1' }];
+  children = [child('om_detail', 1, 'ordinary'), { ...child('om_question', 2), parent_id: 'om_detail' },
+    { ...child('om_itself', 3), parent_id: 'om_itself' }];
+  await tick();
+  expect(turns.map(t => [t.messageId, t.anchor])).toEqual([['om_question', 'om_root']]);
+  expect(fixture.post).toHaveBeenCalledOnce();
+  expect(fixture.post.mock.calls[0][0]).toContain('/messages/om_root/reply');
+  expect(fixture.post.mock.calls[0][1]).toMatchObject({ reply_in_thread: true });
+});
+
 it('keeps a verified colleague on the same read-only native topic across follow-ups', async () => {
   peer = 'ou_guest';
   chats = [message('om_root')];
@@ -280,6 +296,40 @@ it('isolates two topics and the timeline even when the DM setting changes', asyn
   ]);
 });
 
+it('restores root context when the topic privilege lane changes', async () => {
+  peer = 'ou_guest';
+  const root = {
+    ...message('om_root', 'root context', peer),
+    thread_id: 'omt_topic', thread_message_position: '-1',
+  };
+  chats = [root];
+  detail = [root];
+  children = [child('om_first', 1, 'ask first', peer)];
+  await tick();
+  expect(turns).toHaveLength(1);
+  expect(turns[0]).toMatchObject({
+    messageId: 'om_first', runtimeRoutingAnchor: 'om_root::personal-substitute:read-only',
+  });
+  expect(inboundEvents[0]).toMatchObject({
+    __personalSubstituteQuotedMessageId: 'om_root',
+    __personalSubstituteQuotedMessage: { messageId: 'om_root', text: 'root context' },
+  });
+
+  // Each tick is a fresh reader; the policy edit additionally creates a new lane.
+  fixture.settings.effectiveGuestToolPolicy = 'guarded';
+  chats = [];
+  children = [child('om_second', 2, 'ask second', peer)];
+  await tick();
+  expect(turns).toHaveLength(2);
+  expect(turns[1]).toMatchObject({
+    messageId: 'om_second', runtimeRoutingAnchor: 'om_root::personal-substitute:guarded',
+  });
+  expect(inboundEvents[1]).toMatchObject({
+    __personalSubstituteQuotedMessageId: 'om_root',
+    __personalSubstituteQuotedMessage: { messageId: 'om_root', text: 'root context' },
+  });
+});
+
 it.each([true, false])('resolves a missing thread id once without resending (valid root %s)', async valid => {
   fixture.post.mockResolvedValueOnce({ status: 200, json: { code: 0, data: { message_id: 'om_accepted' } } });
   detail = [{ chat_id: valid ? chat : 'oc_wrong', message_id: 'om_root', thread_id: 'omt_topic' }];
@@ -288,7 +338,11 @@ it.each([true, false])('resolves a missing thread id once without resending (val
   children = [child('om_child', 1)];
   await tick();
   await tick();
-  expect(requests.filter(url => url.pathname.endsWith('/messages/om_root'))).toHaveLength(1);
+  const rootReads = requests.filter(url => url.pathname.endsWith('/messages/om_root'));
+  // Resolving a missing thread id and reading root context for the first child are
+  // separate operations; the former still happens once and neither resends the root.
+  expect(rootReads.filter(url => !url.searchParams.has('with_sender_name'))).toHaveLength(1);
+  expect(rootReads.filter(url => url.searchParams.get('with_sender_name') === 'true')).toHaveLength(valid ? 1 : 0);
   expect(fixture.post).toHaveBeenCalledTimes(valid ? 2 : 1);
   expect(turns.map(t => t.messageId)).toEqual(valid ? ['om_root', 'om_child'] : ['om_root']);
 });
@@ -352,10 +406,34 @@ it('requires exact internal human peer proof even when owner_id and the prefix m
     chats = [message('om_peer_' + requests.length, Object.keys(patch).length ? 'ask question' : 'ordinary')];
     await tick();
   }
-  chats = [message('om_outbound', 'ask question', owner.openId)];
-  await tick();
   expect(turns).toEqual([]);
   expect(fixture.post).not.toHaveBeenCalled();
+});
+
+it('delivers an explicitly prefixed owner request to a colleague as a read-only native turn', async () => {
+  peer = 'ou_guest';
+  chats = [message('om_owner_colleague_final', 'ask question', owner.openId)];
+  await tick();
+
+  expect(turns).toHaveLength(1);
+  expect(turns[0]).toMatchObject({
+    messageId: 'om_owner_colleague_final', scope: 'thread', anchor: 'om_owner_colleague_final',
+    substituteTrigger: {
+      sessionLane: 'read-only',
+      ownerPolicy: {
+        personalBridge: {
+          source: {
+            nativeP2p: true, senderOpenId: owner.openId,
+            p2pPeer: { chatId: chat, peerOpenId: peer, isOwnerSelfChat: false, isExternal: false },
+          },
+        },
+      },
+    },
+  });
+  expect(turns[0]!.substituteTrigger?.ownerPolicy?.personalBridge?.source?.ownerSelfChat).toBeUndefined();
+  expect(fixture.post).toHaveBeenCalledOnce();
+  expect(fixture.post.mock.calls[0][0]).toContain('/messages/om_owner_colleague_final/reply');
+  expect(hasNativeP2pSettlement(app, chat, 'om_sent_1', directory)).toBe(true);
 });
 
 it.each(['plain', 'quote'] as const)('delivers %s on the timeline and refuses a changed frozen target', async mode => {
@@ -374,11 +452,14 @@ it.each(['plain', 'quote'] as const)('delivers %s on the timeline and refuses a 
   }
   expect(requests.some(url => url.searchParams.get('container_id_type') === 'thread')).toBe(false);
   const ownerPolicy = ctx.substituteTrigger!.ownerPolicy!;
-  fixture.settings.dmReplyMode = 'thread';
-  await expect(sendSubstituteOwnerFinal({ bot: { larkAppId: app, larkAppSecret: 'fixture' },
+  const target = ownerPolicy.personalBridge!.source!.replyTarget!;
+  const send = (to: typeof target) => sendSubstituteOwnerFinal({ bot: { larkAppId: app, larkAppSecret: 'fixture' },
     global: { personalSubstitute: fixture.settings }, sessionId: 'fixture', chatId: chat,
-    target: ownerPolicy.personalBridge!.source!.replyTarget!, ownerPolicy, clientRequestId: 'changed', text: 'answer',
-  })).rejects.toThrow('reply_target_mismatch');
+    target: to, ownerPolicy, clientRequestId: 'changed', text: 'answer' });
+  // A later settings edit shapes the next question, not this settled answer.
+  fixture.settings.dmReplyMode = 'thread';
+  await expect(send(target)).resolves.toMatchObject({ messageId: 'om_sent_1' });
+  await expect(send({ mode: 'thread', rootMessageId: 'om_root' })).rejects.toThrow('reply_target_mismatch');
   expect(fixture.post).toHaveBeenCalledOnce();
 });
 

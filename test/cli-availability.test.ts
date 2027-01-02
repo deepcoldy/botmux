@@ -29,13 +29,10 @@ vi.mock('node:child_process', () => {
 });
 
 const originalPath = process.env.PATH;
-const originalMircli = process.env.MIRCLI_BIN;
 
 afterEach(() => {
   if (originalPath === undefined) delete process.env.PATH;
   else process.env.PATH = originalPath;
-  if (originalMircli === undefined) delete process.env.MIRCLI_BIN;
-  else process.env.MIRCLI_BIN = originalMircli;
 });
 
 function executable(dir: string, name: string): string {
@@ -81,7 +78,7 @@ describe('CLI launch availability', () => {
       expect(await checkCliAvailabilityAsync({ cliId: 'codex', cliPathOverride: '/missing/codex' }, { env })).toMatchObject({
         status: 'unavailable', command: '/missing/codex',
       });
-      for (const cliId of ['mira', 'riff'] as const) {
+      for (const cliId of ['riff'] as const) {
         expect(await checkCliAvailabilityAsync({ cliId }, { env })).toMatchObject({
           status: 'available', localExecutableRequired: false,
         });
@@ -187,19 +184,14 @@ describe('CLI launch availability', () => {
     }
   });
 
-  it('checks the nested Codex App and Mir runner dependencies', () => {
+  it('checks the nested Codex App runner dependency', () => {
     process.env.PATH = '';
-    process.env.MIRCLI_BIN = '/definitely/missing/mircli';
     expect(checkCliAvailability({
       cliId: 'codex-app',
       cliPathOverride: '/definitely/missing/codex',
     }, { shellFallback: false })).toMatchObject({
       available: false,
       command: '/definitely/missing/codex',
-    });
-    expect(checkCliAvailability({ cliId: 'mir' }, { shellFallback: false })).toMatchObject({
-      available: false,
-      command: '/definitely/missing/mircli',
     });
   });
 
@@ -252,8 +244,6 @@ describe('CLI launch availability', () => {
 
   it('does not require a local executable for API-backed agents', () => {
     process.env.PATH = '';
-    expect(checkCliAvailability({ cliId: 'mira' }, { shellFallback: false }))
-      .toEqual({ available: true, localExecutableRequired: false });
     expect(checkCliAvailability({ cliId: 'riff' }, { shellFallback: false }))
       .toEqual({ available: true, localExecutableRequired: false });
   });
@@ -413,7 +403,7 @@ describe('a launch whose CLI executable is missing', () => {
       process.env.PATH = '';
       const sleep = vi.fn(async () => {});
       expect((await launch({ cliId: 'codex', cliLaunchMode: 'forge-traex' }, fakeAdapterFactory('codex'), sleep)).waited).toBe(false);
-      expect((await launch({ cliId: 'mira' }, fakeAdapterFactory(process.execPath), sleep)).waited).toBe(false);
+      expect((await launch({ cliId: 'riff' }, fakeAdapterFactory(process.execPath), sleep)).waited).toBe(false);
       expect(sleep).not.toHaveBeenCalled();
     });
   });
@@ -501,7 +491,7 @@ describe('whether a daemon that cannot launch its CLI stays out of Feishu event 
   it('joins for agents with nothing to launch locally, and leaves other launch failures to the launch check', async () => {
     process.env.PATH = '';
     const sleep = vi.fn(async () => {});
-    for (const cliId of ['mira', 'riff'] as const) {
+    for (const cliId of ['riff'] as const) {
       expect(await missingCliExecutableAfterRetry({ cliId }, { sleep })).toBeUndefined();
     }
     // An invalid launch configuration.

@@ -255,7 +255,9 @@ const blockedBots = [
   { larkAppId: 'blocked_cycle', botName: '环路受阻 Bot', cliId: 'claude-code', online: false,
     startupBlocked: { reason: 'quota_fallback_cycle', cycle: ['claude-code', 'codex', 'claude-code'] } },
   { larkAppId: 'blocked_retired', botName: '退役 CLI Bot', cliId: 'gemini', online: false,
-    startupBlocked: { reason: 'retired_cli', cliId: 'gemini', replacement: 'claude-code' } },
+    startupBlocked: { reason: 'retired_cli', cliId: 'gemini', label: 'Gemini CLI', replacement: 'claude-code' } },
+  { larkAppId: 'blocked_retired_no_replacement', botName: '无替代退役 Bot', cliId: 'mira', online: false,
+    startupBlocked: { reason: 'retired_cli', cliId: 'mira', label: 'Mira App' } },
 ];
 
 async function chooseOncallBot(page: Page, name: string) {
@@ -279,6 +281,25 @@ describe('Oncall keeps startup-blocked guidance after switching bots', () => {
       expect(await alert.textContent()).toContain(expectedText);
       // 工作台内的告警不是 .bd-profile 的直接子级档案横幅，不会被 Oncall 隐藏规则收掉。
       expect(await page.locator('.bd-profile > [data-startup-blocked]').count()).toBe(0);
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('shows actionable no-replacement guidance without leaking the Gemini template', async () => {
+    const { page, errors } = await openOncallPage(1440, 900, blockedBots);
+    try {
+      await enterOncall(page);
+      await chooseOncallBot(page, '无替代退役 Bot');
+      const alert = page.locator('.oc-board [data-startup-blocked]');
+      await alert.waitFor({ state: 'visible' });
+      const text = await alert.textContent();
+      expect(text).toContain('mira');
+      expect(text).toContain('Mira App');
+      expect(text).toContain('botmux setup');
+      expect(text).not.toContain('Antigravity');
+      expect(text).not.toContain('undefined');
       expect(errors).toEqual([]);
     } finally {
       await page.close();

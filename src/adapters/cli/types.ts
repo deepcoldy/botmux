@@ -5,6 +5,7 @@ import type { DebugModelCapabilities } from './model-catalog-json.js';
 import type { BackgroundTaskSignals, CodexBridgeEvent } from '../../services/codex-transcript.js';
 import type { BackendType } from '../backend/types.js';
 import type { ProgramStatusEvent } from '../../utils/idle-detector.js';
+import type { ScreenRow } from '../../utils/terminal-cells.js';
 
 export interface PtyHandle {
   /** `false` means the backend rejected the write before it could confirm
@@ -63,6 +64,9 @@ export interface PtyHandle {
     viewport: string;
     cursor: { x: number; y: number };
   } | null;
+  /** Optional style-bearing cells. Terminal identity probes fetch these only
+   * for the ambiguous pending-placeholder state, not on every capture. */
+  captureViewportCells?(): readonly ScreenRow[] | null;
   /**
    * An explicitly selected remote Codex App Server thread. When set, Codex
    * history-submit verification accepts only this session id instead of
@@ -423,6 +427,8 @@ export interface CliAdapter {
     /** Dedicated substitute read-only session. Adapters that cannot hard-enforce
      * the policy reject it at admission; no adapter may silently ignore it. */
     substituteReadOnly?: boolean;
+    /** Guarded guest session: install the pre-tool hook, or refuse to start. */
+    guestGuard?: boolean;
     /** Frozen six-category manifest for a hard read-only session. */
     readOnlyTools?: import('../../core/read-only-tool-options.js').ReadOnlyToolOptions;
     /** Lead-only chat manager session (claude-code only; ignored by other CLIs): block
@@ -1637,7 +1643,13 @@ export interface CliAdapter {
    *  classified. Undefined keeps the historical bounded fail-open for
    *  CLIs/backends without this capability. */
   sessionRenameSurface?(
-    evidence: { viewport: string; cursor?: { x: number; y: number } },
+    evidence: {
+      viewport: string;
+      cursor?: { x: number; y: number };
+      /** Optional style-bearing cells, captured lazily by the worker only after
+       * the plain surface looks settled and the adapter can use the evidence. */
+      cells?: readonly ScreenRow[] | null;
+    },
     command: string,
   ): SessionRenameSurface;
 
@@ -1772,6 +1784,9 @@ export interface StructuredBridgeDrainContext {
 export interface StructuredBridgeSpec {
   /** Incrementally read the transcript at `path` from `offset`. */
   drain(path: string, offset: number, ctx: StructuredBridgeDrainContext): StructuredBridgeDrainResult;
+  /** Current native cursor for resume/recovery when the source is not a byte
+   *  addressed JSONL file. Undefined means the path uses the ordinary baseline. */
+  baselineExisting?(path: string): { newOffset: number; pendingTail: string } | undefined;
   /** Pure view of the driver state: the driver is waiting at a native record
    *  of the NEXT pending input whose prompt record has not been read yet
    *  (Doubao: a request row ahead of its assignment section). The worker keeps
@@ -1798,6 +1813,9 @@ export interface StructuredBridgeSpec {
     bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string, adapterSessionId?: string): string | undefined;
     /** Absent for drivers addressed only by id (oh-my-pi, ebsd). */
     byPid?(pid: number, nativeSessionDir?: string): string | undefined;
+    /** Optional workspace-aware variant for hosts whose shared agent process
+     *  holds multiple sessions. Existing byPid call shapes stay unchanged. */
+    byPidInWorkspace?(pid: number, cwd?: string): string | undefined;
   };
   /** Spawn-time attach policy (botmux-spawned session). Absent = this CLI keeps
    *  a dedicated spawn branch in the worker (coco: deterministic path + stale-dir
@@ -1832,7 +1850,7 @@ export interface StructuredBridgeSpec {
   };
 }
 
-export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'dsh-web' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli' | 'onlyloops' | 'linbo' | 'arkloop';
+export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'dsh-web' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli' | 'onlyloops' | 'linbo' | 'arkloop';
 
 /**
  * "这个 CLI 是不是 Codex App" 的唯一字面量出口（CliId 级判定）。

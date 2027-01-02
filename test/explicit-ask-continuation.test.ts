@@ -98,13 +98,38 @@ describe('explicit Ask durable continuation', () => {
     expect(readExplicitAskReceipt(fixture.deps.dir, input)?.version).toBe(1);
   });
 
+  it('versions --into receipts at 5 so an older sweep cannot move the card back to its turn topic', async () => {
+    const fixture = setup();
+    const intoInput = { ...input, requestId: 'into-receipt', cardRootMessageId: 'om_explicit_topic' };
+    const intoShellInput = { ...intoInput, requestId: 'into-shell-receipt', bodyMarkdown: '正文', timeoutDefaultKey: 'yes' };
+    const intoDropdownInput = { ...intoInput, requestId: 'into-dropdown-receipt', layout: 'dropdown' as const };
+    const manager = createExplicitAskContinuation(fixture.deps);
+    await manager.wait(intoInput);
+    await manager.wait(intoShellInput);
+    await manager.wait(intoDropdownInput);
+    await manager.wait(input);
+    const receipts = readdirSync(fixture.deps.dir)
+      .filter(name => /^[a-f0-9]{64}\.json$/.test(name))
+      .map(name => JSON.parse(readFileSync(join(fixture.deps.dir, name), 'utf8')) as ExplicitAskReceipt);
+    const intoReceipts = receipts.filter(r => r.input.requestId.startsWith('into-'));
+    expect(intoReceipts.map(r => r.version)).toEqual([5, 5, 5]);
+    expect(receipts.find(r => r.input.requestId === 'request')?.version).toBe(1);
+    // The build before --into accepts exactly versions 1..4. Its sweep derives a
+    // turn root and its wait() lets that presentation overwrite input.cardRootMessageId.
+    const olderBuildReads = (version: number) => version >= 1 && version <= 4;
+    expect(intoReceipts.some(r => olderBuildReads(r.version))).toBe(false);
+    expect(readExplicitAskReceipt(fixture.deps.dir, intoShellInput)).toMatchObject({
+      version: 5, input: { cardRootMessageId: 'om_explicit_topic', bodyMarkdown: '正文', timeoutDefaultKey: 'yes' },
+    });
+  });
+
   it('a receipt version this build does not know is refused by the reader', async () => {
     const fixture = setup();
     const manager = createExplicitAskContinuation(fixture.deps);
     await manager.wait(input);
     const file = readdirSync(fixture.deps.dir).find(name => /^[a-f0-9]{64}\.json$/.test(name))!;
     const receipt = JSON.parse(readFileSync(join(fixture.deps.dir, file), 'utf8'));
-    const unknownVersion = explicitReceiptVersionForInput({ ...input, layout: 'dropdown' }) + 1;
+    const unknownVersion = explicitReceiptVersionForInput({ ...input, cardRootMessageId: 'om_into_topic' }) + 1;
     writeFileSync(join(fixture.deps.dir, file), JSON.stringify({ ...receipt, version: unknownVersion }));
     expect(() => readExplicitAskReceipt(fixture.deps.dir, input)).toThrow('Invalid explicit Ask receipt identity');
   });
@@ -1280,6 +1305,125 @@ describe('explicit Ask no-wait registration', () => {
       for (const changed of [{ title: '[待确认] revision 5' }, { timeoutDefaultKey: 'no' }, { layout: undefined }, { bodyMarkdown: '正文' }]) {
         await expect(t.manager.wait({ ...shellInput, ...changed })).rejects.toThrow('identity conflict');
       }
+    });
+  });
+
+  describe('explicit --into cardRootMessageId identity, pending conflict and restart recovery', () => {
+    it('treats explicit cardRootMessageId as part of invocation identity across wait, registerPending and acknowledge', async () => {
+      const fixture = setup();
+      const store = createAskPersistStore(join(fixture.deps.dir, 'broker'));
+      let deliveredCard: PendingAsk | undefined;
+      setAskPersistStore(store);
+      setCanTalkChecker(() => true);
+      setCardDispatcher({ send: async ask => { deliveredCard = ask; return { messageId: 'om_card_into' }; } });
+
+      const intoInput = { ...input, requestId: 'req-into-explicit', cardRootMessageId: 'om_topic_a' };
+      const manager = createExplicitAskContinuation({
+        ...fixture.deps,
+        register: registerHostAsk,
+        snapshot: explicitAskSnapshot,
+        releaseHandoff: releaseExplicitAskHandoff,
+        cardAckPollMs: 5,
+      });
+
+      const pending = await manager.registerPending(intoInput);
+      expect(pending).toMatchObject({ status: 'pending', requestId: 'req-into-explicit', cardMessageId: 'om_card_into' });
+      expect(deliveredCard?.cardRootMessageId).toBe('om_topic_a');
+
+      // 尚在 pending 态：同 --into 幂等重连返回同一 pending，改 --into 或去掉 --into 必须立刻抛 identity conflict
+      await expect(manager.registerPending(intoInput)).resolves.toMatchObject({ status: 'pending', cardMessageId: 'om_card_into' });
+      await expect(manager.registerPending({ ...intoInput, cardRootMessageId: 'om_topic_b' })).rejects.toThrow('identity conflict');
+      await expect(manager.registerPending({ ...input, requestId: 'req-into-explicit' })).rejects.toThrow('identity conflict');
+      await expect(manager.wait({ ...intoInput, cardRootMessageId: 'om_topic_b' })).rejects.toThrow('identity conflict');
+
+      // 并发重连时即便携带不同的 presentation.cardRootMessageId，也绝不覆写已冻结的显式话题根
+      const joined = manager.wait(intoInput, undefined, { cardRootMessageId: 'om_turn_other' });
+      expect(getAskSnapshot(deliveredCard!.askId)?.cardRootMessageId).toBe('om_topic_a');
+
+      expect(tryResolveAsk({ askId: deliveredCard!.askId, nonce: deliveredCard!.nonce, selected: 'yes', by: 'human' })).toBe('accepted');
+      await expect(joined).resolves.toEqual(answer);
+
+      // 终态后：同 --into 可复用并确认；变更 --into 在 wait/registerPending/acknowledge 均拒绝
+      await expect(manager.wait(intoInput)).resolves.toEqual(answer);
+      await expect(manager.registerPending({ ...intoInput, cardRootMessageId: 'om_topic_b' })).rejects.toThrow('identity conflict');
+      expect(manager.acknowledge({ ...intoInput, cardRootMessageId: 'om_topic_b' })).toBeUndefined();
+      expect(manager.acknowledge(intoInput)).toEqual(answer);
+    });
+
+    it('preserves explicit cardRootMessageId across restart before card delivery and ignores conflicting resolveCardRoot', async () => {
+      const fixture = setup();
+      const store = createAskPersistStore(join(fixture.deps.dir, 'broker'));
+      const sentCards: PendingAsk[] = [];
+      let allowDeliver = false;
+      const wire = () => {
+        setAskPersistStore(store);
+        setCanTalkChecker(() => true);
+        setCardDispatcher({
+          send: async ask => {
+            sentCards.push(ask);
+            if (!allowDeliver) return new Promise(() => {});
+            return { messageId: 'om_card_after_restart' };
+          },
+        });
+      };
+      wire();
+
+      const intoInput = { ...input, requestId: 'req-into-restart', cardRootMessageId: 'om_topic_explicit' };
+      const beforeRestart = createExplicitAskContinuation({
+        ...fixture.deps,
+        register: registerHostAsk,
+        snapshot: explicitAskSnapshot,
+        releaseHandoff: releaseExplicitAskHandoff,
+      });
+      void beforeRestart.wait(intoInput);
+      await vi.waitFor(() => expect(sentCards).toHaveLength(1));
+      expect(sentCards[0]!.cardRootMessageId).toBe('om_topic_explicit');
+      expect(store.list()[0]?.cardMessageId).toBeUndefined();
+
+      // 模拟发卡尚未确认就崩溃重启，且重启后动态 resolveCardRoot 指向别的话题
+      _resetForTest();
+      allowDeliver = true;
+      wire();
+      restorePersistedAsks(Date.now(), 'app');
+
+      const afterRestart = createExplicitAskContinuation({
+        ...fixture.deps,
+        register: registerHostAsk,
+        snapshot: explicitAskSnapshot,
+        releaseHandoff: releaseExplicitAskHandoff,
+        resolveCardRoot: () => 'om_wrong_turn_topic',
+      });
+      await afterRestart.sweep();
+      await vi.waitFor(() => expect(sentCards).toHaveLength(2));
+      expect(sentCards[1]!.cardRootMessageId).toBe('om_topic_explicit');
+
+      const restoredCard = sentCards[1]!;
+      expect(tryResolveAsk({ askId: restoredCard.askId, nonce: restoredCard.nonce, selected: 'yes', by: 'human' })).toBe('accepted');
+      await vi.waitFor(() => expect(readExplicitAskReceipt(fixture.deps.dir, intoInput)?.result).toEqual(answer));
+      fixture.tick();
+      await afterRestart.sweep();
+      expect(fixture.dispatch).toHaveBeenCalledTimes(1);
+    });
+
+    it('never lets presentation.cardRootMessageId override an explicit cardRootMessageId on first wait or reconnect', async () => {
+      const fixture = setup();
+      const receivedCardRoots: Array<string | undefined> = [];
+      let failFirst = true;
+      const manager = createExplicitAskContinuation({
+        ...fixture.deps,
+        register: async (regInput) => {
+          receivedCardRoots.push(regInput.cardRootMessageId);
+          if (failFirst) {
+            failFirst = false;
+            throw new Error('transient disconnect');
+          }
+          return answer;
+        },
+      });
+      const intoInput = { ...input, requestId: 'req-into-pres', cardRootMessageId: 'om_topic_explicit' };
+      await expect(manager.wait(intoInput, undefined, { cardRootMessageId: 'om_wrong_first' })).rejects.toThrow('transient disconnect');
+      await expect(manager.wait(intoInput, undefined, { cardRootMessageId: 'om_wrong_reconnect' })).resolves.toEqual(answer);
+      expect(receivedCardRoots).toEqual(['om_topic_explicit', 'om_topic_explicit']);
     });
   });
 });

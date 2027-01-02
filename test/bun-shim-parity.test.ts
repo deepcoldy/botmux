@@ -633,8 +633,8 @@ describe.sequential('sequential parity', () => {
 });
 
 // Exact-path env overrides that bypass `homedir()`/`userInfo()` and lead to real
-// writes (usage ledger, dashboard control audit, miramcp config + pidfile, the
-// core-only state dir). A value inherited from the caller's shell would have the
+// writes (usage ledger, dashboard control audit, the core-only state dir). A
+// value inherited from the caller's shell would have the
 // suite mutate live state, so both fences DELETE them. Asserting absence — rather
 // than "points somewhere safe" — matches the chosen contract: `resolveBotConfigPath`
 // fails closed on a set-but-missing path, so redirecting would change behaviour for
@@ -657,9 +657,6 @@ describe('exact-path env overrides are cleared by the shared fence', () => {
     'BOTMUX_WRAPPER_BIN',
     'BOTMUX_BIN',
     'BOTMUX_DATA_DIR',
-    'MIRAMCP_CONFIG_PATH',
-    'MIRA_CONFIG_PATH',
-    'MIRAMCP_PID_FILE',
   ] as const;
 
   it('deletes every one of them even when the caller had them set', () => {

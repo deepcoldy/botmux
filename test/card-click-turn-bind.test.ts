@@ -4,7 +4,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mocks } from './helpers/card-click-turn-bind-mocks.js';
 vi.mock('../src/core/assistant-spawn.js', () => ({
   resolveAssistantSpawn: () => mocks.assistantSpawn,
@@ -49,7 +49,8 @@ vi.mock('../src/services/platform-team-store.js', () => ({
 }));
 vi.mock('../src/bot-registry.js', () => ({
   durableImRepliesEnabled: vi.fn(() => false),
-  getBot: () => ({ botName: 'Bot', botOpenId: 'ou_bot', config: { cliId: 'claude' } }),
+  getBot: () => ({ botName: 'Bot', botOpenId: 'ou_bot', config: { cliId: 'claude', guestToolPolicy: mocks.guestToolPolicy } }),
+  getStrictOwnerOpenId: () => 'ou_owner',
 }));
 vi.mock('../src/dashboard/auth.js', () => ({
   loadOrCreateDashboardSecret: (path: string) => {
@@ -69,7 +70,7 @@ vi.mock('../src/core/session-activity.js', () => ({
 
 import { issueCardClickTurn } from '../src/services/card-click-turn.js';
 import { createCardClickTurnBinder } from '../src/services/card-click-turn-bind.js';
-import type { DaemonSession } from '../src/core/types.js';
+import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -88,6 +89,7 @@ afterEach(() => {
   mocks.secretPaths.length = 0;
   mocks.assistantSpawn = { kind: 'off' };
   mocks.multiUserGroupsOff = false;
+  mocks.guestToolPolicy = undefined;
   mocks.soloGroupAdmission.mockReset();
   mocks.soloGroupAdmission.mockResolvedValue({ ok: true });
   delete process.env.BOTMUX_XPI_ENABLED;
@@ -167,6 +169,47 @@ describe('card click turn binder', () => {
     expect(mocks.forkWorker).not.toHaveBeenCalled();
     const trusted = mocks.sendWorkerInput.mock.calls[0]?.[3]?.trustedCaller;
     expect(trusted).toMatchObject({ requestUserOpenId: 'ou_clicker', senderType: 'user' });
+  });
+
+  describe('with a visitor policy', () => {
+    const click = async (activeSessions: Map<string, DaemonSession>, operatorOpenId: string, claims: { chatId: string } | { sessionId: string }) => {
+      const dataDir = mkdtempSync(join(tmpdir(), 'card-click-bind-'));
+      dirs.push(dataDir);
+      const binder = createCardClickTurnBinder({
+        activeSessions, dataDir: () => dataDir, noteTurnReceived: async () => undefined, beginNewTurn: () => undefined,
+        trustedCallerForInboundTurn: async (_app, openId) => ({ requestUserOpenId: openId, requestLarkAppId: 'cli_app', senderType: 'user' as const }),
+      });
+      const issued = issueCardClickTurn({ secret: 'secret', larkAppId: 'cli_app', ...claims, prompt: 'p', now: Date.now(), nonce: `nonce-nonce-${operatorOpenId}` });
+      if (!issued.ok) throw new Error(issued.error);
+      const accepted = await binder.accept({ larkAppId: 'cli_app', operatorOpenId, payload: issued.payload, sig: issued.sig });
+      return accepted.ok ? accepted.run() : accepted;
+    };
+    const lanes = () => {
+      const of = (lane: 'unrestricted' | 'guarded', sessionId: string, marker?: object) => {
+        const ds = session();
+        Object.assign(ds.session, { sessionId, scope: 'chat', readOnlySessionLane: lane, ...(marker ? { guestGuard: marker } : {}) });
+        return ds;
+      };
+      const owned = of('unrestricted', 'owner-session');
+      const visitors = of('guarded', 'visitor-session', { schemaVersion: 1, external: false, trust: 'internal' });
+      return { owned, visitors, activeSessions: new Map([owned, visitors].map(ds => [activeSessionKey(ds), ds])) };
+    };
+    const receiver = () => mocks.sendWorkerInput.mock.calls.map(call => (call as unknown as [DaemonSession])[0].session.sessionId);
+    beforeEach(() => { mocks.guestToolPolicy = 'guarded'; });
+
+    it.each([['ou_owner', 'owner-session'], ['ou_visitor', 'visitor-session']])('%s: a chat button reaches their own session', async (who, sessionId) => {
+      expect(await click(lanes().activeSessions, who, { chatId: 'oc_chat' })).toMatchObject({ ok: true });
+      expect(receiver()).toEqual([sessionId]);
+    });
+
+    it('a button of one session keeps a visitor out of the owner\'s, not the owner out of a visitor\'s', async () => {
+      const { activeSessions } = lanes();
+      expect(await click(activeSessions, 'ou_visitor', { sessionId: 'owner-session' })).toEqual({ ok: false, reason: 'owner_session' });
+      expect(receiver()).toEqual([]);
+      expect(await click(activeSessions, 'ou_visitor', { sessionId: 'visitor-session' })).toMatchObject({ ok: true });
+      expect(await click(activeSessions, 'ou_owner', { sessionId: 'visitor-session' })).toMatchObject({ ok: true });
+      expect(receiver()).toEqual(['visitor-session', 'visitor-session']);
+    });
   });
 
   it('creates a chat session whose owner is the clicker', async () => {

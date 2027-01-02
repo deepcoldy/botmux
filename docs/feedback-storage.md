@@ -122,6 +122,8 @@ The SQL is idempotent for the same configured schema and installation identity. 
 
 The `migration_status` result advertises `feedback_footer_placement_v1` only after the footer-capable RPC is installed. Until then, `feedback.buttonPlacement: "footer"` is degraded to `standalone` before a final card is sent, and the CLI/daemon logs include the SQL reinstall and restart instructions. Existing standalone cards and feedback rows continue to work; no nested feedback delivery is written into an older RPC. A malformed or failed capability check uses the same standalone fallback rather than risking an unclickable card.
 
+`feedback_button_variant_v1` works the same way for `feedback.buttonVariant: "plain"`: an RPC without it would drop the field from the stored policy and redraw the card with bordered buttons on the first click, so the card is sent with bordered buttons from the start.
+
 ### Request-stage webhook compatibility
 
 Webhook claims persist a request-stage marker in existing outbox error metadata.

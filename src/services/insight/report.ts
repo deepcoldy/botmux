@@ -10,6 +10,7 @@ import { parseClaudeInsight } from './claude-span-reader.js';
 import { parseCodexInsight } from './codex-span-reader.js';
 import { parseQoderInsight } from './qoder-span-reader.js';
 import { FULL_PROMPT_MAX } from './prompt.js';
+import { cleanEvidenceText } from './evidence-text.js';
 import { safeErrorMessage, toSafeSpan } from './redact.js';
 import type {
   AgentSay,
@@ -67,6 +68,12 @@ export interface BuildInsightTurnPromptOptions {
   turnIndexes?: number[];
   /** Select actual turn activity and optionally include preceding context for this interval. */
   activityWindow?: { from: number; to: number; contextTurns: number };
+  /** Pick a bounded, signal-first subset: per-turn prompt/errors/tail events. */
+  turnAware?: boolean;
+  /** Oncall evidence collection: drop transcript messages the collector cannot
+   *  serialize (system prompts, successful tool events without text) before
+   *  turn-aware selection so they cannot crowd out prompts or narration. */
+  evidenceMode?: boolean;
 }
 
 const DEFAULT_MAX_SPANS = 500;
@@ -1058,6 +1065,64 @@ function filterConversationMessages(
   });
 }
 
+const TURN_AWARE_TAIL_EVENTS = 12;
+const TURN_AWARE_ERROR_CAP = 10;
+
+/** Bounded, signal-first projection subset for long sessions: keep every
+ *  turn's prompt/agent narration and capped errors, plus each turn's latest
+ *  tool events. Buckets drain round-robin newest-turn-first so one noisy turn
+ *  cannot evict earlier turns' prompts and failures. */
+function selectTurnAwareMessages(all: InsightConversationMessage[], limit: number): InsightConversationMessage[] {
+  if (all.length <= limit) return all;
+  const byTurn = new Map<number, InsightConversationMessage[]>();
+  for (const message of all) {
+    const rows = byTurn.get(message.turnIndex) ?? [];
+    rows.push(message);
+    byTurn.set(message.turnIndex, rows);
+  }
+  const buckets = [...byTurn.entries()].sort((a, b) => b[0] - a[0]).map(([, rows]) => {
+    const seen = new Set<InsightConversationMessage>();
+    const ordered: InsightConversationMessage[] = [];
+    const push = (message: InsightConversationMessage) => {
+      if (seen.has(message)) return;
+      seen.add(message);
+      ordered.push(message);
+    };
+    const nonEvents = rows.filter(message => !message.event);
+    const events = rows.filter(message => message.event);
+    const errors = events.filter(message => message.event?.status === 'error');
+    const selectedErrors = errors.length <= TURN_AWARE_ERROR_CAP ? errors : (() => {
+      const head = Math.ceil(TURN_AWARE_ERROR_CAP / 2);
+      return [...errors.slice(0, head), ...errors.slice(-(TURN_AWARE_ERROR_CAP - head))];
+    })();
+    const tailEvents = events.slice(-TURN_AWARE_TAIL_EVENTS);
+    // Keep one signal event (first error, else the latest event) immediately after
+    // the turn prompt so turns with prompt + narration cannot consume the
+    // round-robin depth budget before any error/tail event is reached.
+    if (nonEvents[0]) push(nonEvents[0]);
+    const priorityEvent = selectedErrors[0] ?? events[events.length - 1];
+    if (priorityEvent) push(priorityEvent);
+    for (const message of nonEvents.slice(1)) push(message);
+    for (const message of selectedErrors) push(message);
+    for (const message of tailEvents) push(message);
+    return ordered;
+  });
+  const chosen = new Set<InsightConversationMessage>();
+  let maxDepth = 0;
+  for (const bucket of buckets) maxDepth = Math.max(maxDepth, bucket.length);
+  for (let depth = 0; depth < maxDepth && chosen.size < limit; depth++) {
+    for (const bucket of buckets) {
+      if (chosen.size >= limit) break;
+      const message = bucket[depth];
+      if (message) chosen.add(message);
+    }
+  }
+  if (chosen.size < limit) {
+    for (let i = all.length - 1; i >= 0 && chosen.size < limit; i--) chosen.add(all[i]!);
+  }
+  return all.filter(message => chosen.has(message));
+}
+
 function buildDetailTimelineFromParsed(parsed: InsightParseResult, slowThresholdMs: number): TurnTimelineTurn[] {
   const tags = tagsForVisibleSpans(parsed.spans, slowThresholdMs);
   const safeSpans = attachSpanDetails(parsed.spans.map((span, index) => toSafeSpan(span, parsed.firstEventMs, tags[index]))) ?? [];
@@ -1152,6 +1217,16 @@ export function buildSafeInsightConversation(
   if ('error' in resolved) return conversationUnavailable(q, offset, limit, resolved.error);
   const turnTimeline = buildDetailTimelineFromParsed(resolved.parsed, DEFAULT_SLOW_THRESHOLD_MS);
   let all = filterConversationMessages(buildConversationProjection(turnTimeline), opts, search, resolved.parsed.turnPrompts);
+  if (opts.evidenceMode) {
+    all = all.filter(message => {
+      if (message.role === 'system') return false;
+      // Reuse the collector's cleanup so attachment/placeholder-only messages
+      // cannot consume the bounded turnAware budget and then serialize as empty.
+      const hasText = Boolean(message.text && cleanEvidenceText(message.text));
+      if (!message.event) return hasText;
+      return message.event.status === 'error' || hasText;
+    });
+  }
   if (opts.activityWindow) {
     const { from, to, contextTurns } = opts.activityWindow;
     const activity = resolved.parsed.turnActivityMs ?? [];
@@ -1163,9 +1238,15 @@ export function buildSafeInsightConversation(
     all = today.size ? all.filter(m => today.has(m.turnIndex) || context.has(m.turnIndex))
       .map(m => ({ ...m, turnAtMs: activity[m.turnIndex] })) : [];
   }
-  const messages = opts.returnAll ? all.slice(offset) : all.slice(offset, offset + limit);
+  const messages = opts.returnAll ? all.slice(offset)
+    : opts.turnAware ? selectTurnAwareMessages(all.slice(offset), limit)
+    : all.slice(offset, offset + limit);
   const nextOffset = offset + messages.length;
-  const hasMore = !opts.returnAll && nextOffset < all.length;
+  const hasMore = !opts.returnAll && (opts.turnAware ? offset + messages.length < all.length : nextOffset < all.length);
+  const turnActivity = opts.evidenceMode
+    ? (resolved.parsed.turnActivityMs ?? []).flatMap((at, turnIndex) =>
+        at !== undefined && Number.isFinite(at) ? [{ turnIndex, at }] : [])
+    : undefined;
   return {
     sessionId: q.sessionId,
     cliId: q.cliId ?? 'unknown',
@@ -1173,9 +1254,10 @@ export function buildSafeInsightConversation(
     offset,
     limit: opts.returnAll ? messages.length : limit,
     total: all.length,
-    ...(hasMore ? { nextOffset } : {}),
+    ...(hasMore && !opts.turnAware ? { nextOffset } : {}),
     hasMore,
     messages,
+    ...(turnActivity?.length ? { turnActivity } : {}),
     ...(resolved.parsed.partial ? { partial: true as const } : {}),
   };
 }

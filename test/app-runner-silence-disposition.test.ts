@@ -3,7 +3,7 @@ import { appRunnerSilenceDisposition } from '../src/services/runner-final-outcom
 import { BRIDGE_NOTHING_TO_SEND_SENTINEL } from '../src/services/bridge-fallback-gate.js';
 
 /**
- * An app-runner final (codex-app, mir, mira, dsh) that is only the
+ * An app-runner final (codex-app, dsh) that is only the
  * nothing-to-send sentinel must reach the core as positive silence evidence in
  * a native gateway core — otherwise its async result never settles and the
  * gateway polls `running` for ever. Every other process keeps sending no flag.

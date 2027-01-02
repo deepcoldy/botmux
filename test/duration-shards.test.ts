@@ -5,6 +5,7 @@ import { join, relative, resolve, sep } from 'node:path';
 import {
   VITEST_ONLY_ALLOWLIST_ENV,
   VITEST_RESOURCE_SPREAD_GROUPS,
+  createDurationWeigher,
   filterSpecsToAllowlist,
   isVitestAllowlistOnlyMode,
   loadShardTimings,
@@ -160,6 +161,15 @@ describe('duration-balanced unit shards', () => {
     expect(serialShard.load / 4).toBe(120);
     expect(t.files[serial]).toBe(80);
     expect(() => planShards([serial], t, 1, { serialAfterFiles: new Set([serial]), parallelism: 0 })).toThrow();
+  });
+
+  it('weighs a new integration file like the known integration files, not like the median unit file', () => {
+    const recorded = { 'test/a.test.ts': 1, 'test/b.test.ts': 1, 'test/c.test.ts': 1, 'test/x.integration.test.ts': 90, 'test/y.integration.test.ts': 110 };
+    const weigh = createDurationWeigher([...Object.keys(recorded), 'test/new.integration.test.ts', 'test/new.test.ts'], { files: recorded });
+    expect(weigh('test/new.integration.test.ts')).toBe(100);
+    expect(weigh('test/new.test.ts')).toBe(1);
+    // Without a measured file of its kind the overall median still applies.
+    expect(createDurationWeigher(['test/a.test.ts'], { files: { 'test/a.test.ts': 3 } })('test/new.integration.test.ts')).toBe(3);
   });
 
   it('weighs a file the table has never seen at the median recorded duration, plus start-up cost', () => {

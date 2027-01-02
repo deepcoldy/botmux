@@ -120,6 +120,9 @@ export interface SafeInsightConversation {
   nextOffset?: number;
   hasMore: boolean;
   messages: InsightConversationMessage[];
+  /** Per-turn latest activity timestamps for evidence attribution when the
+   *  bounded projection omits some turns entirely. */
+  turnActivity?: Array<{ turnIndex: number; at: number }>;
   /** The reader skipped or could only read part of the transcript. */
   partial?: true;
   error?: { code: InsightStatus; message: string };

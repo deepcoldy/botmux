@@ -38,6 +38,8 @@ workerEvents.add('steer_progress');
 workerEvents.add('turn_native_anchor');
 workerEvents.add('scheduled_wait_cancelled');
 workerEvents.add('antigravity_oneshot_timers_sync');
+// Names earlier turns, not the one in scope; a new worker reports before it has a runtime.
+workerEvents.add('turns_abandoned');
 
 /** A trusted channel supplies producer identity. An event cannot self-upgrade
  * to the current execution instance merely because its IPC worker survived. */
@@ -125,7 +127,7 @@ export class SessionEventGateway {
     // An ephemeral workflow's first prompt can be observed under the launcher's
     // binding before its goal is dispatched. Only a recorded continuation of
     // this worker's runtime lets that observation mark the live runtime ready.
-    const continuedRuntimeObservation = ['active_runtime', 'native_reasoning', 'claude_effort', 'model_fallback', 'codex_service_tier'].includes(type);
+    const continuedRuntimeObservation = ['active_runtime', 'pi_transcript_runtime', 'native_reasoning', 'claude_effort', 'model_fallback', 'codex_service_tier'].includes(type);
     // Worker-process receipts (ready, session_ready_ack, input receive/commit
     // ACKs) are often stamped with the launcher's binding and then await
     // flushPrimary() while the relay/scope resolves the real leaf CLI PID in

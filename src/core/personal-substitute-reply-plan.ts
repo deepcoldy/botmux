@@ -1,6 +1,6 @@
 import { isNativeTopicId } from './native-topic-id.js';
 import { larkThreadReply } from '../im/lark/thread-placement.js';
-import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
+import type { FrozenSessionReplyTarget, Session, SubstituteOwnerTurnPolicy } from '../types.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
 
 export interface PersonalReplyPosition {
@@ -93,7 +93,8 @@ export function planPersonalReply(config: PersonalSubstituteGlobalConfig, source
 }
 
 /** Reused at admission, in a persisted approval, at reaction selection and at
- * the grant/POST boundary. An owner-authored message to a colleague is never inbound. */
+ * the grant/POST boundary. This is the self-chat/peer-authored relation; the
+ * separate owner-colleague relation below never weakens it. */
 export function matchesPersonalPeer(peer: PersonalPeer | undefined, chatId: string,
   sender: string | undefined, owner: string | undefined, self: boolean,
   audience: { external: boolean; allowExternal?: boolean } = { external: false },
@@ -102,6 +103,20 @@ export function matchesPersonalPeer(peer: PersonalPeer | undefined, chatId: stri
     && (!audience.external || audience.allowExternal === true) && !!owner
     && /^ou_[\w-]{1,125}$/.test(peer.peerOpenId) && peer.peerOpenId === sender
     && peer.isOwnerSelfChat === self && self === (owner === sender);
+}
+
+/** Native owner-authored colleague DMs have a different sender/peer relation,
+ * but the same exact-chat and internal-human proof. The sender must be the
+ * canonical owner and the visible audience must be a different human peer. */
+export function matchesPersonalOwnerColleaguePeer(
+  peer: PersonalPeer | undefined,
+  chatId: string,
+  sender: string | undefined,
+  owner: string | undefined,
+): boolean {
+  return !!peer && !!owner && sender === owner && peer.chatId === chatId
+    && peer.isExternal === false && peer.isOwnerSelfChat === false
+    && /^ou_[\w-]{1,125}$/.test(peer.peerOpenId) && peer.peerOpenId !== owner;
 }
 
 /** Shared by admission, daemon revalidation and the final send. Native
@@ -127,9 +142,12 @@ export function planPersonalReplyForAdmission(
     // The chat reader marks a verified root and normalizes it to itself. Id
     // equality without that internal proof remains malformed, never a plain DM.
     const verifiedRoot = source.nativeTopicRoot === true;
+    // Inside a topic the parent is whichever message was replied to. Only the
+    // root decides where the answer goes.
     if (!isNativeTopicId(threadId) || !rootMessageId || !/^om_[\w-]+$/.test(rootMessageId)
         || verifiedRoot !== (rootMessageId === messageId)
-        || (parentMessageId !== undefined && parentMessageId !== rootMessageId)) return;
+        || (verifiedRoot ? parentMessageId !== undefined && parentMessageId !== rootMessageId
+          : parentMessageId === messageId)) return;
     return { scope: 'thread', anchor: rootMessageId, target: { mode: 'thread', rootMessageId } };
   }
   const mode = config.dmReplyMode ?? (config.replyMode === 'thread' ? 'plain' : 'quote');
@@ -143,4 +161,9 @@ export function planPersonalReplyForAdmission(
 export function samePersonalTarget(a: FrozenSessionReplyTarget, b: FrozenSessionReplyTarget): boolean {
   return a.mode === 'plain' ? b.mode === 'plain' && b.chatId === a.chatId
     : b.mode === a.mode && b.rootMessageId === a.rootMessageId;
+}
+
+/** The chat of a personal substitute, as its owner knows it. */
+export function substituteChatName(session: Session, turnId: string | undefined): string | undefined {
+  return session.replyTargets?.[turnId ?? '']?.substituteOwnerPolicy?.ownerDmCard?.chatName ?? session.chatDisplayName;
 }

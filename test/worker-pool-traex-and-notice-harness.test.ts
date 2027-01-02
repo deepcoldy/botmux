@@ -296,6 +296,7 @@ describe('ordinary recovery wait display and notice', () => {
       formatClockTime,
       ordinaryRecoveryWindowNote: loadWorkerPoolFunction('ordinaryRecoveryWindowNote', { tr: t }),
       ordinaryTurnRecoveryStillOwnsSession: () => stillOwns,
+      tellSubstituteOwner: () => false,
       requireCallbacks: () => ({ sessionReply }),
       sessionAnchorId: () => 'om_root',
       randomUUID,

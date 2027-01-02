@@ -7,6 +7,7 @@ import { isHumanInboundTurnId, isSubstituteTurn } from './reply-target.js';
 import { privateReplyEnabled } from './private-reply.js';
 import { isTriggerFinalSuppressed } from './trigger-final-suppression.js';
 import { managedAuxUiSuppressedFor, sessionUsesTurnTerminal } from './worker-pool.js';
+import { hasBackgroundActivity } from './background-activity.js';
 
 const FINAL_SEND_MARKER_TAIL_BYTES = 64 * 1024;
 
@@ -100,9 +101,10 @@ export function canSendLongTaskReminder(
     && !session.adoptedFrom
     && !session.session.adoptedFrom
     // Defense-in-depth for non-turn-terminal CLIs (e.g. Antigravity terminal
-    // mode): once the screen is confirmed idle with no pending background tasks,
-    // do not fire "still running" even if an execution clock was not retired yet.
-    && !(session.lastScreenStatus === 'idle' && !session.backgroundTaskCount && !sessionUsesTurnTerminal(session))
+    // mode): once the screen is confirmed idle with no pending background
+    // tasks (including a zero-count bounded Monitor hold), do not fire
+    // "still running" even if an execution clock was not retired yet.
+    && !(session.lastScreenStatus === 'idle' && !hasBackgroundActivity(session) && !sessionUsesTurnTerminal(session))
     // Once this execution has already delivered an explicit final reply to its
     // own thread (`botmux send --response-kind final`), never send a reminder.
     && !hasExplicitFinalSendForTurn(session, turnId, dispatchAttempt);

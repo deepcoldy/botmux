@@ -2,7 +2,7 @@
  * 适配器共享原语：tui-input（writeTextThenEnter / bracketed paste）、runner-path、
  * model-catalog-json 的 detect 帮手。
  *
- * 这些原先是 aiden / copilot / mtr、codex-app / dsh / mira / mir / minimax、
+ * 这些原先是 aiden / copilot / mtr、codex-app / dsh / minimax、
  * coco / traex / opencode / codex 里逐字重复的实现；这里直接锁住共享实现的行为，
  * 并抽样在多个「别的 CLI」上确认它们确实接上了共享实现（行为由 write-input.test.ts 等覆盖）。
  */

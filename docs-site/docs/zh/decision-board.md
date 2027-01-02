@@ -1,6 +1,6 @@
 # 决策看板与管家
 
-把一个机器人设成**管家**：你把开发任务交给它，它去各个群里推进；遇到要你拍板的事，就写到**决策看板**上。你在看板上一项项写决定（可以贴图），写完点一次「提交」，这一批决定会合成**一条消息**送给管家，管家逐项执行，再把结果写回看板。
+把一个机器人设成**管家**：你把任务交给它，它去各个群里推进；遇到要你拍板的事，就写到**决策看板**上。你在看板上一项项写决定（可以贴图），写完点一次「提交」，这一批决定会合成**一条消息**送给管家，管家逐项执行，再把结果写回看板。
 
 ```text
 你在管家群交代任务 ──▶ 管家建项、去相关群推进
@@ -52,15 +52,46 @@
 - **拿不准的交给你**：不能自己定的、不可逆的事，管家写成「待拍板」，附上两三个选项、各自后果和它的推荐。没写推进标准时，它只汇报和催办，不替你合并、关闭、发版、部署或删除。
 - **不当工作流节点**：开了管家的 Bot 不会被分配去执行[工作流](./workflow.md)的节点，也不能当编排 Bot。
 
-### 定时巡检
+### 通用任务快照（只读、0-Token）
 
-想让管家定期看一眼 → 在管家群里跟它说「每天 9:30 巡检一次」。它会用[定时任务](./schedule.md)在管家群建一条静默任务，每次巡检：
+管家在自己的会话里运行 `botmux steward snapshot`（`botmux steward digest` 是同一命令的友好别名），即可拿到当前看板未结案事项和关联 Bot 会话的一页事实快照。它只读本地看板与既有 steward 只读接口，不调用模型，也不要求任何插件：
 
-1. **先收口**：核对看板上没结束的事项，办完的收掉，有变化的更新进展。
-2. **再发现**：看最近 7 天 owner 名下没完成的 PR，以及事项关联群里的新进展，要你定的写成待拍板。
-3. **只报增量**：只提醒新出现的待拍板；没有新情况就不发消息。
+```bash
+botmux steward snapshot
+botmux steward snapshot --view active --stale-hours 48 --json
+botmux steward snapshot --all-machines --message-preview-chars 160
+botmux steward snapshot --include-pr --json
+```
 
-巡检规则在 `botmux board guide` 的「定时巡检」一节，可以在自定义提示词里改（比如时间窗）。改频率、暂停、删除都用 `botmux schedule`。
+| 参数 | 含义 |
+|---|---|
+| `--view all\|active\|waiting\|decide\|accept` | 默认 `all`：全部未结案项，不含 done/closed；其余值按该状态精确过滤，`active` 不夹带 waiting，`decide` 不夹带 accept |
+| `--stale-hours <N>` | 超过 N 小时没有本项进展就标 `stale`，默认 72 |
+| `--all-machines` | 复用 `steward sessions` 的同 owner 跨机只读聚合；旧平台不支持时明确标记为本机降级结果，不拿本机冒充远端 |
+| `--include-pr` | 默认关闭。只有显式传入且事项自身挂了 `pr=owner/repo#N` 时才只读查询对应 PR；其他事项与未传开关时完全不访问 GitHub |
+| `--message-preview-chars <N>` | 每个已匹配会话最多保留一条经标准 history 脱敏、白名单投影后的最新消息预览，默认 160；`0` 表示完全不读取消息 |
+| `--json` | 输出稳定结构化 JSON；不加时输出紧凑纯文本 |
+
+概览含 decide / accept / active / waiting、待执行决定批次、过复查时间和停滞项计数；逐项含阶段、等待对象、步骤进度、空闲时长、主群及关联会话的实时 `turnState`。输出有事项数、每事项会话数、消息读取数、PR 查询数和总字节上限，降级、未匹配、查询失败与被上限省略都会明确标注。idle、closed、stale 只是客观事实，不会被快照自行解释成“任务已完成”。
+
+### 定时巡检：快照 + 你的自定义规则
+
+巡检严格拆成两层：上面的 `steward snapshot` 只负责通用事实，**看哪些任务、满足什么条件推进或通知、何时静默、多久跑一次，全部由你用自己的话定义**。研发评审、文档/调研、数据分析、运营反馈、多 Agent 项目和个人多任务都可以使用，不内置任何团队或个人的 PR 评审模板。
+
+直接在管家群告诉管家你的规则与频率。管家会先确认或沿用这些规则，用 [定时任务](./schedule.md) 落成一条或多条静默任务；每次先运行一次 `botmux steward snapshot --json`，再按该条规则只报增量。可用 `botmux schedule list` 查看，用 `schedule update / pause / resume / remove` 修改、暂停、恢复或删除；不同主题、不同频率可以并存。
+
+三个自定义示例（它们只是你的规则示例，不是产品内置模板）：
+
+```bash
+# 研发：这条规则明确需要 PR 状态，所以显式加 --include-pr
+botmux schedule add "30 9 * * 1-5" "【研发巡检】先运行 botmux steward snapshot --include-pr --json。只看已关联的研发任务；PR 已合入且结果已交付才建议收口，新 CI 失败或新待拍板才通知；其他情况与无增量保持静默" --silent
+
+# 产品 / 调研：不查 GitHub，只看文档、调研群和会话是否已有交付
+botmux schedule add "每日10:00" "【调研巡检】先运行 botmux steward snapshot --json。只跟踪文档与调研事项；关联会话已交付且目标已达到时更新进展并转为待验收，仍在工作的不催；只有新待验收或新阻塞才通知，无增量保持静默" --silent
+
+# 个人多任务：只看超过 24 小时未推进和有新结果的事项
+botmux schedule add "every 2h" "【个人任务巡检】先运行 botmux steward snapshot --stale-hours 24 --json。汇总多个群的停滞项和已完成待跟进结果；同一事项没有新变化不重复提醒，无增量保持静默" --silent
+```
 
 同一个去重键（`--key`）再 `botmux board add` 等于更新那一项；但那一项已经完成或关闭时会被拒绝，免得巡检把旧事翻回来。确实要重开，用 `botmux board set`。
 
@@ -203,6 +234,10 @@ PR 早就合了、依赖的事早就办完了，看板上却还挂着「进行�
 这些命令由管家在会话里自己调用，一般不用你手动敲。了解一下有助于写自定义规则：
 
 ```bash
+botmux steward snapshot [--view all|active|waiting|decide|accept] [--stale-hours 72] [--json]  # 通用任务快照
+botmux steward snapshot --all-machines --message-preview-chars 160                         # 跨机会话与脱敏预览
+botmux steward sessions [--all-machines] [--json]                                           # 本机 / 跨机 Bot 会话
+botmux steward session-messages --session-id <会话> --limit 1 --json                       # 标准有界消息读取
 botmux board guide                                    # 管家规则（预置 + 自定义）
 botmux board pending                                  # 已提交、还没执行的决定
 botmux board list [--view decide|active|all]          # 列事项，每行带飞书里打开的链接

@@ -46,6 +46,7 @@ import { availableParallelism, tmpdir as realTmpdir } from 'node:os';
 import { acquireTestSlot, resolveTestConcurrency } from './test-concurrency.mjs';
 import { resolveTmuxBinary, reapRegisteredTestProcesses, TMUX_FENCE_ROOTS_BASENAME } from './test-process-reaper.mjs';
 import { bunSuiteHash, collectBunTestFiles, createBunPostResultIdleMonitor, diffDeferredAllowlist, loadBunShardTimings, parseBunRunnerArgs, partitionBunTestFiles, selectBunShard, selectBunTargetFiles, writeBunTimingReport } from './bun-test-shards.mjs';
+import { createLaneController } from './bun-test-lanes.mjs';
 import { createDurationWeigher } from './duration-shards.mjs';
 import {
   allocateBunBatchDurations, BUN_BATCH_ONLY_FAILURE_MESSAGE, bunBatchWallLimit, chunkBunTestFilesByDuration,
@@ -95,7 +96,8 @@ const TEST_DIR = 'test';
  * Compile caches shared by every child of this run, and by nothing else.
  *
  * Each child gets a fresh HOME and TMPDIR, so without this it re-transpiles the
- * same src files (Bun, Node, tsx) and worker fixtures re-emit the whole of src. The
+ * same src files (Bun, Node, tsx), worker fixtures re-emit the whole of src and the
+ * function harnesses re-parse worker.ts (test/helpers/source-slices.ts). The
  * entries are keyed by content and never hold test state. Created per run, so a
  * stale or foreign cache cannot influence a result, and removed on every exit.
  */
@@ -155,8 +157,12 @@ function mintFencedEnv() {
   // only runs after Bun has started.
   for (const name of ['BOTS_CONFIG', 'PM2_HOME', 'PLUGIN_PM2_HOME']) delete env[name];
   env.BUN_RUNTIME_TRANSPILER_CACHE_PATH = join(compileCache, 'bun');
-  env.NODE_COMPILE_CACHE = join(compileCache, 'node');
+  // Bun also honours Node's compile cache, but writes it inside process.exit(): a child
+  // that has loaded much of src then lingers for seconds, and tests that bound a child's
+  // exit fail. It saves nothing measurable on top of the transpiler cache above.
+  delete env.NODE_COMPILE_CACHE;
   env.BOTMUX_TEST_WORKER_SNAPSHOT_DIR = join(compileCache, 'worker');
+  env.BOTMUX_TEST_SLICE_CACHE_DIR = join(compileCache, 'slices');
   if (compiledWorker) env.BOTMUX_TEST_COMPILED_WORKER = compiledWorker;
   // tsx has no cache-location setting; it always uses <tmpdir>/tsx-<uid>.
   if (process.platform !== 'win32') symlinkSync(tsxCache, join(childTmp, `tsx-${process.geteuid()}`));
@@ -447,6 +453,9 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // ~172s measured; CI shard 6 missed the compact-capability user_notify
   // window under 4-way heavy contention, 45/45 alone (run 49944584328).
   'test/worker-codex-app-turn-routing.integration.test.ts',
+  // Split from the file above (same fixture and real-worker load), so that the two
+  // halves can land on different shards.
+  'test/worker-codex-app-replacement.integration.test.ts',
   // ~126s measured; the first-prompt-timeout notice hit its 40s bound in two
   // attempts on shard 10, 8/8 alone (runs 49944584328 a1/a2).
   'test/worker-restart-interruption-claude-notice.integration.test.ts',
@@ -622,9 +631,20 @@ const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
   ?? DEFAULT_SERIAL_AFTER_FILES.join(','))
   .split(',').map(file => file.trim()).filter(Boolean));
 const envConcurrency = Number.parseInt(process.env.BOTMUX_BUN_TEST_CONCURRENCY ?? '', 10);
-const concurrency = Number.isFinite(envConcurrency) && envConcurrency > 0
+const hasOwnConcurrency = Number.isFinite(envConcurrency) && envConcurrency > 0;
+const concurrency = hasOwnConcurrency
   ? envConcurrency
   : Math.max(4, Math.min(8, Math.floor(availableParallelism() / 4)));
+// Lanes on top of `concurrency`, open only while the CPUs are measurably idle
+// (bun-test-lanes.mjs). Opt-in: enabled everywhere, they made shards fail far more often
+// in assorted timing-sensitive files, on 8-CPU slots (6 of 15) and on 16-CPU ones alike.
+// An explicit concurrency is an exact number: no extra lanes.
+const extraLanes = !hasOwnConcurrency && process.env.BOTMUX_BUN_TEST_EXTRA_LANES === '1';
+const EXTRA_LANES = { extraLanes: extraLanes ? 6 : 0, openAt: 0.25, closeAt: 0.07 };
+// The serial-after files used 0.38 of a CPU on average, one at a time, for a quarter of
+// every shard. What broke them was a herd of cold starts on a saturated runner: they may
+// overlap each other, but only while well over half of the machine is idle.
+const SERIAL_AFTER_EXTRA_LANES = { extraLanes: extraLanes ? 2 : 0, openAt: 0.6, closeAt: 0.3 };
 
 let targetSelectionSkipped = [];
 let runnable;
@@ -639,7 +659,9 @@ if (selfCheck) {
     exitCleanly(1);
   }
   const selection = selectBunTargetFiles(allRunnable, rawList.split(/\r?\n/));
-  runnable = selection.selected;
+  // Longest first, as a shard does: a slow file started last would run on alone.
+  const weightOf = createDurationWeigher(allRunnable, loadBunShardTimings());
+  runnable = selection.selected.sort((a, b) => weightOf(b) - weightOf(a));
   targetSelectionSkipped = selection.skipped;
   if (runnable.length === 0) {
     console.error(`Refusing to report success: --files-from "${options.filesFrom}" resolved to 0 runnable Bun test files`);
@@ -710,7 +732,7 @@ console.log(
       + 'exercising the runner itself, NOT a suite result'
     : options.filesFrom
       ? `bun test TARGETED: ${runnable.length} file(s) from ${options.filesFrom} (of ${allRunnable.length} runnable; ${targetSelectionSkipped.length} requested entry/entries deferred or absent), ${executionDescription}, ${concurrency} at a time`
-      : `bun test: ${runnable.length} files${options.shard ? ` (shard ${options.shard.index}/${options.shard.count} of ${allRunnable.length})` : ''}, ${executionDescription}, ${concurrency} at a time `
+      : `bun test: ${runnable.length} files${options.shard ? ` (shard ${options.shard.index}/${options.shard.count} of ${allRunnable.length})` : ''}, ${executionDescription}, ${concurrency} at a time${EXTRA_LANES.extraLanes > 0 ? ` plus up to ${EXTRA_LANES.extraLanes} while CPUs are idle` : ''} `
         + `(${skipped.length} deferred to vitest — module-registry APIs)`,
 );
 
@@ -1107,8 +1129,10 @@ function checkpointResult(res) {
   return entry;
 }
 
-async function worker() {
+/** @param {() => Promise<boolean>} [admit] an extra lane asks before every file it takes */
+async function worker(admit) {
   for (;;) {
+    if (admit && !(await admit())) return;
     const group = queue.shift();
     if (!group) return;
     const provisional = new Map();
@@ -1160,16 +1184,36 @@ async function worker() {
 // from a bookkeeping bug, and swallowing the latter could let the process exit 0 with
 // an incomplete result set — trading a loud crash for a silent false green. Scratch
 // removal degrades locally (see removeScratch); everything else fails closed.
-const settled = await Promise.allSettled(Array.from({ length: concurrency }, worker));
+async function runLanes(lanes, extra) {
+  const queued = () => queue.length > 0;
+  const controller = createLaneController(extra);
+  const baseSettled = Promise.allSettled(Array.from({ length: lanes }, () => worker()));
+  const extraSettled = Promise.allSettled([
+    ...Array.from({ length: extra.extraLanes }, (_, lane) => worker(() => controller.admit(lane, queued))),
+    controller.watch(queued),
+  ]);
+  // A base worker returns normally only when the queue is empty. Once all of
+  // them have settled, queued work therefore means they crashed; stop the
+  // watcher and pending admissions instead of waiting for a queue that no base
+  // worker remains to drain. Extra workers finish any file already in flight.
+  const [base, extras] = await Promise.all([
+    baseSettled.finally(() => controller.stop()),
+    extraSettled,
+  ]);
+  if (extra.extraLanes > 0) process.stdout.write(`\nExtra lanes: at most ${controller.peak} of ${extra.extraLanes} open at once\n`);
+  return [...base, ...extras];
+}
+const settled = await runLanes(concurrency, EXTRA_LANES);
 const workerErrors = settled.filter(r => r.status === 'rejected').map(r => r.reason);
 
 // Real Worker+tmux recovery must not overlap other process-spawning files on a
 // saturated runner. Re-enter the SAME worker after every parallel group has
 // settled: queue/checkpoint/failure/timing/fence semantics remain identical.
 if (serialAfterGroups.length > 0) {
-  process.stdout.write(`\nSerial-after phase: ${serialAfterGroups.length} file(s), one at a time\n`);
+  process.stdout.write(`\nSerial-after phase: ${serialAfterGroups.length} file(s), one at a time`
+    + `${SERIAL_AFTER_EXTRA_LANES.extraLanes > 0 ? `, up to ${1 + SERIAL_AFTER_EXTRA_LANES.extraLanes} while the machine is mostly idle` : ''}\n`);
   queue.push(...serialAfterGroups);
-  const serialSettled = await Promise.allSettled([worker()]);
+  const serialSettled = await runLanes(1, SERIAL_AFTER_EXTRA_LANES);
   workerErrors.push(...serialSettled.filter(r => r.status === 'rejected').map(r => r.reason));
 }
 

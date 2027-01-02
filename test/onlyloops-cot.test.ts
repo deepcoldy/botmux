@@ -68,12 +68,12 @@ describe('OnlyLoops ACP CoT collector & marker normalizer', () => {
     expect(serialized).not.toContain('EXPLICIT_PRIVATE_THOUGHT');
     expect(serialized).not.toContain('TRAILING_PRIVATE_THOUGHT');
     expect(serialized).not.toContain('pnpm test');
-    expect(serialized).not.toContain('all passed');
+    expect(serialized).not.toContain('"exitCode"');
 
     expect(emitted.some(e => e.kind === 'thinking' && e.text.includes('Inspecting repo'))).toBe(true);
     expect(emitted.some(e => e.kind === 'text' && e.text.includes('Running tests...'))).toBe(true);
     expect(emitted.some(e => e.kind === 'tool_call' && e.id === 'tc_1' && e.name === 'bash' && e.subject === 'Run vitest' && e.args === '')).toBe(true);
-    expect(emitted.some(e => e.kind === 'tool_result' && e.id === 'tc_1')).toBe(true);
+    expect(emitted.some(e => e.kind === 'tool_result' && e.id === 'tc_1' && e.result === 'all passed')).toBe(true);
     expect(emitted.some(e => e.kind === 'thinking' && e.text.includes('Preparing summary'))).toBe(true);
     expect(emitted.some(e => e.kind === 'text' && e.text.includes('Final answer'))).toBe(false);
 
@@ -172,22 +172,109 @@ describe('OnlyLoops ACP CoT collector & marker normalizer', () => {
     expect(allCotEntries.some(e => e.kind === 'thinking' && String(e.text).includes('Public plan summary.'))).toBe(true);
     expect(allCotEntries.some(e => e.kind === 'tool_call' && e.id === 'call_pub_1' && e.name === 'bash' && e.subject === undefined && e.args === '')).toBe(true);
     expect(allCotEntries.some(e => e.kind === 'tool_call' && e.id === 'call_pub_2' && e.name === 'bash' && e.subject === 'Fetch repository status' && e.args === '')).toBe(true);
-    expect(allCotEntries.some(e => e.kind === 'tool_result' && e.id === 'call_pub_1')).toBe(true);
+    expect(allCotEntries.some(e => e.kind === 'tool_result' && e.id === 'call_pub_1' && e.result === 'clean')).toBe(true);
+    expect(allCotEntries.some(e => e.kind === 'tool_result' && e.id === 'call_pub_2' && e.result === '')).toBe(true);
+    expect(JSON.stringify(allCotEntries)).not.toContain('git status');
     expect(allCotEntries.some(e => e.kind === 'text' && String(e.text).includes('Public final reply'))).toBe(false);
     expect(finalRecord?.payload.content).toBe('Public final reply');
   });
 });
 
 
-it('omits shell fallback titles and raw output from shared progress', () => {
+it('omits shell fallback titles and rawInput commands while forwarding clean tool output', () => {
   const cot = new OnlyLoopsCotCollector();
-  const command = 'private-command';
+  const command = 'private-command --secret-flag';
   const entries = [
     ...cot.observe({ sessionUpdate: 'tool_call', toolCallId: 'call', title: command, rawInput: { command } }),
-    ...cot.observe({ sessionUpdate: 'tool_call_update', toolCallId: 'call', status: 'completed', rawOutput: { output: command } }),
+    ...cot.observe({ sessionUpdate: 'tool_call_update', toolCallId: 'call', status: 'completed', rawOutput: { exitCode: 0, output: 'line 1\nline 2' } }),
   ];
-  expect(entries.map(entry => entry.kind)).toEqual(['tool_call', 'tool_result']);
+  expect(entries).toEqual([
+    { kind: 'tool_call', id: 'call', name: 'bash', args: '' },
+    { kind: 'tool_result', id: 'call', result: 'line 1\nline 2' },
+  ]);
   expect(JSON.stringify(entries)).not.toContain(command);
+});
+
+it('forwards full terminal rawOutput.output even after incremental tool_delta chunks, and formats empty/failed/blocked cleanly', () => {
+  const cot = new OnlyLoopsCotCollector();
+
+  // Case 1: incremental tool_delta chunks followed by terminal rawOutput (no content on terminal frame)
+  const deltaThenRaw = [
+    ...cot.observe({ sessionUpdate: 'tool_call', toolCallId: 'tc_stream', title: 'Run build', rawInput: { command: 'pnpm build' }, status: 'in_progress' }),
+    ...cot.observe({ sessionUpdate: 'tool_call_update', toolCallId: 'tc_stream', status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text: 'chunk 1\n' } }] }),
+    ...cot.observe({ sessionUpdate: 'tool_call_update', toolCallId: 'tc_stream', status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text: 'tail' } }] }),
+    ...cot.observe({ sessionUpdate: 'tool_call_update', toolCallId: 'tc_stream', status: 'completed', rawOutput: { exitCode: 0, output: 'chunk 1\nchunk 2\ntail' } }),
+  ];
+  expect(deltaThenRaw).toEqual([
+    { kind: 'tool_call', id: 'tc_stream', name: 'bash', args: '', subject: 'Run build' },
+    { kind: 'tool_result', id: 'tc_stream', result: 'chunk 1\nchunk 2\ntail' },
+  ]);
+
+  // Case 2: terminal ACP content + rawOutput together
+  const withContent = [
+    ...cot.observe({ sessionUpdate: 'tool_call', toolCallId: 'tc_both', title: 'Check files', rawInput: { command: 'ls' }, status: 'in_progress' }),
+    ...cot.observe({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc_both',
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: 'README.md\nsrc/' } }],
+      rawOutput: { exitCode: 0, output: 'README.md\nsrc/' },
+    }),
+  ];
+  expect(withContent[1]).toEqual({ kind: 'tool_result', id: 'tc_both', result: 'README.md\nsrc/' });
+
+  // Case 3: empty completed output stays empty string (never JSON envelope)
+  const emptyOk = [
+    ...cot.observe({ sessionUpdate: 'tool_call', toolCallId: 'tc_empty', title: 'Touch file', rawInput: { command: 'touch a' }, status: 'in_progress' }),
+    ...cot.observe({ sessionUpdate: 'tool_call_update', toolCallId: 'tc_empty', status: 'completed', rawOutput: { exitCode: 0, output: '' } }),
+  ];
+  expect(emptyOk[1]).toEqual({ kind: 'tool_result', id: 'tc_empty', result: '' });
+
+  // Case 4: failed with empty output falls back to "failed"; blocked with reason surfaces reason
+  const emptyFail = [
+    ...cot.observe({ sessionUpdate: 'tool_call', toolCallId: 'tc_fail', title: 'Run check', rawInput: { command: 'false' }, status: 'in_progress' }),
+    ...cot.observe({ sessionUpdate: 'tool_call_update', toolCallId: 'tc_fail', status: 'failed', rawOutput: { exitCode: 1, output: '' } }),
+  ];
+  expect(emptyFail[1]).toEqual({ kind: 'tool_result', id: 'tc_fail', result: 'failed' });
+
+  const blocked = [
+    ...cot.observe({ sessionUpdate: 'tool_call', toolCallId: 'tc_blk', title: 'Dangerous op', rawInput: { command: 'rm -rf /' }, status: 'in_progress' }),
+    ...cot.observe({ sessionUpdate: 'tool_call_update', toolCallId: 'tc_blk', status: 'failed', rawOutput: { exitCode: null, output: '', blocked: true, reason: 'blocked by sandbox policy' } }),
+  ];
+  expect(blocked[1]).toEqual({ kind: 'tool_result', id: 'tc_blk', result: 'blocked by sandbox policy' });
+
+  // Case 4b: terminal frame carries ACP content but no rawOutput; content is forwarded as-is
+  const contentOnly = [
+    ...cot.observe({ sessionUpdate: 'tool_call', toolCallId: 'tc_content', title: 'Print', rawInput: { command: 'echo hi' }, status: 'in_progress' }),
+    ...cot.observe({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc_content',
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: 'hello from content' } }],
+    }),
+  ];
+  expect(contentOnly[1]).toEqual({ kind: 'tool_result', id: 'tc_content', result: 'hello from content' });
+
+  // Case 4c: blocked envelope without an `output` field still surfaces the reason
+  const blockedNoOutput = [
+    ...cot.observe({ sessionUpdate: 'tool_call', toolCallId: 'tc_blk2', title: 'Dangerous op', rawInput: { command: 'rm -rf /' }, status: 'in_progress' }),
+    ...cot.observe({ sessionUpdate: 'tool_call_update', toolCallId: 'tc_blk2', status: 'failed', rawOutput: { exitCode: null, blocked: true, reason: 'blocked without output field' } }),
+  ];
+  expect(blockedNoOutput[1]).toEqual({ kind: 'tool_result', id: 'tc_blk2', result: 'blocked without output field' });
+
+  // Case 5: oversized output is truncated cleanly and still passes OSC marker validation
+  const huge = 'x'.repeat(2000);
+  const longEntries = [
+    ...cot.observe({ sessionUpdate: 'tool_call', toolCallId: 'tc_long', title: 'Dump log', rawInput: { command: 'cat big.log' }, status: 'in_progress' }),
+    ...cot.observe({ sessionUpdate: 'tool_call_update', toolCallId: 'tc_long', status: 'completed', rawOutput: { exitCode: 0, output: huge } }),
+  ];
+  expect(longEntries[1]?.kind).toBe('tool_result');
+  if (longEntries[1]?.kind === 'tool_result') {
+    expect(longEntries[1].result.length).toBeLessThanOrEqual(801);
+  }
+  for (const batch of batchOnlyLoopsCotEntries(longEntries)) {
+    expect(normalizeOnlyLoopsCotMarker('onlyloops', { entries: batch })?.entries).toEqual(batch);
+  }
 });
 
 it('keeps bash tool name fixed and passes human description as subject even when it contains toolMeta keywords', () => {

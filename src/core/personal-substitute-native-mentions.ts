@@ -264,6 +264,8 @@ function postInlineMentions(
       // Preserve unresolved placeholder keys so repeated at nodes can be
       // deduplicated and their display names can render consistently.
       if (target.startsWith('@_') && !mention.key) mention.key = target;
+      // `@everyone` is not a person whose identity got lost: keep it apart.
+      if (target === 'all') mention.key = '@_all';
       // `cli_` ids and unresolvable placeholder keys stay name/key-only.
       if (!mention.openId && !mention.userId && !mention.unionId && !mention.name && !mention.key) continue;
       out.push(mention);

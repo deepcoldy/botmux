@@ -18,6 +18,8 @@ import type { BotConfig } from '../bot-registry.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { logger } from '../utils/logger.js';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
+import { TRANSIENT_LARK_CODES } from '../im/lark/api-gate.js';
+import { structuredLarkCode } from '../im/lark/lark-errors.js';
 import { isUsableOpenId } from '../utils/open-id.js';
 import {
   checkUserTokenScopes,
@@ -52,7 +54,7 @@ import {
   rollbackPersonalSubstituteOwnerOutbound,
   type OwnerOutboundRollbackHandle,
 } from '../services/personal-substitute-state-store.js';
-import type { OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
+import type { OutputProviderPayload, OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
 import {
   abortOwnerSendEvidenceTransaction,
   commitOwnerSendEvidenceTransaction,
@@ -109,7 +111,9 @@ export interface SendOwnerTextViaPrivateBotInput {
    * claim or provider effect belongs to this read-only checkpoint. */
   beforeEcho?(): void;
   /** Final authority + durable provider-attempt fence, after token resolution. */
-  beforeSend?(identity: OutputProviderRequestIdentity): void;
+  beforeSend?(identity: OutputProviderRequestIdentity, payload: OutputProviderPayload): void;
+  /** Body of the first request of this clientRequestId, sent again as it was. */
+  firstPayload?: OutputProviderPayload;
   signal?: AbortSignal;
   timeoutMs?: number;
 }
@@ -136,8 +140,11 @@ export type OwnerBotUserSendErrorCode =
   | 'echo_evidence_unavailable'
   | 'lark_send_network'
   | `lark_send_http_${number}`
+  | `lark_send_transient_${number}`
   | 'lark_send_rejected'
   | 'session_not_current'
+  | 'output_permission_revoked'
+  | 'local_journal_unavailable'
   | 'lark_invalid_response';
 
 export type OwnerBotUserAuthErrorCode =
@@ -312,6 +319,8 @@ function mapBeforeHookErrorCode(error: unknown): OwnerBotUserSendErrorCode {
     || rawCode === 'self_bot_identity_unknown'
     || rawCode === 'target_bot_not_in_chat'
     || rawCode === 'request_cancelled'
+    || rawCode === 'output_permission_revoked'
+    || rawCode === 'local_journal_unavailable'
     ? rawCode
     : 'session_not_current';
 }
@@ -488,6 +497,10 @@ export async function sendOwnerTextViaPrivateBot(
       : buildOwnerTextPayloadWithSignature(parts.body, parts.signature);
     requestBody = buildRequestBody(payload);
   }
+  if (input.firstPayload) {
+    payload = { msg_type: input.firstPayload.msgType as 'text' | 'post', content: input.firstPayload.content };
+    requestBody = buildRequestBody(payload);
+  }
   if (Buffer.byteLength(JSON.stringify(requestBody), 'utf8') > TEXT_REQUEST_MAX_BYTES) {
     return { ok: false, code: 'text_too_large', providerAttempted: false };
   }
@@ -611,7 +624,7 @@ export async function sendOwnerTextViaPrivateBot(
     requestFingerprint: createHash('sha256').update(JSON.stringify([url, requestBody])).digest('hex'),
   };
   try {
-    input.beforeSend?.(requestIdentity);
+    input.beforeSend?.(requestIdentity, { msgType: payload.msg_type, content: payload.content });
   } catch (error) {
     rollbackPrePostEvidence();
     if (error instanceof Error && error.message.startsWith('output_effect_')) throw error;
@@ -662,10 +675,16 @@ export async function sendOwnerTextViaPrivateBot(
   // Once POST has been attempted, HTTP non-2xx or non-zero business errors do
   // not prove absence of provider delivery; retain the bounded pre-receipt
   // pending provenance until TTL or settlement by a valid message_id receipt.
+  const rec = responseRecord(response.json);
+  // Before the HTTP status, like the platform transport: Feishu also carries
+  // frequency control as HTTP 400, which would read as a final rejection.
+  const businessCode = structuredLarkCode(rec);
+  if (businessCode !== undefined && TRANSIENT_LARK_CODES.has(businessCode)) {
+    return { ok: false, code: `lark_send_transient_${businessCode}`, providerAttempted: true };
+  }
   if (response.status < 200 || response.status >= 300) {
     return { ok: false, code: `lark_send_http_${response.status}`, providerAttempted: true };
   }
-  const rec = responseRecord(response.json);
   if (!rec || rec.code !== 0) {
     return { ok: false, code: 'lark_send_rejected', providerAttempted: true };
   }

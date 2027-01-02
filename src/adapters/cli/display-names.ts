@@ -21,8 +21,6 @@ export const CLI_DISPLAY_NAMES: Readonly<Record<CliId, string>> = {
   'antigravity': 'Antigravity',
   'mtr': 'MTR',
   'hermes': 'Hermes',
-  'mira': 'Mira',
-  'mir': 'Mir CLI',
   'traex': 'TRAE',
   'pi': 'Pi',
   'copilot': 'Copilot',

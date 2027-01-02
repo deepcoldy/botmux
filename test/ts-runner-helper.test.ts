@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { resolve } from 'node:path';
 import {
   isBunRuntime,
@@ -9,6 +9,7 @@ import {
   spawnSyncTsScript,
   spawnSyncTsEval,
   spawnSyncTsEvalWithRepoImports,
+  withRunCompileCache,
 } from './helpers/ts-runner.js';
 
 /**
@@ -99,5 +100,37 @@ describe('spawning actually works on this runtime', () => {
     expect(r.error).toBeUndefined();
     expect(r.status).toBe(0);
     expect(JSON.parse(String(r.stdout).trim())).toEqual({ kind: 'function' });
+  });
+});
+
+describe('withRunCompileCache', () => {
+  afterEach(() => { vi.unstubAllEnvs(); });
+  const provide = (path: string) => vi.stubEnv('BUN_RUNTIME_TRANSPILER_CACHE_PATH', path);
+
+  it('adds the run cache to a hand-made environment that lacks one', () => {
+    provide('/run/bun');
+    const env = { HOME: '/fresh' };
+    expect(withRunCompileCache({ cwd: '/work', env })).toEqual({
+      cwd: '/work', env: { HOME: '/fresh', BUN_RUNTIME_TRANSPILER_CACHE_PATH: '/run/bun' },
+    });
+    expect(env).toEqual({ HOME: '/fresh' });
+  });
+
+  it('leaves a value the test chose, an inherited environment and a run without a cache alone', () => {
+    provide('/run/bun');
+    const chosen = { env: { BUN_RUNTIME_TRANSPILER_CACHE_PATH: '/chosen-by-the-test' } };
+    expect(withRunCompileCache(chosen)).toEqual({ env: { BUN_RUNTIME_TRANSPILER_CACHE_PATH: '/chosen-by-the-test' } });
+    expect(withRunCompileCache({ cwd: '/work' })).toEqual({ cwd: '/work' });
+    provide('');
+    expect(withRunCompileCache({ env: { HOME: '/fresh' } })).toEqual({ env: { HOME: '/fresh' } });
+  });
+
+  it('reaches a real child that was given nothing but a HOME', () => {
+    provide('/run/bun');
+    const result = spawnSyncTsEvalWithRepoImports(
+      'console.log(process.env.BUN_RUNTIME_TRANSPILER_CACHE_PATH)',
+      { env: { HOME: process.env.HOME, PATH: process.env.PATH }, encoding: 'utf8' },
+    );
+    expect(String(result.stdout).trim()).toBe('/run/bun');
   });
 });

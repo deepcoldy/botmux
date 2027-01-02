@@ -824,7 +824,17 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const updatedAt = new Date().toISOString();
     ds.session.replyTargets = {
       direct: { updatedAt },
-      twin: { updatedAt, substituteOwnerDelivery: true, substituteOwnerPolicy: { personal: true } },
+      twin: {
+        updatedAt,
+        substituteOwnerDelivery: true,
+        substituteOwnerPolicy: {
+          personal: true,
+          personalBridge: {
+            providerChatId: ds.chatId,
+            source: { chatType: 'group', messageId: 'twin', nativeGroup: true },
+          },
+        },
+      },
     };
     ds.currentTurnId = 'direct';
     for (const hidden of [streamingStatusCardSuppressed, streamingCardDisabledFor]) {
@@ -3495,7 +3505,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
     const ds = makeDs();
     ds.session.ownerOpenId = 'ou_requester';
-    ds.feedbackPolicy = normalizeFeedbackPolicy({ enabled: true, buttonPlacement: 'footer' });
+    ds.feedbackPolicy = normalizeFeedbackPolicy({ enabled: true, buttonPlacement: 'footer', buttonVariant: 'plain' });
     mkdirSync(join(config.session.dataDir, 'botmux-feedback.sqlite'));
     const { __testOnly_deliverFinalOutput } = await import('../src/core/worker-pool.js') as any;
 
@@ -3505,6 +3515,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const card = JSON.parse(String(sessionReply.mock.calls[0][1]));
     const feedback = card.body.elements.find((element: any) => element.element_id === 'botmux_feedback');
     expect(feedback).toBeDefined();
+    expect(feedback.columns[0].elements[0].tag).toBe('button');
     expect(feedback.columns[0].elements[0].size).toBeUndefined();
   });
 
@@ -6289,7 +6300,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       const sessionReply = vi.fn(async () => 'om_reply');
       initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
       const ds = makeDs();
-      ds.session.cliId = 'mira';
+      ds.session.cliId = 'dsh';
       ds.session.ownerOpenId = undefined;
       ds.ownerOpenId = undefined;
       const control = {
@@ -6315,7 +6326,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       const sessionReply = vi.fn(async () => 'om_reply');
       initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
       const ds = makeDs();
-      ds.session.cliId = 'mira';
+      ds.session.cliId = 'dsh';
       ds.session.ownerOpenId = flagged;
       ds.ownerOpenId = flagged;
       ds.session.creatorOpenId = flagged;
@@ -6334,7 +6345,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     it.each([
       { registry: 'empty' },
       { registry: 'corrupt' },
-    ])('runner Mira keeps an openId-only requester in the body when bot registry evidence is $registry (review R2 #2)', async ({ registry }) => {
+    ])('runner keeps an openId-only requester in the body when bot registry evidence is $registry (review R2 #2)', async ({ registry }) => {
       const botOpenId = 'ou_r2_unknown_registry_bot';
       const dataDir = mkdtempSync(join(tmpdir(), 'botmux-pr4584-r2-'));
       const previousDataDir = config.session.dataDir;
@@ -6345,7 +6356,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
         const sessionReply = vi.fn(async () => 'om_reply');
         initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
         const ds = makeDs();
-        ds.session.cliId = 'mira';
+        ds.session.cliId = 'dsh';
         ds.session.ownerOpenId = undefined;
         ds.ownerOpenId = undefined;
         const control = {
@@ -6465,7 +6476,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       const sessionReply = vi.fn(async () => 'om_reply');
       initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
       const ds = makeDs();
-      ds.session.cliId = 'mira';
+      ds.session.cliId = 'dsh';
       ds.session.ownerOpenId = owner;
       ds.ownerOpenId = owner;
       ds.session.creatorOpenId = owner;
@@ -6487,7 +6498,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       const sessionReply = vi.fn(async () => 'om_reply');
       initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
       const ds = makeDs();
-      ds.session.cliId = 'mira';
+      ds.session.cliId = 'dsh';
       ds.session.ownerOpenId = owner;
       ds.ownerOpenId = owner;
       ds.session.creatorOpenId = owner;
@@ -6573,7 +6584,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       const sessionReply = vi.fn(async () => 'om_reply');
       initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
       const ds = makeDs();
-      ds.session.cliId = 'mira';
+      ds.session.cliId = 'dsh';
       ds.session.ownerOpenId = owner;
       ds.ownerOpenId = owner;
       ds.session.creatorOpenId = owner;
@@ -6597,7 +6608,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       const sessionReply = vi.fn(async () => 'om_reply');
       initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
       const ds = makeDs();
-      ds.session.cliId = 'mira';
+      ds.session.cliId = 'dsh';
       ds.session.ownerOpenId = owner;
       ds.ownerOpenId = owner;
       ds.session.creatorOpenId = owner;
@@ -6619,7 +6630,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       const sessionReply = vi.fn(async () => 'om_reply');
       initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
       const ds = makeDs();
-      ds.session.cliId = 'mira';
+      ds.session.cliId = 'dsh';
       ds.session.ownerOpenId = owner;
       ds.ownerOpenId = owner;
       ds.session.creatorOpenId = owner;
@@ -7083,7 +7094,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     });
   });
 
-  it('addresses Mira daemon fallback output back to the bot dispatcher', async () => {
+  it('addresses runner daemon fallback output back to the bot dispatcher', async () => {
     const sessionReply = vi.fn(async () => 'om_reply');
     initWorkerPool({
       sessionReply,
@@ -7093,7 +7104,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     });
 
     const ds = makeDs();
-    ds.session.cliId = 'mira';
+    ds.session.cliId = 'dsh';
     ds.session.ownerOpenId = undefined;
     ds.ownerOpenId = undefined;
     ds.session.creatorOpenId = 'ou_dispatcher_bot';
@@ -7110,7 +7121,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expectBodyOnlyMention(cardJson, 'ou_dispatcher_bot');
   });
 
-  it.each(['mira', 'mir', 'dsh'] as const)('addresses %s daemon fallback output back to the bot dispatcher', async (cliId) => {
+  it.each(['dsh'] as const)('addresses %s daemon fallback output back to the bot dispatcher', async (cliId) => {
     const sessionReply = vi.fn(async () => 'om_reply');
     initWorkerPool({
       sessionReply,
@@ -7137,7 +7148,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expectBodyOnlyMention(cardJson, 'ou_dispatcher_bot');
   });
 
-  it('addresses Mira fallback output to a known-bot owner (/repo-primed dispatch)', async () => {
+  it('addresses runner fallback output to a known-bot owner (/repo-primed dispatch)', async () => {
     // `botmux dispatch --repo` primes the thread with "@bot /repo <path>",
     // which records the dispatching bot as ownerOpenId (daemon /repo
     // session-create path) instead of nulling it like @-mention auto-create.
@@ -7155,7 +7166,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     });
 
     const ds = makeDs();
-    ds.session.cliId = 'mira';
+    ds.session.cliId = 'dsh';
     ds.session.ownerOpenId = 'ou_orch_bot';
     ds.ownerOpenId = 'ou_orch_bot';
     ds.session.creatorOpenId = 'ou_orch_bot';
@@ -7209,7 +7220,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       return ds;
     }
 
-    it.each(['mira', 'mir', 'dsh'] as const)('does not address %s fallback output to the dispatcher', async (cliId) => {
+    it.each(['dsh'] as const)('does not address %s fallback output to the dispatcher', async (cliId) => {
       await bindTopicToDispatcher();
       const card = await deliverDispatchedFinal(dispatchedRunnerDs(cliId));
       expect(card).toContain('final answer');
@@ -7219,7 +7230,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     it('does not address a known-bot owner either (/repo-primed dispatch)', async () => {
       await bindTopicToDispatcher();
       writeFileSync(join(config.session.dataDir, 'bot-openids-app_test.json'), JSON.stringify({ Orchestrator: 'ou_orch_bot' }));
-      const ds = dispatchedRunnerDs('mira');
+      const ds = dispatchedRunnerDs('dsh');
       ds.session.ownerOpenId = 'ou_orch_bot';
       ds.ownerOpenId = 'ou_orch_bot';
       expect(await deliverDispatchedFinal(ds)).not.toContain('ou_orch_bot');

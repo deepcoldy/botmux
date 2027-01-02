@@ -12,6 +12,7 @@ import {
   findOnlineDaemon,
   listOnlineDaemons,
   parseDaemonIpcPort,
+  readDaemonDiscovery,
   resolveDaemonIpcPort,
 } from '../src/utils/daemon-discovery.js';
 
@@ -48,6 +49,28 @@ describe('daemon discovery', () => {
     if (priorHome === undefined) delete process.env.HOME;
     else process.env.HOME = priorHome;
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('lists a stuck daemon only when asked, and never one whose process is gone', () => {
+    const write = (larkAppId: string, pid: number, ageMs: number) => writeFileSync(
+      join(dir, 'dashboard-daemons', `${larkAppId}.json`),
+      JSON.stringify({ larkAppId, ipcPort: 7000, pid, lastHeartbeat: Date.now() - ageMs }),
+    );
+    write('cli_fresh', process.pid, 0);
+    write('cli_stuck', process.pid, 5 * 60_000);
+    write('cli_dead', 2 ** 30, 5 * 60_000);
+    write('cli_dead_leftover', 2 ** 30, 24 * 60 * 60_000);
+    write('cli_leftover', process.pid, 24 * 60 * 60_000);
+
+    const ids = (opts?: Parameters<typeof listOnlineDaemons>[1]) => listOnlineDaemons(dir, opts).map(d => d.larkAppId).sort();
+    expect(ids()).toEqual(['cli_fresh']);
+    expect(ids({ includeUnresponsive: true })).toEqual(['cli_fresh', 'cli_stuck']);
+    const discovery = readDaemonDiscovery(dir);
+    expect(discovery.online.map(d => d.larkAppId)).toEqual(['cli_fresh']);
+    expect(discovery.unresponsive.map(d => d.larkAppId)).toEqual(['cli_stuck']);
+    // A live pid keeps even a 31+ minute descriptor unknown rather than complete 0;
+    // a provably dead leftover does not hold the card open forever.
+    expect(discovery.unresolved.map(d => d.larkAppId)).toEqual(['cli_leftover']);
   });
 
   it('keeps friendly bot labels from daemon descriptors', () => {
