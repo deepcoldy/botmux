@@ -765,21 +765,22 @@ export function readRecentSessionTurnRepliesPage(
   return accessTurns(dataDir, false, db => {
     const valid: SessionTurnReply[] = [];
     const seenMessages = new Set<string>();
+    const candidatesSql = `
+      SELECT payload FROM events
+      WHERE session_id = ? AND event_key LIKE 'reply:final:%' AND at >= ? AND at <= ?
+        AND CASE WHEN json_valid(payload) THEN
+          json_type(payload, '$.reply.text') = 'text'
+          AND trim(COALESCE(json_extract(payload, '$.reply.text'), '')) <> ''
+        ELSE 0 END
+      ORDER BY at DESC, seq DESC`;
     let truncated = false;
     let offset = 0;
     let scanned = 0;
     let exhausted = false;
     while (scanned < RECENT_REPLY_SCAN_LIMIT) {
       const pageSize = Math.min(RECENT_REPLY_SCAN_PAGE, RECENT_REPLY_SCAN_LIMIT - scanned);
-      const rows = db.prepare(`
-        SELECT payload FROM events
-        WHERE session_id = ? AND event_key LIKE 'reply:final:%' AND at >= ? AND at <= ?
-          AND CASE WHEN json_valid(payload) THEN
-            json_type(payload, '$.reply.text') = 'text'
-            AND trim(COALESCE(json_extract(payload, '$.reply.text'), '')) <> ''
-          ELSE 0 END
-        ORDER BY at DESC, seq DESC LIMIT ? OFFSET ?
-      `).all(sessionId, from, to, pageSize, offset) as { payload: string }[];
+      const rows = db.prepare(`${candidatesSql} LIMIT ? OFFSET ?`)
+        .all(sessionId, from, to, pageSize, offset) as { payload: string }[];
       if (!rows.length) { exhausted = true; break; }
       scanned += rows.length;
       offset += rows.length;
@@ -805,7 +806,11 @@ export function readRecentSessionTurnRepliesPage(
       if (overflow) { truncated = true; break; }
       if (exhausted) break;
     }
-    if (!exhausted && scanned >= RECENT_REPLY_SCAN_LIMIT) truncated = true;
+    if (!exhausted && scanned >= RECENT_REPLY_SCAN_LIMIT) {
+      // Reaching the scan cap is only truncation when another candidate exists.
+      truncated = db.prepare(`${candidatesSql} LIMIT 1 OFFSET ?`)
+        .get(sessionId, from, to, offset) !== undefined;
+    }
     return { replies: valid.reverse(), truncated };
   });
 }

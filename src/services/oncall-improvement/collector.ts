@@ -699,30 +699,31 @@ export async function collectImprovementEvidence(input: {
     if (repliesTruncated || eligibleReplies.length > 10) coverage.truncated = true;
     const finalReplies = eligibleReplies.slice(-10);
     const transcriptMessages = result.status === 'ok' ? result.messages : [];
-    const finalReplyTexts = finalReplies.map(reply => cleanEvidenceText(reply.text!)).filter(Boolean);
     // The turn store keeps the full final reply; the transcript projection may
-    // carry the same answer (often truncated with an ellipsis). Associate the
-    // two so the narration copy can reuse the reply's turn index and is skipped
-    // instead of spending the evidence budget twice.
-    const narrationById = new Map<string, { turnIndex: number; text: string }>();
-    for (const message of transcriptMessages) {
-      if (message.role !== 'agent' || message.event || typeof message.text !== 'string') continue;
-      const narration = cleanEvidenceText(message.text);
-      if (!narration) continue;
-      if (finalReplyTexts.some(reply => reply === narration
-        || (narration.endsWith('…') && reply.startsWith(narration.slice(0, -1))))) {
-        narrationById.set(message.id, { turnIndex: message.turnIndex, text: narration });
-      }
+    // carry the same answer (often truncated with an ellipsis). Pair each
+    // persisted reply with at most one transcript narration so the narration
+    // copy is skipped instead of spending the evidence budget twice, while a
+    // natural ellipsis in ordinary narration is never mistaken for truncation.
+    const narrationMatches = (narration: { text: string; truncated: boolean }, replyText: string): boolean =>
+      narration.text === replyText
+      || (narration.truncated && narration.text.endsWith('…') && replyText.startsWith(narration.text.slice(0, -1)));
+    const narrationCandidates = transcriptMessages.flatMap(message => {
+      if (message.role !== 'agent' || message.event || typeof message.text !== 'string') return [];
+      const text = cleanEvidenceText(message.text);
+      if (!text) return [];
+      return [{ id: message.id, turnIndex: message.turnIndex, text, truncated: message.truncated === true }];
+    });
+    const pairedNarrationIds = new Set<string>();
+    const replyTurnIndexes = new Map<SessionTurnReply, number>();
+    for (const reply of finalReplies) {
+      const replyText = cleanEvidenceText(reply.text!);
+      if (!replyText) continue;
+      const match = narrationCandidates.find(candidate => !pairedNarrationIds.has(candidate.id)
+        && narrationMatches(candidate, replyText));
+      if (!match) continue;
+      pairedNarrationIds.add(match.id);
+      replyTurnIndexes.set(reply, match.turnIndex);
     }
-    const turnIndexForReply = (replyText: string): number | undefined => {
-      for (const narration of narrationById.values()) {
-        if (narration.text === replyText
-          || (narration.text.endsWith('…') && replyText.startsWith(narration.text.slice(0, -1)))) {
-          return narration.turnIndex;
-        }
-      }
-      return undefined;
-    };
     const hasWindowMessages = result.status === 'ok'
       && transcriptMessages.some(message => (message.turnAtMs ?? 0) >= input.from);
     if (result.status !== 'ok' && !finalReplies.length) { coverage.sessionsSkipped++; continue; }
@@ -735,8 +736,7 @@ export async function collectImprovementEvidence(input: {
       // A prior session scan already captured this message; keep one bounded
       // copy instead of spending the budget twice.
       if (messageId.test(reply.messageId) && addedMessageIds.has(reply.messageId)) continue;
-      const replyText = cleanEvidenceText(reply.text!);
-      const turnIndex = turnIndexForReply(replyText);
+      const turnIndex = replyTurnIndexes.get(reply);
       add({ source: 'session', at: reply.at, sessionId: session.sessionId,
         ...(turnIndex !== undefined ? { turnIndex } : {}),
         ...(messageId.test(reply.messageId) ? { messageId: reply.messageId } : {}) },
@@ -746,7 +746,7 @@ export async function collectImprovementEvidence(input: {
       coverage.truncated ||= result.hasMore;
       for (const message of transcriptMessages) {
         if (message.turnAtMs === undefined) continue;
-        if (narrationById.has(message.id)) continue;
+        if (pairedNarrationIds.has(message.id)) continue;
         const text = message.role !== 'system' ? message.text
           ?? (message.event?.status === 'error' ? `Tool failure: ${message.event.label.id}` : '') : '';
         add({ source: 'session', at: message.turnAtMs, sessionId: session.sessionId, turnIndex: message.turnIndex },

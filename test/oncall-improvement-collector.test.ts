@@ -748,12 +748,47 @@ it('dedupes truncated transcript narration against its full persisted final repl
     ...input, sessions, read: async () => page([]),
     conversation: () => ({
       status: 'ok', sessionId: 'sess-1', cliId: 'traex', offset: 0, limit: 200, total: 1, hasMore: false,
-      messages: [{ id: 'turn-2-say', role: 'agent', turnAtMs: from + 100, turnIndex: 2, text: narration }],
+      messages: [{ id: 'turn-2-say', role: 'agent', turnAtMs: from + 100, turnIndex: 2, text: narration, truncated: true }],
     }),
     sessionReplies: () => [{ messageId: 'om_full_final', responseKind: 'final' as const, at: from + 100, text: longReply }],
   });
   expect(evidence).toHaveLength(4);
   expect(evidence.every(entry => entry.messageId === 'om_full_final' && entry.turnIndex === 2)).toBe(true);
+});
+
+it('does not treat a natural ellipsis narration as a truncated copy of the final reply', async () => {
+  const sessions = [{ sessionId: 'sess-1', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
+  const { evidence } = await collectImprovementEvidence({
+    ...input, sessions, read: async () => page([]),
+    conversation: () => ({
+      status: 'ok', sessionId: 'sess-1', cliId: 'traex', offset: 0, limit: 200, total: 1, hasMore: false,
+      messages: [{ id: 'turn-0-say', role: 'agent', turnAtMs: from + 100, turnIndex: 0, text: 'Root cause: …' }],
+    }),
+    sessionReplies: () => [{ messageId: 'om_final', responseKind: 'final' as const, at: from + 100, text: 'Root cause: config mismatch' }],
+  });
+  expect(evidence.map(entry => entry.text)).toEqual(expect.arrayContaining(['Root cause: …', 'Root cause: config mismatch']));
+  expect(evidence.find(entry => entry.messageId === 'om_final')?.turnIndex).toBeUndefined();
+});
+
+it('pairs repeated identical final replies with distinct transcript turns', async () => {
+  const sessions = [{ sessionId: 'sess-1', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
+  const { evidence } = await collectImprovementEvidence({
+    ...input, sessions, read: async () => page([]),
+    conversation: () => ({
+      status: 'ok', sessionId: 'sess-1', cliId: 'traex', offset: 0, limit: 200, total: 2, hasMore: false,
+      messages: [
+        { id: 'turn-0-say', role: 'agent', turnAtMs: from + 100, turnIndex: 0, text: 'Done' },
+        { id: 'turn-1-say', role: 'agent', turnAtMs: from + 200, turnIndex: 1, text: 'Done' },
+      ],
+    }),
+    sessionReplies: () => [
+      { messageId: 'om_reply_0', responseKind: 'final' as const, at: from + 100, text: 'Done' },
+      { messageId: 'om_reply_1', responseKind: 'final' as const, at: from + 200, text: 'Done' },
+    ],
+  });
+  const replies = evidence.filter(entry => entry.messageId?.startsWith('om_reply_'));
+  expect(replies.map(entry => entry.turnIndex)).toEqual([0, 1]);
+  expect(evidence).toHaveLength(2);
 });
 
 it('keeps a non-om persisted final reply addressable by session without inventing a turn number', async () => {
