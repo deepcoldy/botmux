@@ -60,6 +60,9 @@ describe('managed document runner routing', () => {
     server.removeAllListeners('request');
     server.on('request', (req, res) => {
       req.resume();
+      // This dev host probes every freshly bound loopback port with GET /; only
+      // the managed runner's POST identity requests belong to this scenario.
+      if (req.method !== 'POST') { res.writeHead(404); res.end(); return; }
       if (++requests === 1 && policy) return res.end(JSON.stringify({ ok: true, documentDelivery: true }));
       res.writeHead(httpStatus); res.end(JSON.stringify({ ok: false, error, reason }));
     });
