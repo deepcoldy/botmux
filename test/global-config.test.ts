@@ -210,7 +210,13 @@ describe('global dashboard config', () => {
     expect(readGlobalConfig().dashboard).toEqual({ autoCompactEnabled: true });
 
     writeFileSync(globalConfigPath(), JSON.stringify({
-      dashboard: { autoCompactEnabled: true, autoCompactMaxTokens: 1.5 },
+      dashboard: { autoCompactNotify: 'none' },
+    }));
+    invalidateGlobalConfigCache();
+    expect(readGlobalConfig().dashboard).toEqual({ autoCompactNotify: 'none' });
+
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      dashboard: { autoCompactEnabled: true, autoCompactMaxTokens: 1.5, autoCompactNotify: 'sometimes' },
     }));
     invalidateGlobalConfigCache();
     expect(readGlobalConfig().dashboard).toEqual({ autoCompactEnabled: true });

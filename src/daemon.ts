@@ -9467,7 +9467,7 @@ function autoCompactPolicy(ds: DaemonSession) {
   return resolveAutoCompactPolicy(
     dashboard
       ? { enabled: dashboard.autoCompactEnabled, threshold: dashboard.autoCompactThreshold,
-          maxTokens: dashboard.autoCompactMaxTokens }
+          maxTokens: dashboard.autoCompactMaxTokens, notify: dashboard.autoCompactNotify }
       : undefined,
     getBot(ds.larkAppId).config.autoCompact,
   );
@@ -9610,6 +9610,12 @@ function patchCompactStatusCard(entry: CompactStatusEntry, phase: CompactStatusP
   }
 }
 
+/** A silent or not-yet-posted entry has no card to show its terminal state. */
+function warnCardlessCompactStatusInterruption(entry: CompactStatusEntry): void {
+  if (entry.messageId) return;
+  logger.warn(`[compact-status] compaction of session ${entry.sessionId.substring(0, 12)} was interrupted before completion`);
+}
+
 /**
  * Persist (or clear) the pending status on the session row.
  *
@@ -9671,14 +9677,17 @@ function settleCompactStatus(sessionId: string, phase: CompactStatusPhase): void
     }
   }
   if (!entry) return;
+  if (phase === 'interrupted') warnCardlessCompactStatusInterruption(entry);
   patchCompactStatusCard(entry, phase);
   const ds = findActiveBySessionId(sessionId);
   if (ds?.session.pendingCompactStatus) persistPendingCompactStatus(ds, undefined);
 }
 
 /**
- * Post the "compacting" card for a compaction this daemon just started and
- * remember it until the completion signal (or the timeout) arrives.
+ * Track a compaction this daemon just started until its completion signal (or
+ * timeout), and post the "compacting" card unless notification is `none`.
+ * Silent entries still arm, supersede and persist so their terminal outcome is
+ * settled and logged without creating a topic message.
  */
 function startCompactStatus(ds: DaemonSession, turnId?: string): void {
   try {
@@ -9706,6 +9715,7 @@ function startCompactStatus(ds: DaemonSession, turnId?: string): void {
     if (replaced) {
       // A second compaction superseded the first one: close the old card
       // instead of leaving it on "compacting" forever.
+      warnCardlessCompactStatusInterruption(replaced);
       patchCompactStatusCard(replaced, 'interrupted');
     }
     persistPendingCompactStatus(ds, {
@@ -9715,6 +9725,10 @@ function startCompactStatus(ds: DaemonSession, turnId?: string): void {
       startedAtMs: now,
       deadlineMs: entry.deadlineMs,
     });
+    if (autoCompactPolicy(ds).notify === 'none') {
+      logger.info(`[${tag(ds)}] auto-compact started; status card not posted (notify=none)`);
+      return;
+    }
     void sessionReply(
       entry.anchor,
       buildCompactStatusCard({ phase: 'compacting' }, localeForBot(ds.larkAppId)),
