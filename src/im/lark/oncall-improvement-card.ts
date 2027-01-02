@@ -112,7 +112,7 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
       ? [decisionButton('primary', english ? 'Apply wiki notes' : '应用 Wiki 笔记', 'approve', true)]
       : [decisionButton('primary', approveText, 'approve'),
         ...(noteCount > 0 ? [
-          decisionButton('default', english ? 'Approve wiki notes only' : '只应用 Wiki 笔记', 'approve', true, []),
+          decisionButton('default', english ? 'Approve wiki notes only' : '仅应用 Wiki 笔记', 'approve', true, []),
           decisionButton('default', english ? 'Approve edits + wiki notes' : '应用改动和 Wiki 笔记', 'approve', true),
         ] : [])]),
     decisionButton('default', english ? 'Reject' : '忽略', 'reject'),
