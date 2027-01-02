@@ -170,6 +170,16 @@ export function mentionAppId(m: any): string | undefined {
   return undefined;
 }
 
+// Match the renderer's selected post body. Mentions from other translations
+// must not trigger a bot or enter the participant list.
+function postMentionParagraphs(raw: string | undefined): any[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? resolvePostBody(parsed).content : [];
+  } catch { return []; }
+}
+
 /**
  * Extract @-mentions carried by a post (rich-text) message's inline `at` nodes,
  * as routing-only `LarkMention`s for the --mention-back participant window.
@@ -179,7 +189,7 @@ export function mentionAppId(m: any): string | undefined {
  * user_name }` nodes in the content (the realtime @-gate isBotMentioned already
  * scans these). Folding them into the general `parsed.mentions` would ripple
  * into prompt rendering / stripLeadingMentions / mention hints, so this stays a
- * dedicated lane consumed ONLY by buildTurnParticipants.
+ * dedicated lane for turn participants and self-mention handling.
  *
  * A post `at`'s `user_id` is an `ou_` open_id (in-group) or a `cli_` app_id
  * (out-of-group bot). We classify into openId vs appId; `all` and any other
@@ -191,12 +201,8 @@ export function mentionAppId(m: any): string | undefined {
  */
 export function extractPostAtParticipants(message: { content?: string } | null | undefined): LarkMention[] {
   const out: LarkMention[] = [];
-  let content: any;
-  try { content = JSON.parse(message?.content ?? '{}'); } catch { return out; }
-  const inner = content?.zh_cn ?? content?.en_us ?? content;
-  if (!Array.isArray(inner?.content)) return out;
   let seq = 0;
-  for (const para of inner.content) {
+  for (const para of postMentionParagraphs(message?.content)) {
     if (!Array.isArray(para)) continue;
     for (const node of para) {
       if (node?.tag === 'at') {
@@ -257,18 +263,12 @@ export function messageMentionsBot(
   // both so the @-gate is identical across all three legs.
   if (botOpenId) {
     const rawContent = message?.content ?? message?.body?.content;
-    try {
-      const content = JSON.parse(rawContent ?? '{}');
-      const inner = content.zh_cn ?? content.en_us ?? content;
-      if (Array.isArray(inner?.content)) {
-        for (const paragraph of inner.content) {
-          if (!Array.isArray(paragraph)) continue;
-          for (const node of paragraph) {
-            if (node?.tag === 'at' && node.user_id === botOpenId) return true;
-          }
-        }
+    for (const paragraph of postMentionParagraphs(rawContent)) {
+      if (!Array.isArray(paragraph)) continue;
+      for (const node of paragraph) {
+        if (node?.tag === 'at' && node.user_id === botOpenId) return true;
       }
-    } catch { /* ignore parse errors */ }
+    }
   }
   return false;
 }
