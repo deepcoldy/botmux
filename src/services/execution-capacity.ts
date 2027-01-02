@@ -488,6 +488,9 @@ export function admitExecutionCapacity(args: {
   forceQueue?: boolean;
   /** Active bounded retry operation claiming its exact fenced head. */
   retryOwner?: string;
+  /** The source delivers a message again when its start failed, with a prompt
+   *  built anew: that is the same input, not an edited one. */
+  redelivers?: boolean;
 }): CapacityAdmission {
   return mutateExecutionCapacity(args.botId, (state, rows) => {
     const row = rows.get(args.sessionId);
@@ -511,7 +514,11 @@ export function admitExecutionCapacity(args: {
     }
     if (record && record.initiator !== initiator) return { kind: 'rejected', reason: 'creator_identity_changed' };
     if (record && !record.token) record.scheduled = scheduled;
-    const previous = record && [...record.pending, ...record.inFlight, ...record.history].find(request => request.id === args.request.id);
+    const seen = record && [...record.pending, ...record.inFlight, ...record.history].find(request => request.id === args.request.id);
+    const replaced = args.redelivers && record && seen && record.history.includes(seen)
+      && (seen.outcome === 'not_started' || (!held(record) && seen.terminalPreDispatch === true));
+    if (replaced) record.history = record.history.filter(request => request !== seen);
+    const previous = replaced ? undefined : seen;
     const transientRetryKey = previous
       ? transientWorkerSpawnRetryOwnerKey(args.botId, args.sessionId, previous.id, args.bootId) : undefined;
     const transientUnspawnedRetry = !!record && !!previous
@@ -660,6 +667,8 @@ export function dequeueExecutionCapacity(args: {
   /** Mark a selected reservation as a new cold start and persist its wave time.
    * Undefined means pacing is disabled and no timestamp is written. */
   isColdStart?: (record: ExecutionCapacityRecord) => boolean;
+  /** Queued inputs that will never start. Called inside the transaction. */
+  onDropped?: (sessionId: string, inputs: readonly CapacityRequest[], reason: string) => void;
 }): {
   sessionId: string;
   token: string;
@@ -680,6 +689,7 @@ export function dequeueExecutionCapacity(args: {
         : (v3 ? args.allowedSubject && !args.allowedSubject(record, record.pending[0]) : !args.allowed(row!, record.pending[0])) ? 'permission_revoked'
         : args.policy.enabled && (perCreatorLimit(args.policy, record.creatorOpenId, record.scheduled) === 0 || args.policy.totalPerBot === 0) ? 'execution_disabled_by_limit' : undefined;
       if (reason) {
+        args.onDropped?.(record.sessionId, record.pending, reason);
         appendExecutionCapacityHistory(record, record.pending.map(input => ({ ...input, state: 'terminal' as const,
           outcome: reason === 'session_closed' ? 'cancelled' as const : 'rejected' as const,
           terminalReason: reason, terminalAt: now, terminalPreDispatch: true })));
@@ -725,6 +735,7 @@ export function dequeueExecutionCapacity(args: {
         return { sessionId: followup.sessionId, token: followup.token!, ownerEpoch: followup.ownerEpoch, request: structuredClone(request) };
       }
       followup.reason = followupReason;
+      args.onDropped?.(followup.sessionId, followup.pending, followupReason);
       // Preserve rejected/cancelled exact inputs, not a synthetic replay.
       appendExecutionCapacityHistory(followup, followup.pending.map(input => ({ ...input, state: 'terminal' as const,
         outcome: followupReason === 'session_closed' ? 'cancelled' as const : 'rejected' as const,
@@ -1280,15 +1291,15 @@ export function reconcileExecutionCapacityStaleSlots(args: {
           }
           if (backingProbe === 'missing') {
             const attempted = record.inFlight.some(input => input.state !== 'prepared');
+            // The fence guards a slot that may still be running something.
+            record.recoveryFence = undefined;
             if (attempted) {
               releaseForegroundSlot(record, 'submission_outcome_unknown', { phase: 'reconciliation_required' });
             } else if (record.inFlight.length > 0) {
-              record.recoveryFence = undefined;
               record.pending.unshift(...record.inFlight);
               record.inFlight = [];
               releaseForegroundSlot(record, 'backing_absent_reconciled', { phase: 'waiting_for_capacity' });
             } else {
-              record.recoveryFence = undefined;
               record.backgroundTasks = 0;
               releaseForegroundSlot(record, 'backing_absent_reconciled');
             }
@@ -1300,15 +1311,14 @@ export function reconcileExecutionCapacityStaleSlots(args: {
           if (nonPersistentBackend && Number.isFinite(policy.reconciliationStaleMs)
             && now - safeFiniteMax(record.lastProgressAt, record.reservedAt) >= policy.reconciliationStaleMs) {
             const attempted = record.inFlight.some(input => input.state !== 'prepared');
+            record.recoveryFence = undefined;
             if (attempted) {
               releaseForegroundSlot(record, 'pty_worker_gone_reconciled', { phase: 'reconciliation_required' });
             } else if (record.inFlight.length > 0) {
-              record.recoveryFence = undefined;
               record.pending.unshift(...record.inFlight);
               record.inFlight = [];
               releaseForegroundSlot(record, 'pty_worker_gone_reconciled', { phase: 'waiting_for_capacity' });
             } else {
-              record.recoveryFence = undefined;
               record.backgroundTasks = 0;
               releaseForegroundSlot(record, 'pty_worker_gone_reconciled');
             }
@@ -1562,6 +1572,57 @@ export function cancelWaitingExecutionCapacity(botId: string, sessionId: string)
     record.reason = 'capacity_wait_cancelled';
     publish(rows, record);
     return true;
+  });
+}
+/** Id of an empty input that only starts a CLI again, in place of a turn id. */
+export const CAPACITY_WAKE_PREFIX = 'capacity-turn-';
+/** Turns of a session that wait for a slot. */
+export function waitingExecutionCapacityTurns(botId: string, sessionId: string): string[] {
+  const record = readExecutionCapacityRecord(botId, sessionId);
+  return record && !held(record) ? record.pending.map(input => input.turnId) : [];
+}
+/** Its CLI is gone but may still run, so it keeps the slot. None of its inputs
+ * is sent again: what it was given counts as sent, what waits behind is dropped.
+ * Returns the dropped turns; the caller answers for all of them. */
+export function giveUpInputsBehindHeldSlot(botId: string, sessionId: string): string[] {
+  return mutateExecutionCapacity(botId, (state, rows) => {
+    const record = state.records[sessionId];
+    if (!record || !held(record) || record.subject?.kind === 'v3_attempt') return [];
+    const { pending } = record;
+    for (const input of record.inFlight) if (input.state === 'prepared') input.state = 'attempted';
+    appendExecutionCapacityHistory(record, pending.map(input => ({ ...input, state: 'terminal' as const, outcome: 'cancelled' as const,
+      terminalReason: 'capacity_inputs_abandoned', terminalAt: Date.now(), terminalPreDispatch: true })));
+    record.pending = [];
+    suppressCancelledQueueNotices(record, 'wait');
+    // Frees the slot once the terminal is gone, whether it was taken to start the CLI or not.
+    record.phase = 'reconciliation_required';
+    record.reason = 'capacity_inputs_abandoned';
+    publish(rows, record);
+    return pending.map(input => input.turnId);
+  });
+}
+/** Give up the inputs of a session that holds no slot, including those a CLI
+ * may have acted on, so that a new one is admitted again. None of them is
+ * replayed; the caller answers for the returned turns. Turns in `keep` that
+ * still wait go on waiting. */
+export function abandonUnheldExecutionCapacity(botId: string, sessionId: string, keep: readonly string[] = []): string[] {
+  return mutateExecutionCapacity(botId, (state, rows) => {
+    const record = state.records[sessionId];
+    if (!record || held(record) || record.recoveryFence || record.subject?.kind === 'v3_attempt') return [];
+    const waiting = record.pending.filter(input => keep.includes(input.turnId));
+    const inputs = [...record.inFlight, ...record.pending.filter(input => !waiting.includes(input))];
+    if (inputs.length === 0 && (waiting.length > 0 || record.phase !== 'reconciliation_required')) return [];
+    appendExecutionCapacityHistory(record, inputs.map(input => ({ ...input, state: 'terminal' as const, outcome: 'cancelled' as const,
+      terminalReason: 'capacity_inputs_abandoned', terminalAt: Date.now(), terminalPreDispatch: input.state === 'prepared' })));
+    record.inFlight = [];
+    record.pending = waiting;
+    record.warmContinuation = undefined;
+    if (waiting.length === 0) suppressCancelledQueueNotices(record, 'wait');
+    record.phase = waiting.length > 0 ? 'waiting_for_capacity' : 'cancelled';
+    record.retryNotBefore = undefined;
+    record.reason = 'capacity_inputs_abandoned';
+    publish(rows, record);
+    return inputs.map(input => input.turnId);
   });
 }
 /** Primitive exact snapshot of recovery authority, not an execution counter. */

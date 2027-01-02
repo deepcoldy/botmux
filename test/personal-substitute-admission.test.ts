@@ -15,6 +15,7 @@ import {
   resolveNativePersonalSubstituteSenderOpenId,
   type EffectiveSubstituteMode,
 } from '../src/core/personal-substitute-runtime.js';
+import { validatePersonalSubstituteCurrentAdmission, validatePersonalSubstituteTrustLane } from '../src/core/personal-substitute-current-admission.js';
 import type { SubstituteTrigger } from '../src/types.js';
 import { planPersonalReplyForAdmission, samePersonalTarget } from '../src/core/personal-substitute-reply-plan.js';
 import { sendSubstituteOwnerFinal } from '../src/core/substitute-owner-reply.js';
@@ -43,7 +44,7 @@ import { GROUP_MSG_GET_AS_USER_OAUTH_SCOPES } from '../src/utils/lark-scope-cata
 
 const NOW = Date.parse('2026-12-20T08:00:00.000Z');
 
-// 源码函数执行探针：daemon 尚无独立准入模块；AST 只用于提取并执行真实函数，
+// 源码函数执行探针：准入决策已抽到独立模块；AST 只用于提取并执行真实入口，
 // 断言的是准入结果和 trigger 变异，不是实现文本。
 let compiledAdmission: string | undefined;
 function admissionSource(): string {
@@ -90,6 +91,8 @@ async function admit(
 ) {
   const gate = vi.fn(evaluatePersonalSubstituteGate);
   const scope: Record<string, unknown> = {
+    validatePersonalSubstituteCurrentAdmission: (args: any) => validatePersonalSubstituteCurrentAdmission({ ...args, evaluateGate: gate }),
+    validatePersonalSubstituteTrustLane,
     resolveEffectiveSubstituteMode: () => typeof current === 'function' ? current() : current,
     resolvePersonalSubstituteReactionConfig, planPersonalReplyForAdmission, samePersonalTarget,
     personalSubstituteTargetIsCurrent,

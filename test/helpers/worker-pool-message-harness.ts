@@ -369,8 +369,10 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
       end: () => {},
       endWorkerTurn: () => {},
       endSession: () => {},
+      track: () => {},
     };
   }
+  if (!('retireStoppedSubstitute' in scope)) scope.retireStoppedSubstitute = () => false;
   if (!('personalFinalFormat' in scope)) scope.personalFinalFormat = () => undefined;
   if (!('personalReplyPolicy' in scope)) scope.personalReplyPolicy = (policy: unknown) => policy;
   if (!('isPersonalSubstituteTurn' in scope)) scope.isPersonalSubstituteTurn = () => false;

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadDaemonFunction } from './helpers/daemon-function-harness.js';
+import * as admission from '../src/core/personal-substitute-current-admission.js';
 import * as runtime from '../src/core/personal-substitute-runtime.js';
 import * as policy from '../src/core/personal-substitute-config.js';
 import * as planning from '../src/core/personal-substitute-reply-plan.js';
@@ -44,7 +45,7 @@ vi.mock('../src/platform/platform-http.js', () => ({ postJson: fixture.post, get
 const { app, chat, owner } = fixture;
 const now = Date.now();
 const prepare = loadDaemonFunction('prepareSubstituteModeAdmission', {
-  ...runtime, ...planning, ...policy, ...stateStore, personalSubstituteSessionLaneForTurn,
+  ...runtime, ...planning, ...policy, ...stateStore, ...admission, personalSubstituteSessionLaneForTurn,
   legacyPersonalSubstituteOwnerOnlyForScene, supportsSubstituteDelivery, config,
   restrictedLaneUnsupportedReason: () => undefined,
   freezePersonalSubstituteOwnerDmCardContext,

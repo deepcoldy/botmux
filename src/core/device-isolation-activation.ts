@@ -26,6 +26,8 @@ export interface DeviceIsolationFreezeLease {
 let lease: DeviceIsolationFreezeLease | null = null;
 let expiryTimer: NodeJS.Timeout | null = null;
 const deferredSpawns = new Map<string, () => void>();
+/** Sessions whose queued spawn was released but has not run yet. */
+const releasedSpawns = new Set<string>();
 
 function clearExpiryTimer(): void {
   if (!expiryTimer) return;
@@ -34,9 +36,16 @@ function clearExpiryTimer(): void {
 }
 
 function flushDeferredSpawns(): void {
-  const callbacks = [...deferredSpawns.values()];
+  const spawns = [...deferredSpawns];
   deferredSpawns.clear();
-  for (const callback of callbacks) setImmediate(callback);
+  for (const [sessionId, callback] of spawns) {
+    releasedSpawns.add(sessionId);
+    setImmediate(() => { releasedSpawns.delete(sessionId); callback(); });
+  }
+}
+
+export function deviceIsolationSpawnReleased(sessionId: string): boolean {
+  return releasedSpawns.has(sessionId);
 }
 
 function expireIfNeeded(now = Date.now()): void {
@@ -150,4 +159,5 @@ export function resetDeviceIsolationActivationForTest(): void {
   lease = null;
   clearExpiryTimer();
   deferredSpawns.clear();
+  releasedSpawns.clear();
 }

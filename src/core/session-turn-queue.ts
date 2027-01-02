@@ -48,6 +48,13 @@ export function hasPendingSessionTurns(sessionId: string): boolean {
   return (chains.get(sessionId)?.pending ?? 0) > 0;
 }
 
+/** Wait until nothing runs or waits for `sessionId`, commands that arrive
+ *  meanwhile included. It enqueues nothing itself: two waiters that did would
+ *  keep waiting for each other. Never call it from inside a command. */
+export async function sessionTurnsDrained(sessionId: string): Promise<void> {
+  for (let chain = chains.get(sessionId); chain; chain = chains.get(sessionId)) await chain.tail;
+}
+
 export function __testOnly_resetSessionTurnQueues(): void {
   chains.clear();
 }

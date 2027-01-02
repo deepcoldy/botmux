@@ -8,6 +8,7 @@ import {
   __testOnly_resetSessionTurnQueues,
   hasPendingSessionTurns,
   runSessionTurn,
+  sessionTurnsDrained,
 } from '../src/core/session-turn-queue.js';
 
 function deferred<T = void>(): { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void } {
@@ -87,5 +88,22 @@ describe('runSessionTurn', () => {
     gate.resolve();
     await Promise.all([a, b]);
     expect(order).toEqual([1, 2, 3]);
+  });
+
+  it('waiting for a drained queue covers commands that arrive meanwhile, for several waiters at once', async () => {
+    const gate = deferred();
+    const done: string[] = [];
+    void runSessionTurn('s', async () => {
+      await gate.promise;
+      void runSessionTurn('s', () => { done.push('late'); });
+      done.push('first');
+    });
+    const waiters = ['a', 'b'].map(name => sessionTurnsDrained('s').then(() => { done.push(name); }));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(done).toEqual([]);
+    gate.resolve();
+    await Promise.all(waiters);
+    expect(done).toEqual(['first', 'late', 'a', 'b']);
+    await sessionTurnsDrained('s');
   });
 });
