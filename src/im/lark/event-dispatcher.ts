@@ -106,7 +106,7 @@ import { isTopicHeader, parseTopicHeader } from '../../core/topic-header.js';
 import { commandTriggerArgs, matchCommandTrigger, type CommandTriggerMatch } from '../../services/command-trigger.js';
 import { shouldAutoStartOnNewTopic } from '../../core/auto-start.js';
 import { observeSecretaryV2OwnerMessage, tryHandleSecretaryV2Command } from '../../secretary-v2/command.js';
-import { extractPostListenerText, postWithoutOpeningMentions, resolvePostBody, stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, isFooterOnlyBotCardMention, resolveNonsupportMessage, hasResolvedCardText, daemonCommandLanePreview, extractMessageTextForRouting, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
+import { extractPostListenerText, postWithoutOpeningMentions, isBroadcastMentionEntry, resolvePostBody, stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, isFooterOnlyBotCardMention, resolveNonsupportMessage, hasResolvedCardText, daemonCommandLanePreview, extractMessageTextForRouting, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
 import { reportMentionDrop, type MentionDropReason } from './mention-drop-telemetry.js';
 import { matchesSubstituteKeywords } from '../../services/substitute-keywords.js';
 import { classifySubstituteIntent } from '../../core/plugins/substitute-intent/gateway.js';
@@ -190,6 +190,7 @@ import { ownsVisibleAnchor, resolveRoutingBotReadOnly, substituteRoutingReadOnly
 import { nativeRoutingText, parseNativeInboundMentions } from '../../core/personal-substitute-native-mentions.js';
 import {
   addressesSomebodyElse,
+  stripLeadingMentionNames,
   personalSubstituteMessageDedup,
   type PersonalSubstituteMessageDedupClaim,
 } from '../../core/personal-substitute-inbound.js';
@@ -3447,7 +3448,12 @@ function personalRoutingText(message: any): string {
 function personalGateText(message: any): string {
   const isPost = (message?.message_type ?? message?.msg_type) === 'post';
   const content = (isPost ? postWithoutOpeningMentions(message.content) : undefined) ?? message?.content;
-  return stripLeadingMentions(personalRoutingText({ ...message, content }), message?.mentions ?? []).trim();
+  const routed = personalRoutingText({ ...message, content });
+  const broadcasts = substituteMentionIdentities(message).filter(isBroadcastMentionEntry);
+  // Only pre-strip broadcasts here; all other names retain stripLeadingMentions'
+  // established WS behavior. Known broadcast tokens work even without a row.
+  const withoutBroadcasts = stripLeadingMentionNames(routed, broadcasts);
+  return stripLeadingMentions(withoutBroadcasts, message?.mentions ?? []).trim();
 }
 
 /** 消息开头 @ 的是不是机主和本 Bot 以外的人。 */
@@ -3653,6 +3659,7 @@ export function resolveSubstituteTrigger(
       || (!directBotMention && isOwnerGroupQuestion(larkAppId, cfg, message, sender)))
     ? synthetic() : undefined);
   if (!candidate) return undefined;
+  const addressedElsewhere = chatType === 'group' && opensToSomebodyElse(larkAppId, cfg, message);
 
   const signatureText = extractPostSignatureText(message) ?? text;
   const senderIdentity = {
@@ -3672,7 +3679,7 @@ export function resolveSubstituteTrigger(
     text,
     signatureText,
     targetMentioned: !!mention,
-    addressesSomebodyElse: chatType === 'group' && opensToSomebodyElse(larkAppId, cfg, message),
+    addressesSomebodyElse: addressedElsewhere,
     now: Date.now(),
     stewardSignature,
     knownOwnerEcho: isPersonalSubstituteOwnerMessage(larkAppId, message.chat_id, message.message_id),
@@ -3688,6 +3695,7 @@ export function resolveSubstituteTrigger(
       ...(decision.ownerBang && { ownerBang: true as const }),
       chatType,
       targetMentioned: !!mention,
+      addressesSomebodyElse: addressedElsewhere,
       messageId: message.message_id,
       sender: senderIdentity,
       gateText: text,

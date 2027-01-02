@@ -1094,6 +1094,7 @@ describe('native group owner self-trigger revalidation', () => {
       return (await admit(trigger, mode(true, wsSettings))).rejection;
     };
     expect(await ask(owner)).toBeUndefined();
+    expect(await ask(owner, { addressesSomebodyElse: true })).toBe('personal_gate_mention_required');
     expect(await ask(owner, { gateText: 'answer' })).toBe('personal_gate_mention_required');
     expect(await ask(colleague)).toBe('personal_gate_mention_required');
     // Nor does it accept this Bot's copy once the plugin is set to read groups,
@@ -1275,6 +1276,11 @@ describe('requireMention in a group without the Bot, from polling to the final s
         { text: 'hello' },
         { text: '@_user_1 /bot hello', mentions: colleagueMention },
         { text: '@_user_1 @_user_2 /bot hello', mentions: [...colleagueMention, { ...ownerMention[0]!, key: '@_user_2' }] },
+        { text: '@_user_1 @_user_2 /bot hello', mentions: [
+          { ...colleagueMention[0]!, name: 'Same' }, { ...ownerMention[0]!, key: '@_user_2', name: 'Same' },
+        ] },
+        { text: '', post: [[{ tag: 'at', user_id: 'ou_other' },
+          { tag: 'at', user_id: owner.openId, user_name: owner.name }, { tag: 'text', text: ' /bot hello' }]] },
         { text: '', mentions: colleagueMention,
           post: [[{ tag: 'at', user_id: '@_user_1', user_name: 'Other' }, { tag: 'text', text: ' /bot hello' }]] },
         // Lark may list neither the person nor a display name for a post.
@@ -1290,6 +1296,11 @@ describe('requireMention in a group without the Bot, from polling to the final s
       await expect(ask({ ...say, text: '', mentions: ownerMention,
         post: [[everyone, { tag: 'at', user_id: '@_user_1' }, { tag: 'text', text: ' /bot hello' }]] }))
         .resolves.toMatchObject({ admitted: true, prompt: 'hello' });
+      // Native text may omit the broadcast row and retain only the owner key.
+      for (const opening of ['@_all', '@所有人']) {
+        await expect(ask({ ...say, text: `${opening} @_user_1 /bot hello`, mentions: ownerMention }))
+          .resolves.toMatchObject({ admitted: true, prompt: 'hello' });
+      }
     },
   );
 

@@ -394,8 +394,7 @@ export interface PersonalSubstituteGateInput {
   /** Whether the current event explicitly mentions a configured target. */
   targetMentioned: boolean;
   /** The message opens by mentioning somebody other than the owner or this Bot.
-   * Binds only the owner, who is refused on arrival, so the daemon re-check has
-   * no need of it. */
+   * Frozen into personalEvidence by the inbound reader and replayed on re-check. */
   addressesSomebodyElse?: boolean;
   /** Rich-text projection used only to recognize a quote-block signature. */
   signatureText?: string;

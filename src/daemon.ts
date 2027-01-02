@@ -6025,6 +6025,7 @@ async function prepareSubstituteModeAdmission(
         sender: evidence.sender,
         text: evidence.gateText,
         targetMentioned: evidence.targetMentioned,
+        addressesSomebodyElse: evidence.addressesSomebodyElse,
         knownOwnerEcho: evidenceMessageIds.some(messageId => evidenceChatIds.some(evidenceChatId =>
           isPersonalSubstituteOwnerMessage(larkAppId, evidenceChatId, messageId))),
         now: Date.now(),

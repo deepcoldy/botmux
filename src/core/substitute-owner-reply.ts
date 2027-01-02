@@ -456,6 +456,10 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     }
   }
   let attempted = false;
+  // Set only after every pre-provider authority/journal hook has returned. A
+  // gateway exception before this point is definitely safe to roll back; after
+  // it, delivery is unknown and echo evidence must be retained.
+  let providerEffectAuthorized = false;
   const ambiguous = (code: string) => {
     try { journal?.uncertainPersonalDelivery(input.clientRequestId, code); }
     catch { logger.error('[personal-substitute] could not settle uncertain delivery'); }
@@ -511,6 +515,7 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     // Direct Lark user-token senders supply a retry identity. Plugin bridges
     // call this hook without one and keep the journal's strict uncertainty fence.
     input.effectHooks?.providerRequestStarted(identity);
+    providerEffectAuthorized = true;
   };
 
   let delivered: { messageId: string; pluginId?: string };
@@ -631,17 +636,32 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
           JSON.stringify({ text: payload.text }),
           [input.chatId, bridge?.providerChatId, bridge?.openChatId].filter((id): id is string => !!id),
           input.ownerPolicy.personalOwner);
-        commitPersonalSubstituteOwnerOutbound(echo);
+        // The store's false return is a mandatory no-POST fence, not a warning.
+        if (!echo || !commitPersonalSubstituteOwnerOutbound(echo)) throw new Error('echo_evidence_not_committed');
       } catch (error) {
+        rollbackPersonalSubstituteOwnerOutbound(echo);
+        reportNotDelivered();
         logger.warn(`[substitute] failed to record echo text before plugin send chat=${input.chatId}: ${error instanceof Error ? error.message : String(error)}`);
+        throw new SubstituteOwnerSendError('local_journal_unavailable');
       }
     }
-    const outcome = await gateway.send('lark', payload, {
-      enabledPluginIds: resolveEffectivePluginIds(input.bot, input.global),
-      ...(input.signal ? { signal: input.signal } : {}),
-      // Keep the bridge cancellation signal out of the provider identity slot.
-      beforeSend: () => beforeSend(),
-    });
+    let outcome: Awaited<ReturnType<ImUserBridgeGateway['send']>>;
+    try {
+      outcome = await gateway.send('lark', payload, {
+        enabledPluginIds: resolveEffectivePluginIds(input.bot, input.global),
+        ...(input.signal ? { signal: input.signal } : {}),
+        // Keep the bridge cancellation signal out of the provider identity slot.
+        beforeSend: () => beforeSend(),
+      });
+    } catch (error) {
+      // A rejected authority fence proves that no provider request was made.
+      // Beyond the fence, retain the evidence because delivery is unknown.
+      if (!providerEffectAuthorized) {
+        rollbackPersonalSubstituteOwnerOutbound(echo);
+        reportNotDelivered();
+      }
+      throw error;
+    }
     if (!outcome.ok) {
       if (outcome.providerAttempted !== true) {
         rollbackPersonalSubstituteOwnerOutbound(echo);

@@ -13307,6 +13307,16 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
         for (const user_name of ['Owner', undefined]) {
           expect(await say('', { post: [[{ tag: 'at', user_id: OWNER, user_name }, text(' /ai answer')]] })).toBe('answer');
         }
+        // Raw keys preserve order even when two display names are identical.
+        const namesake = { ...other, name: 'Owner' };
+        expect(await say('', { mentions: [self, namesake], post: [[
+          { tag: 'at', user_id: '@_sub', user_name: 'Owner' },
+          { tag: 'at', user_id: '@_other', user_name: 'Owner' }, text(' /ai answer'),
+        ]] })).toBe('answer');
+        // Broadcast metadata may be absent even though its token is visible.
+        for (const opening of ['@_all @_sub', '@所有人 @Owner']) {
+          expect(await say(`${opening} /ai answer`, { mentions: [self] })).toBe('answer');
+        }
         // Everybody else still has to mention them.
         expect(await say('/ai answer', { from: USER_OPEN_ID })).toBe('ordinary');
         expect(await say('@_sub /ai answer', { from: USER_OPEN_ID, mentions: [self] })).toBe('answer');
@@ -13318,12 +13328,18 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       for (const both of ['@_other @_sub', '@_other@_sub']) {
         expect(await say(`${both} /ai answer`, { mentions: [other, self] })).toBe('silent');
       }
+      // Equal display names are ambiguous in plain text and must not pick the owner by some().
+      expect(await say('@_other @_sub /ai answer', {
+        mentions: [{ ...other, name: 'Owner' }, self],
+      })).toBe('silent');
       expect(await say('', { mentions: [other],
         post: [[{ tag: 'at', user_id: '@_other', user_name: 'Other' }, { tag: 'text', text: ' /ai answer' }]] })).toBe('ordinary');
       expect(await say('@_all /ai answer')).toBe('ordinary');
-      const at = (user_id: string, user_name: string) => ({ tag: 'at', user_id, user_name });
+      const at = (user_id: string, user_name?: string) => ({ tag: 'at', user_id, user_name });
       expect(await say('', { post: [[at('all', 'Everyone'), text(' /ai answer')]] })).toBe('ordinary');
-      for (const opening of [[at('ou_other', 'Other')], [at('all', 'Everyone'), at('ou_other', 'Other')]]) {
+      for (const opening of [
+        [at('ou_other', 'Other')], [at('ou_other')], [at('all', 'Everyone'), at('ou_other', 'Other')],
+      ]) {
         expect(await say('', { post: [[...opening, at(OWNER, 'Owner'), text(' /ai answer')]] })).toBe('silent');
       }
       for (const body of ['answer', '/ai', '/aix answer']) expect(await say(body)).toBe('ordinary');
