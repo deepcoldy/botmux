@@ -182,10 +182,16 @@ describe('buildRewindConfirmCard', () => {
         invoker_open_id: OWNER,
         target_uuid: 'uB',
         target_offset: '100',
-        preview: 'B',
         bytes: '200',
         turn_id: 'om_recalled',
       });
+      if (kind === 'manual') {
+        expect(actionRow.actions[0].value.preview).toBe('B');
+      } else {
+        expect(actionRow.actions[0].value).not.toHaveProperty('preview');
+        expect(actionRow.actions[1].value).not.toHaveProperty('preview');
+        expect(JSON.stringify(card)).not.toContain('"preview"');
+      }
     }
   });
 

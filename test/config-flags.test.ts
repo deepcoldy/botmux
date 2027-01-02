@@ -192,20 +192,20 @@ describe('persisted global dashboard config toggles', () => {
     });
   });
 
-  describe('recallRewind (default OFF)', () => {
+  describe('recallSessionAction (default OFF)', () => {
     it('is disabled by default and tracks live enable/disable changes', () => {
-      expect(config.recallRewind).toBe(false);
-      mergeDashboardConfig({ recallRewind: true });
-      expect(config.recallRewind).toBe(true);
-      expect(readGlobalConfig().dashboard?.recallRewind).toBe(true);
-      mergeDashboardConfig({ recallRewind: false });
-      expect(config.recallRewind).toBe(false);
+      expect(config.recallSessionAction).toBe(false);
+      mergeDashboardConfig({ recallSessionAction: true });
+      expect(config.recallSessionAction).toBe(true);
+      expect(readGlobalConfig().dashboard?.recallSessionAction).toBe(true);
+      mergeDashboardConfig({ recallSessionAction: false });
+      expect(config.recallSessionAction).toBe(false);
     });
 
-    it.each([{}, { recallRewind: 'true' }])('defaults OFF for an absent or invalid saved value: %j', (dashboard) => {
+    it.each([{}, { recallSessionAction: 'true' }])('defaults OFF for an absent or invalid saved value: %j', (dashboard) => {
       writeFileSync(globalConfigPath(), JSON.stringify({ dashboard }));
-      expect(config.recallRewind).toBe(false);
-      expect(readGlobalConfig().dashboard?.recallRewind).toBeUndefined();
+      expect(config.recallSessionAction).toBe(false);
+      expect(readGlobalConfig().dashboard?.recallSessionAction).toBeUndefined();
     });
   });
 

@@ -36,7 +36,7 @@ vi.mock('../src/core/session-rewind.js', () => ({
 
 import { resolveClaudeRewindTranscript, executeClaudeRewind } from '../src/core/session-rewind.js';
 import { handleRecalledMessageForRewind, type RecallRewindDeps } from '../src/core/recall-rewind.js';
-import { recordSessionTurnInput, stageSessionTurnInbound } from '../src/services/session-turns.js';
+import { mergeStagedSessionTurnInputs, recordSessionTurnInput, stageSessionTurnInbound } from '../src/services/session-turns.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
 
 const LARK_APP_ID = 'app-recall';
@@ -86,6 +86,34 @@ function makeDs(overrides: Partial<DaemonSession> = {}): DaemonSession {
   } as DaemonSession;
 }
 
+function addMergedRecordedTurn(
+  ds: DaemonSession,
+  messageIds: [string, string],
+  finalTurnId: string,
+  uuid: string,
+): void {
+  for (const messageId of messageIds) {
+    stageSessionTurnInbound(dataDir, ds.session.sessionId, messageId, {
+      via: 'lark',
+      messageId,
+      text: `message ${messageId}`,
+      sender: { type: 'user', openId: OWNER },
+      placement: { kind: 'thread', rootMessageId: ROOT_ID },
+    });
+  }
+  mergeStagedSessionTurnInputs(dataDir, ds.session.sessionId, finalTurnId, messageIds);
+  recordSessionTurnInput({
+    dataDir,
+    sessionId: ds.session.sessionId,
+    turnId: finalTurnId,
+    sourceTurnIds: messageIds,
+    input: `message ${messageIds.join(' ')}`,
+    cliId: 'claude-code',
+    cliSessionId: 'native',
+    cliEntryId: uuid,
+  });
+}
+
 function addRecordedTurn(ds: DaemonSession, messageId: string, uuid: string, opts: { sender?: { type: string; openId: string } } = {}): void {
   stageSessionTurnInbound(dataDir, ds.session.sessionId, messageId, {
     via: 'lark',
@@ -110,7 +138,7 @@ function makeDeps(ds: DaemonSession, overrides: Partial<RecallRewindDeps> = {}):
   sendRewindConfirmCard: ReturnType<typeof vi.fn>;
   cancelQueuedTurn: ReturnType<typeof vi.fn>;
   cancelDaemonQueuedTurn: ReturnType<typeof vi.fn>;
-  isAutoRewindEnabled: ReturnType<typeof vi.fn>;
+  isRecallActionEnabled: ReturnType<typeof vi.fn>;
   executeRewind: ReturnType<typeof vi.fn>;
   canOperate: ReturnType<typeof vi.fn>;
 } {
@@ -122,7 +150,7 @@ function makeDeps(ds: DaemonSession, overrides: Partial<RecallRewindDeps> = {}):
     sendRewindConfirmCard: vi.fn(async () => {}),
     cancelQueuedTurn: vi.fn(async () => 'not_found' as const),
     cancelDaemonQueuedTurn: vi.fn(async () => false),
-    isAutoRewindEnabled: vi.fn(() => true),
+    isRecallActionEnabled: vi.fn(() => true),
     executeRewind: vi.fn(async () => ({
       ok: true as const,
       result: {
@@ -178,10 +206,10 @@ describe('recall → session rewind', () => {
     expect(String(deps.sendNotice.mock.calls[0]![1])).toContain('/tmp/recall-backup.jsonl');
   });
 
-  it('does not rewind or send a confirm card when the global recallRewind switch is off', async () => {
+  it('does not rewind or send a confirm card when the global recallSessionAction switch is off', async () => {
     const ds = makeDs();
     addRecordedTurn(ds, 'om_last', 'u-last');
-    const deps = makeDeps(ds, { isAutoRewindEnabled: vi.fn(() => false) });
+    const deps = makeDeps(ds, { isRecallActionEnabled: vi.fn(() => false) });
 
     const result = await handleRecalledMessageForRewind(recall('om_last'), deps);
 
@@ -191,20 +219,23 @@ describe('recall → session rewind', () => {
     expect(deps.sendRewindConfirmCard).not.toHaveBeenCalled();
   });
 
-  it('still cancels a queued turn when the global recallRewind switch is off', async () => {
+  it('does not cancel a queued turn when the global recallSessionAction switch is off', async () => {
     const ds = makeDs();
     stageSessionTurnInbound(dataDir, SESSION_ID, 'om_queued', {
       via: 'lark', messageId: 'om_queued', text: 'queued', sender: { type: 'user', openId: OWNER },
       placement: { kind: 'thread', rootMessageId: ROOT_ID },
     });
     const deps = makeDeps(ds, {
-      isAutoRewindEnabled: vi.fn(() => false),
+      isRecallActionEnabled: vi.fn(() => false),
       cancelQueuedTurn: vi.fn(async () => 'queued_removed' as const),
     });
 
     const result = await handleRecalledMessageForRewind(recall('om_queued'), deps);
 
-    expect(result).toMatchObject({ action: 'queued_cancelled', turnId: 'om_queued' });
+    expect(result).toEqual({ action: 'ignored' });
+    expect(deps.cancelQueuedTurn).not.toHaveBeenCalled();
+    expect(deps.cancelDaemonQueuedTurn).not.toHaveBeenCalled();
+    expect(deps.sendNotice).not.toHaveBeenCalled();
   });
 
   it('recalling an earlier turn (7 of 10) warns with confirm/cancel buttons instead of deleting later turns', async () => {
@@ -237,7 +268,9 @@ describe('recall → session rewind', () => {
       turn_id: 'om_turn7',
       target_uuid: 'u-7',
     });
-    expect(JSON.stringify(card)).toContain('turn-7');
+    expect(actionRow.actions[0].value).not.toHaveProperty('preview');
+    expect(actionRow.actions[1].value).not.toHaveProperty('preview');
+    expect(JSON.stringify(card)).not.toContain('turn-7');
   });
 
   it('falls back to the text notice when the recall confirm card cannot be delivered', async () => {
@@ -271,6 +304,7 @@ describe('recall → session rewind', () => {
 
     expect(result).toMatchObject({ action: 'queued_cancelled', turnId: 'om_queued' });
     expect(deps.cancelQueuedTurn).toHaveBeenCalledWith(ds, 'om_queued');
+    expect(deps.cancelDaemonQueuedTurn).toHaveBeenCalledWith(ds, 'om_queued');
     expect(deps.executeRewind).not.toHaveBeenCalled();
     expect(deps.sendNotice).not.toHaveBeenCalled();
   });
@@ -435,6 +469,105 @@ describe('recall → session rewind', () => {
     expect(result).toEqual({ action: 'ignored' });
     expect(deps.executeRewind).not.toHaveBeenCalled();
     expect(deps.sendNotice).not.toHaveBeenCalled();
+  });
+
+  it('requires confirmation when recalling a non-final message of a merged latest turn', async () => {
+    const ds = makeDs();
+    addMergedRecordedTurn(ds, ['om_merged_a', 'om_merged_b'], 'om_merged_b', 'u-last');
+    const deps = makeDeps(ds);
+
+    const result = await handleRecalledMessageForRewind(recall('om_merged_a'), deps);
+
+    expect(result).toEqual({
+      action: 'notified_merged',
+      sessionId: SESSION_ID,
+      turnId: 'om_merged_b',
+      index: 1,
+      mergedOthers: 1,
+    });
+    expect(deps.executeRewind).not.toHaveBeenCalled();
+    expect(deps.sendRewindConfirmCard).toHaveBeenCalledTimes(1);
+    const card = JSON.parse(String(deps.sendRewindConfirmCard.mock.calls[0]![1]));
+    const actionRow = card.elements.find((element: any) => element.tag === 'action');
+    expect(actionRow.actions[0].value).toMatchObject({
+      index: '1',
+      kind: 'recall',
+      turn_id: 'om_merged_b',
+      target_uuid: 'u-last',
+      merged_others: '1',
+    });
+    expect(actionRow.actions[0].value).not.toHaveProperty('preview');
+    expect(JSON.stringify(card)).not.toContain('message om_merged_a');
+    expect(JSON.stringify(card)).not.toContain('message om_merged_b');
+  });
+
+  it('keeps the merged warning when a recalled message belongs to an earlier merged turn', async () => {
+    const ds = makeDs();
+    transcriptPath = writeTranscript([
+      { text: 'first-turn', uuid: 'u-first' },
+      { text: 'merged-turn', uuid: 'u-merged' },
+      { text: 'latest-turn', uuid: 'u-last' },
+    ]);
+    addMergedRecordedTurn(ds, ['om_merged_a', 'om_merged_b'], 'om_merged_b', 'u-merged');
+    const deps = makeDeps(ds);
+
+    const result = await handleRecalledMessageForRewind(recall('om_merged_a'), deps);
+
+    expect(result).toEqual({
+      action: 'notified_earlier',
+      sessionId: SESSION_ID,
+      turnId: 'om_merged_b',
+      index: 2,
+    });
+    expect(deps.executeRewind).not.toHaveBeenCalled();
+    const card = JSON.parse(String(deps.sendRewindConfirmCard.mock.calls[0]![1]));
+    expect(JSON.stringify(card)).toContain('merged_others');
+    expect(JSON.stringify(card)).not.toContain('merged-turn');
+  });
+
+  it('asks for confirmation instead of cancelling when the worker reports a merged queued item', async () => {
+    const ds = makeDs();
+    stageSessionTurnInbound(dataDir, SESSION_ID, 'om_worker_merged', {
+      via: 'lark', messageId: 'om_worker_merged', text: 'queued', sender: { type: 'user', openId: OWNER },
+      placement: { kind: 'thread', rootMessageId: ROOT_ID },
+    });
+    const deps = makeDeps(ds, { cancelQueuedTurn: vi.fn(async () => 'merged_turn' as const) });
+
+    const result = await handleRecalledMessageForRewind(recall('om_worker_merged'), deps);
+
+    expect(result).toEqual({
+      action: 'notified_merged_queued',
+      sessionId: SESSION_ID,
+      turnId: 'om_worker_merged',
+    });
+    expect(deps.cancelDaemonQueuedTurn).not.toHaveBeenCalled();
+    expect(deps.executeRewind).not.toHaveBeenCalled();
+    expect(deps.sendNotice).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not auto-cancel a queued merged turn when another message was not recalled', async () => {
+    const ds = makeDs();
+    for (const messageId of ['om_queued_a', 'om_queued_b']) {
+      stageSessionTurnInbound(dataDir, SESSION_ID, messageId, {
+        via: 'lark', messageId, text: `message ${messageId}`, sender: { type: 'user', openId: OWNER },
+        placement: { kind: 'thread', rootMessageId: ROOT_ID },
+      });
+    }
+    mergeStagedSessionTurnInputs(dataDir, SESSION_ID, 'om_queued_b', ['om_queued_a', 'om_queued_b']);
+    ds.session.pendingFollowUpTurnIds = ['om_queued_a', 'om_queued_b'];
+    const deps = makeDeps(ds, { cancelQueuedTurn: vi.fn(async () => 'queued_removed' as const) });
+
+    const result = await handleRecalledMessageForRewind(recall('om_queued_a'), deps);
+
+    expect(result).toEqual({
+      action: 'notified_merged_queued',
+      sessionId: SESSION_ID,
+      turnId: 'om_queued_b',
+      mergedOthers: 1,
+    });
+    expect(deps.cancelQueuedTurn).not.toHaveBeenCalled();
+    expect(deps.cancelDaemonQueuedTurn).not.toHaveBeenCalled();
+    expect(deps.sendNotice).toHaveBeenCalledTimes(1);
   });
 
   it('uses the real executeClaudeRewind when no override is injected', async () => {

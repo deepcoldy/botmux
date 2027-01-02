@@ -25,13 +25,16 @@ export interface RewindConfirmCardInput {
   sessionId: string;
   kind: RewindConfirmKind;
   index: number;
-  preview: string;
+  /** Manual `/rewind` preview only; recall cards never carry recalled text. */
+  preview?: string;
   turns: number;
   bytes: number;
   invokerOpenId?: string;
   turnId?: string;
   targetUuid?: string;
   targetOffset?: number;
+  /** For recall cards: other inbound messages coalesced into the same turn. */
+  mergedOthers?: number;
   phase: RewindConfirmCardPhase;
   resultText?: string;
 }
@@ -57,17 +60,29 @@ export function buildRewindConfirmCard(input: RewindConfirmCardInput, locale?: L
   const elements: unknown[] = [];
   if (phase === 'pending') {
     if (input.kind === 'recall') {
-      elements.push(plain(t('card.rewind.recall_warning', {
-        later: Math.max(0, input.turns - 1),
+      if ((input.mergedOthers ?? 0) > 0) {
+        elements.push(plain(t('card.rewind.recall_merged_warning', {
+          others: input.mergedOthers ?? 0,
+        }, locale)));
+      }
+      if (input.turns > 1) {
+        elements.push(plain(t('card.rewind.recall_warning', {
+          later: Math.max(0, input.turns - 1),
+          turns: input.turns,
+        }, locale)));
+      }
+      elements.push(plain(t('card.rewind.recall_preview', {
         turns: input.turns,
+        bytes: input.bytes,
+      }, locale)));
+    } else {
+      elements.push(plain(t('card.rewind.preview', {
+        index: input.index,
+        preview: input.preview ?? t('cmd.rewind.no_text', undefined, locale),
+        turns: input.turns,
+        bytes: input.bytes,
       }, locale)));
     }
-    elements.push(plain(t(input.kind === 'recall' ? 'card.rewind.recall_preview' : 'card.rewind.preview', {
-      index: input.index,
-      preview: input.preview,
-      turns: input.turns,
-      bytes: input.bytes,
-    }, locale)));
     const baseValue: Record<string, string> = {
       root_id: input.rootId,
       session_id: input.sessionId,
@@ -76,9 +91,12 @@ export function buildRewindConfirmCard(input: RewindConfirmCardInput, locale?: L
       invoker_open_id: input.invokerOpenId ?? '',
       target_uuid: input.targetUuid ?? '',
       target_offset: String(input.targetOffset ?? ''),
-      preview: input.preview,
       bytes: String(input.bytes),
       ...(input.turnId ? { turn_id: input.turnId } : {}),
+      ...(input.kind === 'manual' && input.preview !== undefined ? { preview: input.preview } : {}),
+      ...(input.kind === 'recall' && (input.mergedOthers ?? 0) > 0
+        ? { merged_others: String(input.mergedOthers) }
+        : {}),
     };
     elements.push({
       tag: 'action',
@@ -259,7 +277,10 @@ export async function handleRewindConfirmCardAction(deps: RewindConfirmActionDep
   const targetUuid = str(value?.target_uuid) || undefined;
   const targetOffset = nonNegativeInt(value?.target_offset);
   const turnId = str(value?.turn_id) || undefined;
-  const preview = str(value?.preview) || t('cmd.rewind.no_text', undefined, locale);
+  const mergedOthers = nonNegativeInt(value?.merged_others) ?? 0;
+  const preview = kind === 'manual'
+    ? (str(value?.preview) || t('cmd.rewind.no_text', undefined, locale))
+    : undefined;
   const bytes = nonNegativeInt(value?.bytes) ?? 0;
   if (!larkAppId || !operatorOpenId || !invokerOpenId || !rootId || !sessionId
     || index === undefined || index < 1 || index > REWIND_CHECKPOINT_LIMIT || !kind) {
@@ -282,13 +303,14 @@ export async function handleRewindConfirmCardAction(deps: RewindConfirmActionDep
     sessionId,
     kind,
     index,
-    preview,
+    ...(preview !== undefined ? { preview } : {}),
     turns: index,
     bytes,
     invokerOpenId,
     turnId,
     targetUuid,
     targetOffset,
+    ...(kind === 'recall' && mergedOthers > 0 ? { mergedOthers } : {}),
   };
   const flightKey = `${larkAppId}:${sessionId}`;
 

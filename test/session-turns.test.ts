@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   cleanupSessionTurns,
+  findSessionTurnIdByInboundMessage,
+  mergeStagedSessionTurnInputs,
   parseSessionTurnsPage,
   projectLarkTurnInbound,
   readSessionTurns,
@@ -112,6 +114,27 @@ describe('structured session turns', () => {
     recordSessionTurnInput({ dataDir, sessionId, turnId: 'message-staged', input: 'staged text', cliId: 'claude-code' });
     expect(readSessionTurnInbound(dataDir, sessionId, 'message-staged').map(i => i.messageId)).toEqual(['message-staged']);
     expect(readSessionTurnInbound(dataDir, sessionId, 'missing-turn')).toEqual([]);
+  });
+
+  it('resolves every message merged into one final turn back to that turn', () => {
+    stage('message-merged-a', undefined, 'first half');
+    stage('message-merged-b', undefined, 'second half');
+    mergeStagedSessionTurnInputs(dataDir, sessionId, 'message-merged-b', ['message-merged-a', 'message-merged-b']);
+    expect(findSessionTurnIdByInboundMessage(dataDir, sessionId, 'message-merged-a')).toBe('message-merged-b');
+    expect(findSessionTurnIdByInboundMessage(dataDir, sessionId, 'message-merged-b')).toBe('message-merged-b');
+
+    recordSessionTurnInput({
+      dataDir,
+      sessionId,
+      turnId: 'message-merged-b',
+      sourceTurnIds: ['message-merged-a', 'message-merged-b'],
+      input: 'first half\n\nsecond half',
+      cliId: 'claude-code',
+    });
+    expect(findSessionTurnIdByInboundMessage(dataDir, sessionId, 'message-merged-a')).toBe('message-merged-b');
+    expect(readSessionTurnInbound(dataDir, sessionId, 'message-merged-b').map(message => message.messageId))
+      .toEqual(['message-merged-a', 'message-merged-b']);
+    expect(findSessionTurnIdByInboundMessage(dataDir, sessionId, 'message-missing')).toBeUndefined();
   });
 
   it('groups queued chat inputs and records a late final across database reopens', () => {

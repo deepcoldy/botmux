@@ -427,8 +427,7 @@ import {
   type PendingCliInput,
   type PendingInputTypeAheadContext,
   type SpawnEffectiveInitialPrompt,
-  automaticScheduledInputTask, coalesceAutomaticScheduledInputs, scheduledRecoveryInputTask, shouldDeferScheduledInitialPrompt,
-} from './utils/pending-input-queue.js';
+  automaticScheduledInputTask, coalesceAutomaticScheduledInputs, scheduledRecoveryInputTask, shouldDeferScheduledInitialPrompt, queuedInputContainsMergedSources } from './utils/pending-input-queue.js';
 import { parseScheduledTurnId } from './core/scheduled-turn-provenance.js';
 import { recordScheduledProtectedHandoffUnknown } from './core/scheduled-send.js';
 import { decideArgvFirstTurnGate, effectiveArgvStartDeadlineMs, type ArgvSubmissionProbeState } from './core/argv-first-turn-gate.js';
@@ -37563,6 +37562,13 @@ function rpcTurnMayHaveBeenSubmitted(turnId: string): boolean {
  * A cancellation before init materialization is also remembered so the opening
  * cannot be inserted later by the remainder of that async init. */
 function handleQueuedTurnCancel(requestId: string, turnId: string): void {
+  // A coalesced queued item owns several source messages under one final
+  // turnId. Removing it for a single recalled message would silently drop the
+  // others; report it so the daemon can ask for confirmation instead.
+  if (queuedInputContainsMergedSources([...pendingMessages, ...pendingRawInputs], turnId)) {
+    send({ type: 'queued_turn_cancel_result', requestId, turnId, status: 'merged_turn' });
+    return;
+  }
   noteCancelledQueuedTurn(turnId);
   let removed = 0;
   const removedPendingInputs: PendingCliInput[] = [];

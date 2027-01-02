@@ -100,6 +100,10 @@ import { registerBot } from '../src/bot-registry.js';
 import { resolveSender } from '../src/im/lark/identity-cache.js';
 import {
   __testOnly_activeSessions as activeSessions,
+  __testOnly_admitFollowerBehindOpening as admitFollowerBehindOpening,
+  __testOnly_cancelDaemonQueuedTurnForRecall as cancelDaemonQueuedTurnForRecallFromDaemon,
+  __testOnly_forkReservedInitialRawSession as forkReservedInitialRawSession,
+  __testOnly_forkReservedInitialSession as forkReservedInitialSession,
   __testOnly_handleNewTopic as handleNewTopic,
   __testOnly_handleThreadReply as handleThreadReply,
   __testOnly_onQueuedActivationSubmitted as onQueuedActivationSubmitted,
@@ -113,9 +117,12 @@ import { executeScheduledTask } from '../src/core/session-manager.js';
 import { __testOnly_resetSessionTurnQueues } from '../src/core/session-turn-queue.js';
 import { triggerSessionTurn } from '../src/core/trigger-session.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
+import { commitInitialStartOpeningCancellation } from '../src/core/pending-opening-stop.js';
+import { handleRecalledMessageForRewind } from '../src/core/recall-rewind.js';
 import {
   handleQueuedActivationSubmittedAck,
   initWorkerPool,
+  reserveQueuedActivationTailAdmission,
   setActiveSessionsRegistry,
 } from '../src/core/worker-pool.js';
 import type { ScheduledTask } from '../src/types.js';
@@ -485,5 +492,258 @@ describe('messages that arrive before a new session has forked its opening', () 
     expect(ds.initialStartPending).toBe(false);
     await say('om_later', 'LATER');
     expect(deliveredTurns()).toEqual(['om_later']);
+  });
+
+  describe('a pinned opening cancelled before its fork helper', () => {
+    let cancelledOpeningSeq = 0;
+    const makeOpeningDs = (raw: boolean): DaemonSession => {
+      const session = {
+        sessionId: `sess-cancelled-${raw ? 'raw' : 'structured'}-${++cancelledOpeningSeq}`,
+        chatId: CHAT,
+        rootMessageId: 'om_root',
+        title: 't',
+        status: 'active',
+        createdAt: new Date().toISOString(),
+        cliId: 'claude-code',
+        chatType: 'group',
+        scope: 'chat',
+      };
+      mocks.sessions.set(session.sessionId, session);
+      return {
+        session,
+        worker: null,
+        workerPort: null,
+        workerToken: null,
+        larkAppId: APP,
+        chatId: CHAT,
+        chatType: 'group',
+        scope: 'chat',
+        spawnedAt: Date.now(),
+        lastMessageAt: Date.now(),
+        hasHistory: false,
+        initialStartPending: true,
+        pendingRepo: false,
+        ...(raw
+          ? { pendingRawInput: '/compact', pendingRawTurnId: 'om_m1' }
+          : { pendingPrompt: 'M1 opening', pendingTurnId: 'om_m1' }),
+      } as DaemonSession;
+    };
+
+    async function admitSurvivor(ds: DaemonSession): Promise<void> {
+      const reservation = reserveQueuedActivationTailAdmission(ds);
+      await admitFollowerBehindOpening(ds, reservation, {
+        userPrompt: 'M2 survivor',
+        turnId: 'om_m2',
+        build: async () => ({ content: 'M2 survivor', isFollowUp: true }),
+      });
+      expect(ds.session.queuedActivationTail?.map(entry => entry.turnId)).toEqual(['om_m2']);
+    }
+
+    beforeEach(() => { mayFork.resolve(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it.each([false, true])('cold-forks the surviving follower after cancellation (raw=%s)', async raw => {
+      const ds = makeOpeningDs(raw);
+      activeSessions.set(sessionKey(CHAT, APP), ds);
+      await admitSurvivor(ds);
+      expect(commitInitialStartOpeningCancellation(ds, { expectedTurnId: 'om_m1' }).cancelled).toBe(true);
+
+      vi.useFakeTimers();
+      if (raw) forkReservedInitialRawSession(ds, []);
+      else expect(forkReservedInitialSession(ds, [])).toBe(false);
+      await vi.advanceTimersByTimeAsync(60_000);
+      vi.useRealTimers();
+
+      await vi.waitFor(() => expect(mocks.spawnWorker).toHaveBeenCalledTimes(1));
+      const init = received.find(message => message.type === 'init');
+      expect(init?.turnId).toBe('om_m2');
+      expect(init?.prompt).toContain('M2 survivor');
+      expect(mocks.listChatBotMembers).toHaveBeenCalled();
+      expect(ds.session.queuedActivationTail).toBeUndefined();
+    });
+
+    it('cold-forks a follower whose build finishes after the opening was cancelled and skipped', async () => {
+      const ds = makeOpeningDs(false);
+      activeSessions.set(sessionKey(CHAT, APP), ds);
+      const buildGate = deferred();
+      const reservation = reserveQueuedActivationTailAdmission(ds);
+      const admission = admitFollowerBehindOpening(ds, reservation, {
+        userPrompt: 'M2 late survivor',
+        turnId: 'om_m2',
+        build: async () => {
+          await buildGate.promise;
+          return { content: 'M2 late survivor', isFollowUp: true };
+        },
+      });
+      expect(commitInitialStartOpeningCancellation(ds, { expectedTurnId: 'om_m1' }).cancelled).toBe(true);
+      expect(ds.session.queuedActivationTail).toBeUndefined();
+      expect(forkReservedInitialSession(ds, [])).toBe(false);
+
+      buildGate.resolve();
+      await admission;
+      await vi.waitFor(() => expect(mocks.spawnWorker).toHaveBeenCalledTimes(1));
+      const init = received.find(message => message.type === 'init');
+      expect(init?.turnId).toBe('om_m2');
+      expect(init?.prompt).toContain('M2 late survivor');
+      expect(ds.session.queuedActivationTail).toBeUndefined();
+    });
+
+    it.each([false, true])('retries promotion after a transient store failure (raw=%s)', async raw => {
+      const ds = makeOpeningDs(raw);
+      activeSessions.set(sessionKey(CHAT, APP), ds);
+      await admitSurvivor(ds);
+      expect(commitInitialStartOpeningCancellation(ds, { expectedTurnId: 'om_m1' }).cancelled).toBe(true);
+
+      vi.useFakeTimers();
+      mocks.updateSession.mockImplementationOnce(() => { throw new Error('SQLITE_BUSY_TEST'); });
+      if (raw) forkReservedInitialRawSession(ds, []);
+      else expect(forkReservedInitialSession(ds, [])).toBe(false);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.spawnWorker).not.toHaveBeenCalled();
+      expect(ds.session.queuedActivationTail?.map(entry => entry.turnId)).toEqual(['om_m2']);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      vi.useRealTimers();
+      await vi.waitFor(() => expect(mocks.spawnWorker).toHaveBeenCalledTimes(1));
+      expect(received.find(message => message.type === 'init')?.turnId).toBe('om_m2');
+    });
+  });
+
+  it('clears the durable activation journal and promotes the successor after the worker removes a recalled queued turn', async () => {
+    const session = {
+      sessionId: 'sess-recall-journal',
+      chatId: CHAT,
+      rootMessageId: 'om_root',
+      title: 't',
+      status: 'active',
+      createdAt: new Date().toISOString(),
+      cliId: 'claude-code',
+      chatType: 'group',
+      scope: 'chat',
+      queuedActivationPending: true,
+      queuedActivationToken: 'tok-head',
+      queuedActivationTurnId: 'om_head',
+      queuedActivationInput: { content: 'HEAD', isFollowUp: true },
+      queuedActivationTail: [
+        { id: 'tail-next', order: 2, turnId: 'om_next', userPrompt: 'NEXT', cliInput: { content: 'NEXT', isFollowUp: true } },
+      ],
+      replyTargets: { om_head: { senderOpenId: OWNER, updatedAt: new Date().toISOString() } },
+    };
+    mocks.sessions.set(session.sessionId, session);
+    const worker = {
+      killed: false,
+      send: vi.fn(() => true),
+      on: vi.fn(),
+      off: vi.fn(),
+      once: vi.fn(),
+    };
+    const ds = {
+      session,
+      worker,
+      larkAppId: APP,
+      chatId: CHAT,
+      chatType: 'group',
+      scope: 'chat',
+      spawnedAt: Date.now(),
+      lastMessageAt: Date.now(),
+      hasHistory: true,
+    } as unknown as DaemonSession;
+    activeSessions.set(sessionKey(CHAT, APP), ds);
+
+    const result = await handleRecalledMessageForRewind(
+      { larkAppId: APP, chatId: CHAT, messageId: 'om_head' },
+      {
+        activeSessions,
+        dataDir: mocks.dataDir,
+        canOperate: () => true,
+        sendNotice: vi.fn(async () => {}),
+        sendRewindConfirmCard: vi.fn(async () => {}),
+        cancelQueuedTurn: vi.fn(async () => 'queued_removed' as const),
+        cancelDaemonQueuedTurn: async (target, turnId) => cancelDaemonQueuedTurnForRecallFromDaemon(target, turnId),
+        isRecallActionEnabled: () => true,
+        executeRewind: vi.fn(),
+      },
+    );
+
+    expect(result).toEqual({ action: 'queued_cancelled', sessionId: session.sessionId, turnId: 'om_head' });
+    expect(ds.session.cancelledActivationTurnIds).toContain('om_head');
+    expect(ds.session.queuedActivationTurnId).toBe('om_next');
+    expect(ds.session.queuedActivationPending).toBe(true);
+    expect(ds.session.queuedActivationTail).toBeUndefined();
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'message', turnId: 'om_next' }));
+    expect(mocks.sessions.get(session.sessionId)?.cancelledActivationTurnIds).toContain('om_head');
+    expect(mocks.sessions.get(session.sessionId)?.queuedActivationTurnId).toBe('om_next');
+  });
+
+  it('keeps the recalled head tombstoned and retries durable cleanup after a transient store failure', async () => {
+    const session = {
+      sessionId: 'sess-recall-journal-retry',
+      chatId: CHAT,
+      rootMessageId: 'om_root',
+      title: 't',
+      status: 'active',
+      createdAt: new Date().toISOString(),
+      cliId: 'claude-code',
+      chatType: 'group',
+      scope: 'chat',
+      queuedActivationPending: true,
+      queuedActivationToken: 'tok-head',
+      queuedActivationTurnId: 'om_head',
+      queuedActivationInput: { content: 'HEAD', isFollowUp: true },
+      queuedActivationTail: [
+        { id: 'tail-next', order: 2, turnId: 'om_next', userPrompt: 'NEXT', cliInput: { content: 'NEXT', isFollowUp: true } },
+      ],
+      replyTargets: { om_head: { senderOpenId: OWNER, updatedAt: new Date().toISOString() } },
+    };
+    mocks.sessions.set(session.sessionId, session);
+    const worker = {
+      killed: false,
+      send: vi.fn(() => true),
+      on: vi.fn(),
+      off: vi.fn(),
+      once: vi.fn(),
+    };
+    const ds = {
+      session,
+      worker,
+      larkAppId: APP,
+      chatId: CHAT,
+      chatType: 'group',
+      scope: 'chat',
+      spawnedAt: Date.now(),
+      lastMessageAt: Date.now(),
+      hasHistory: true,
+    } as unknown as DaemonSession;
+    activeSessions.set(sessionKey(CHAT, APP), ds);
+
+    vi.useFakeTimers();
+    mocks.updateSession.mockImplementationOnce(() => { throw new Error('SQLITE_BUSY_TEST'); });
+    const result = await handleRecalledMessageForRewind(
+      { larkAppId: APP, chatId: CHAT, messageId: 'om_head' },
+      {
+        activeSessions,
+        dataDir: mocks.dataDir,
+        canOperate: () => true,
+        sendNotice: vi.fn(async () => {}),
+        sendRewindConfirmCard: vi.fn(async () => {}),
+        cancelQueuedTurn: vi.fn(async () => 'queued_removed' as const),
+        cancelDaemonQueuedTurn: async (target, turnId) => cancelDaemonQueuedTurnForRecallFromDaemon(target, turnId),
+        isRecallActionEnabled: () => true,
+        executeRewind: vi.fn(),
+      },
+    );
+    expect(result).toEqual({ action: 'queued_cancelled', sessionId: session.sessionId, turnId: 'om_head' });
+    expect(ds.session.cancelledActivationTurnIds).toContain('om_head');
+    expect(ds.activationCancellationPending).toBe(true);
+    expect(ds.session.queuedActivationTurnId).toBe('om_head');
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    vi.useRealTimers();
+    await vi.waitFor(() => {
+      expect(ds.activationCancellationPending).toBeUndefined();
+      expect(ds.session.queuedActivationTurnId).toBe('om_next');
+    });
+    expect(ds.session.cancelledActivationTurnIds).toContain('om_head');
+    expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'message', turnId: 'om_next' }));
   });
 });

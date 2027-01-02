@@ -68,47 +68,11 @@ export function cancelDaemonQueuedTurnForRecall(
     && ds.session.queuedActivationTurnId === turnId;
   if (!inTail && !isJournalHead) return false;
 
-  const previous = {
-    cancelledActivationTurnIds: ds.session.cancelledActivationTurnIds
-      ? [...ds.session.cancelledActivationTurnIds] : undefined,
-    queuedActivationTail: ds.session.queuedActivationTail
-      ? [...ds.session.queuedActivationTail] : undefined,
-    queuedActivationPending: ds.session.queuedActivationPending,
-    queuedActivationToken: ds.session.queuedActivationToken,
-    queuedActivationInput: ds.session.queuedActivationInput,
-    queuedActivationTurnId: ds.session.queuedActivationTurnId,
-    queuedActivationDispatchAttempt: ds.session.queuedActivationDispatchAttempt,
-    queuedActivationResume: ds.session.queuedActivationResume,
-    queuedActivationRawInput: ds.session.queuedActivationRawInput,
-    queuedActivationRawTurnId: ds.session.queuedActivationRawTurnId,
-    queuedActivationLocalRejection: ds.session.queuedActivationLocalRejection,
-    initialStartPending: ds.initialStartPending,
-    pendingPrompt: ds.pendingPrompt,
-    pendingPromptEnqueuedAt: ds.pendingPromptEnqueuedAt,
-    activationCancellationPending: ds.activationCancellationPending,
-  };
-  const restore = () => {
-    ds.session.cancelledActivationTurnIds = previous.cancelledActivationTurnIds;
-    ds.session.queuedActivationTail = previous.queuedActivationTail;
-    ds.session.queuedActivationPending = previous.queuedActivationPending;
-    ds.session.queuedActivationToken = previous.queuedActivationToken;
-    ds.session.queuedActivationInput = previous.queuedActivationInput;
-    ds.session.queuedActivationTurnId = previous.queuedActivationTurnId;
-    ds.session.queuedActivationDispatchAttempt = previous.queuedActivationDispatchAttempt;
-    ds.session.queuedActivationResume = previous.queuedActivationResume;
-    ds.session.queuedActivationRawInput = previous.queuedActivationRawInput;
-    ds.session.queuedActivationRawTurnId = previous.queuedActivationRawTurnId;
-    ds.session.queuedActivationLocalRejection = previous.queuedActivationLocalRejection;
-    ds.initialStartPending = previous.initialStartPending;
-    ds.pendingPrompt = previous.pendingPrompt;
-    ds.pendingPromptEnqueuedAt = previous.pendingPromptEnqueuedAt;
-    ds.activationCancellationPending = previous.activationCancellationPending;
-  };
-
-  ds.session.cancelledActivationTurnIds = [
+  const tombstoned = [
     ...new Set([...(ds.session.cancelledActivationTurnIds ?? []), turnId]),
   ];
   const retained = ds.session.queuedActivationTail?.filter(entry => entry.turnId !== turnId);
+  ds.session.cancelledActivationTurnIds = tombstoned;
   ds.session.queuedActivationTail = retained && retained.length > 0 ? retained : undefined;
   let persisted = false;
   if (isJournalHead && ds.session.queuedActivationPending) {
@@ -122,7 +86,16 @@ export function cancelDaemonQueuedTurnForRecall(
     }
   }
   if (!persisted) {
-    restore();
+    // Fail closed: keep the tombstone and pruned tail in memory even when the
+    // store write failed (updateSession may have restored the durable row).
+    // The release retry persists this state instead of restoring an executable turn.
+    ds.session.cancelledActivationTurnIds = [...new Set([
+      ...(ds.session.cancelledActivationTurnIds ?? []),
+      ...tombstoned,
+    ])];
+    const retainedNow = ds.session.queuedActivationTail?.filter(entry => entry.turnId !== turnId);
+    ds.session.queuedActivationTail = retainedNow && retainedNow.length > 0 ? retainedNow : undefined;
+    ds.activationCancellationPending = true;
     return false;
   }
   if (isJournalHead && retained && retained.length > 0 && ds.worker && !ds.worker.killed) {

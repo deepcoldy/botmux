@@ -481,8 +481,11 @@ import {
   hasPendingQueuedActivationTail,
   canMarkPendingOpeningStopBeforeAdmission,
   markPendingOpeningStopBeforeAdmission,
+  nextPendingQueuedActivationHead,
   pendingOpeningTurnId,
+  shouldUpgradeTailHeadToOpening,
   transferPendingOpeningStopReceipt,
+  upgradeRestoredQueuedActivationHeadToOpening,
 } from './core/pending-opening-stop.js';
 import { handleCodexCapacityRetry, settleCodexCapacityFallback } from './core/codex-capacity-fallback.js';
 import { isSilentScheduledTurn } from './core/silent-schedule-turns.js';
@@ -30207,6 +30210,7 @@ function queuedActivationReleaseDue(ds: DaemonSession): boolean {
 function scheduleQueuedActivationTailReleaseRetry(
   ds: DaemonSession,
   acknowledgedToken?: string,
+  onReleased?: () => void,
 ): void {
   if (!queuedActivationReleaseDue(ds) || ds.queuedActivationTailReleaseRetryTimer) return;
   const timer = setTimeout(() => {
@@ -30214,7 +30218,11 @@ function scheduleQueuedActivationTailReleaseRetry(
     ds.queuedActivationTailReleaseRetryTimer = undefined;
     if (!queuedActivationReleaseDue(ds)) return;
     void releaseQueuedActivationReservation(ds, acknowledgedToken).then(released => {
-      if (!released) scheduleQueuedActivationTailReleaseRetry(ds, acknowledgedToken);
+      if (released) {
+        onReleased?.();
+        return;
+      }
+      scheduleQueuedActivationTailReleaseRetry(ds, acknowledgedToken, onReleased);
     }, err => {
       logger.error(
         `[${ds.session.sessionId.slice(0, 8)}] Queued activation release retry failed: `
@@ -30224,6 +30232,83 @@ function scheduleQueuedActivationTailReleaseRetry(
   }, 100);
   timer.unref?.();
   ds.queuedActivationTailReleaseRetryTimer = timer;
+}
+
+const cancelledOpeningSurvivorRecoveryInFlight = new Set<string>();
+const cancelledOpeningSurvivorRecoveryTimers = new Map<string, NodeJS.Timeout>();
+
+function scheduleCancelledOpeningSurvivorRecovery(ds: DaemonSession, delayMs = 0): void {
+  const sessionId = ds.session.sessionId;
+  if (cancelledOpeningSurvivorRecoveryTimers.has(sessionId)) return;
+  const timer = setTimeout(() => {
+    cancelledOpeningSurvivorRecoveryTimers.delete(sessionId);
+    recoverCancelledInitialOpeningSurvivor(ds);
+  }, delayMs);
+  timer.unref?.();
+  cancelledOpeningSurvivorRecoveryTimers.set(sessionId, timer);
+}
+
+/** A pinned-working-dir opening cancelled before its fork helper can already
+ *  have followers durably admitted into `queuedActivationTail`. Upgrade a
+ *  fresh-session follow-up head to a full opening, promote the exact survivor
+ *  and cold-fork its journal instead of leaving it stranded behind the
+ *  cancelled opening. Promotion failures retry on a timer. */
+function recoverCancelledInitialOpeningSurvivor(ds: DaemonSession): void {
+  if (ds.worker && !ds.worker.killed) return;
+  const cancelled = new Set(ds.session.cancelledActivationTurnIds ?? []);
+  const hasSurvivor = (ds.session.queuedActivationTail ?? []).some(entry => !cancelled.has(entry.turnId));
+  if (!hasSurvivor && !hasRecoverableActivationHead(ds.session)) return;
+  const sessionId = ds.session.sessionId;
+  if (cancelledOpeningSurvivorRecoveryInFlight.has(sessionId)) return;
+  cancelledOpeningSurvivorRecoveryInFlight.add(sessionId);
+  const retry = (err?: unknown) => {
+    cancelledOpeningSurvivorRecoveryInFlight.delete(sessionId);
+    if (err) {
+      logger.warn(
+        `[${sessionId.slice(0, 8)}] Cancelled opening survivor recovery failed; retrying: `
+        + `${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    scheduleCancelledOpeningSurvivorRecovery(ds, 100);
+  };
+  void runSessionTurn(sessionId, async () => {
+    try {
+      if (ds.session.status !== 'active' || (ds.worker && !ds.worker.killed)) return;
+      if (ds.activationCancellationPending && !retryCancelledActivationPersistence(ds)) {
+        retry();
+        return;
+      }
+      const head = nextPendingQueuedActivationHead(ds.session);
+      if (head && shouldUpgradeTailHeadToOpening(ds, head)) {
+        const upgraded = await upgradeRestoredQueuedActivationHeadToOpening(ds, head);
+        const liveHead = nextPendingQueuedActivationHead(ds.session);
+        if (!upgraded || !liveHead || liveHead.id !== head.id || liveHead.turnId !== head.turnId) {
+          throw new Error('cancelled opening survivor changed before opening upgrade');
+        }
+        liveHead.cliInput = upgraded;
+      }
+      if (!ds.session.queuedActivationPending) {
+        if (!releaseQueuedActivationReservationNow(ds) && !hasRecoverableActivationHead(ds.session)) {
+          retry();
+          return;
+        }
+      }
+      if (!hasRecoverableActivationHead(ds.session) || !ds.session.queuedActivationInput) {
+        if (hasPendingQueuedActivationTail(ds.session)) scheduleCancelledOpeningSurvivorRecovery(ds, 100);
+        return;
+      }
+      ds.initialStartPending = true;
+      if (!replacementStartReadiness(ds, true).hasPromotedJournal) {
+        if (ds.initialStartClaimToken === undefined && hasRecoverableActivationHead(ds.session)) {
+          scheduleCancelledOpeningSurvivorRecovery(ds, 100);
+        }
+        return;
+      }
+      startReplacementRuntimeAfterReclaim(ds, true, { requireRegistered: false });
+    } finally {
+      cancelledOpeningSurvivorRecoveryInFlight.delete(sessionId);
+    }
+  }).catch(err => retry(err));
 }
 
 /** Admit one same-anchor follower behind the opening it arrived after.
@@ -30258,8 +30343,15 @@ async function admitFollowerBehindOpening(
         : {}),
     }, reservation);
     if (!admitted) return;
-    if (!ds.initialStartPending && !releaseQueuedActivationReservationNow(ds)) {
-      scheduleQueuedActivationTailReleaseRetry(ds);
+    if (!ds.initialStartPending) {
+      if (ds.worker && !ds.worker.killed) {
+        if (!releaseQueuedActivationReservationNow(ds)) scheduleQueuedActivationTailReleaseRetry(ds);
+      } else if (hasPendingQueuedActivationTail(ds.session) || hasRecoverableActivationHead(ds.session)) {
+        // The opening was cancelled while this follower was still being built;
+        // hold the gate and cold-fork the survivor from its own recovery pass.
+        ds.initialStartPending = true;
+        recoverCancelledInitialOpeningSurvivor(ds);
+      }
     }
   });
 }
@@ -30479,10 +30571,14 @@ const traexReplacementStartInFlight = new Set<string>();
  * forking a second worker. Running on the session turn queue keeps the promote
  * and fork atomic with respect to other session commands.
  */
-function startReplacementRuntimeAfterReclaim(ds: DaemonSession, promotedJournalRecovery = false): void {
+function startReplacementRuntimeAfterReclaim(
+  ds: DaemonSession,
+  promotedJournalRecovery = false,
+  opts: { requireRegistered?: boolean } = {},
+): void {
   const sessionId = ds.session.sessionId;
   if (traexReplacementStartInFlight.has(sessionId)) return;
-  if (findActiveBySessionId(sessionId) !== ds) return;
+  if (opts.requireRegistered !== false && findActiveBySessionId(sessionId) !== ds) return;
   if (ds.worker && !ds.worker.killed) return;
   const { hasParked, hasPromotedJournal } = replacementStartReadiness(ds, promotedJournalRecovery);
   if (!hasParked && !hasPromotedJournal) return;
@@ -30494,7 +30590,7 @@ function startReplacementRuntimeAfterReclaim(ds: DaemonSession, promotedJournalR
   void runSessionTurn(sessionId, async () => {
     let started = false;
     try {
-      if (findActiveBySessionId(sessionId) !== ds) return;
+      if (opts.requireRegistered !== false && findActiveBySessionId(sessionId) !== ds) return;
       if (ds.worker && !ds.worker.killed) return;
       if (ds.initialStartClaimToken !== token) return;
       const needsPromotion = (ds.session.queuedActivationTail ?? []).some(entry => entry.ownerRuntime === 'new');
@@ -31920,6 +32016,7 @@ function forkReservedInitialSession(
       clearInitialStartBuffers(ds);
     }
     logger.info(`[${tag(ds)}] skipped cancelled opening turn ${cancelledOpening.substring(0, 12)}`);
+    recoverCancelledInitialOpeningSurvivor(ds);
     return false;
   }
   trustedCaller ??= ds.pendingTrustedCaller;
@@ -33876,6 +33973,7 @@ function forkReservedInitialRawSession(ds: DaemonSession, availableBots: Availab
   if (cancelledOpening) {
     if (!ds.pendingPrompt && !ds.pendingRawInput) clearInitialStartBuffers(ds);
     logger.info(`[${tag(ds)}] skipped cancelled raw opening turn ${cancelledOpening.substring(0, 12)}`);
+    recoverCancelledInitialOpeningSurvivor(ds);
     return;
   }
   const hasBufferedInput =
@@ -45371,6 +45469,23 @@ async function waitForManagedActivationCommit(index: number, appId: string): Pro
   }
 }
 
+function cancelDaemonQueuedTurnForRecallFromDaemon(ds: DaemonSession, turnId: string): boolean {
+  const cancelled = cancelDaemonQueuedTurnForRecall(ds, turnId, {
+    updateSession: session => sessionStore.updateSession(session),
+    clearTombstonedActivationHeadForRelease: target => clearTombstonedActivationHeadForRelease(target),
+    promoteQueuedActivationTail: target => promoteQueuedActivationTail(target),
+    commitPendingOpeningCancellation: (target, opts) => commitPendingOpeningCancellation(target, opts),
+    commitInitialStartOpeningCancellation: (target, opts) => commitInitialStartOpeningCancellation(target, opts),
+    pendingOpeningTurnId: target => pendingOpeningTurnId(target),
+  });
+  if (!cancelled && ds.activationCancellationPending === true) {
+    scheduleQueuedActivationTailReleaseRetry(ds);
+  }
+  return cancelled;
+}
+
+export const __testOnly_cancelDaemonQueuedTurnForRecall = cancelDaemonQueuedTurnForRecallFromDaemon;
+
 async function onMessageRecalledForSessionRewind(input: RecallRewindInput): Promise<void> {
   await handleRecalledMessageForRewind(input, {
     activeSessions,
@@ -45379,15 +45494,8 @@ async function onMessageRecalledForSessionRewind(input: RecallRewindInput): Prom
     sendNotice: (ds, text) => sessionReply(sessionAnchorId(ds), text, 'text', ds.larkAppId),
     sendRewindConfirmCard: (ds, card) => sessionReply(sessionAnchorId(ds), card, 'interactive', ds.larkAppId),
     cancelQueuedTurn: (ds, turnId) => cancelQueuedWorkerTurn(ds, turnId),
-    isAutoRewindEnabled: () => config.recallRewind,
-    cancelDaemonQueuedTurn: async (ds, turnId) => cancelDaemonQueuedTurnForRecall(ds, turnId, {
-      updateSession: session => sessionStore.updateSession(session),
-      clearTombstonedActivationHeadForRelease: target => clearTombstonedActivationHeadForRelease(target),
-      promoteQueuedActivationTail: target => promoteQueuedActivationTail(target),
-      commitPendingOpeningCancellation: (target, opts) => commitPendingOpeningCancellation(target, opts),
-      commitInitialStartOpeningCancellation: (target, opts) => commitInitialStartOpeningCancellation(target, opts),
-      pendingOpeningTurnId: target => pendingOpeningTurnId(target),
-    }),
+    isRecallActionEnabled: () => config.recallSessionAction,
+    cancelDaemonQueuedTurn: async (ds, turnId) => cancelDaemonQueuedTurnForRecallFromDaemon(ds, turnId),
   });
 }
 

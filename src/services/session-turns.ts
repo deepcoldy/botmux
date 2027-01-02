@@ -134,6 +134,14 @@ function accessTurns<Result>(
         cli_entry_id TEXT,
         PRIMARY KEY (session_id, turn_id)
       );
+      CREATE TABLE IF NOT EXISTS turn_inbound_aliases (
+        session_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        PRIMARY KEY (session_id, message_id)
+      );
+      CREATE INDEX IF NOT EXISTS turn_inbound_aliases_turn
+        ON turn_inbound_aliases (session_id, turn_id);
     `);
     return operation(db);
   } finally {
@@ -241,10 +249,12 @@ function pruneSessionEvents(
     const deleteEvents = db.prepare('DELETE FROM events WHERE session_id = ? AND turn_id = ?');
     const deletePendingInbound = db.prepare('DELETE FROM pending_inbound WHERE session_id = ? AND turn_id = ?');
     const deletePendingNative = db.prepare('DELETE FROM pending_native WHERE session_id = ? AND turn_id = ?');
+    const deleteInboundAliases = db.prepare('DELETE FROM turn_inbound_aliases WHERE session_id = ? AND turn_id = ?');
     for (const turnId of evict) {
       deleteEvents.run(sessionId, turnId);
       deletePendingInbound.run(sessionId, turnId);
       deletePendingNative.run(sessionId, turnId);
+      deleteInboundAliases.run(sessionId, turnId);
     }
   }
 
@@ -315,22 +325,45 @@ export function projectLarkTurnInbound(
   };
 }
 
+function recordInboundTurnAliases(
+  db: DatabaseSyncLike,
+  sessionId: string,
+  turnId: string,
+  messages: readonly SessionTurnInbound[],
+): void {
+  const upsert = db.prepare(`
+    INSERT OR REPLACE INTO turn_inbound_aliases (session_id, message_id, turn_id)
+    VALUES (?, ?, ?)
+  `);
+  for (const message of messages) {
+    if (typeof message.messageId === 'string' && message.messageId) {
+      upsert.run(sessionId, message.messageId, turnId);
+    }
+  }
+}
+
 export function stageSessionTurnInbound(dataDir: string, sessionId: string, turnId: string, inbound: SessionTurnInbound): void {
-  accessTurns(dataDir, true, db => {
-    db.prepare(`
+  accessTurns(dataDir, true, db => inTransaction(db, () => {
+    const result = db.prepare(`
       INSERT OR IGNORE INTO pending_inbound (session_id, turn_id, payload)
       SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM closed_sessions WHERE session_id = ?)
     `).run(sessionId, turnId, JSON.stringify([{ ...inbound, text: publicMessageText(inbound.text) }]), sessionId);
-  });
+    if (Number(result.changes) > 0) {
+      recordInboundTurnAliases(db, sessionId, turnId, [inbound]);
+    }
+  }));
 }
 
 export function mergeStagedSessionTurnInputs(dataDir: string, sessionId: string, turnId: string, sourceTurnIds: readonly string[]): void {
   if (!existsSync(databasePath(dataDir))) return;
   accessTurns(dataDir, true, db => inTransaction(db, () => {
     const messages = loadInbound(db, sessionId, sourceTurnIds);
-    if (messages.length) db.prepare(`
-      INSERT OR REPLACE INTO pending_inbound (session_id, turn_id, payload) VALUES (?, ?, ?)
-    `).run(sessionId, turnId, JSON.stringify(messages));
+    if (messages.length) {
+      db.prepare(`
+        INSERT OR REPLACE INTO pending_inbound (session_id, turn_id, payload) VALUES (?, ?, ?)
+      `).run(sessionId, turnId, JSON.stringify(messages));
+      recordInboundTurnAliases(db, sessionId, turnId, messages);
+    }
   }));
 }
 
@@ -373,6 +406,7 @@ export function recordSessionTurnInput(opts: {
     for (const message of inbound) {
       append.run(opts.sessionId, opts.turnId, at, `input:${message.messageId}`, JSON.stringify({ inbound: message }));
     }
+    recordInboundTurnAliases(db, opts.sessionId, opts.turnId, inbound);
     const previous = latestAnchor(db, opts.sessionId, opts.turnId);
     const native = db.prepare('SELECT cli_session_id, cli_entry_id FROM pending_native WHERE session_id = ? AND turn_id = ?')
       .get(opts.sessionId, opts.turnId) as { cli_session_id?: string; cli_entry_id?: string } | undefined;
@@ -616,6 +650,7 @@ function purgeClosedSession(db: DatabaseSyncLike, sessionId: string): void {
   db.prepare('DELETE FROM events WHERE session_id = ?').run(sessionId);
   db.prepare('DELETE FROM pending_inbound WHERE session_id = ?').run(sessionId);
   db.prepare('DELETE FROM pending_native WHERE session_id = ?').run(sessionId);
+  db.prepare('DELETE FROM turn_inbound_aliases WHERE session_id = ?').run(sessionId);
 }
 
 export function reconcileClosedSessionTurns(dataDir: string, closedIds: ReadonlySet<string>): void {
@@ -640,6 +675,7 @@ export function resumeSessionTurns(dataDir: string, sessionId: string): void {
     db.prepare('DELETE FROM events WHERE session_id = ?').run(sessionId);
     db.prepare('DELETE FROM pending_inbound WHERE session_id = ?').run(sessionId);
     db.prepare('DELETE FROM pending_native WHERE session_id = ?').run(sessionId);
+    db.prepare('DELETE FROM turn_inbound_aliases WHERE session_id = ?').run(sessionId);
     db.prepare('DELETE FROM closed_sessions WHERE session_id = ?').run(sessionId);
   }));
 }
@@ -701,6 +737,43 @@ export function readSessionTurn(dataDir: string, sessionId: string, turnId: stri
 /** Read a turn's inbound messages from both the committed event log and the
  *  pre-input staging row, so callers can attribute a message before the worker
  *  has consumed it. */
+/** Resolve the turn that owns an inbound message, including every message
+ *  merged into the final turn (e.g. A + B coalesced into turn B). Falls back to
+ *  the event log and staged rows for databases created before the alias table. */
+export function findSessionTurnIdByInboundMessage(
+  dataDir: string,
+  sessionId: string,
+  messageId: string,
+): string | undefined {
+  if (!messageId || !existsSync(databasePath(dataDir))) return undefined;
+  return accessTurns(dataDir, false, db => {
+    try {
+      const alias = db.prepare('SELECT turn_id FROM turn_inbound_aliases WHERE session_id = ? AND message_id = ?')
+        .get(sessionId, messageId) as { turn_id?: string } | undefined;
+      if (alias?.turn_id) return alias.turn_id;
+    } catch { /* pre-upgrade DB without the alias table */ }
+    const event = db.prepare(`
+      SELECT turn_id FROM events
+      WHERE session_id = ? AND event_key = ?
+      ORDER BY seq DESC LIMIT 1
+    `).get(sessionId, `input:${messageId}`) as { turn_id?: string } | undefined;
+    if (event?.turn_id) return event.turn_id;
+    const pendingRows = db.prepare('SELECT turn_id, payload FROM pending_inbound WHERE session_id = ?')
+      .all(sessionId) as { turn_id: string; payload: string }[];
+    let sourceMatch: string | undefined;
+    for (const row of pendingRows) {
+      try {
+        const list = JSON.parse(row.payload) as unknown;
+        if (!Array.isArray(list)) continue;
+        if (!list.some(item => (item as { messageId?: unknown })?.messageId === messageId)) continue;
+        if (row.turn_id !== messageId) return row.turn_id;
+        sourceMatch ??= row.turn_id;
+      } catch { /* corrupt row: skip */ }
+    }
+    return sourceMatch;
+  });
+}
+
 export function readSessionTurnInbound(
   dataDir: string,
   sessionId: string,

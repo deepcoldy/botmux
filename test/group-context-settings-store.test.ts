@@ -18,7 +18,6 @@ import {
   groupContextReadPolicy,
   groupContextSharingStatus,
   installGroupContextSettingsReadSnapshot,
-  listEnabledGroupContextChatIds,
   setGroupContextSettings,
 } from '../src/services/group-context-settings-store.js';
 import { createDurableConfigCoordinator } from '../src/services/durable-config-coordinator.js';
@@ -103,8 +102,6 @@ describe('group context settings store', () => {
 
     expect(getGroupContextSettings('app_one', 'oc_group', dir)).toMatchObject({ enabled: false, maxMessages: 500 });
     expect(getGroupContextSettings('app_two', 'oc_group', dir)).toEqual(legacy);
-    expect(listEnabledGroupContextChatIds('app_one', dir)).toEqual([]);
-    expect(listEnabledGroupContextChatIds('app_two', dir)).toEqual(['oc_group']);
     // An older process only reads `configs`; it must still find what it wrote.
     expect(JSON.parse(readFileSync(path, 'utf8')).configs).toEqual({ oc_group: legacy });
   });

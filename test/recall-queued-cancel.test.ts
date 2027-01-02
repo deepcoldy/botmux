@@ -134,17 +134,38 @@ describe('cancelDaemonQueuedTurnForRecall', () => {
     expect(runtime.promoteQueuedActivationTail).toHaveBeenCalledWith(ds);
   });
 
-  it('restores in-memory state when persisting the cancellation fails', () => {
+  it('keeps the tombstone and pruned tail fail-closed when persisting cancellation fails', () => {
     const ds = makeDs();
-    const originalTail = [{ id: 'a', order: 1, turnId: 'om_a', userPrompt: 'a', cliInput: {} as any }];
-    ds.session.queuedActivationTail = originalTail;
+    ds.session.queuedActivationTail = [
+      { id: 'a', order: 1, turnId: 'om_a', userPrompt: 'a', cliInput: {} as any },
+      { id: 'b', order: 2, turnId: 'om_b', userPrompt: 'b', cliInput: {} as any },
+    ];
     const runtime = makeRuntime({
       updateSession: vi.fn(() => { throw new Error('disk full'); }),
     });
 
     expect(cancelDaemonQueuedTurnForRecall(ds, 'om_a', runtime)).toBe(false);
-    expect(ds.session.cancelledActivationTurnIds).toBeUndefined();
-    expect(ds.session.queuedActivationTail).toEqual(originalTail);
+    expect(ds.session.cancelledActivationTurnIds).toEqual(['om_a']);
+    expect(ds.session.queuedActivationTail?.map(entry => entry.turnId)).toEqual(['om_b']);
+    expect(ds.activationCancellationPending).toBe(true);
+  });
+
+  it('keeps a cancelled journal head tombstoned in memory when the release write fails', () => {
+    const ds = makeDs();
+    ds.session.queuedActivationPending = true;
+    ds.session.queuedActivationTurnId = 'om_head';
+    ds.session.queuedActivationInput = {} as any;
+    ds.session.queuedActivationTail = [
+      { id: 'n', order: 2, turnId: 'om_next', userPrompt: 'n', cliInput: {} as any },
+    ];
+    const runtime = makeRuntime({
+      clearTombstonedActivationHeadForRelease: vi.fn(() => false),
+    });
+
+    expect(cancelDaemonQueuedTurnForRecall(ds, 'om_head', runtime)).toBe(false);
+    expect(ds.session.cancelledActivationTurnIds).toEqual(['om_head']);
+    expect(ds.session.queuedActivationTail?.map(entry => entry.turnId)).toEqual(['om_next']);
+    expect(ds.activationCancellationPending).toBe(true);
   });
 
   it('returns false when the turn is not in any daemon-owned queue', () => {

@@ -12,7 +12,7 @@
 import { logger } from '../utils/logger.js';
 import { localeForBot, t } from '../i18n/index.js';
 import { getBot } from '../bot-registry.js';
-import { readSessionTurnInbound, readSessionTurnNativeAnchor, type SessionTurnInbound } from '../services/session-turns.js';
+import { findSessionTurnIdByInboundMessage, readSessionTurnInbound, readSessionTurnNativeAnchor, type SessionTurnInbound } from '../services/session-turns.js';
 import { REWIND_CHECKPOINT_LIMIT, scanClaudeTranscriptCheckpoints, type RewindCheckpoint } from './context-rewind.js';
 import { isRemoteBackendSession } from './persistent-backend.js';
 import { REWIND_BACKUP_RETENTION, pruneRewindBackupsBeside } from './rewind-backup-retention.js';
@@ -40,9 +40,9 @@ export interface RecallRewindDeps {
   sendRewindConfirmCard: (ds: DaemonSession, card: string) => Promise<unknown> | unknown;
   cancelQueuedTurn: (ds: DaemonSession, turnId: string) => Promise<QueuedWorkerTurnCancelStatus>;
   cancelDaemonQueuedTurn: (ds: DaemonSession, turnId: string) => Promise<boolean>;
-  /** Global experimental switch gating completed-turn rewind and its confirm
-   *  card. Queued-turn cancellation above stays enabled when this is off. */
-  isAutoRewindEnabled: () => boolean;
+  /** Global experimental switch gating all recall-triggered session actions:
+   *  queued-turn cancellation, completed-turn rewind and confirm cards. */
+  isRecallActionEnabled: () => boolean;
   executeRewind?: typeof executeClaudeRewind;
   getCliId?: (ds: DaemonSession) => string | undefined;
 }
@@ -51,6 +51,8 @@ export type RecallRewindResult =
   | { action: 'ignored' }
   | { action: 'queued_cancelled'; sessionId: string; turnId: string }
   | { action: 'notified_earlier'; sessionId: string; turnId: string; index: number }
+  | { action: 'notified_merged'; sessionId: string; turnId: string; index: number; mergedOthers: number }
+  | { action: 'notified_merged_queued'; sessionId: string; turnId: string; mergedOthers?: number }
   | { action: 'notified_busy'; sessionId: string; turnId: string }
   | { action: 'notified_blocked'; sessionId: string; turnId: string; reason: 'compaction' | 'first_turn' | 'too_old' | 'moved' | 'failed' }
   | { action: 'rewound'; sessionId: string; turnId: string; removedBytes: number; backupPath: string };
@@ -65,6 +67,8 @@ interface SessionTurnMatch {
   senderOpenId: string;
   anchorEntryId?: string;
   current: boolean;
+  /** Distinct other inbound messages coalesced into the same final turn. */
+  mergedOtherCount: number;
 }
 
 function sessionHasQueuedTurn(ds: DaemonSession, turnId: string): boolean {
@@ -84,11 +88,17 @@ function sessionTurnMatch(
   dataDir: string,
   messageId: string,
 ): SessionTurnMatch | undefined {
-  const candidates: string[] = [messageId];
+  const candidates: string[] = [];
+  // A message coalesced into a later final turn has its native anchor only on
+  // that final turn; resolve the alias first so we never stop at the stale
+  // source staging row.
+  const aliasTurnId = findSessionTurnIdByInboundMessage(dataDir, ds.session.sessionId, messageId);
+  if (aliasTurnId) candidates.push(aliasTurnId);
+  candidates.push(messageId);
   for (const [turnId, context] of Object.entries(ds.session.turnReplyContexts ?? {})) {
     if (turnId !== messageId && context?.sourceMessageId === messageId) candidates.push(turnId);
   }
-  for (const turnId of candidates) {
+  for (const turnId of [...new Set(candidates)]) {
     const inbound = readSessionTurnInbound(dataDir, ds.session.sessionId, turnId);
     const anchor = readSessionTurnNativeAnchor(dataDir, ds.session.sessionId, turnId);
     const replyContext = ds.session.turnReplyContexts?.[turnId];
@@ -105,12 +115,18 @@ function sessionTurnMatch(
       ?? replyContext?.requesterOpenId
       ?? replyTarget?.senderOpenId;
     if (!senderOpenId || senderIsBot) continue;
+    const mergedOtherCount = new Set(
+      inbound
+        .map(message => message.messageId)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0 && id !== messageId),
+    ).size;
     return {
       ds,
       turnId,
       senderOpenId,
       ...(anchor?.cliEntryId ? { anchorEntryId: anchor.cliEntryId } : {}),
       current,
+      mergedOtherCount,
     };
   }
   return undefined;
@@ -173,36 +189,50 @@ async function notify(
   }
 }
 
-async function notifyEarlierTurns(
+async function notifyRecallConfirmation(
   deps: RecallRewindDeps,
   ds: DaemonSession,
-  input: { target: RewindCheckpoint; turnId: string; senderOpenId: string },
+  input: {
+    target: RewindCheckpoint;
+    turnId: string;
+    senderOpenId: string;
+    mergedOtherCount: number;
+  },
 ): Promise<void> {
   const locale = localeForBot(ds.larkAppId);
-  const { target, turnId, senderOpenId } = input;
+  const { target, turnId, senderOpenId, mergedOtherCount } = input;
+  // Recall cards deliberately carry no recalled text: only the turn range and
+  // byte count, and no preview in the button value.
   const card = buildRewindConfirmCard({
     rootId: sessionAnchorId(ds),
     sessionId: ds.session.sessionId,
     kind: 'recall',
     index: target.index,
-    preview: target.preview || t('cmd.rewind.no_text', undefined, locale),
     turns: target.index,
     bytes: target.removedBytes,
     invokerOpenId: senderOpenId,
     turnId,
     targetUuid: target.uuid,
     targetOffset: target.offset,
+    ...(mergedOtherCount > 0 ? { mergedOthers: mergedOtherCount } : {}),
     phase: 'pending',
   }, locale);
   try {
     await deps.sendRewindConfirmCard(ds, card);
   } catch (err) {
     logger.warn(`[recall-rewind] confirm card failed for ${ds.session.sessionId.substring(0, 8)}: ${err instanceof Error ? err.message : String(err)}`);
-    await notify(deps, ds, 'cmd.recall_rewind.earlier_turns', {
-      later: target.index - 1,
-      turns: target.index,
-      index: target.index,
-    });
+    if (mergedOtherCount > 0 && target.index === 1) {
+      await notify(deps, ds, 'cmd.recall_rewind.merged_confirm', {
+        others: mergedOtherCount,
+        index: target.index,
+      });
+    } else {
+      await notify(deps, ds, 'cmd.recall_rewind.earlier_turns', {
+        later: target.index - 1,
+        turns: target.index,
+        index: target.index,
+      });
+    }
   }
 }
 
@@ -212,6 +242,10 @@ export async function handleRecalledMessageForRewind(
 ): Promise<RecallRewindResult> {
   if (input.recallType && input.recallType !== 'message_owner') {
     logger.info(`[recall-rewind] ignored recalled message ${input.messageId.substring(0, 12)}: recallType=${input.recallType}`);
+    return { action: 'ignored' };
+  }
+  if (!deps.isRecallActionEnabled()) {
+    logger.info(`[recall-rewind] recall-triggered session actions disabled; ignoring recalled message ${input.messageId.substring(0, 12)}`);
     return { action: 'ignored' };
   }
   const match = findRecallTurn(deps, input);
@@ -225,9 +259,19 @@ export async function handleRecalledMessageForRewind(
     return { action: 'ignored' };
   }
 
-  // 1. 尚未送到 CLI 的排队轮次：所有 CLI 都可以取消。
+  // 1. 尚未送到 CLI 的排队轮次：所有 CLI 都可以取消。合并轮次包含未撤回
+  // 消息时不能整轮静默删除，只提示不自动取消。
   let submittedButUnanchored = false;
   if (!match.anchorEntryId && (!match.current || sessionHasQueuedTurn(ds, turnId))) {
+    if (match.mergedOtherCount > 0) {
+      await notify(deps, ds, 'cmd.recall_rewind.merged_queued', { others: match.mergedOtherCount });
+      return {
+        action: 'notified_merged_queued',
+        sessionId: ds.session.sessionId,
+        turnId,
+        mergedOthers: match.mergedOtherCount,
+      };
+    }
     let status: QueuedWorkerTurnCancelStatus;
     try {
       status = await deps.cancelQueuedTurn(ds, turnId);
@@ -235,7 +279,22 @@ export async function handleRecalledMessageForRewind(
       logger.warn(`[recall-rewind] queued cancel failed for turn ${turnId.substring(0, 12)}: ${err instanceof Error ? err.message : String(err)}`);
       status = 'delivery_failed';
     }
+    if (status === 'merged_turn') {
+      await notify(deps, ds, 'cmd.recall_rewind.merged_queued_unknown');
+      return { action: 'notified_merged_queued', sessionId: ds.session.sessionId, turnId };
+    }
     if (status === 'queued_removed') {
+      // The worker queue is only one owner: a promoted activation journal or
+      // durable tail can still hold this turn and replay it on recovery. Run
+      // the daemon-side tombstone/cleanup + successor release too.
+      try {
+        const cleaned = await deps.cancelDaemonQueuedTurn(ds, turnId);
+        if (!cleaned && ds.activationCancellationPending === true) {
+          logger.warn(`[recall-rewind] daemon durable cleanup for turn ${turnId.substring(0, 12)} is pending release retry`);
+        }
+      } catch (err) {
+        logger.warn(`[recall-rewind] daemon durable cleanup after worker removal failed for turn ${turnId.substring(0, 12)}: ${err instanceof Error ? err.message : String(err)}`);
+      }
       logger.info(`[recall-rewind] cancelled queued turn ${turnId.substring(0, 12)} in session ${ds.session.sessionId.substring(0, 8)}`);
       return { action: 'queued_cancelled', sessionId: ds.session.sessionId, turnId };
     }
@@ -252,11 +311,6 @@ export async function handleRecalledMessageForRewind(
         return { action: 'queued_cancelled', sessionId: ds.session.sessionId, turnId };
       }
     }
-  }
-
-  if (!deps.isAutoRewindEnabled()) {
-    logger.info(`[recall-rewind] auto rewind disabled; skipping recalled turn ${turnId.substring(0, 12)} in session ${ds.session.sessionId.substring(0, 8)}`);
-    return { action: 'ignored' };
   }
 
   if (!isClaudeRewindSupported(deps, ds)) return { action: 'ignored' };
@@ -309,8 +363,31 @@ export async function handleRecalledMessageForRewind(
     return { action: 'notified_blocked', sessionId: ds.session.sessionId, turnId, reason: 'too_old' };
   }
   if (target.index > 1) {
-    await notifyEarlierTurns(deps, ds, { target, turnId, senderOpenId });
+    await notifyRecallConfirmation(deps, ds, {
+      target,
+      turnId,
+      senderOpenId,
+      mergedOtherCount: match.mergedOtherCount,
+    });
     return { action: 'notified_earlier', sessionId: ds.session.sessionId, turnId, index: target.index };
+  }
+  if (match.mergedOtherCount > 0) {
+    // The recalled message shares its final turn with messages that were not
+    // recalled; deleting the merged turn requires explicit confirmation even
+    // when it is the latest turn.
+    await notifyRecallConfirmation(deps, ds, {
+      target,
+      turnId,
+      senderOpenId,
+      mergedOtherCount: match.mergedOtherCount,
+    });
+    return {
+      action: 'notified_merged',
+      sessionId: ds.session.sessionId,
+      turnId,
+      index: target.index,
+      mergedOthers: match.mergedOtherCount,
+    };
   }
 
   const execute = deps.executeRewind ?? executeClaudeRewind;

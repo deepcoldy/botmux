@@ -132,6 +132,34 @@ describe('pinned initial opening cancellation', () => {
     expect(ds.cancelledInitialOpeningTurnId).toBeUndefined();
   });
 
+  it('keeps the initial-start gate held while a surviving follower remains queued', () => {
+    const ds = makeDs();
+    ds.session.queuedActivationTail = [
+      { id: 'tail-next', order: 1, turnId: 'om_next', userPrompt: 'next', cliInput: { content: 'next' } },
+    ];
+
+    expect(commitInitialStartOpeningCancellation(ds, { expectedTurnId: 'om_open' })).toEqual({
+      cancelled: true,
+      turnId: 'om_open',
+    });
+    expect(ds.initialStartPending).toBe(true);
+    expect(consumeCancelledInitialOpening(ds)).toBe('om_open');
+    expect(ds.initialStartPending).toBe(true);
+  });
+
+  it('does not drop a gate raised by a concurrent promoted journal when consuming the marker', () => {
+    const ds = makeDs();
+    expect(commitInitialStartOpeningCancellation(ds, { expectedTurnId: 'om_open' }).cancelled).toBe(true);
+    expect(ds.initialStartPending).toBe(false);
+    ds.initialStartPending = true;
+    ds.session.queuedActivationPending = true;
+    ds.session.queuedActivationTurnId = 'om_next';
+    ds.session.queuedActivationInput = { content: 'next' } as any;
+
+    expect(consumeCancelledInitialOpening(ds)).toBe('om_open');
+    expect(ds.initialStartPending).toBe(true);
+  });
+
   it('consumeCancelledInitialOpening clears the marker once and drops matching turn ids', () => {
     const ds = makeDs();
     commitInitialStartOpeningCancellation(ds, { expectedTurnId: 'om_open' });

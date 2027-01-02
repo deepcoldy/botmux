@@ -448,7 +448,11 @@ export function commitInitialStartOpeningCancellation(
 
   clearBufferedPendingOpeningFields(ds, activeTurnId);
   retireCancelledOpeningTurnArtifacts(ds, [activeTurnId]);
-  ds.initialStartPending = false;
+  // Keep the admission gate held while followers already admitted into the
+  // durable tail or a promoted activation journal await survivor recovery;
+  // otherwise a new inbound could overtake them.
+  ds.initialStartPending = hasPendingQueuedActivationTail(ds.session)
+    || hasRecoverablePromotedActivation(ds.session);
   ds.cancelledInitialOpeningTurnId = activeTurnId;
   return { cancelled: true, turnId: activeTurnId };
 }
@@ -461,7 +465,11 @@ export function consumeCancelledInitialOpening(ds: DaemonSession): string | unde
   ds.cancelledInitialOpeningTurnId = undefined;
   if (ds.pendingTurnId === cancelled) ds.pendingTurnId = undefined;
   if (ds.pendingRawTurnId === cancelled) ds.pendingRawTurnId = undefined;
-  ds.initialStartPending = false;
+  // Never drop a gate raised by a concurrent recovery/promotion; only keep it
+  // held when a survivor tail or promoted journal still needs to start.
+  ds.initialStartPending = ds.initialStartPending === true
+    || hasPendingQueuedActivationTail(ds.session)
+    || hasRecoverablePromotedActivation(ds.session);
   return cancelled;
 }
 
@@ -664,7 +672,7 @@ export function consumePreAdmissionMessageStop(
   return { matched: false, committed: false };
 }
 
-function shouldUpgradeTailHeadToOpening(
+export function shouldUpgradeTailHeadToOpening(
   ds: DaemonSession,
   head: QueuedActivationTailEntry,
 ): boolean {
