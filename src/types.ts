@@ -4422,7 +4422,7 @@ export type WorkerToDaemonBase =
   /** Completed public narration for the live card only. */
   | { type: 'codex_commentary'; turnId: string; dispatchAttempt?: number; text: string }
   /** Redacted execution observation for the notice clock and live card. */
-  | { type: 'turn_progress'; turnId: string; dispatchAttempt?: number; stage: import('./services/cli-progress-notice.js').ProgressStage; toolActivity?: import('./services/task-progress-activity.js').ToolActivity }
+  | { type: 'turn_progress'; turnId: string; dispatchAttempt?: number; stage: import('./services/cli-progress-notice.js').ProgressStage; toolActivity?: import('./services/task-progress-activity.js').ToolActivity; tools?: import('./services/task-progress-activity.js').ToolProgressUpdate[] }
   | { type: 'codex_app_progress_binding'; dispatchId: string; turnId: string; dispatchAttempt?: number; startedAtMs?: number }
   | { type: 'codex_app_activity'; turnId: string; dispatchAttempt?: number; event: 'progress' | 'disconnected' | 'reconnected' }
   /** Incremental model thinking (CoT) attributed to an active Lark turn.
@@ -4435,7 +4435,7 @@ export type WorkerToDaemonBase =
    * settlement, final_output attribution, or durable receipts. */
   /** Cosmetic closure when a structured attribution lease retires without a task terminal. */
   | { type: 'turn_display_retired'; turnId: string; dispatchAttempt?: number; message: string; silent?: boolean; noticeId?: string }
-  | { type: 'thinking_update'; sessionId?: string; entries: CotEntry[]; turnId: string; dispatchAttempt?: number; cotSegment?: number }
+  | { type: 'thinking_update'; sessionId?: string; entries: CotEntry[]; turnId: string; dispatchAttempt?: number; cotSegment?: number; heading?: string; liveActivity?: import('./services/task-progress-activity.js').LiveActivitySnapshot }
   /** A confirmed steer retired this exact timeline. Cosmetic only: this is
    * not a turn_terminal or a successful durable-delivery receipt. */
   | {

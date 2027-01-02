@@ -672,7 +672,14 @@ describe('worker CoT intake with malformed entries', () => {
     const config = { cliId: 'traex', codexAppProgress };
     const w1 = cotWorker(config);
     expect(() => w1.observeCotEntries([...tail.slice(0, 2), null as any], { turnId: 'om_bad' })).not.toThrow();
-    expect(w1.send).toHaveBeenCalledExactlyOnceWith({ type: 'turn_progress', turnId: 'om_bad', stage: 'tool_started' });
+    expect(w1.send).toHaveBeenCalledExactlyOnceWith({
+      type: 'turn_progress', turnId: 'om_bad', stage: 'tool_started',
+      toolActivity: 'command',
+      tools: [
+        { id: 'e1', state: 'started', activity: 'edit', detail: 'feature.ts' },
+        { id: 'b1', state: 'started', activity: 'command', detail: 'git' },
+      ],
+    });
     expect(w1.thinkingEntries).toEqual(codexAppProgress === 'detailed' ? tail.slice(0, 2) : [
       { kind: 'tool_call', id: 'e1', name: 'apply_patch', args: '', subject: 'feature.ts', compact: true },
     ]);

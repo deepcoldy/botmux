@@ -493,7 +493,17 @@ describe('worker progress observation independent of display cap', () => {
     };
     const observe = loadWorkerFunction('observeCotEntries', scope);
     observe([{ kind, id: 'call_progress', name: 'private-tool', text: 'private-content', args: 'private-arguments', result: 'private-result' }], { turnId: 'om_turn' });
-    if (stage) expect(send).toHaveBeenCalledExactlyOnceWith({ type: 'turn_progress', turnId: 'om_turn', stage });
-    else expect(send).not.toHaveBeenCalled();
+    if (!stage) {
+      expect(send).not.toHaveBeenCalled();
+      return;
+    }
+    // Only the tool id/state may cross for an unclassified tool; never its
+    // name, args or result.
+    const summarySupported = cliId === 'codex' || cliId === 'codex-app' || cliId === 'traex';
+    expect(send).toHaveBeenCalledExactlyOnceWith({
+      type: 'turn_progress', turnId: 'om_turn', stage,
+      ...(summarySupported && kind === 'tool_result'
+        ? { tools: [{ id: 'call_progress', state: 'returned' }] } : {}),
+    });
   });
 });

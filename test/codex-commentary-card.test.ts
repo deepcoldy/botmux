@@ -7,7 +7,7 @@ import type { DaemonSession } from '../src/core/types.js';
 import { getDaemonStreamingCardUsageSnapshot, notePublicCommentary } from '../src/core/worker-pool.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { sessionExecutionActivity } from '../src/core/session-execution-activity.js';
-import { replyCardPresentation } from '../src/im/lark/turn-reply-card.js';
+import { replyCardPresentation, buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { claudeTwoTurnTasks } from './helpers/claude-two-turn-tasks.js';
 
@@ -108,6 +108,128 @@ it.each(['claude-code', 'seed', 'relay', 'genius'] as const)('shows %s public pr
   expect(visible).not.toContain('任务总结');
   const history = elements.find((e: any) => e.tag === 'collapsible_panel' && e.header?.title?.content === '此前进展');
   expect(JSON.stringify(history)).toContain('已复现问题');
+});
+
+it('renders current tool detail, thinking phase and structured recent actions without narration', () => {
+  const card = (usage: any) => JSON.parse(buildStreamingCard('test', 'om_root', '', 'Test', '', 'working', 'claude-code', 'hidden',
+    'nonce', undefined, false, false, 'zh', undefined, undefined, false, usage)).elements as any[];
+  const visible = (elements: any[]) => JSON.stringify(elements.filter((e: any) => e.expanded !== false));
+
+  const active = card({
+    context: null, tokens: null, toolActivity: 'read', toolDetail: 'worker-pool.ts', activityStage: 'tool_started',
+    recentTools: [
+      { activity: 'edit', detail: 'session-rewind.ts', state: 'done' },
+      { activity: 'read', detail: 'worker-pool.ts', state: 'running' },
+    ],
+  });
+  const activityRow = active.find((e: any) => e.element_id?.endsWith('_activity'));
+  expect(activityRow.columns[1].elements[0].text).toEqual({ tag: 'plain_text', content: '查阅代码 · worker-pool.ts' });
+  expect(visible(active)).toContain('✓ 修改代码 · session-rewind.ts');
+  // The running fact is already shown in the current row; it is not repeated below.
+  expect(visible(active)).not.toContain('▶ 查阅代码 · worker-pool.ts');
+
+  // Rich CoT activity wins when it matches the structured current call, and a
+  // lagging snapshot (different call id) falls back to the structured detail.
+  const rich = card({
+    context: null, tokens: null, toolActivity: 'read', toolDetail: 'fallback.ts', toolActivityId: 'call-2', activityStage: 'tool_started',
+    liveActivity: {
+      current: { id: 'call-2', activity: 'read', detail: 'fresh.ts:120-140', state: 'running' },
+      recent: [{ id: 'call-1', activity: 'test', detail: 'recall-rewind.test.ts', state: 'failed', hint: '1 failed | 2 passed (3)' }],
+      counts: { edit: 2, test: 1 }, thoughts: 4,
+    },
+  });
+  expect(rich.find((e: any) => e.element_id?.endsWith('_activity')).columns[1].elements[0].text)
+    .toEqual({ tag: 'plain_text', content: '查阅代码 · fresh.ts:120-140' });
+  expect(visible(rich)).toContain('✕ 运行测试 · recall-rewind.test.ts · 1 failed | 2 passed (3)');
+  expect(visible(rich)).toContain('已完成 7 步 · 修改代码 2 · 运行测试 1 · 思考 4');
+
+  const stale = card({
+    context: null, tokens: null, toolActivity: 'read', toolDetail: 'newest.ts', toolActivityId: 'call-3', activityStage: 'tool_started',
+    liveActivity: {
+      current: { id: 'call-2', activity: 'read', detail: 'older.ts', state: 'running' },
+      recent: [], counts: { read: 3 }, thoughts: 0,
+    },
+  });
+  expect(stale.find((e: any) => e.element_id?.endsWith('_activity')).columns[1].elements[0].text)
+    .toEqual({ tag: 'plain_text', content: '查阅代码 · newest.ts' });
+  expect(visible(stale)).toContain('已完成 3 步 · 查阅代码 3');
+
+  const thinking = card({
+    context: null, tokens: null, activityStage: 'model_output',
+    recentTools: [
+      { activity: 'edit', detail: 'session-rewind.ts', state: 'done' },
+      { activity: 'test', detail: 'recall-rewind.test.ts', state: 'failed' },
+    ],
+  });
+  expect(visible(thinking)).toContain('思考中');
+  expect(visible(thinking)).toContain('最新进展');
+  expect(visible(thinking)).toContain('✓ 修改代码 · session-rewind.ts');
+  expect(visible(thinking)).toContain('✕ 运行测试 · recall-rewind.test.ts');
+
+  // Model narration still owns the latest-progress block.
+  const narrated = card({
+    context: null, tokens: null, commentary: ['正在核对实现。'], activityStage: 'model_output',
+    recentTools: [{ activity: 'edit', detail: 'session-rewind.ts', state: 'done' }],
+  });
+  expect(visible(narrated)).toContain('正在核对实现。');
+  expect(visible(narrated)).not.toContain('✓ 修改代码');
+
+  const record = {
+    larkAppId: 'cli_test', sessionId: 'sess_1', turnId: 'om_turn_1', mode: 'unified',
+    chatId: 'oc_chat_1', rootId: 'om_root_1', phase: 'working',
+    createdAtMs: 1_700_000_000_000, startedAtMs: 1_700_000_000_000, progress: [], tools: [],
+  } as any;
+  const unified = JSON.parse(buildTurnReplyCard(record, {
+    showProcess: true, showToolResults: false, canStop: true, codexSummary: true, locale: 'zh',
+    activityStage: 'model_output',
+    recentTools: [{ activity: 'edit', detail: 'session-rewind.ts', state: 'done' }],
+  })).body.elements as any[];
+  expect(visible(unified)).toContain('思考中');
+  expect(visible(unified)).toContain('✓ 修改代码 · session-rewind.ts');
+
+  const unifiedRich = JSON.parse(buildTurnReplyCard(record, {
+    showProcess: true, showToolResults: false, canStop: true, codexSummary: true, locale: 'zh',
+    activityStage: 'tool_started', toolActivity: 'command', toolDetail: 'gh',
+    liveActivity: {
+      current: { id: 't2', activity: 'command', detail: 'gh pr view 7116', state: 'running' },
+      recent: [{ id: 't1', activity: 'edit', detail: 'worker-pool.ts', state: 'done' }],
+      counts: { edit: 1, command: 1 }, thoughts: 2,
+    },
+  })).body.elements as any[];
+  expect(visible(unifiedRich)).toContain('执行命令 · gh pr view 7116');
+  expect(visible(unifiedRich)).toContain('✓ 修改代码 · worker-pool.ts');
+  expect(visible(unifiedRich)).toContain('已完成 4 步 · 执行命令 1 · 修改代码 1 · 思考 2');
+});
+
+it('shows the latest reasoning heading as current activity while thinking', () => {
+  const card = (usage: any) => JSON.parse(buildStreamingCard('test', 'om_root', '', 'Test', '', 'working', 'claude-code', 'hidden',
+    'nonce', undefined, false, false, 'zh', undefined, undefined, false, usage)).elements as any[];
+  const visible = (elements: any[]) => JSON.stringify(elements.filter((e: any) => e.expanded !== false));
+
+  const headed = card({ context: null, tokens: null, activityStage: 'model_output', thought: 'Checking tests: running suite' });
+  const row = headed.find((e: any) => e.element_id?.endsWith('_activity'));
+  expect(row.columns[1].elements[0].text).toEqual({ tag: 'plain_text', content: '思考中 · Checking tests: running suite' });
+
+  const unsafe = card({
+    context: null, tokens: null, activityStage: 'model_output',
+    thought: 'check <at id=all></at> ![x](img_bad)',
+  });
+  expect(JSON.stringify(unsafe)).not.toContain('img_bad');
+  expect(JSON.stringify(unsafe)).not.toMatch(/<at\b/i);
+
+  const fallback = card({ context: null, tokens: null, activityStage: 'model_output' });
+  expect(visible(fallback)).toContain('思考中');
+
+  const record = {
+    larkAppId: 'cli_test', sessionId: 'sess_1', turnId: 'om_turn_1', mode: 'unified',
+    chatId: 'oc_chat_1', rootId: 'om_root_1', phase: 'working',
+    createdAtMs: 1_700_000_000_000, startedAtMs: 1_700_000_000_000, progress: [], tools: [],
+  } as any;
+  const unified = JSON.parse(buildTurnReplyCard(record, {
+    showProcess: true, showToolResults: false, canStop: true, codexSummary: true, locale: 'zh',
+    activityStage: 'model_output', thought: 'Checking tests: running suite',
+  })).body.elements as any[];
+  expect(visible(unified)).toContain('思考中 · Checking tests: running suite');
 });
 
 it('shows the opening reply in an existing thread without attributing it to the root or a successor', () => {

@@ -56,7 +56,7 @@ import type { SubstituteCardControl } from './substitute-card-control.js';
 import { TABLE_AUTO_ROW_STYLE } from './table-style.js';
 import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
 import { supportsTaskSummary } from '../../services/task-progress-activity.js';
-import { buildCurrentActivityElements, buildTaskProgressElements, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
+import { buildActivityCountsElements, buildActivityRowElements, buildCurrentActivityElements, buildRecentActivityElements, buildTaskProgressElements, liveProgressView, TASK_PROGRESS_STREAM_ELEMENT_ID, type LiveProgressView } from './task-progress-elements.js';
 import { isTaskProgressSettled } from '../../services/session-task-progress.js';
 import { callbackButton, cardHeader, cardHeaderTemplateFirst, larkMdDiv, simpleCard, urlButton, wideCard } from './card-primitives.js';
 import { busyCloseNativeConfirm } from './close-busy-confirm.js';
@@ -1601,29 +1601,56 @@ function pushStreamBody(
     }
     elements.push({ tag: 'hr' });
   }
+  const en = locale === 'en';
   const notes = usage?.commentary ?? [];
   const supported = supportsTaskSummary(cliId);
   const hasPlan = supported && !!usage?.taskProgress?.todos;
   const paused = !!waiting && waiting.reason !== 'tool';
-  const tool = supported && !hasPlan && !paused && status === 'working' ? usage?.toolActivity : undefined;
-  if ((notes.length || tool) && (status === 'working' || status === 'stalled' || status === 'analyzing')) {
+  const livePhase = status === 'working' || status === 'stalled' || status === 'analyzing';
+  const liveView: LiveProgressView = supported && !hasPlan && !paused
+    ? liveProgressView(usage, { working: status === 'working', showTools: true, en })
+    : { recent: [] };
+  const tool = liveView.current;
+  // Between tools the execution clock still runs; show that the model is
+  // thinking instead of dropping the activity row for most of the turn.
+  const thinking = supported && !hasPlan && !paused && status === 'working' && !tool
+    && usage?.activityStage !== undefined && usage.activityStage !== 'tool_started';
+  const thinkingLabel = usage?.thought
+    ? `${t('card.activity.thinking', undefined, locale)} · ${usage.thought}`
+    : t('card.activity.thinking', undefined, locale);
+  // Models that never emit interim narration or todos still get concrete
+  // recent actions from the rich CoT activity or the structured tool facts.
+  const recent = supported && !hasPlan && !paused && livePhase && !notes.length
+    ? liveView.recent.slice(-3)
+    : [];
+  const counts = supported && !hasPlan && !paused && livePhase
+    ? buildActivityCountsElements(usage?.liveActivity?.counts, usage?.liveActivity?.thoughts, en)
+    : [];
+  if ((notes.length || tool || thinking || recent.length) && livePhase) {
     // Render model prose as literal text. Never resolve mentions, images or actions.
     const note = (content: string) => ({
       tag: 'div', text: { tag: 'plain_text', content: sanitizeCardLocalProse(content, { locale }) },
     });
-    const activity = supported && !hasPlan && tool
-      ? buildCurrentActivityElements(tool, locale === 'en', TASK_PROGRESS_STREAM_ELEMENT_ID) : [];
-    if (activity.length) elements.push(...activity);
+    const activityElements = supported && !hasPlan
+      ? tool ? buildCurrentActivityElements(tool.activity, en, TASK_PROGRESS_STREAM_ELEMENT_ID, tool.detail)
+        : thinking ? buildActivityRowElements(thinkingLabel, en, TASK_PROGRESS_STREAM_ELEMENT_ID)
+        : []
+      : [];
+    if (activityElements.length) elements.push(...activityElements);
     const foldAll = hasPlan;
     if (!foldAll && notes.length) elements.push(
-      { tag: 'markdown', content: locale === 'en' ? '**Latest progress**' : '**最新进展**' },
+      { tag: 'markdown', content: en ? '**Latest progress**' : '**最新进展**' },
       note(notes[notes.length - 1]));
+    else if (!foldAll && recent.length) elements.push(
+      { tag: 'markdown', content: en ? '**Latest progress**' : '**最新进展**' },
+      ...buildRecentActivityElements(recent, en));
+    if (!foldAll && counts.length) elements.push(...counts);
     const folded = foldAll ? notes.slice() : notes.slice(0, -1);
     if (folded.length) elements.push({
       tag: 'collapsible_panel', expanded: false,
       header: {
-        title: { tag: 'plain_text', content: foldAll ? (locale === 'en' ? 'All updates' : '完整进展')
-          : locale === 'en' ? 'Earlier progress' : '此前进展' },
+        title: { tag: 'plain_text', content: foldAll ? (en ? 'All updates' : '完整进展')
+          : en ? 'Earlier progress' : '此前进展' },
         icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey' },
         icon_position: 'right', icon_expanded_angle: -180,
       },

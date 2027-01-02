@@ -50,7 +50,7 @@ import { forgetGroupJoinStatusReceipt, isGroupJoinStatusTurn, publishGroupJoinSt
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted, observeUnwrittenScheduledReplayRejection } from './recovery-outcome.js';
 import { bridgePostText, finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import { canonicalPathNearest } from './cli-identity.js';
-import { isToolActivity, supportsTaskSummary } from '../services/task-progress-activity.js';
+import { boundLiveActivitySnapshot, boundThoughtHeading, boundToolActivityDetail, isToolActivity, supportsTaskSummary, type LiveActivitySnapshot, type ToolActivity, type ToolProgressFact } from '../services/task-progress-activity.js';
 import { boundedPublicCommentary } from '../services/codex-app-cot.js';
 import { isAntigravityBackgroundReply, isAntigravityOrdinaryProgress, shouldEmitAntigravityBackgroundReply } from '../services/antigravity-background-reply.js';
 import { ANTIGRAVITY_PROVIDER_DEDUP_MS, antigravityBackgroundDeliveryPath, beginAntigravityBackgroundDelivery, completeAntigravityBackgroundDelivery, handoffAntigravityBackgroundDelivery, readAntigravityBackgroundDelivery, skipAntigravityBackgroundDelivery, type AntigravityBackgroundDeliveryIdentity } from '../services/antigravity-background-delivery.js';
@@ -528,7 +528,7 @@ import { repairReplyMarkdown } from '../services/reply-markdown.js';
 import { renderBrandTemplate } from '../im/lark/brand-template.js';
 import {
   handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn,
-  stageAppCotCompletion, trackAppCotFinalInFlight, cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled, codexAppDetailsButton, deferCodexAppDetails, openCodexAppDetails,
+  stageAppCotCompletion, trackAppCotFinalInFlight, cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled, cotThinkingEnabled, codexAppDetailsButton, deferCodexAppDetails, openCodexAppDetails,
 } from '../im/lark/cot-message.js';
 import { adaptiveBubble, adaptiveRepliesEnabled } from '../im/lark/adaptive-reply.js';
 import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, interruptSupersededTurnReplyCard, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, settlePendingTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard, closeReplyCardForSeparateAnswer } from './turn-reply-card.js';
@@ -1682,6 +1682,25 @@ function commentaryExecution(ds: DaemonSession) {
   return { turnId, attempt, execution };
 }
 
+/** Latest reasoning heading for the displayed turn; the `thinking_update`
+ *  stream is the same CoT channel that already carries thinking text, and the
+ *  heading is gated by the thinking-visibility switch before it reaches a card. */
+function currentThinkingHeading(ds: DaemonSession, turnId: string, attempt: number | undefined): string | undefined {
+  const update = ds.lastThinkingUpdate;
+  if (!update || update.turnId !== turnId || update.workerGeneration !== ds.workerGeneration
+    || (update.dispatchAttempt ?? null) !== (attempt ?? null)) return undefined;
+  return boundThoughtHeading(update.heading);
+}
+
+/** Rich per-step activity from the same CoT stream, scoped to the displayed
+ *  turn/attempt/worker generation. Already normalized at the IPC boundary. */
+function currentLiveActivity(ds: DaemonSession, turnId: string, attempt: number | undefined): LiveActivitySnapshot | undefined {
+  const update = ds.lastThinkingUpdate;
+  if (!update || update.turnId !== turnId || update.workerGeneration !== ds.workerGeneration
+    || (update.dispatchAttempt ?? null) !== (attempt ?? null)) return undefined;
+  return update.liveActivity;
+}
+
 export function notePublicCommentary(ds: DaemonSession, turnId: string, attempt: number | undefined, text: string): boolean {
   const current = commentaryExecution(ds);
   if (!current || current.turnId !== turnId || current.attempt !== attempt || typeof text !== 'string' || !text.trim()) return false;
@@ -1750,10 +1769,19 @@ export function getDaemonStreamingCardUsageSnapshot(
     ?? ds.session?.cliLaunchSnapshot?.cliId ?? ds.session?.cliId ?? taskProgressBotCfg?.cliId;
   const codexAppFollowUpMode = codexAppFollowUpModeState(ds, resolvedCli);
   const enabled = supportsTaskSummary(resolvedCli);
+  const commentaryState = commentaryExecution(ds);
   const current = enabled || (resolvedCli === 'antigravity' && taskProgressBotCfg?.followUpReply)
-    ? commentaryExecution(ds)?.execution : undefined;
+    ? commentaryState?.execution : undefined;
   const commentary = resolvedCli === 'codex' && !taskProgressBotCfg?.followUpReply ? undefined : current?.commentary?.notes;
   const toolActivity = enabled ? current?.toolActivity : undefined;
+  const toolDetail = enabled && toolActivity ? current?.toolActivityDetail : undefined;
+  const toolActivityId = enabled && toolActivity ? current?.toolActivityId : undefined;
+  const activityStage = enabled ? current?.stage : undefined;
+  const recentTools = enabled ? current?.recentTools : undefined;
+  const thought = enabled && commentaryState && cotThinkingEnabled(ds)
+    ? currentThinkingHeading(ds, commentaryState.turnId, commentaryState.attempt) : undefined;
+  const liveActivity = enabled && commentaryState
+    ? currentLiveActivity(ds, commentaryState.turnId, commentaryState.attempt) : undefined;
   const taskProgress = readRenderableSessionTaskProgress({
     larkAppId: ds.larkAppId,
     sessionId: ds.session.sessionId,
@@ -1779,6 +1807,12 @@ export function getDaemonStreamingCardUsageSnapshot(
     ...(kimiCacheExpiryAutoCompact ? { kimiCacheExpiryAutoCompact } : {}),
     ...(commentary?.length ? { commentary: commentary.slice() } : {}),
     ...(toolActivity ? { toolActivity } : {}),
+    ...(toolDetail ? { toolDetail } : {}),
+    ...(toolActivityId ? { toolActivityId } : {}),
+    ...(activityStage ? { activityStage } : {}),
+    ...(thought ? { thought } : {}),
+    ...(liveActivity ? { liveActivity } : {}),
+    ...(recentTools?.length ? { recentTools: recentTools.map(fact => ({ ...fact })) } : {}),
     ...(taskProgress ? { taskProgress } : {}),
     ...(isCodexAppCliId(resolvedCli) && !cotEnabled(ds) ? { executionDetails: codexAppDetailsButton(ds) } : {}),
     ...(commandButtons ? { commandButtons } : {}),
@@ -5015,6 +5049,9 @@ function scheduleCodexServiceTierPatch(ds: DaemonSession): void {
  *  usage reader's 15s reparse throttle — the transcript grows per tool step, so
  *  each refresh folds only the newly appended bytes. */
 export const USAGE_REFRESH_INTERVAL_MS = 12_000;
+
+/** Bounded structured action history for the live progress fallback. */
+const MAX_RECENT_TOOL_FACTS = 4;
 
 /** Execution-side eligibility for Dashboard usage publication. Deliberately
  *  independent of Feishu card availability: a no-card/private-reply/disabled-card
@@ -39157,11 +39194,81 @@ function setupWorkerHandlers(
         const execution = displayExecution(ds, msg.turnId, msg.dispatchAttempt);
         if (execution?.workerGeneration === workerGeneration) {
           if (!('dispatchId' in execution) && observeDelivery(ds, msg)) publishWaitingStateChange(ds);
-          const activity = msg.stage === 'tool_started' && supportsTaskSummary(effectiveCliId)
-            && isToolActivity(msg.toolActivity) ? msg.toolActivity : undefined;
-          const changed = execution.stage !== msg.stage || execution.toolActivity !== activity;
-          if (activity) execution.toolActivity = activity;
-          else if (execution.toolActivity) delete execution.toolActivity;
+          const summarySupported = supportsTaskSummary(effectiveCliId);
+          const prevStage = execution.stage;
+          const prevActivity = execution.toolActivity;
+          const prevDetail = execution.toolActivityDetail;
+          const prevActivityId = execution.toolActivityId;
+          let factsChanged = false;
+          let lastStartedActivity: ToolActivity | undefined;
+          let lastStartedDetail: string | undefined;
+          let lastStartedId: string | undefined;
+          if (summarySupported) {
+            const facts = execution.recentTools ??= [];
+            const pushFact = (fact: ToolProgressFact) => {
+              facts.push(fact);
+              if (facts.length > MAX_RECENT_TOOL_FACTS) facts.splice(0, facts.length - MAX_RECENT_TOOL_FACTS);
+            };
+            const markReturned = (id: string | undefined, failed: boolean) => {
+              let fact = id ? facts.find(item => item.id === id) : undefined;
+              if (!fact && !id) {
+                for (let i = facts.length - 1; i >= 0; i--) {
+                  if (facts[i]!.state === 'running') { fact = facts[i]; break; }
+                }
+              }
+              if (fact && fact.state === 'running') {
+                fact.state = failed ? 'failed' : 'done';
+                factsChanged = true;
+              }
+            };
+            if (Array.isArray(msg.tools)) {
+              for (const raw of msg.tools) {
+                if (!raw || typeof raw !== 'object') continue;
+                const update = raw as unknown as Record<string, unknown>;
+                const id = typeof update.id === 'string' && update.id.length > 0 && update.id.length <= 200 ? update.id : undefined;
+                if (update.state === 'started') {
+                  if (!isToolActivity(update.activity)) continue;
+                  const detail = boundToolActivityDetail(update.detail);
+                  const existing = id ? facts.find(item => item.id === id) : undefined;
+                  if (existing) {
+                    if (existing.activity !== update.activity || existing.detail !== detail || existing.state !== 'running') factsChanged = true;
+                    existing.activity = update.activity;
+                    if (detail) existing.detail = detail; else delete existing.detail;
+                    existing.state = 'running';
+                  } else {
+                    pushFact({ ...(id ? { id } : {}), activity: update.activity, ...(detail ? { detail } : {}), state: 'running' });
+                    factsChanged = true;
+                  }
+                  lastStartedActivity = update.activity;
+                  lastStartedDetail = detail;
+                  if (id) lastStartedId = id;
+                } else if (update.state === 'returned') {
+                  markReturned(id, update.failed === true);
+                }
+              }
+            } else if (msg.stage === 'tool_started' && isToolActivity(msg.toolActivity)) {
+              lastStartedActivity = msg.toolActivity;
+              pushFact({ activity: lastStartedActivity, state: 'running' });
+              factsChanged = true;
+            } else if (msg.stage === 'tool_returned') {
+              markReturned(undefined, false);
+            }
+            if (!facts.length) delete execution.recentTools;
+          }
+          if (msg.stage === 'tool_started' && lastStartedActivity) {
+            execution.toolActivity = lastStartedActivity;
+            if (lastStartedDetail) execution.toolActivityDetail = lastStartedDetail;
+            else delete execution.toolActivityDetail;
+            if (lastStartedId) execution.toolActivityId = lastStartedId;
+            else delete execution.toolActivityId;
+          } else {
+            if (execution.toolActivity) delete execution.toolActivity;
+            if (execution.toolActivityDetail) delete execution.toolActivityDetail;
+            if (execution.toolActivityId) delete execution.toolActivityId;
+          }
+          const changed = prevStage !== msg.stage || prevActivity !== execution.toolActivity
+            || prevDetail !== execution.toolActivityDetail || prevActivityId !== execution.toolActivityId
+            || factsChanged;
           execution.stage = msg.stage;
           execution.lastProgressAtMs = Date.now();
           const publishedAt = execution.lastDashboardPublishedAtMs ?? 0;
@@ -42278,6 +42385,19 @@ function setupWorkerHandlers(
         const cotWorkerGeneration = typeof ds.initConfig?.cotMaxSegments === 'number' && ds.initConfig.cotMaxSegments > 1
           ? ds.workerGeneration
           : undefined;
+        const previousThinking = ds.lastThinkingUpdate;
+        const previousHeading = previousThinking?.turnId === msg.turnId
+          && (previousThinking.dispatchAttempt ?? null) === (msg.dispatchAttempt ?? null)
+          && previousThinking.workerGeneration === ds.workerGeneration
+          ? previousThinking.heading : undefined;
+        const heading = boundThoughtHeading(msg.heading) ?? previousHeading;
+        const headingChanged = !!heading && heading !== previousHeading;
+        const liveActivity = boundLiveActivitySnapshot(msg.liveActivity);
+        const previousLiveActivity = previousThinking?.turnId === msg.turnId
+          && (previousThinking.dispatchAttempt ?? null) === (msg.dispatchAttempt ?? null)
+          && previousThinking.workerGeneration === ds.workerGeneration
+          ? previousThinking.liveActivity : undefined;
+        const liveActivityChanged = JSON.stringify(liveActivity ?? null) !== JSON.stringify(previousLiveActivity ?? null);
         ds.lastThinkingUpdate = {
           entries: msg.entries,
           turnId: msg.turnId,
@@ -42285,6 +42405,8 @@ function setupWorkerHandlers(
           ...(msg.cotSegment !== undefined ? { cotSegment: msg.cotSegment } : {}),
           ...(cotWorkerGeneration !== undefined ? { cotWorkerGeneration } : {}),
           workerGeneration: ds.workerGeneration,
+          ...(heading ? { heading } : {}),
+          ...(liveActivity ? { liveActivity } : {}),
         };
         const replyMode = replyCardModeFor(ds, msg.turnId);
         if (replyMode !== 'legacy') {
@@ -42307,6 +42429,13 @@ function setupWorkerHandlers(
         // legacy message layout unless the user explicitly requests /cot show.
         if (!deferred && (effectiveCliId !== 'grok' || ds.cotForced)) {
           handleCotThinkingUpdate(ds, cotMsg);
+        }
+        if ((headingChanged || liveActivityChanged) && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) {
+          try {
+            refreshStreamingCardUsage(ds, { stateChange: true });
+          } catch (error) {
+            logger.debug(`[${t}] Reasoning heading card refresh failed: ${String(error)}`);
+          }
         }
         if (isBotTaskProgressEnabled(ds.larkAppId) && usageRefreshShouldRun(ds)) {
           const nextProg = readRenderableSessionTaskProgress({

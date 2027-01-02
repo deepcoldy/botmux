@@ -340,6 +340,7 @@ export const messages: Record<string, string> = {
   'card.wait.elapsed': 'Waiting {seconds}s',
   'card.status.model_queue': 'Waiting for model capacity',
   'card.status.tool_running': 'Running tools',
+  'card.activity.thinking': 'Thinking',
   'card.status.worker_alive': 'Worker process alive',
   'card.status.activity_elapsed': 'Turn running for {seconds}s',
   'card.status.queued_messages': '{count} queued',

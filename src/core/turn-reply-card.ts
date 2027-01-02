@@ -10,7 +10,7 @@ import { config } from '../config.js';
 import { sandboxEnabled } from '../adapters/backend/sandbox.js';
 import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
 import { getBot } from '../bot-registry.js';
-import { cotMessageCarriesTurn, handleCotThinkingUpdate, finalizeCotMessage, hasCotMessageForTurn, prepareCotMessageBeforeReply } from '../im/lark/cot-message.js';
+import { cotMessageCarriesTurn, cotThinkingEnabled, handleCotThinkingUpdate, finalizeCotMessage, hasCotMessageForTurn, prepareCotMessageBeforeReply } from '../im/lark/cot-message.js';
 import { normalizeCostDisplay, normalizeUsageDisplay } from '../bot-registry.js';
 import { getSessionUsageSnapshot } from './cost-calculator.js';
 import { liveTraexHomeForDaemonSession } from './dashboard-rows.js';
@@ -21,6 +21,7 @@ import { mergeStatuslineAndCostIntoCardUsage } from '../services/card-statusline
 import { normalizeRemoteRunnerBackendState, normalizeRemoteRunnerUsageReport } from '../adapters/backend/remote-runner-protocol.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { withModelDisplayName } from '../services/model-display-name.js';
+import { boundThoughtHeading } from '../services/task-progress-activity.js';
 import { localeForBot, t as tr } from '../i18n/index.js';
 import { LocalAddressOutboundError, prepareLocalAddressContent, sanitizeLocalAddressText } from '../im/lark/local-address-policy.js';
 import { localAddressContextForBot, replayVettedBody } from '../im/lark/local-address-context.js';
@@ -531,6 +532,14 @@ export async function updateTurnReplyCard(
         turnStartedAtMs: replyCardTurnStartedAtMs(record),
       });
       const locale = localeForBot(ds.larkAppId);
+      const thinkingUpdate = ds.lastThinkingUpdate;
+      const liveAttemptMatch = !execution?.completed
+        && thinkingUpdate?.turnId === turnId
+        && (thinkingUpdate.dispatchAttempt ?? null) === (key.dispatchAttempt ?? null)
+        && thinkingUpdate.workerGeneration === ds.workerGeneration;
+      const thought = liveAttemptMatch && cotThinkingEnabled(ds)
+        ? boundThoughtHeading(thinkingUpdate!.heading) : undefined;
+      const liveActivity = liveAttemptMatch ? thinkingUpdate!.liveActivity : undefined;
       const built = buildTurnReplyCard(record, {
         ...presentation, locale, workingDir: ds.workingDir,
         executionLine: cli === 'codex-app' && record.phase === 'working' && !record.finalCard
@@ -540,6 +549,12 @@ export async function updateTurnReplyCard(
         canStop: presentation.canStop && ds.initConfig?.codexRpcInput !== true
           && (cli !== 'remote-runner' || remoteReplyCardCanStop(ds)),
         toolActivity: execution?.completed ? undefined : execution?.toolActivity,
+        toolDetail: execution?.completed ? undefined : execution?.toolActivityDetail,
+        toolActivityId: execution?.completed ? undefined : execution?.toolActivityId,
+        activityStage: execution?.completed ? undefined : execution?.stage,
+        thought,
+        liveActivity,
+        recentTools: execution?.completed ? undefined : execution?.recentTools,
         codexSummary: supportsTaskSummary(cli) && isBotTaskProgressEnabled(ds.larkAppId)
           && !ds.session.hiddenThinkingTurns?.includes(turnId),
         ...(taskProgress ? { taskProgress } : {}),

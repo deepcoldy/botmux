@@ -916,7 +916,7 @@ import type {
   VcMeetingImTurnOrigin,
 } from './types.js';
 import { CODEX_APP_BTW_WORKER_TIMEOUT_MS, validCodexAppSideQuestion, type CodexAppSideQuestionResult } from './services/codex-app-side-question.js';
-import { classifyToolActivity, supportsTaskSummary } from './services/task-progress-activity.js';
+import { classifyLiveToolActivity, classifyToolActivity, supportsTaskSummary, thoughtActivityHeading, toolActivityDetail, toolDisplayDetail, toolResultHint, type LiveActivitySnapshot, type LiveActivityTool, type ToolActivity, type ToolProgressUpdate } from './services/task-progress-activity.js';
 import { normalizeCodexAppCotMarker, boundedPublicCommentary } from './services/codex-app-cot.js';
 import { CompactCodexProgress, cotToolExitCode } from './services/codex-app-progress.js';
 import { normalizeDshCotMarker } from './services/dsh-cot.js';
@@ -19966,6 +19966,106 @@ let thinkingPendingRollover = false;
 let thinkingRolloverQueue: CotEntry[] = [];
 const THINKING_ROLLOVER_QUEUE_MAX = 256;
 const THINKING_ROLLOVER_NOTICE = '⤵ 过程较长，继续在下一条思考中展示…';
+/** Latest usable reasoning line, kept outside the capped CoT buffer so the
+ *  live card can still show what the model is working on after the cap. */
+let thinkingHeading: string | undefined;
+/** Rich per-step activity for the live card, also kept outside the capped CoT
+ *  buffer: readable command/file/result descriptors (display-only; rides the
+ *  CoT channel that already carries args/results) plus a finished-step tally. */
+const LIVE_ACTIVITY_TOOL_HISTORY_MAX = 12;
+let liveActivityTools: LiveActivityTool[] = [];
+let liveActivityCounts: Partial<Record<ToolActivity, number>> = {};
+let liveActivityThoughts = 0;
+
+/** Fold one observed batch into the bounded live-activity state. Returns
+ *  whether the snapshot changed (so post-cap flushes still fire). */
+function updateLiveActivity(entries: readonly CotEntry[]): boolean {
+  let changed = false;
+  for (const entry of entries) {
+    if (entry.kind === 'thinking') {
+      if (entry.text.trim()) {
+        liveActivityThoughts += 1;
+        changed = true;
+      }
+      continue;
+    }
+    if (entry.kind === 'tool_call') {
+      const activity = classifyLiveToolActivity(entry);
+      if (!activity) continue;
+      const index = liveActivityTools.findIndex(tool => tool.id === entry.id);
+      // A replayed call for an already-finished id must not reopen it or count twice.
+      if (index >= 0 && liveActivityTools[index]!.state !== 'running') continue;
+      const detail = toolDisplayDetail(entry, activity);
+      const next: LiveActivityTool = {
+        id: entry.id,
+        activity,
+        ...(detail ? { detail } : {}),
+        state: 'running',
+      };
+      if (index >= 0) liveActivityTools.splice(index, 1);
+      liveActivityTools.push(next);
+      changed = true;
+      continue;
+    }
+    if (entry.kind === 'tool_result') {
+      const fact = liveActivityTools.find(tool => tool.id === entry.id);
+      if (!fact || fact.state !== 'running') continue;
+      let failed = entry.failed === true;
+      const hint = toolResultHint(entry.result, fact.activity, failed);
+      // A piped test command exits 0 even when tests failed; its summary line
+      // still tells the card which icon to show.
+      if (!failed && hint && fact.activity === 'test' && /\b[1-9]\d*\s+failed\b/i.test(hint)) failed = true;
+      fact.state = failed ? 'failed' : 'done';
+      if (hint) fact.hint = hint;
+      else delete fact.hint;
+      liveActivityCounts[fact.activity] = (liveActivityCounts[fact.activity] ?? 0) + 1;
+      changed = true;
+    }
+  }
+  if (liveActivityTools.length > LIVE_ACTIVITY_TOOL_HISTORY_MAX) {
+    let overflow = liveActivityTools.length - LIVE_ACTIVITY_TOOL_HISTORY_MAX;
+    liveActivityTools = liveActivityTools.filter(tool => {
+      if (overflow > 0 && tool.state !== 'running') {
+        overflow -= 1;
+        return false;
+      }
+      return true;
+    });
+    if (liveActivityTools.length > LIVE_ACTIVITY_TOOL_HISTORY_MAX) {
+      liveActivityTools = liveActivityTools.slice(-LIVE_ACTIVITY_TOOL_HISTORY_MAX);
+    }
+  }
+  return changed;
+}
+
+/** Snapshot for the `thinking_update` stream; bounded by the accumulator. */
+function currentLiveActivity(): LiveActivitySnapshot | undefined {
+  let current: LiveActivityTool | undefined;
+  for (let i = liveActivityTools.length - 1; i >= 0; i--) {
+    if (liveActivityTools[i]!.state === 'running') {
+      current = liveActivityTools[i];
+      break;
+    }
+  }
+  const recent = liveActivityTools
+    .filter(tool => tool.state !== 'running')
+    .slice(-4)
+    .map(tool => ({ ...tool }));
+  const counts = { ...liveActivityCounts };
+  if (!current && recent.length === 0 && Object.keys(counts).length === 0 && liveActivityThoughts === 0) return undefined;
+  return {
+    ...(current ? { current: { ...current } } : {}),
+    recent,
+    counts,
+    thoughts: liveActivityThoughts,
+  };
+}
+
+function resetLiveActivity(): void {
+  liveActivityTools = [];
+  liveActivityCounts = {};
+  liveActivityThoughts = 0;
+}
 
 /** Whether an entry has the fields its kind promises. Entries are parsed from
  *  CLI transcripts, so the type is not a guarantee: a missing string would throw
@@ -20060,10 +20160,31 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
     || lastInitConfig?.cliId === 'codex'
     || (lastInitConfig?.cliId === 'onlyloops' && lastInitConfig.noProgressNotify?.cliEnabled === true)) {
     const last = wellFormed[wellFormed.length - 1];
-    const toolActivity = last.kind === 'tool_call' && supportsTaskSummary(lastInitConfig?.cliId)
+    const summarySupported = supportsTaskSummary(lastInitConfig?.cliId);
+    const toolActivity = last.kind === 'tool_call' && summarySupported
       ? classifyToolActivity(last) : undefined;
+    // Structured tool facts let the live card show concrete recent actions
+    // even when the model emits no interim narration or plan. Only bounded
+    // categories/descriptors cross this channel, never args or results.
+    const tools: ToolProgressUpdate[] = [];
+    if (summarySupported) {
+      for (const entry of wellFormed) {
+        if (entry.kind === 'tool_call') {
+          const activity = classifyToolActivity(entry);
+          if (!activity) continue;
+          const detail = toolActivityDetail(entry, activity);
+          tools.push({ id: entry.id, state: 'started', activity, ...(detail ? { detail } : {}) });
+        } else if (entry.kind === 'tool_result') {
+          tools.push({ id: entry.id, state: 'returned', ...(entry.failed === true ? { failed: true } : {}) });
+        }
+      }
+    }
+    // A lagged Codex drain can return a huge batch; only the newest actions
+    // can appear in the card's bounded history.
+    const boundedTools = tools.length > 24 ? tools.slice(-24) : tools;
     send({ type: 'turn_progress', turnId: turn.turnId,
       ...(toolActivity ? { toolActivity } : {}),
+      ...(boundedTools.length ? { tools: boundedTools } : {}),
       ...(turn.dispatchAttempt === undefined ? {} : { dispatchAttempt: turn.dispatchAttempt }),
       stage: last.kind === 'tool_call' ? 'tool_started'
       : last.kind === 'tool_result' ? 'tool_returned' : 'model_output' });
@@ -20100,6 +20221,25 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
     if (typeof thinkingSegment === 'number') thinkingSegment = 0;
     if (typeof thinkingPendingRollover === 'boolean') thinkingPendingRollover = false;
     if (Array.isArray(thinkingRolloverQueue)) thinkingRolloverQueue = [];
+    thinkingHeading = undefined;
+    resetLiveActivity();
+  }
+  const previousHeading = thinkingHeading;
+  for (const entry of kept) {
+    if (entry.kind !== 'thinking') continue;
+    const heading = thoughtActivityHeading(entry.text);
+    if (heading) thinkingHeading = heading;
+  }
+  const liveActivityChanged = updateLiveActivity(kept);
+  // Heading or live-activity changes after the CoT cap still need a flush: the
+  // entry list is unchanged (appendThinkingEntries stops at the cap), but the
+  // live card reads the fresh reasoning line and step snapshot. Compact CoT
+  // projection can also buffer routine tools without appending entries; once
+  // the turn has a visible timeline, flush the fresh snapshot on top of it.
+  if (typeof scheduleThinkingEmit === 'function') {
+    const headingAfterCap = thinkingCapNoted && thinkingHeading && thinkingHeading !== previousHeading;
+    const activityNeedsFlush = liveActivityChanged && (thinkingCapNoted || thinkingEntries.length > 0);
+    if (headingAfterCap || activityNeedsFlush) scheduleThinkingEmit();
   }
   if (thinkingTurn?.compact) {
     appendThinkingEntries(thinkingTurn.compact.project(kept, exitCode));
@@ -20747,6 +20887,7 @@ function flushThinkingUpdate(finalForTurn = false): void {
   const visibleEntries = withholdCapEllipsis ? thinkingEntries.slice(0, -1) : thinkingEntries;
   if (!thinkingTurn || visibleEntries.length === 0) return;
   thinkingLastEmitMs = Date.now();
+  const liveActivity = currentLiveActivity();
   send({
     type: 'thinking_update',
     ...(sessionId ? { sessionId } : {}),
@@ -20754,6 +20895,8 @@ function flushThinkingUpdate(finalForTurn = false): void {
     turnId: thinkingTurn.turnId,
     ...(thinkingTurn.dispatchAttempt !== undefined ? { dispatchAttempt: thinkingTurn.dispatchAttempt } : {}),
     ...(typeof thinkingSegment === 'number' && thinkingSegment > 0 ? { cotSegment: thinkingSegment } : {}),
+    ...(thinkingHeading ? { heading: thinkingHeading } : {}),
+    ...(liveActivity ? { liveActivity } : {}),
   });
 }
 
@@ -20770,6 +20913,8 @@ function resetThinkingChannel(): void {
   thinkingSegment = 0;
   thinkingPendingRollover = false;
   thinkingRolloverQueue = [];
+  thinkingHeading = undefined;
+  resetLiveActivity();
   if (typeof claudeCotNarrationBuffer !== 'undefined') claudeCotNarrationBuffer.clear();
 }
 

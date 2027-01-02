@@ -343,6 +343,7 @@ export const messages: Record<string, string> = {
   'card.wait.elapsed': '已等待 {seconds} 秒',
   'card.status.model_queue': '模型排队中',
   'card.status.tool_running': '工具执行中',
+  'card.activity.thinking': '思考中',
   'card.status.worker_alive': '工作进程在线',
   'card.status.activity_elapsed': '本轮已运行 {seconds} 秒',
   'card.status.queued_messages': '排队 {count} 条',

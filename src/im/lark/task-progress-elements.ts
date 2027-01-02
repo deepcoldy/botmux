@@ -18,7 +18,7 @@ import type { OpenTodos, TodoItem } from '../../services/todo-state.js';
 import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
 import { stripCardMarkdownImages } from './md-card.js';
 import { neutralizeLarkAtTags } from '../../services/send-policy.js';
-import { toolActivityLabel, type ToolActivity } from '../../services/task-progress-activity.js';
+import { boundToolActivityDetail, boundToolResultHint, toolActivityLabel, type LiveActivitySnapshot, type ToolActivity, type ToolProgressFact } from '../../services/task-progress-activity.js';
 
 import {
   TASK_PROGRESS_TURN_ELEMENT_ID,
@@ -74,10 +74,11 @@ export function codexProgressSummary(todos: OpenTodos | null | undefined, notes:
   return undefined;
 }
 
-/** Structured current-activity row (tool category only; never derived from prose). */
-export function buildCurrentActivityElements(tool: ToolActivity | undefined, en: boolean, elementId: string) {
-  const label = toolActivityLabel(tool, en);
-  if (!label) return [];
+/** Structured current-activity row (tool category + bounded descriptor; never derived from prose). */
+export function buildActivityRowElements(label: string | undefined, en: boolean, elementId: string, detail?: string) {
+  const cleanLabel = label ? cleanProgressProse(label) : '';
+  if (!cleanLabel) return [];
+  const cleanDetail = detail ? boundToolActivityDetail(cleanProgressProse(detail)) : undefined;
   const id = `${elementId}_activity`;
   return [{
     tag: 'column_set', element_id: id, flex_mode: 'none', horizontal_spacing: 'small',
@@ -86,10 +87,119 @@ export function buildCurrentActivityElements(tool: ToolActivity | undefined, en:
         { tag: 'markdown', content: `<font color='blue'>${en ? '▶ Now' : '▶ 当前'}</font>` },
       ] },
       { tag: 'column', width: 'weighted', weight: 1, vertical_align: 'top', elements: [
-        { tag: 'div', text: { tag: 'plain_text', content: label } },
+        { tag: 'div', text: { tag: 'plain_text', content: cleanDetail ? `${cleanLabel} · ${cleanDetail}` : cleanLabel } },
       ] },
     ],
   }];
+}
+
+export function buildCurrentActivityElements(tool: ToolActivity | undefined, en: boolean, elementId: string, detail?: string) {
+  return buildActivityRowElements(toolActivityLabel(tool, en), en, elementId, detail);
+}
+
+/** Bounded recent structured actions used when the model emits no narration. */
+export function buildRecentActivityElements(facts: readonly (ToolProgressFact & { hint?: string })[], en: boolean) {
+  const rows: Array<Record<string, unknown>> = [];
+  for (const fact of facts) {
+    const label = toolActivityLabel(fact.activity, en);
+    if (!label) continue;
+    const detail = fact.detail ? boundToolActivityDetail(cleanProgressProse(fact.detail)) : undefined;
+    const hint = fact.hint ? boundToolResultHint(cleanProgressProse(fact.hint)) : undefined;
+    const icon = fact.state === 'failed' ? '✕' : fact.state === 'done' ? '✓' : '▶';
+    const parts = [label, detail, hint].filter(Boolean).join(' · ');
+    rows.push({ tag: 'div', text: { tag: 'plain_text', content: `${icon} ${parts}` } });
+  }
+  return rows;
+}
+
+const LIVE_ACTIVITY_COUNT_ORDER: readonly ToolActivity[] = [
+  'command', 'read', 'edit', 'test', 'build', 'typecheck', 'lint', 'changes', 'pr', 'ci',
+  'search', 'wait', 'subtask', 'plan', 'tool',
+];
+
+/** opencode-style finished-step tally, e.g. "已完成 34 步 · 执行命令 21 · 查阅代码 8 · 思考 6". */
+export function activityCountsText(
+  counts: Partial<Record<ToolActivity, number>> | undefined,
+  thoughts: number | undefined,
+  en: boolean,
+): string | undefined {
+  const parts: string[] = [];
+  let total = 0;
+  for (const activity of LIVE_ACTIVITY_COUNT_ORDER) {
+    const count = counts?.[activity];
+    if (!count || count <= 0) continue;
+    const label = toolActivityLabel(activity, en);
+    if (!label) continue;
+    total += count;
+    parts.push(`${label} ${count}`);
+  }
+  if (thoughts && thoughts > 0) {
+    total += thoughts;
+    parts.push(en ? `thinking ${thoughts}` : `思考 ${thoughts}`);
+  }
+  if (!parts.length) return undefined;
+  return [en ? `${total} steps done` : `已完成 ${total} 步`, ...parts].join(' · ');
+}
+
+/** Small grey tally line under the recent actions. */
+export function buildActivityCountsElements(counts: Partial<Record<ToolActivity, number>> | undefined, thoughts: number | undefined, en: boolean) {
+  const text = activityCountsText(counts, thoughts, en);
+  if (!text) return [];
+  return [{
+    tag: 'markdown',
+    text_size: 'notation_small_v2',
+    content: `<font color='grey'>${text}</font>`,
+  }];
+}
+
+export interface LiveProgressView {
+  current?: { activity: ToolActivity; detail?: string };
+  recent: readonly (ToolProgressFact & { hint?: string })[];
+  countsText?: string;
+}
+
+/** Pick the rich CoT-channel activity for the live rows, falling back to the
+ *  category-only turn_progress facts until the CoT stream catches up. */
+export function liveProgressView(
+  usage: {
+    liveActivity?: LiveActivitySnapshot;
+    toolActivity?: ToolActivity;
+    toolDetail?: string;
+    toolActivityId?: string;
+    activityStage?: 'model_output' | 'tool_started' | 'tool_returned';
+    recentTools?: readonly ToolProgressFact[];
+  } | undefined,
+  opts: { working: boolean; showTools: boolean; en: boolean },
+): LiveProgressView {
+  const live = usage?.liveActivity;
+  const stageTool = usage?.toolActivity;
+  let current: LiveProgressView['current'];
+  // Snapshots that predate the stage field only carry toolActivity while a
+  // tool runs, so an absent stage with a category still means "tool started".
+  const toolStage = usage?.activityStage === 'tool_started'
+    || (usage?.activityStage === undefined && !!stageTool);
+  if (opts.working && opts.showTools && toolStage) {
+    const rich = live?.current;
+    // Compact CoT projection can buffer routine tools, leaving the rich
+    // snapshot one or more calls behind the structured update. Matching call
+    // ids (when both sides carry one) rejects that stale detail.
+    const sameCall = !usage?.toolActivityId || !rich?.id || rich.id === usage.toolActivityId;
+    if (rich && sameCall && (!stageTool || rich.activity === stageTool)) {
+      current = { activity: rich.activity, ...(rich.detail ? { detail: rich.detail } : {}) };
+    } else if (stageTool) {
+      current = { activity: stageTool, ...(usage?.toolDetail ? { detail: usage.toolDetail } : {}) };
+    } else if (rich) {
+      current = { activity: rich.activity, ...(rich.detail ? { detail: rich.detail } : {}) };
+    }
+  }
+  const recent = live?.recent?.length
+    ? live.recent
+    : (usage?.recentTools ?? []).filter(fact => !(current && fact.state === 'running'));
+  return {
+    ...(current ? { current } : {}),
+    recent,
+    ...(live ? { countsText: activityCountsText(live.counts, live.thoughts, opts.en) } : {}),
+  };
 }
 
 const CHILD_LINK_URL_ENCODE_RE = /[()<>\\\s]/g;

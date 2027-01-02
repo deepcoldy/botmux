@@ -20,7 +20,7 @@ import { normalizeBrand, type Brand } from './lark-hosts.js';
 import { buildNextStepElement, NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
 import { stripFeedbackElements } from './skill-feedback-card.js';
 import { buildRecapElement, TURN_RECAP_ELEMENT_ID } from './turn-recap-card.js';
-import { buildCurrentActivityElements, buildTaskProgressElements, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
+import { buildActivityCountsElements, buildActivityRowElements, buildCurrentActivityElements, buildRecentActivityElements, buildTaskProgressElements, liveProgressView, TASK_PROGRESS_TURN_ELEMENT_ID, type LiveProgressView } from './task-progress-elements.js';
 import { isTaskProgressElementId } from './task-progress-element-id.js';
 import { isTaskProgressSettled, type SessionTaskProgressSnapshot } from '../../services/session-task-progress.js';
 import { getAskSnapshot } from '../../core/ask-broker.js';
@@ -39,6 +39,12 @@ export interface TurnReplyCardPresentation {
   taskProgress?: SessionTaskProgressSnapshot;
   codexSummary?: boolean;
   toolActivity?: import('../../services/task-progress-activity.js').ToolActivity;
+  toolDetail?: string;
+  toolActivityId?: string;
+  activityStage?: 'model_output' | 'tool_started' | 'tool_returned';
+  thought?: string;
+  recentTools?: readonly import('../../services/task-progress-activity.js').ToolProgressFact[];
+  liveActivity?: import('../../services/task-progress-activity.js').LiveActivitySnapshot;
   showModelInfo?: boolean;
   showEffortSource?: boolean;
   /** An unconnected `botmux send` process may retain the last host-rendered Ask
@@ -357,17 +363,37 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     // Structured progress owns the plan block and current tool category; public
     // updates are shown verbatim as the latest progress, with earlier updates
     // kept in the process panel instead of inferring status labels from prose.
-    const tool = presentation.showTools !== false && record.phase === 'working' ? presentation.toolActivity : undefined;
     const live = presentation.codexSummary && !terminal && presentation.showProcess;
     const hasPlan = !!(live && presentation.taskProgress?.todos);
+    const showTools = presentation.showTools !== false;
+    const liveView: LiveProgressView = live && !hasPlan
+      ? liveProgressView(presentation, { working: record.phase === 'working', showTools, en })
+      : { recent: [] };
+    const tool = liveView.current;
+    const thinking = live && !hasPlan && record.phase === 'working' && !tool
+      && presentation.activityStage !== undefined && presentation.activityStage !== 'tool_started';
+    const thinkingLabel = presentation.thought
+      ? `${t('card.activity.thinking', undefined, en ? 'en' : 'zh')} · ${presentation.thought}`
+      : t('card.activity.thinking', undefined, en ? 'en' : 'zh');
+    const recent = live && !hasPlan && !latest && record.phase === 'working' && showTools
+      ? liveView.recent.slice(-3)
+      : [];
     const activity = live && !hasPlan
-      ? buildCurrentActivityElements(tool, en, TASK_PROGRESS_TURN_ELEMENT_ID) : [];
+      ? tool ? buildCurrentActivityElements(tool.activity, en, TASK_PROGRESS_TURN_ELEMENT_ID, tool.detail)
+        : thinking ? buildActivityRowElements(thinkingLabel, en, TASK_PROGRESS_TURN_ELEMENT_ID)
+        : []
+      : [];
     if (activity.length) {
       hasSummary = true;
       card.body.elements.push(...activity);
     }
     if (hasPlan) {
       hasSummary = true;
+    } else if (recent.length) {
+      hasSummary = true;
+      card.body.elements.push(
+        { tag: 'markdown', content: en ? '**Latest progress**' : '**最新进展**' },
+        ...buildRecentActivityElements(recent, en));
     } else if (content && (latest || !activity.length)) {
       if (live && latest) inlineProgress = latest;
       // Progress prose is model text rendered as card Markdown: neutralize
@@ -376,6 +402,10 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
       const bodyContent = latest ? neutralizeLarkAtTags(content) : content;
       card.body.elements.push(...buildCardBodyElements(bodyContent, presentation.workingDir, 'disabled', undefined, undefined, undefined, presentation.larkBrand)
         .map((element, index) => ({ ...element, element_id: element.element_id ?? `botmux_turn_progress_${index}` })));
+    }
+    if (live && !hasPlan && showTools) {
+      const counts = buildActivityCountsElements(presentation.liveActivity?.counts, presentation.liveActivity?.thoughts, en);
+      if (counts.length) card.body.elements.push(...counts);
     }
     if (!terminal && stageText && latest) {
       card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_stage', text_size: 'notation', content: stageText });
