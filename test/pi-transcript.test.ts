@@ -996,4 +996,36 @@ describe('drainPiTranscript & readLatestPiRuntime: per-turn model propagation', 
     queue.ingest(drainPiTranscript(transcriptPath, 0).events);
     expect(queue.peek()[0]?.exactUserInputMatch).toBe(true);
   });
+
+  it('preserves a target initial.prompt.md block followed by another @file block verbatim', () => {
+    const promptPath = '/home/tester/.botmux/data/pi-initial-prompts/sess-multi/initial.prompt.md';
+    const otherPath = '/tmp/extra-context.txt';
+    // Exact Pi processFileArguments concatenation for two @file argv args:
+    // each block is `<file name="...">\n${content}\n</file>\n`.
+    const multiBlock =
+      `<file name="${promptPath}">\nfirst prompt body\n</file>\n`
+      + `<file name="${otherPath}">\nsecond file body\n</file>`;
+    expect(unwrapPiInitialPromptFileExpansion(multiBlock)).toBe(multiBlock);
+
+    const transcriptPath = writeTranscript([
+      sessionHeader(),
+      {
+        type: 'message',
+        id: 'u-multi',
+        timestamp: '2026-08-03T05:13:02.000Z',
+        message: { role: 'user', content: [{ type: 'text', text: multiBlock }] },
+      },
+    ]);
+    const drained = drainPiTranscript(transcriptPath, 0);
+    expect(drained.events).toHaveLength(1);
+    // The greedy capture must not leave a residual `</file>` / second `<file>` tag.
+    expect(drained.events[0]).toMatchObject({ kind: 'user', text: multiBlock });
+
+    // The logical Botmux prompt is only the initial-prompt body; the extra @file
+    // block makes whole-input equality fail, as it did before unwrapping.
+    const queue = new CodexBridgeQueue();
+    queue.mark('turn-multi', 'first prompt body', Date.parse('2026-08-03T05:13:01.500Z'));
+    queue.ingest(drained.events);
+    expect(queue.peek()[0]?.exactUserInputMatch).toBe(false);
+  });
 });

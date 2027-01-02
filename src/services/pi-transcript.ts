@@ -93,14 +93,23 @@ const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
  *  invocations are never altered. */
 const PI_INITIAL_PROMPT_FILE_EXPANSION_RE =
   /^<file name="((?:[^"]*[\\/])?pi-initial-prompts[\\/][^\\/"<>]+[\\/]initial\.prompt\.md)">\r?\n([\s\S]*)\r?\n<\/file>\r?\n?$/;
+/** Boundary between two concatenated `@file` blocks in Pi's expansion:
+ *  `</file>\n<file name="...">`. Pi appends one block per argv @file, so a
+ *  user-configured extra arg (e.g. CLI_EXTRA_ARGS) after the initial prompt
+ *  produces this boundary. */
+const PI_FILE_BLOCK_BOUNDARY_RE = /<\/file>\r?\n<file name=/;
 
 /** Unwrap Pi's `@file` argv expansion when it wraps Botmux's initial prompt
  *  file so `CodexBridgeQueue.exactlyMatchesUserInput` sees the original prompt
  *  body and publishes `turn_native_anchor`. Empty bodies fall back to the raw
- *  text so a user record is never silently dropped. */
+ *  text so a user record is never silently dropped. Multi-block expansions
+ *  (the target file followed by another @file) also fall back: the greedy body
+ *  capture would otherwise span every block and leave residual `<file>`
+ *  markup. */
 export function unwrapPiInitialPromptFileExpansion(text: string): string {
   const match = PI_INITIAL_PROMPT_FILE_EXPANSION_RE.exec(text);
   if (!match) return text;
+  if (PI_FILE_BLOCK_BOUNDARY_RE.test(match[2])) return text;
   const unwrapped = match[2].trim();
   return unwrapped.length > 0 ? unwrapped : text;
 }
