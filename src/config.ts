@@ -449,6 +449,10 @@ export const config = {
   // worker reads the same switch through isCrossPrincipalInterruptionEnabled so
   // both ends of the IPC agree. `BOTMUX_XPI_ENABLED` overrides for one process.
   get crossPrincipalInterruption(): boolean { return isCrossPrincipalInterruptionEnabled(); },
+  // Live getter: experimental switch gating recall-triggered Claude Code
+  // rewind (auto-rewind last turn / confirm card for earlier turns). Default
+  // OFF; queued-turn cancellation and manual /rewind are unaffected.
+  get recallRewind(): boolean { return readGlobalConfig().dashboard?.recallRewind === true; },
   // Live getter: whether to auto-bypass Codex's interactive hook-trust gate for
   // Codex-family plain-TUI launches. Re-read per spawn so a Settings toggle takes
   // effect on the next session without a daemon restart (existing panes keep their

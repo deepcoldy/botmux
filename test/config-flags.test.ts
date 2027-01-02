@@ -192,6 +192,23 @@ describe('persisted global dashboard config toggles', () => {
     });
   });
 
+  describe('recallRewind (default OFF)', () => {
+    it('is disabled by default and tracks live enable/disable changes', () => {
+      expect(config.recallRewind).toBe(false);
+      mergeDashboardConfig({ recallRewind: true });
+      expect(config.recallRewind).toBe(true);
+      expect(readGlobalConfig().dashboard?.recallRewind).toBe(true);
+      mergeDashboardConfig({ recallRewind: false });
+      expect(config.recallRewind).toBe(false);
+    });
+
+    it.each([{}, { recallRewind: 'true' }])('defaults OFF for an absent or invalid saved value: %j', (dashboard) => {
+      writeFileSync(globalConfigPath(), JSON.stringify({ dashboard }));
+      expect(config.recallRewind).toBe(false);
+      expect(readGlobalConfig().dashboard?.recallRewind).toBeUndefined();
+    });
+  });
+
   describe('reapOrphanTmuxServers (default OFF)', () => {
     it('is disabled by default and tracks live enable/disable changes', () => {
       expect(config.reapOrphanTmuxServers).toBe(false);

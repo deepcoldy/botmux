@@ -185,6 +185,7 @@ export interface ResolvedDashboardSettingsView {
   };
   noVisibleOutputHint: boolean;
   crossPrincipalInterruption: boolean;
+  recallRewind: boolean;
   /** Schedule delegation switches and host bot grants. */
   scheduleBotGrants?: {
     createEnabled: boolean;
@@ -464,6 +465,7 @@ export type ApplySettingsWriteError =
   | 'hostOverloadAlert_mixed_patch_unsupported'
   | 'invalid_noVisibleOutputHint'
   | 'invalid_crossPrincipalInterruption'
+  | 'invalid_recallRewind'
   | 'invalid_scheduleBotGrants'
   | 'invalid_scheduleBotGrants_createEnabled'
   | 'invalid_scheduleBotGrants_selfManageEnabled'
@@ -988,6 +990,13 @@ export async function applySettingsWrite(
       return { ok: false, error: 'invalid_crossPrincipalInterruption' };
     }
     patch.crossPrincipalInterruption = obj.crossPrincipalInterruption;
+  }
+
+  if ('recallRewind' in obj) {
+    if (typeof obj.recallRewind !== 'boolean') {
+      return { ok: false, error: 'invalid_recallRewind' };
+    }
+    patch.recallRewind = obj.recallRewind;
   }
 
   let codexNotifierChange: ValidatedBlockChange<CodexNotifierGlobalConfig> | undefined;

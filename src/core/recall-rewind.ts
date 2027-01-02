@@ -40,6 +40,9 @@ export interface RecallRewindDeps {
   sendRewindConfirmCard: (ds: DaemonSession, card: string) => Promise<unknown> | unknown;
   cancelQueuedTurn: (ds: DaemonSession, turnId: string) => Promise<QueuedWorkerTurnCancelStatus>;
   cancelDaemonQueuedTurn: (ds: DaemonSession, turnId: string) => Promise<boolean>;
+  /** Global experimental switch gating completed-turn rewind and its confirm
+   *  card. Queued-turn cancellation above stays enabled when this is off. */
+  isAutoRewindEnabled: () => boolean;
   executeRewind?: typeof executeClaudeRewind;
   getCliId?: (ds: DaemonSession) => string | undefined;
 }
@@ -249,6 +252,11 @@ export async function handleRecalledMessageForRewind(
         return { action: 'queued_cancelled', sessionId: ds.session.sessionId, turnId };
       }
     }
+  }
+
+  if (!deps.isAutoRewindEnabled()) {
+    logger.info(`[recall-rewind] auto rewind disabled; skipping recalled turn ${turnId.substring(0, 12)} in session ${ds.session.sessionId.substring(0, 8)}`);
+    return { action: 'ignored' };
   }
 
   if (!isClaudeRewindSupported(deps, ds)) return { action: 'ignored' };

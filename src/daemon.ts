@@ -45379,6 +45379,7 @@ async function onMessageRecalledForSessionRewind(input: RecallRewindInput): Prom
     sendNotice: (ds, text) => sessionReply(sessionAnchorId(ds), text, 'text', ds.larkAppId),
     sendRewindConfirmCard: (ds, card) => sessionReply(sessionAnchorId(ds), card, 'interactive', ds.larkAppId),
     cancelQueuedTurn: (ds, turnId) => cancelQueuedWorkerTurn(ds, turnId),
+    isAutoRewindEnabled: () => config.recallRewind,
     cancelDaemonQueuedTurn: async (ds, turnId) => cancelDaemonQueuedTurnForRecall(ds, turnId, {
       updateSession: session => sessionStore.updateSession(session),
       clearTombstonedActivationHeadForRelease: target => clearTombstonedActivationHeadForRelease(target),

@@ -95,6 +95,7 @@ function makeSettingsDeps(
     },
     noVisibleOutputHint: false,
     crossPrincipalInterruption: false,
+    recallRewind: false,
     vcMeetingAgent: { enabled: true },
     maintenance: storedMaintenance,
     localDevInstall: false,

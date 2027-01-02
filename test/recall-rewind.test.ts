@@ -110,6 +110,7 @@ function makeDeps(ds: DaemonSession, overrides: Partial<RecallRewindDeps> = {}):
   sendRewindConfirmCard: ReturnType<typeof vi.fn>;
   cancelQueuedTurn: ReturnType<typeof vi.fn>;
   cancelDaemonQueuedTurn: ReturnType<typeof vi.fn>;
+  isAutoRewindEnabled: ReturnType<typeof vi.fn>;
   executeRewind: ReturnType<typeof vi.fn>;
   canOperate: ReturnType<typeof vi.fn>;
 } {
@@ -121,6 +122,7 @@ function makeDeps(ds: DaemonSession, overrides: Partial<RecallRewindDeps> = {}):
     sendRewindConfirmCard: vi.fn(async () => {}),
     cancelQueuedTurn: vi.fn(async () => 'not_found' as const),
     cancelDaemonQueuedTurn: vi.fn(async () => false),
+    isAutoRewindEnabled: vi.fn(() => true),
     executeRewind: vi.fn(async () => ({
       ok: true as const,
       result: {
@@ -174,6 +176,35 @@ describe('recall → session rewind', () => {
     });
     expect(deps.sendNotice).toHaveBeenCalledTimes(1);
     expect(String(deps.sendNotice.mock.calls[0]![1])).toContain('/tmp/recall-backup.jsonl');
+  });
+
+  it('does not rewind or send a confirm card when the global recallRewind switch is off', async () => {
+    const ds = makeDs();
+    addRecordedTurn(ds, 'om_last', 'u-last');
+    const deps = makeDeps(ds, { isAutoRewindEnabled: vi.fn(() => false) });
+
+    const result = await handleRecalledMessageForRewind(recall('om_last'), deps);
+
+    expect(result).toEqual({ action: 'ignored' });
+    expect(deps.executeRewind).not.toHaveBeenCalled();
+    expect(deps.sendNotice).not.toHaveBeenCalled();
+    expect(deps.sendRewindConfirmCard).not.toHaveBeenCalled();
+  });
+
+  it('still cancels a queued turn when the global recallRewind switch is off', async () => {
+    const ds = makeDs();
+    stageSessionTurnInbound(dataDir, SESSION_ID, 'om_queued', {
+      via: 'lark', messageId: 'om_queued', text: 'queued', sender: { type: 'user', openId: OWNER },
+      placement: { kind: 'thread', rootMessageId: ROOT_ID },
+    });
+    const deps = makeDeps(ds, {
+      isAutoRewindEnabled: vi.fn(() => false),
+      cancelQueuedTurn: vi.fn(async () => 'queued_removed' as const),
+    });
+
+    const result = await handleRecalledMessageForRewind(recall('om_queued'), deps);
+
+    expect(result).toMatchObject({ action: 'queued_cancelled', turnId: 'om_queued' });
   });
 
   it('recalling an earlier turn (7 of 10) warns with confirm/cancel buttons instead of deleting later turns', async () => {
