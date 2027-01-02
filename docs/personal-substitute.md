@@ -241,3 +241,17 @@ Bot 长连接断线期间的提问，由插件收件（含 `auto`）时都不由
 - 配置通过现有 global-config 快照与 BotRegistry 热重载生效。回合已经冻结的 owner 身份若不再满足全局目标，会 fail-closed，不会悄悄换身份。
 - 历史 `nativeP2pEnabled`、拆分前缀与表情回执字段均可平滑读取和保存。平台模式仅以 `enabled` 与 `enableDm` 自动判断原生收件，历史 `nativeP2pEnabled: false` 不再要求用户寻找第二个开关；插件模式仍用该字段显式切换，省略时保持插件桥接。原生回合分别冻结「原生私聊来源」与最终出站通道，配置或群聊通道变化不会让旧回合改换身份或目的会话。
 - 读取旧 `config.json` 时，`dutyMode`、`ownerPresencePauseMinutes`、`explicitPrefixBypassesPresencePause`、`pauseCommand`、`resumeCommand`、`keywords`、`progressReminderSec`、`chatScope`、`chats`、`excludedChats` 与 `alwaysOnChats` 会被静默忽略，不影响启动；后续保存不再写回这些字段。
+
+## 与目标 Bot 共用飞书公开上下文（可选）
+
+在 Dashboard 的目标 Bot 配置中，找到「群内代答（以 Bot 身份）」，切换「与 AI 分身共享群聊和话题上下文」后保存。默认关闭，无需打开 Bot 身份代答。仅飞书内部群、平台代答和 Codex App 生效，已有群上下文策略优先。
+
+仅当目标 Bot 的 `codexAppPublicConversation` 为布尔值 `true` 时启用。旧实验变量 `BOTMUX_PUBLIC_CONVERSATION` 属于保留前缀，不作为授权依据。
+
+- 新提问附带此前最多 20 条群主时间线消息。话题内优先保留直接引用、原始提问和最近 30 条话题消息，群聊背景截到提问之前。长文本会节选。
+- 历史图片最多 3 张，单张最多 5 MiB，只用 Bot 权限下载。图片会作为附件进入模型输入。读取失败或超时仍处理当前提问。
+- 只取本群公开内容，跳过撤回、限人可见消息和其他话题。两边仍有独立的执行会话、工具权限和身份。不会从另一会话复制内部提示、个人画像或工具轨迹。
+
+![默认关闭](assets/public-conversation-off.png)
+
+![在窄屏深色模式下开启](assets/public-conversation-on.png)

@@ -1,3 +1,4 @@
+import { publicConversation, reusePublicConversation } from './im/lark/public-conversation.js';
 import { recoverInternalParentWakeActions } from './services/internal-parent-recovery.js';
 import { sessionContractPrimary } from './core/session-contract-primary.js';
 import {InternalTaskProgramPump} from './services/internal-task-program-pump.js';
@@ -35731,6 +35732,37 @@ async function notifyOrdinaryIngressFailure(ctx: RoutingContext, err: unknown): 
 
 export const __testOnly_notifyOrdinaryIngressFailure = notifyOrdinaryIngressFailure;
 
+async function readPublicConversation(data: any, ctx: RoutingContext, cliId: string | undefined,
+  prepared?: Awaited<ReturnType<typeof publicConversation>>) {
+  const { larkAppId: app, chatId: chat, messageId: id } = ctx;
+  const message = data?.message;
+  const empty = { body: '', images: [] };
+  if (!isCodexAppCliId(cliId) || ctx.dormantRawPassthroughReentry || ctx.chatType !== 'group' || ctx.personalBridgeInbound
+      || ctx.messageListener || ctx.crossChatThreadFollowUp || ctx.secretaryOrigin
+      || data?.sender?.sender_type !== 'user' || message?.chat_id !== chat || message.message_id !== id
+      || (ctx.substituteTrigger && !ctx.substituteTrigger.personalSubstitute)) return empty;
+  const enabled = () => {
+    const config = getBot(app).config;
+    if (config.assistantMode || normalizeBrand(config.brand) !== 'feishu'
+        || config.codexAppPublicConversation !== true
+        || groupContextReadPolicy(app, chat) !== 'normal') return false;
+    const personal = resolveEffectiveSubstituteMode(app)?.personalSubstitute;
+    return personal?.transport === 'platform' && personal.enableGroup !== false;
+  };
+  const allowed = async () => {
+    if (!enabled()) return false;
+    const facts = await getChatRoutingFacts(app, chat);
+    return facts.mode === 'group' && facts.external === false && enabled();
+  };
+  // Recheck the winning route before reusing history from a registration race.
+  if (prepared) return reusePublicConversation(prepared, allowed);
+  return publicConversation({
+    app, chat, id, bot: getBot(app).botOpenId, time: Number(message.create_time),
+    root: message.root_id || ctx.recoveredThreadRootId, recoveredRoot: ctx.recoveredThreadRootId,
+    thread: message.thread_id, parent: message.parent_id,
+  }, allowed);
+}
+
 async function prepareGroupBackground(data: any, ctx: RoutingContext): Promise<void> {
   if (ctx.personalBridgeInbound || ctx.chatType !== 'group' || preparedGroupContextRequests.has(ctx)
       || !getGroupContextSettings(ctx.larkAppId, ctx.chatId).enabled) return;
@@ -37248,11 +37280,14 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     : '';
   // 话题 hint 与空 @ 引导同样前置到 codex-app 结构化 sidecar lane（与 quote hint
   // 一致双 lane 下发），否则 codex-app（clean input）bot 走 sidecar 时会静默丢失。
-  const codexAppMessageContext = topicThreadContext + codexAppQuoteContext + bareMentionContext
+  const memory = isBareForceTopic || newTopicZeroInjection
+    ? { body: '', images: [] }
+    : await readPublicConversation(data, ctx, botCfg.cliId);
+  const codexAppMessageContext = memory.body + topicThreadContext + codexAppQuoteContext + bareMentionContext
     + (workflowGrillPrompt ?? '');
   const basePromptContent = newTopicZeroInjection
     ? zeroPromptTaskContent(content, larkAppId, parsed.rootId ?? parsed.messageId)
-    : topicThreadContext + codexAppQuoteContext + bareMentionContext + codexAppApplicationContext + bareSelfMentionPromptContent;
+    : memory.body + topicThreadContext + codexAppQuoteContext + bareMentionContext + codexAppApplicationContext + bareSelfMentionPromptContent;
   const promptContent = newTopicRefusalHint ? `${basePromptContent}\n\n${newTopicRefusalHint}` : basePromptContent;
 
   // Resolve sender identity for <sender> tag injection. The first call to
@@ -37561,7 +37596,8 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     pendingAcceptedInput: ctx.acceptedInput,
     pendingCodexAppApplicationContext: codexAppApplicationContext || undefined,
     pendingCodexAppMessageContext: codexAppMessageContext,
-    pendingAttachments: attachments.length > 0 ? attachments : undefined,
+    pendingAttachments: memory.images.length ? [...attachments, ...memory.images]
+      : attachments.length > 0 ? attachments : undefined,
     pendingAttachmentRefusals: refusals?.length ? refusals : undefined,
     pendingInlineMention: openingPostMention(parsed, larkAppId),
     pendingMentions: parsed.mentions,
@@ -37632,6 +37668,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
         queueAlreadyAppended: false,
         senderResolved: true,
         sender: newTopicSender,
+        publicHistory: memory,
         postParticipantMentions: newTopicPostAt,
         botSteerRequested: botSteerDirective.requested,
       });
@@ -39197,6 +39234,7 @@ function lookupForeignBotName(senderOpenId: string, larkAppId: string, senderUni
  * dedupe event is handed to the routing winner.
  */
 interface PreparedThreadReply {
+  publicHistory?: Awaited<ReturnType<typeof publicConversation>>;
   parsed: LarkMessage;
   resources: MessageResource[];
   attachments: LarkAttachment[];
@@ -39731,10 +39769,13 @@ async function handleThreadReplyAdmitted(
   prepared?: PreparedThreadReply,
   replay?: { parsed: LarkMessage; resources: MessageResource[]; botSteerRequested?: boolean },
   effortSessionIsCurrent?: () => boolean,
+  priorHistory?: PreparedThreadReply['publicHistory'],
 ): Promise<void> {
   const held = tryTakeoverIngress(data, ctx);
   if (held) return held;
-  const next = () => handleThreadReplyAdmittedInner(data, ctx, prepared, replay, effortSessionIsCurrent);
+  const next = () => priorHistory
+    ? handleThreadReplyAdmittedInner(data, ctx, prepared, replay, effortSessionIsCurrent, priorHistory)
+    : handleThreadReplyAdmittedInner(data, ctx, prepared, replay, effortSessionIsCurrent);
   return runProtectedHumanInboundRead(data, ctx, next);
 }
 
@@ -39744,6 +39785,7 @@ async function handleThreadReplyAdmittedInner(
   prepared?: PreparedThreadReply,
   replay?: { parsed: LarkMessage; resources: MessageResource[]; botSteerRequested?: boolean },
   effortSessionIsCurrent?: () => boolean,
+  priorHistory?: PreparedThreadReply['publicHistory'],
 ): Promise<void> {
   // As in new-topic admission, no saved workflow or other command side effect
   // may run before fresh bare-personal evidence has been accepted.
@@ -41296,6 +41338,17 @@ async function handleThreadReplyAdmittedInner(
     }
   }
 
+  const inboundAttachments = attachments;
+  let publicHistory: PreparedThreadReply['publicHistory'];
+  if (!zeroInjection && !crossChatOrigin && effectiveAppId === larkAppId) {
+    const config = getBot(larkAppId).config;
+    const cliId = ds ? ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? config.cliId
+      : mentionOpeningBotConfig(config, getOpeningSnapshot()).cliId;
+    publicHistory = await readPublicConversation(data, ctx, cliId, prepared?.publicHistory ?? priorHistory);
+    promptContent = publicHistory.body + promptContent;
+    codexAppMessageContext += publicHistory.body;
+    if (publicHistory.images.length) attachments = [...attachments, ...publicHistory.images];
+  }
   if (!crossChatFollowUpIsCurrent(ctx)) return;
   if (effortSessionIsCurrent && !effortSessionIsCurrent()) return;
   // Update last message time + last caller (used by `botmux send` to address
@@ -41862,7 +41915,7 @@ async function handleThreadReplyAdmittedInner(
     // can land us here.
     if (activeSessions.has(runtimeSessionKey)) {
       logger.info(`[${larkAppId}] Session already exists for ${scope}-scope ${anchor}, routing to canonical owner`);
-      await handleThreadReplyAdmitted(data, ctx);
+      await handleThreadReplyAdmitted(data, ctx, undefined, undefined, effortSessionIsCurrent, publicHistory);
       return;
     }
 
@@ -42109,7 +42162,8 @@ async function handleThreadReplyAdmittedInner(
         await handleThreadReplyAdmitted(data, ctx, {
           parsed,
           resources,
-          attachments,
+          attachments: inboundAttachments,
+          publicHistory,
           ...(downloadRefusals?.length ? { downloadRefusals } : {}),
           quotaChecked: true,
           queueAlreadyAppended: false,

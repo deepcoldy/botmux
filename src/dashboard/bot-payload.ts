@@ -497,6 +497,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     substituteTopicSessions: j?.substituteTopicSessions === true,
     codexAppSubstituteSteer: j?.codexAppSubstituteSteer === true,
     codexAppMixedSubstituteSteer: j?.codexAppMixedSubstituteSteer === true,
+    codexAppPublicConversation: j?.codexAppPublicConversation === true,
     feedback: j?.feedback && typeof j.feedback === 'object' ? j.feedback : null,
     oncallGroup: j?.oncallGroup && typeof j.oncallGroup === 'object' ? j.oncallGroup : null,
     steward: j?.steward && typeof j.steward === 'object' ? j.steward : null,

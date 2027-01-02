@@ -16,6 +16,13 @@ export function getBotSubstituteMode(larkAppId: string): SubstituteModeConfig | 
   }
 }
 
+function supportsPublicConversation(config: {
+  cliId?: unknown; provider?: unknown; brand?: unknown; apiOnly?: unknown;
+}): boolean {
+  return config.cliId === 'codex-app' && !config.apiOnly && config.brand !== 'lark'
+    && (config.provider === undefined || config.provider === 'lark' || config.provider === 'feishu');
+}
+
 export async function updateBotSubstituteMode(
   larkAppId: string,
   raw: unknown,
@@ -58,7 +65,13 @@ export async function updateBotSubstituteMode(
   const topicSessions = rec.substituteTopicSessions;
   const steer = rec.codexAppSubstituteSteer;
   const mixedSteer = rec.codexAppMixedSubstituteSteer;
+  const publicConversation = rec.codexAppPublicConversation;
+  if (publicConversation !== undefined && typeof publicConversation !== 'boolean') {
+    return { ok: false, reason: 'invalid_public_conversation' };
+  }
 
+  const canGrantAtRequest = supportsPublicConversation(bot.config);
+  let committedConsent: boolean | undefined;
   const r = await rmwBotEntry<SubstituteModeConfig | null>(larkAppId, (entry) => {
     // Legacy owner fields are read-only on the Dashboard route. Preserve the
     // latest values from the locked raw block when the request omits them, so a
@@ -86,12 +99,28 @@ export async function updateBotSubstituteMode(
     else if (steer === false) delete entry.codexAppSubstituteSteer;
     if (mixedSteer === true) entry.codexAppMixedSubstituteSteer = true;
     else if (mixedSteer === false) delete entry.codexAppMixedSubstituteSteer;
+    if (typeof publicConversation === 'boolean') {
+      // A stale editor must not preauthorize a later CLI or platform switch.
+      committedConsent = publicConversation && canGrantAtRequest && supportsPublicConversation(entry)
+        && supportsPublicConversation(getBot(larkAppId).config);
+      if (committedConsent) entry.codexAppPublicConversation = true;
+      else delete entry.codexAppPublicConversation;
+    }
     if (topicSessions !== undefined) {
       // 只持久化显式 true；false/其它值清掉，保持「等于默认值不写盘」。
       if (topicSessions === true) entry.substituteTopicSessions = true;
       else delete entry.substituteTopicSessions;
     }
     return { write: true, result: lockedNormalized ?? null };
+  }, {
+    // Publish consent at rename, in commit order. A re-registration during I/O
+    // may have replaced bot, and the coordinator can still fail after rename.
+    onCommitted: () => {
+      if (committedConsent !== undefined) {
+        const current = getBot(larkAppId).config;
+        current.codexAppPublicConversation = committedConsent && supportsPublicConversation(current);
+      }
+    },
   });
   if (!r.ok) return { ok: false, reason: r.reason };
   bot.config.substituteMode = r.result ?? undefined;

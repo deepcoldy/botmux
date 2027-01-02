@@ -3276,6 +3276,7 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   substituteTopicSessions?: boolean;
   codexAppSubstituteSteer?: boolean;
   codexAppMixedSubstituteSteer?: boolean;
+  codexAppPublicConversation?: boolean;
   /**
    * 飞书文档评论监听（/watch-comment；/subscribe-lark-doc 也复用）新绑定的默认触发范围：
    *   • 'mention-only'（或 undefined）— 仅评论里 @bot 才触发（默认，防噪声）
@@ -6692,6 +6693,7 @@ export function parseBotConfigsFromText(
       substituteTopicSessions: entry.substituteTopicSessions === true ? true : undefined,
       codexAppSubstituteSteer: entry.codexAppSubstituteSteer === true,
       codexAppMixedSubstituteSteer: entry.codexAppMixedSubstituteSteer === true,
+      codexAppPublicConversation: entry.codexAppPublicConversation === true,
       // 文档订阅默认触发范围。只 'all' 有意义；'mention-only'（默认）归一化为
       // undefined 让 bots.json 保持干净。
       docSubscribeDefaultMode: entry.docSubscribeDefaultMode === 'all' ? 'all' : undefined,

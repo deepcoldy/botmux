@@ -18700,6 +18700,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     substituteTopicSessions: (() => { try { return getBot(cachedLarkAppId).config.substituteTopicSessions === true; } catch { return false; } })(),
     codexAppSubstituteSteer: (() => { try { return getBot(cachedLarkAppId).config.codexAppSubstituteSteer === true; } catch { return false; } })(),
     codexAppMixedSubstituteSteer: (() => { try { return getBot(cachedLarkAppId).config.codexAppMixedSubstituteSteer === true; } catch { return false; } })(),
+    codexAppPublicConversation: (() => { try { return getBot(cachedLarkAppId).config.codexAppPublicConversation === true; } catch { return false; } })(),
     feedback: (() => { try { return getBot(cachedLarkAppId).config.feedback ?? null; } catch { return null; } })(),
     oncallGroup: (() => { try { return getBot(cachedLarkAppId).config.oncallGroup ?? null; } catch { return null; } })(),
     steward: (() => { try { return getBot(cachedLarkAppId).config.steward ?? null; } catch { return null; } })(),
@@ -19325,6 +19326,7 @@ ipcRoute('PUT', '/api/bot-substitute-mode', requireBoundBot(async (req, res) => 
     substituteTopicSessions: rec.substituteTopicSessions,
     codexAppSubstituteSteer: rec.codexAppSubstituteSteer,
     codexAppMixedSubstituteSteer: rec.codexAppMixedSubstituteSteer,
+    codexAppPublicConversation: rec.codexAppPublicConversation,
   });
   if (!r.ok) return jsonRes(res, 400, { ok: false, error: r.reason, resolution });
   jsonRes(res, 200, { ok: true, substituteMode: r.substituteMode, resolution });
@@ -23009,6 +23011,7 @@ ipcRoute('POST', '/api/bot-config/reload', requireBoundBot(async (_req, res) => 
     botCfg.substituteTopicSessions = latest.substituteTopicSessions;
     botCfg.codexAppSubstituteSteer = latest.codexAppSubstituteSteer;
     botCfg.codexAppMixedSubstituteSteer = latest.codexAppMixedSubstituteSteer;
+    botCfg.codexAppPublicConversation = latest.codexAppPublicConversation;
     botCfg.executionConcurrency = latest.executionConcurrency;
     botCfg.maxLiveWorkers = latest.maxLiveWorkers;
     botCfg.nativeOwnerSendEnabled = latest.nativeOwnerSendEnabled;

@@ -241,3 +241,17 @@ The model receives `How should we answer this?` without `/ai`. A prefix must be 
 - Existing global-config snapshots and BotRegistry hot reload apply changes without a restart. If a frozen owner turn no longer satisfies the global target, delivery fails closed rather than silently changing identity.
 - Historical `nativeP2pEnabled`, split prefixes, and reaction settings remain readable and writable. Platform mode uses only `enabled` and `enableDm` to activate native intake, so a historical `nativeP2pEnabled: false` no longer hides a second required switch. Plugin mode retains that field as an explicit switch; omission preserves plugin bridging. Each native turn freezes its intake source separately from its final owner-delivery channel, so later configuration or group-transport changes cannot change its identity or destination.
 - When reading an old `config.json`, `dutyMode`, `ownerPresencePauseMinutes`, `explicitPrefixBypassesPresencePause`, `pauseCommand`, `resumeCommand`, `keywords`, `progressReminderSec`, `chatScope`, `chats`, `excludedChats` and `alwaysOnChats` are ignored without blocking startup. Later saves do not write these fields back.
+
+## Public conversation context for the target bot (optional)
+
+In the target bot’s Dashboard settings, open **Group auto-reply (as Bot)**, toggle **Share group and topic context with the AI substitute**, and save. It defaults to off and does not require enabling auto-reply as the bot. It applies to Codex App in internal Feishu groups with platform delivery. Existing group context policies take precedence.
+
+Only the boolean `true` in the bot’s `codexAppPublicConversation` setting enables this feature. The experimental `BOTMUX_PUBLIC_CONVERSATION` variable uses a reserved prefix and cannot grant access.
+
+Both entry points use the direct quote, original question, up to 30 recent topic messages, and up to 20 main timeline messages before the question. Text may be shortened. Up to three historical images (5 MiB each) are downloaded with bot permissions and attached to the model input. The current request can proceed if history is unavailable.
+
+Recalled messages, restricted messages, and other topics are excluded. Execution sessions, tool access, and identities remain separate. The bot and substitute do not exchange private prompts, profiles, or tool traces.
+
+![Off by default](assets/public-conversation-off.png)
+
+![Enabled in dark mode on a narrow screen](assets/public-conversation-on.png)

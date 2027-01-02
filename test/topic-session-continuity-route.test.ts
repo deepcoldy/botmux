@@ -123,6 +123,11 @@ import { recordBridgeReplyMarker } from '../src/services/bridge-reply-marker.js'
 import { ensureCrossChatFollowThreadAtBinding } from '../src/services/cross-chat-follow-thread-store.js';
 import { resolveCrossChatFollowedThread } from '../src/services/cross-chat-thread-binding.js';
 
+import * as historyReader from '../src/im/lark/public-conversation.js';
+import * as substituteRuntime from '../src/core/personal-substitute-runtime.js';
+import * as entryAgent from '../src/im/lark/mention-entry-agent.js';
+import * as larkClient from '../src/im/lark/client.js';
+
 import { registerBot, getBot } from '../src/bot-registry.js';
 import { beginFinalOutputDelivery } from '../src/core/final-output-delivery-drain.js';
 import {
@@ -1331,5 +1336,96 @@ describe('a topic whose session a person rotated away (real route)', () => {
     expect(mocks.forkWorker).not.toHaveBeenCalled();
     expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
     expect((ds.worker as any).send).not.toHaveBeenCalled();
+  });
+});
+
+describe('public conversation at the model boundary', () => {
+  function enable() {
+    Object.assign(getBot(APP).config, { cliId: 'codex-app', codexAppPublicConversation: true });
+    vi.spyOn(substituteRuntime, 'resolveEffectiveSubstituteMode').mockReturnValue({
+      enabled: true, targets: [], personalSubstitute: { transport: 'platform' },
+    } as any);
+    vi.spyOn(larkClient, 'getChatRoutingFacts').mockResolvedValue({ mode: 'group', external: false } as any);
+    return vi.spyOn(historyReader, 'publicConversation').mockResolvedValue({
+      body: 'PUBLIC_HISTORY_MARKER\n', images: [{ type: 'image', name: 'history.jpg', path: mocks.dataDir + '/history.jpg' }],
+    });
+  }
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each(['new', 'thread'])('supplies history once in default legacy input (%s)', async route => {
+    const read = enable();
+    const { data, ctx } = event('continue', 'human');
+    await (route === 'new' ? handleNewTopic : handleThreadReply)(data, ctx);
+    expect(read).toHaveBeenCalledOnce();
+    expect(mocks.forkWorker.mock.calls[0]?.[1].content.match(/PUBLIC_HISTORY_MARKER/g)).toHaveLength(1);
+  });
+
+  it('leaves setup-only topic headers idle', async () => {
+    const read = enable();
+    const { data, ctx } = event('/t /repo ' + mocks.dataDir, 'human');
+    delete data.message.root_id;
+    delete data.message.thread_id;
+    ctx.anchor = ctx.messageId;
+    await handleNewTopic(data, ctx);
+    expect(read).not.toHaveBeenCalled();
+    expect(mocks.forkWorker.mock.calls[0]?.[1]).toBe('');
+  });
+
+  it('checks the selected entry CLI before reading', async () => {
+    const read = enable();
+    vi.spyOn(entryAgent, 'feishuMentionLaunchSnapshot').mockReturnValue({ cliId: 'qodercli' } as any);
+    const { data, ctx } = event('continue', 'human');
+    await handleThreadReply(data, ctx);
+    expect(read).not.toHaveBeenCalled();
+    expect(mocks.createSession).toHaveBeenCalledWith(CHAT, ROOT, expect.any(String), 'group', undefined,
+      expect.objectContaining({ cliLaunchSnapshot: { cliId: 'qodercli' } }));
+  });
+
+  it.each(['read', 'registration', 'revoked', 'read-timeout', 'registration-timeout'])('rechecks history when another owner wins (%s)', async timing => {
+    const read = enable();
+    const registerWinner = () => {
+      if (timing === 'revoked') getBot(APP).config.codexAppPublicConversation = false;
+      const session = { ...closedRow(), sessionId: 'winner', status: 'active', cliId: 'codex-app', closedAt: undefined };
+      activeSessions.set(sessionKey(ROOT, APP), {
+        session, worker: null, workerPort: null, workerToken: null, larkAppId: APP, chatId: CHAT,
+        chatType: 'group', scope: 'thread', spawnedAt: Date.now(), cliVersion: '1.0.0', lastMessageAt: Date.now(),
+        hasHistory: true, workingDir: mocks.dataDir,
+      } as unknown as DaemonSession);
+    };
+    if (timing.startsWith('read')) {
+      const original = read.getMockImplementation()!;
+      read.mockImplementationOnce(async (...args) => {
+        registerWinner();
+        return original(...args);
+      });
+    } else mocks.updateSession.mockImplementationOnce(registerWinner);
+    const { data, ctx } = event('continue', 'human');
+    const timeout = timing.endsWith('-timeout');
+    if (timeout) {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const started = Promise.withResolvers<void>();
+        vi.mocked(larkClient.getChatRoutingFacts).mockImplementationOnce(() => {
+          started.resolve();
+          return new Promise(() => {});
+        });
+        const reply = handleThreadReply(data, ctx);
+        await started.promise;
+        await vi.advanceTimersByTimeAsync(8000);
+        await reply;
+      } finally {
+        vi.useRealTimers();
+      }
+    } else await handleThreadReply(data, ctx);
+    expect(read).toHaveBeenCalledOnce();
+    expect(mocks.forkWorker.mock.calls[0]?.[0].session.sessionId).toBe('winner');
+    const content = mocks.forkWorker.mock.calls[0]?.[1].content;
+    if (timing === 'revoked' || timeout) {
+      expect(content).toContain('continue');
+      expect(content).not.toMatch(/PUBLIC_HISTORY_MARKER|history\.jpg/);
+      return;
+    }
+    expect(content.match(/PUBLIC_HISTORY_MARKER/g)).toHaveLength(1);
+    expect(content.match(/\/history\.jpg/g)).toHaveLength(1);
   });
 });

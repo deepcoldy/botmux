@@ -6951,6 +6951,8 @@ export const en: Record<keyof typeof zh, string> = {
   'botDefaults.substituteTopicSessionsHelp': 'When on, each new substitute question in a regular group opens its own Lark topic and execution session anchored at the triggering message; follow-ups in that topic return to the same session. Messages that directly @mention this bot keep the bot’s existing group routing. Off by default; when off, regular-group substitutes share the group session as before.',
   'botDefaults.codexAppSubstituteSteer': 'Combine follow-ups from the same sender (Codex App)',
   'botDefaults.codexAppSubstituteSteerHelp': 'Off by default. In the same session, follow-ups from one sender mentioning the same substitute target can join the active turn for a single answer. Session and group queue settings take priority.',
+  'botDefaults.codexAppPublicConversation': 'Share group and topic context with the AI substitute',
+  'botDefaults.codexAppPublicConversationHelp': 'Off by default. In internal Feishu groups with platform delivery, the bot and substitute can read recent public messages and images. Sessions, identities and permissions remain separate.',
   'botDefaults.codexAppMixedSubstituteSteer': 'Combine direct and substitute follow-ups',
   'botDefaults.codexAppMixedSubstituteSteerHelp': 'Off by default. Requires substitute follow-up merging. The same sender can alternate between mentioning this bot and one substitute target in a group session. Queue settings take priority.',
   'botDefaults.substituteIntentPlugin': 'Substitute intent classifier plugin',

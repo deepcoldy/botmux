@@ -6957,6 +6957,8 @@ export const zh = {
   'botDefaults.substituteTopicSessionsHelp': '开启后，普通群里新的替身问题以触发消息为锚点开独立话题和执行会话，同一话题的追问回到原会话；直接 @ 本机器人的消息仍走该 Bot 原有群路由。默认关闭，关闭时普通群替身沿用共享群会话。',
   'botDefaults.codexAppSubstituteSteer': '合并同一人的替身追问（Codex App）',
   'botDefaults.codexAppSubstituteSteerHelp': '默认关闭。开启后，同一提问人在同一会话连续 @ 同一位被替身人时，可将补充消息加入当前轮并统一回答。会话排队和群串行设置优先。',
+  'botDefaults.codexAppPublicConversation': '与 AI 分身共享群聊和话题上下文',
+  'botDefaults.codexAppPublicConversationHelp': '默认关闭。仅在飞书内部群启用平台代答时生效。Bot 和分身都可读取本群近期公开消息及图片，仍各自使用独立的会话、身份和权限。',
   'botDefaults.codexAppMixedSubstituteSteer': '允许助手与替身追问合并',
   'botDefaults.codexAppMixedSubstituteSteerHelp': '默认关闭。需先开启替身追问合并。同一人在同一群会话中可交替 @ 助手和同一位被替身人。换人或换目标时分开执行，排队设置优先。',
   'botDefaults.substituteIntentPlugin': '替身意图判定插件',

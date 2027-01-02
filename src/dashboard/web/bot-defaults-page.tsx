@@ -14735,6 +14735,7 @@ type SubstituteModeEditorBody = BotSubstituteMode & {
   substituteTopicSessions?: boolean;
   codexAppSubstituteSteer?: boolean;
   codexAppMixedSubstituteSteer?: boolean;
+  codexAppPublicConversation?: boolean;
   substituteIntentPlugin?: string;
 };
 
@@ -14763,6 +14764,7 @@ function substituteModeEditorSnapshot(body: SubstituteModeEditorBody): string {
     substituteTopicSessions: body.substituteTopicSessions === true,
     codexAppSubstituteSteer: body.codexAppSubstituteSteer === true,
     codexAppMixedSubstituteSteer: body.codexAppMixedSubstituteSteer === true,
+    codexAppPublicConversation: body.codexAppPublicConversation === true,
     substituteIntentPlugin: body.substituteIntentPlugin?.trim() ?? '',
   });
 }
@@ -14783,6 +14785,7 @@ function savedSubstituteModeEditorSnapshot(bot: BotDefaultsRow): string {
     substituteTopicSessions: bot.substituteTopicSessions === true,
     codexAppSubstituteSteer: bot.codexAppSubstituteSteer === true,
     codexAppMixedSubstituteSteer: bot.codexAppMixedSubstituteSteer === true,
+    codexAppPublicConversation: bot.codexAppPublicConversation === true,
     substituteIntentPlugin: bot.substituteIntentPlugin ?? '',
   });
 }
@@ -14813,6 +14816,10 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   const [topicSessions, setTopicSessions] = useState(props.bot.substituteTopicSessions === true);
   const [substituteSteer, setSubstituteSteer] = useState(props.bot.codexAppSubstituteSteer === true);
   const [mixedSteer, setMixedSteer] = useState(props.bot.codexAppMixedSubstituteSteer === true);
+  const supportsPublicConversation = providerOf(props.bot) === 'lark' && props.bot.brand !== 'lark'
+    && !props.bot.apiOnly && props.bot.cliId === 'codex-app';
+  const [publicConversationDraft, setPublicConversationDraft] = useState<boolean>();
+  const publicConversation = publicConversationDraft ?? (props.bot.codexAppPublicConversation === true);
   const [intentPlugin, setIntentPlugin] = useState<string>(props.bot.substituteIntentPlugin ?? '');
   const [intentPluginOptions, setIntentPluginOptions] = useState<Array<{ id: string; label: string; enabledForBot: boolean }>>([]);
   const [status, setStatus] = useState<StatusMessage>(null);
@@ -14953,6 +14960,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     setTopicSessions(props.bot.substituteTopicSessions === true);
     setSubstituteSteer(props.bot.codexAppSubstituteSteer === true);
     setMixedSteer(props.bot.codexAppMixedSubstituteSteer === true);
+    setPublicConversationDraft(undefined);
     setIntentPlugin(props.bot.substituteIntentPlugin ?? '');
     const targets = next?.targets ?? [];
     setTargetRows(targets.length ? targets.map(target => makeTargetDraft(target)) : [makeTargetDraft()]);
@@ -14977,7 +14985,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     }
     resetDraftFromProps();
   }, [props.bot.larkAppId, props.bot.substituteMode, props.bot.substituteTopicSessions,
-    props.bot.codexAppSubstituteSteer, props.bot.codexAppMixedSubstituteSteer, props.bot.substituteIntentPlugin]);
+    props.bot.codexAppSubstituteSteer, props.bot.codexAppMixedSubstituteSteer, props.bot.codexAppPublicConversation, props.bot.substituteIntentPlugin]);
 
   async function save(body: SubstituteModeEditorBody): Promise<void> {
     setBusy(true);
@@ -15044,10 +15052,14 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
             // that so the row never carries a defined false key.
             ? { codexAppMixedSubstituteSteer: body.codexAppMixedSubstituteSteer === true ? true : undefined }
             : {}),
+          ...(body.codexAppPublicConversation !== undefined
+            ? { codexAppPublicConversation: body.codexAppPublicConversation || undefined }
+            : {}),
           ...(body.substituteTopicSessions !== undefined
             ? { substituteTopicSessions: body.substituteTopicSessions === true ? true : undefined }
             : {}),
         };
+        if (body.codexAppPublicConversation !== undefined) setPublicConversationDraft(undefined);
         syncedAppId.current = props.bot.larkAppId;
         syncedSnapshot.current = savedSubstituteModeEditorSnapshot({ ...props.bot, ...savedPatch });
         setDraftConflict(false);
@@ -15091,6 +15103,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
       substituteTopicSessions: topicSessions,
       codexAppSubstituteSteer: substituteSteer,
       codexAppMixedSubstituteSteer: mixedSteer,
+      codexAppPublicConversation: publicConversation,
       substituteIntentPlugin: intentPlugin,
     };
   }
@@ -15111,7 +15124,10 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
       setStatus({ text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}` });
       return;
     }
-    void save(currentDraftBody());
+    const body = currentDraftBody();
+    // An unrelated edit must not restore consent revoked in another tab.
+    if (!supportsPublicConversation || publicConversationDraft === undefined) delete body.codexAppPublicConversation;
+    void save(body);
   }
 
   const disclosureOptions: DropdownFieldOption<'prefix' | 'none'>[] = [
@@ -15149,6 +15165,16 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
             {tr('botDefaults.substituteReplyAsOwnerGlobalLink')}
           </a>
         </p>
+      )}
+      {supportsPublicConversation && (
+        <ToggleRow
+          checked={publicConversation}
+          disabled={busy}
+          dataAction="toggle-public-conversation"
+          title={tr('botDefaults.codexAppPublicConversation')}
+          help={tr('botDefaults.codexAppPublicConversationHelp')}
+          onChange={checked => setPublicConversationDraft(checked === (props.bot.codexAppPublicConversation === true) ? undefined : checked)}
+        />
       )}
       <p className="bd-section-note" data-testid="substitute-guest-tool-policy">
         {tr('botDefaults.substituteGuestToolPolicyHelp')}{' '}

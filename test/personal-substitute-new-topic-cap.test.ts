@@ -80,6 +80,7 @@ const runNewTopic = loadDaemonFunctionUntil('handleNewTopicAdmittedInner', {
   noteInboundSenderUnionId: noop,
   handleDocumentAskTextReply: () => false,
   prepareGroupBackground: async () => {},
+  readPublicConversation: async () => ({ body: '', images: [] }),
   getBot: () => ({ config: { cliId: 'claude' }, botOpenId: 'ou_bot', botName: 'bot' }),
   createImgNumberer: () => (name: string) => name,
   resolveNonsupportMessage: async () => {},
