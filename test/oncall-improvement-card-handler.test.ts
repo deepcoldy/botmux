@@ -1,4 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { BotConfig } from '../src/bot-registry.js';
+import type { ImprovementProposal } from '../src/services/oncall-improvement/store.js';
 
 const runtime = {
   decideWithOutcome: vi.fn(),
@@ -6,13 +11,16 @@ const runtime = {
   refreshCard: vi.fn(async () => {}),
   confirmDashboardPair: vi.fn(),
 };
+let activeRuntime: any = runtime;
 vi.mock('../src/services/oncall-improvement/runtime.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/services/oncall-improvement/runtime.js')>();
-  return { ...actual, getOncallImprovementRuntime: vi.fn(() => runtime) };
+  return { ...actual, getOncallImprovementRuntime: vi.fn(() => activeRuntime) };
 });
 
 import { handleCardAction } from '../src/im/lark/card-handler.js';
 import { ONCALL_IMPROVEMENT_ACTION } from '../src/im/lark/oncall-improvement-card.js';
+import { createOncallImprovementRuntime } from '../src/services/oncall-improvement/runtime.js';
+import { ImprovementStore } from '../src/services/oncall-improvement/store.js';
 
 const deps = { activeSessions: new Map(), lastRepoScan: new Map() } as any;
 const event = (value: Record<string, unknown>) => ({
@@ -28,6 +36,7 @@ const event = (value: Record<string, unknown>) => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
+  activeRuntime = runtime;
 });
 
 describe('handleCardAction oncall improvement decisions', () => {
@@ -53,19 +62,102 @@ describe('handleCardAction oncall improvement decisions', () => {
     expect(runtime.refreshCard).not.toHaveBeenCalled();
   });
 
-  it('warns instead of reporting success when the proposal was already decided', async () => {
+  it('warns on an already-decided proposal but still refreshes the stale card', async () => {
     runtime.decideWithOutcome.mockReturnValue({ state: 'applied', changed: false });
     const result = await handleCardAction(event({ includeWikiNotes: true, selected: [] }), deps, 'cli_oncall');
     expect(result.toast.type).toBe('warning');
     expect(result.toast.content).not.toBe('已记录操作');
-    expect(result.afterAck).toBeUndefined();
     expect(runtime.processApplies).not.toHaveBeenCalled();
-    expect(runtime.refreshCard).not.toHaveBeenCalled();
+    expect(result.afterAck).toBeDefined();
+    await result.afterAck();
+    expect(runtime.refreshCard).toHaveBeenCalledWith('prop-1');
+    expect(runtime.processApplies).not.toHaveBeenCalled();
   });
 
   it('rejects a malformed selected value before calling runtime.decide', async () => {
     const result = await handleCardAction(event({ selected: 'all' }), deps, 'cli_oncall');
     expect(runtime.decideWithOutcome).not.toHaveBeenCalled();
     expect(result.toast.type).toBe('warning');
+  });
+});
+
+describe('handleCardAction stale card recovery with a real runtime', () => {
+  const appId = 'cli_oncall_recovery';
+  const owner = 'ou_owner';
+  let dataDir: string | undefined;
+  let stop: (() => void) | undefined;
+
+  afterEach(() => {
+    stop?.();
+    stop = undefined;
+    if (dataDir) rmSync(dataDir, { recursive: true, force: true });
+    dataDir = undefined;
+    activeRuntime = runtime;
+  });
+
+  it('refreshes the card on a repeated click after the first card update failed', async () => {
+    dataDir = mkdtempSync(join(tmpdir(), 'oncall-card-recovery-'));
+    const now = Date.now();
+    const bot = {
+      larkAppId: appId, larkAppSecret: 'fixture', brand: 'feishu', cliId: 'codex',
+      defaultOncall: { enabled: true, workingDir: dataDir, since: now - 3_600_000 },
+      oncallSelfImprovement: {
+        enabled: true, time: '00:30', timezone: 'UTC',
+        analyzer: { kind: 'isolated-cli' }, teamRole: true, skillPaths: [],
+      },
+    } as BotConfig;
+    const store = new ImprovementStore(dataDir, appId, () => now);
+    const refreshAttempts: string[] = [];
+    const updated: ImprovementProposal[] = [];
+    const real = createOncallImprovementRuntime(appId, dataDir, {
+      bot: () => bot, owner: () => owner, groups: () => [], sessions: () => [], now: () => now,
+      credential: async () => ({ readiness: { state: 'ready', checkedAt: now }, read: async () => ({ code: 0 }) }),
+      collect: async () => ({ coverage: { chatsRead: 0, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false }, evidence: [] }),
+      analyzer: () => ({ analyze: async () => '{"edits":[]}' }),
+      notify: async () => 'om_card_1',
+      refreshCard: async proposal => {
+        refreshAttempts.push(proposal.state);
+        if (refreshAttempts.length === 1) throw new Error('feishu update failed');
+        updated.push(proposal);
+      },
+    });
+    stop = () => real.stop();
+    activeRuntime = real;
+    real.configChanged();
+    const epoch = store.read().configEpoch;
+    store.transaction(state => {
+      store.addProposal(state, {
+        id: 'prop-real', version: 'v1', nonce: 'n1', epoch, owner, createdAt: now, state: 'pending',
+        coverage: { chatsRead: 0, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false },
+        evidence: [], notification: { state: 'sent', messageId: 'om_card_1' },
+        edits: [{
+          targetId: 'team-role', target: { kind: 'role', oldRole: 'old', oldMode: 'every', newMode: 'every' },
+          content: 'new', rationale: 'r', diff: 'd', evidenceIds: [],
+        }],
+      });
+      return { value: undefined };
+    });
+    const rejectEvent = {
+      operator: { open_id: owner },
+      context: { open_message_id: 'om_card_1' },
+      action: { value: { action: ONCALL_IMPROVEMENT_ACTION, proposalId: 'prop-real', version: 'v1', nonce: 'n1', decision: 'reject' } },
+    };
+    const processSpy = vi.spyOn(real, 'processApplies');
+
+    const first = await handleCardAction(rejectEvent, deps, appId);
+    expect(first.toast.type).toBe('info');
+    await first.afterAck();
+    expect(store.readProposal('prop-real')?.state).toBe('rejected');
+    expect(refreshAttempts).toEqual(['rejected']);
+    expect(updated).toHaveLength(0);
+
+    const second = await handleCardAction(rejectEvent, deps, appId);
+    expect(second.toast.type).toBe('warning');
+    expect(second.afterAck).toBeDefined();
+    await second.afterAck();
+    expect(store.readProposal('prop-real')?.state).toBe('rejected');
+    expect(refreshAttempts).toEqual(['rejected', 'rejected']);
+    expect(updated.map(proposal => proposal.state)).toEqual(['rejected']);
+    expect(processSpy).not.toHaveBeenCalled();
   });
 });

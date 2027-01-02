@@ -90,24 +90,52 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
     const preview = note.body.slice(0, 220);
     return `**${markdown(label)} · ${markdown(note.entity)}**\n${markdown(note.title)}\n${references.join(' · ')}\n${markdown(preview)}${note.body.length > preview.length ? '…' : ''}`;
   });
-  const wikiInboxStatusLine = wikiInbox && wikiInbox.status !== 'pending'
+  const wikiInboxStatusLine = wikiInbox
     ? (english
-        ? `Wiki inbox: ${wikiInbox.status} (${wikiInbox.notes.length} note(s))${wikiInbox.error ? ` · ${wikiInbox.error}` : ''}`
-        : `Wiki 收件箱：${wikiInbox.status}（${wikiInbox.notes.length} 条笔记）${wikiInbox.error ? ` · ${wikiInbox.error}` : ''}`)
+        ? `Wiki inbox: ${wikiInbox.status === 'pending' ? 'writing' : wikiInbox.status} (${wikiInbox.notes.length} note(s))${wikiInbox.error ? ` · ${wikiInbox.error}` : ''}`
+        : `Wiki 收件箱：${wikiInbox.status === 'pending' ? '写入中' : wikiInbox.status}（${wikiInbox.notes.length} 条笔记）${wikiInbox.error ? ` · ${wikiInbox.error}` : ''}`)
     : undefined;
   const wikiOnly = noteCount > 0 && proposal.edits.length === 0;
-  const wikiWritten = wikiInbox?.status === 'applied' || wikiInbox?.status === 'partial';
-  const stateLabel = state === 'applied'
-    ? (proposal.edits.length === 0 && noteCount > 0
-        ? (english ? 'Wiki notes applied' : 'Wiki 笔记已应用')
-        : appliedEdits.length === 0 && noteCount > 0
-          ? (english ? 'Wiki notes applied only (edits not applied)' : '仅应用了 Wiki 笔记（改动未应用）')
-          : appliedEdits.length > 0 && noteCount > 0
-            ? (proposal.includeWikiNotes === true && wikiWritten
-                ? (english ? 'Changes and wiki notes applied' : '改动和 Wiki 笔记已应用')
-                : (english ? 'Changes applied (wiki notes not written)' : '改动已应用（Wiki 笔记未写入）'))
-            : (english ? 'Changes applied' : '改动已应用'))
+  const wikiStatus = wikiInbox?.status;
+  const wikiNotesWritten = wikiInbox?.notes.length ?? 0;
+  // pending / missing inbox means the wiki write is still waiting (e.g. lock or
+  // authority confirmation), not that it failed or was skipped.
+  const wikiOutcome: 'none' | 'not_included' | 'applied' | 'partial' | 'pending' | 'duplicate' | 'not_written' =
+    noteCount === 0 ? 'none'
+      : proposal.includeWikiNotes !== true ? 'not_included'
+      : wikiStatus === 'applied' ? 'applied'
+      : wikiStatus === 'partial' ? 'partial'
+      : wikiStatus === 'skipped' && wikiInbox?.error === 'duplicate_fact' ? 'duplicate'
+      : wikiStatus === 'skipped' || wikiStatus === 'failed' ? 'not_written'
+      : 'pending';
+  const appliedHeadline = (() => {
+    if (proposal.edits.length === 0 && noteCount > 0) {
+      if (wikiOutcome === 'applied') return english ? 'Wiki notes applied' : 'Wiki 笔记已应用';
+      if (wikiOutcome === 'partial') return english ? `Wiki notes partially applied (${wikiNotesWritten}/${noteCount})` : `Wiki 笔记部分写入（${wikiNotesWritten}/${noteCount} 条）`;
+      if (wikiOutcome === 'duplicate') return english ? 'Wiki notes already exist; nothing new written' : 'Wiki 笔记已存在，未重复写入';
+      if (wikiOutcome === 'pending') return english ? 'Writing wiki notes…' : '正在写入 Wiki 笔记…';
+      return english ? 'Wiki notes not written' : 'Wiki 笔记未写入';
+    }
+    if (appliedEdits.length === 0 && noteCount > 0) {
+      if (wikiOutcome === 'applied') return english ? 'Wiki notes applied only (edits not applied)' : '仅应用了 Wiki 笔记（改动未应用）';
+      if (wikiOutcome === 'partial') return english ? `Wiki notes partially applied only (${wikiNotesWritten}/${noteCount}; edits not applied)` : `仅部分写入 Wiki 笔记（${wikiNotesWritten}/${noteCount} 条，改动未应用）`;
+      if (wikiOutcome === 'duplicate') return english ? 'Wiki notes already exist (edits not applied)' : 'Wiki 笔记已存在（改动未应用）';
+      if (wikiOutcome === 'pending') return english ? 'Writing wiki notes (edits not applied)…' : '正在写入 Wiki 笔记（改动未应用）…';
+      return english ? 'Edits not applied; wiki notes not written' : '改动未应用，Wiki 笔记未写入';
+    }
+    if (appliedEdits.length > 0 && noteCount > 0) {
+      if (wikiOutcome === 'applied') return english ? 'Changes and wiki notes applied' : '改动和 Wiki 笔记已应用';
+      if (wikiOutcome === 'partial') return english ? `Changes applied; wiki notes partially applied (${wikiNotesWritten}/${noteCount})` : `改动已应用，Wiki 笔记部分写入（${wikiNotesWritten}/${noteCount} 条）`;
+      if (wikiOutcome === 'duplicate') return english ? 'Changes applied; wiki notes already exist' : '改动已应用，Wiki 笔记已存在';
+      if (wikiOutcome === 'pending') return english ? 'Changes applied; writing wiki notes…' : '改动已应用，正在写入 Wiki 笔记…';
+      return english ? 'Changes applied (wiki notes not written)' : '改动已应用（Wiki 笔记未写入）';
+    }
+    return english ? 'Changes applied' : '改动已应用';
+  })();
+  const stateLabel = state === 'applied' ? appliedHeadline
+    : state === 'approved' ? (english ? 'Approved; waiting to apply' : '已批准，等待应用')
     : state === 'applying' ? (english ? 'Applying…' : '正在应用…')
+    : state === 'rolling_back' ? (english ? 'Rolling back…' : '正在回滚…')
     : state === 'rejected' ? (english ? 'Proposal rejected' : '提案已忽略')
     : state === 'conflict' ? (english ? 'Files changed. Review the Dashboard.' : '文件存在冲突，请在 Dashboard 查看。')
     : state === 'rolled_back'
