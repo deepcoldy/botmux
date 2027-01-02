@@ -567,6 +567,18 @@ async function heldNotSavedOutcome(openId: string, ctx: Ctx, generation: number)
   return { result: { state: 'not_saved' } };
 }
 
+/** Decision for a status readback whose generation was overtaken by a retry.
+ *  Must run while holding the challenge lock so publication cannot race the
+ *  check. Reuse the current generation's valid link; otherwise refuse to mint
+ *  another code. */
+function supersededReadbackOutcomeUnlocked(ctx: Ctx, currentGeneration: number): AttemptOutcome {
+  const current = readChallenge(ctx, Date.now());
+  if (current && (current.generation ?? 0) === currentGeneration && !notSavedInvalidates(ctx, current)) {
+    return { result: { state: 'link', authUrl: current.authUrl }, challenge: current };
+  }
+  return { result: { state: 'unavailable', detail: 'Meego login was superseded by a newer request.' } };
+}
+
 /** A newly observed save failure. The explicit `/login meego` retry may start
  * one fresh challenge after reporting the old failure; ordinary callers stay in
  * the hold. A marker write failure still leaves the process-local hold in place. */
@@ -579,11 +591,7 @@ async function freshNotSavedOutcome(openId: string, ctx: Ctx, token: string, gen
     if (generation !== currentGeneration) {
       // A retry overtook the status read. Minting another link here could
       // win the retry's publication race or waste a third code.
-      const current = readChallenge(ctx, Date.now());
-      if (current && (current.generation ?? 0) === currentGeneration && !notSavedInvalidates(ctx, current)) {
-        return { result: { state: 'link', authUrl: current.authUrl }, challenge: current };
-      }
-      return { result: { state: 'unavailable', detail: 'Meego login was superseded by a newer request.' } };
+      return supersededReadbackOutcomeUnlocked(ctx, currentGeneration);
     }
     if (retryNotSaved && allowRetryBegin) {
       forgetNotSavedUnlocked(ctx, token);
@@ -666,6 +674,13 @@ async function attempt(openId: string, ctx: Ctx, now: number, retryNotSaved: boo
   if (status === 'authorized') return { result: { state: 'ready' }, readyGeneration: statusGeneration };
   if (status === 'unavailable') return { result: { state: 'unavailable', detail: 'Meego status could not be read; retry shortly.' } };
   if (!retryNotSaved && recentlyNotSaved(ctx, Date.now())) return { result: { state: 'not_saved' } };
+  // The status read can outlive a retry's generation advance. Verify under the
+  // challenge lock before paying for another `login --begin`.
+  const superseded = withChallengeLock(ctx, (): AttemptOutcome | null => {
+    const currentGeneration = readRetryGeneration(ctx);
+    return statusGeneration === currentGeneration ? null : supersededReadbackOutcomeUnlocked(ctx, currentGeneration);
+  });
+  if (superseded) return superseded;
   const begun = await begin(ctx, now);
   // Another daemon can publish the failed generation while our provider begin
   // is in flight. Do not return a challenge from that same or an older generation.

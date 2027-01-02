@@ -286,6 +286,30 @@ describe('Meego not-saved evidence across daemons', () => {
     else expect(delayed).toEqual(fresh);
   });
 
+  it.each(['publishing', 'published'])('does not start a third login after a delayed missing status read without a challenge (retry %s)', { timeout: 30_000 }, async phase => {
+    expect((await requestInNewDaemon()).state).toBe('link');
+    rmSync(join(meegoHomeFor(OPEN_ID), '.botmux-meego-challenge'));
+    writeFileSync(join(dir, 'hold-status'), '1');
+    const old = requestInNewDaemon();
+    await waitForProvider('status');
+
+    // The old request has no challenge and is reading status before its begin.
+    // Let an explicit retry advance the generation during that read.
+    if (phase === 'publishing') writeFileSync(join(dir, 'hold-begin'), '1');
+    const retry = requestInNewDaemon(true);
+    if (phase === 'publishing') await waitForProvider('begin');
+    else await retry;
+    rmSync(join(dir, 'hold-status'));
+    const delayed = await old;
+    rmSync(join(dir, 'hold-begin'), { force: true });
+    const fresh = await retry;
+    expect(fresh.state).toBe('link');
+    expect(fresh.authUrl).toContain('code=2');
+    expect(readFileSync(join(dir, 'begins'), 'utf8')).toHaveLength(2);
+    if (phase === 'publishing') expect(delayed.state).toBe('unavailable');
+    else expect(delayed).toEqual(fresh);
+  });
+
   it.each(['superseded', 'not_saved', 'late_authorized'])('rejects an obsolete foreground readback (%s)', { timeout: 30_000 }, async mode => {
     expect((await requestInNewDaemon()).state).toBe('link');
     writeFileSync(join(dir, 'first-result'), 'success');
