@@ -5,7 +5,7 @@ import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.
 import type { TurnSendKind } from './turn-send-ledger.js';
 import type { LarkAttachment, LarkMessage } from '../types.js';
 import { safeScrubAndTruncate } from './insight/scrub.js';
-import { cleanEvidenceText } from './oncall-improvement/evidence-text.js';
+import { cleanEvidenceText } from './insight/evidence-text.js';
 
 export interface SessionTurnInbound {
   messageId: string;

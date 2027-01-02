@@ -11,7 +11,7 @@ import { IMPROVEMENT_ANALYZER_INPUT_LIMIT, REVIEW_ENVELOPE_BYTES, improvementEvi
 import type { Session } from '../../types.js';
 import type { SessionTurnReply } from '../session-turns.js';
 import { sha256, type EvidenceRef, type ImprovementCoverage } from './store.js';
-import { cleanEvidenceText, evidenceText } from './evidence-text.js';
+import { cleanEvidenceText, evidenceText } from '../insight/evidence-text.js';
 
 export { evidenceText };
 

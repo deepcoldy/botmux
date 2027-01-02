@@ -10,7 +10,7 @@ import { parseClaudeInsight } from './claude-span-reader.js';
 import { parseCodexInsight } from './codex-span-reader.js';
 import { parseQoderInsight } from './qoder-span-reader.js';
 import { FULL_PROMPT_MAX } from './prompt.js';
-import { cleanEvidenceText } from '../oncall-improvement/evidence-text.js';
+import { cleanEvidenceText } from './evidence-text.js';
 import { safeErrorMessage, toSafeSpan } from './redact.js';
 import type {
   AgentSay,

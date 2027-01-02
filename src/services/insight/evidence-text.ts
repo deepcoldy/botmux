@@ -1,9 +1,9 @@
-import { scrubSecrets } from '../insight/scrub.js';
+import { scrubSecrets } from './scrub.js';
 
 /** Normalize raw message/reply text into the bounded evidence form shared by
- *  the collector and turn-store reply reader. Keeping this in one place lets
- *  the reader reject blank/markup-only replies before its SQL LIMIT while the
- *  collector applies the exact same cleanup again before spending budget. */
+ *  the collector, insight projection, and turn-store reply reader. Keeping
+ *  this in one place lets callers reject blank/markup-only content before
+ *  spending budget. */
 export function cleanEvidenceText(raw: string): string {
   const cleaned = raw
     .replace(/<attachments\b[^>]*>[\s\S]*?<\/attachments>/gi, '')
