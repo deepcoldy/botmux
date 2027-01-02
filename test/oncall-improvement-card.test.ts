@@ -2,7 +2,12 @@ import { improvementCoverageGapReason } from '../src/services/oncall-improvement
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 import { currentBotCliFailureMessages } from '../src/services/oncall-improvement/cli-diagnostics.js';
 import { describe, expect, it } from 'vitest';
-import { buildOncallImprovementEmptyCard, buildOncallImprovementFailureCard } from '../src/im/lark/oncall-improvement-card.js';
+import {
+  buildOncallImprovementCard,
+  buildOncallImprovementEmptyCard,
+  buildOncallImprovementFailureCard,
+} from '../src/im/lark/oncall-improvement-card.js';
+import type { ImprovementProposal } from '../src/services/oncall-improvement/store.js';
 
 it('sends isolated analyzer failures with a settings link and no configuration action', () => {
   const dashboardUrl = 'https://dashboard.example.test/#/bot-defaults?bot=cli_fixture&section=oncall-self-improve';
@@ -91,5 +96,75 @@ describe('buildOncallImprovementStartedCard', () => {
     expect(card.elements.flatMap((el: { actions?: Array<{ url?: string }> }) => el.actions ?? []).map((a: { url?: string }) => a.url)).toEqual([url]);
     const bare = JSON.parse(buildOncallImprovementStartedCard(false));
     expect(bare.elements.some((el: { tag: string }) => el.tag === 'action')).toBe(false);
+  });
+});
+
+describe('mixed proposal terminal states', () => {
+  const mixed = {
+    id: 'prop-mixed', version: 'v1', nonce: 'n1', epoch: 1, owner: 'ou_owner', createdAt: 1,
+    state: 'pending',
+    coverage: { chatsRead: 1, chatsSkipped: [], sessionsRead: 1, sessionsSkipped: 0, truncated: false },
+    evidence: [],
+    notification: { state: 'sent', messageId: 'om_card' },
+    edits: [{
+      targetId: 'team-role',
+      target: { kind: 'role', oldRole: 'old', oldMode: 'every', newMode: 'every' },
+      content: 'new role', rationale: 'ROLERATIONALE', diff: 'ROLEDIFF', evidenceIds: [],
+    }],
+    wikiNotes: [{
+      entity: 'order-service', title: 'Note title', kind: 'decision',
+      body: 'NOTEBODY', confidence: 'high', evidenceIds: [],
+    }],
+  } as unknown as ImprovementProposal;
+  const appliedWiki = { status: 'applied' as const, notes: [{ digest: 'd1', filename: 'f1.md', entity: 'order-service', title: 'Note title' }] };
+  const text = (proposal: ImprovementProposal, english: boolean) => buildOncallImprovementCard(proposal, english);
+
+  it('lists the wiki-only decision between edits-only and edits+wiki', () => {
+    for (const [english, expected] of [
+      [false, ['仅应用改动', '仅应用 Wiki 笔记', '应用改动和 Wiki 笔记', '忽略']],
+      [true, ['Approve edits only', 'Approve wiki notes only', 'Approve edits + wiki notes', 'Reject']],
+    ] as const) {
+      const card = JSON.parse(text(mixed, english));
+      const labels = card.elements.flatMap((el: { actions?: Array<{ text?: { content?: string } }> }) => el.actions ?? [])
+        .map((button: { text?: { content?: string } }) => button.text?.content);
+      expect(labels).toEqual(expected);
+    }
+  });
+
+  it('hides unapplied edits and marks the state when only wiki notes were applied', () => {
+    const proposal = { ...mixed, state: 'applied' as const, selected: [], includeWikiNotes: true, wikiInbox: appliedWiki };
+    const zh = text(proposal, false);
+    expect(zh).not.toContain('ROLERATIONALE');
+    expect(zh).not.toContain('ROLEDIFF');
+    expect(zh).toContain('NOTEBODY');
+    expect(zh).toContain('仅应用了 Wiki 笔记（改动未应用）');
+    expect(zh).toContain('共 0 项改动、1 条 Wiki 收件箱笔记。另有 1 项改动未应用。');
+    const en = text(proposal, true);
+    expect(en).not.toContain('ROLERATIONALE');
+    expect(en).toContain('Wiki notes applied only (edits not applied)');
+    expect(en).toContain('0 change(s) and 1 wiki inbox note(s). 1 change(s) were not applied.');
+  });
+
+  it('keeps selected edits visible and distinguishes edits-only, edits+wiki, and pure wiki-only applied states', () => {
+    const editsOnly = text({
+      ...mixed, state: 'applied', includeWikiNotes: false,
+      wikiInbox: { status: 'skipped', notes: [], error: 'wiki_notes_not_included' },
+    }, false);
+    expect(editsOnly).toContain('ROLERATIONALE');
+    expect(editsOnly).toContain('改动已应用（Wiki 笔记未写入）');
+    expect(editsOnly).toContain('共 1 项改动、1 条 Wiki 收件箱笔记。');
+    expect(editsOnly).not.toContain('另有');
+
+    const both = text({ ...mixed, state: 'applied', selected: ['team-role'], includeWikiNotes: true, wikiInbox: appliedWiki }, true);
+    expect(both).toContain('ROLERATIONALE');
+    expect(both).toContain('Changes and wiki notes applied');
+    expect(both).not.toContain('were not applied');
+
+    const partial = text({ ...mixed, state: 'applied', selected: [], includeWikiNotes: true, wikiInbox: appliedWiki }, false);
+    expect(partial).not.toContain('ROLERATIONALE');
+
+    const pureWiki = text({ ...mixed, edits: [], state: 'applied', selected: [], includeWikiNotes: true, wikiInbox: appliedWiki }, false);
+    expect(pureWiki).toContain('Wiki 笔记已应用');
+    expect(pureWiki).not.toContain('改动未应用');
   });
 });

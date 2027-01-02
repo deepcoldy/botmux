@@ -2966,12 +2966,16 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     }
     const parsed = parseOncallImprovementDecision(value);
     if (!parsed) return refused;
-    const result = runtime.decide({ id: parsed.proposalId, version: parsed.version, owner: operatorOpenId,
+    const outcome = runtime.decideWithOutcome({ id: parsed.proposalId, version: parsed.version, owner: operatorOpenId,
       decision: parsed.decision,
       ...(parsed.includeWikiNotes !== undefined ? { includeWikiNotes: parsed.includeWikiNotes } : {}),
       ...(parsed.selected !== undefined ? { selected: parsed.selected } : {}),
       card: { nonce: value.nonce, messageId: cardMessageId } });
+    const result = outcome.state;
     if (result === 'invalid_proposal' || result === 'superseded') return refused;
+    if (result === 'invalid_targets') {
+      return { toast: { type: 'warning', content: english ? 'Card is out of date; refresh and retry' : '卡片已过期，请刷新后重试' } };
+    }
     if (result === 'wiki_notes_confirmation_required') {
       return {
         toast: {
@@ -2981,6 +2985,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
             : '请在 Dashboard 查看完整 Wiki 笔记 Markdown 后再批准',
         },
       };
+    }
+    if (!outcome.changed) {
+      return { toast: { type: 'warning', content: english ? 'This proposal was already handled' : '提案已处理，无需重复操作' } };
     }
     return {
       toast: { type: 'info', content: english ? 'Decision recorded' : '已记录操作' },

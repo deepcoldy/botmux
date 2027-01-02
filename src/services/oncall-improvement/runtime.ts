@@ -1059,43 +1059,48 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     return started;
   }
 
-  function decide(input: { id: string; version: string; owner: string; decision: 'approve' | 'reject';
-    selected?: string[]; includeWikiNotes?: boolean; card?: { nonce: string; messageId: string } }): string {
+  function decideWithOutcome(input: { id: string; version: string; owner: string; decision: 'approve' | 'reject';
+    selected?: string[]; includeWikiNotes?: boolean; card?: { nonce: string; messageId: string } }): { state: string; changed: boolean } {
     reconcile();
-    return store.transaction(state => {
+    return store.transaction<{ state: string; changed: boolean }>(state => {
       const proposal = state.proposals.find(p => p.id === input.id);
       if (!proposal || proposal.version !== input.version || proposal.owner !== input.owner || deps.owner() !== input.owner
         || (input.card && (input.card.nonce !== proposal.nonce || input.card.messageId !== proposal.notification.messageId))) {
-        return { value: 'invalid_proposal', changed: false };
+        return { value: { state: 'invalid_proposal', changed: false }, changed: false };
       }
-      if (proposal.state !== 'pending') return { value: proposal.state, changed: false };
-      if (!valid(proposal.epoch, proposal.owner)) return { value: 'superseded', changed: false };
+      if (proposal.state !== 'pending') return { value: { state: proposal.state, changed: false }, changed: false };
+      if (!valid(proposal.epoch, proposal.owner)) return { value: { state: 'superseded', changed: false }, changed: false };
       if (input.includeWikiNotes !== undefined && typeof input.includeWikiNotes !== 'boolean') {
-        return { value: 'invalid_targets', changed: false };
+        return { value: { state: 'invalid_targets', changed: false }, changed: false };
       }
       const hasWikiNotes = proposal.hasWikiNotes === true;
       const includeWikiNotes = input.decision === 'approve' && hasWikiNotes && input.includeWikiNotes === true;
       if (input.selected && !input.selected.every(id => proposal.targetIds.includes(id))) {
-        return { value: 'invalid_targets', changed: false };
+        return { value: { state: 'invalid_targets', changed: false }, changed: false };
       }
       const effectiveEditCount = input.selected ? input.selected.length : proposal.targetIds.length;
       if (input.decision === 'approve') {
         if (hasWikiNotes && effectiveEditCount === 0 && !includeWikiNotes) {
-          return { value: 'wiki_notes_confirmation_required', changed: false };
+          return { value: { state: 'wiki_notes_confirmation_required', changed: false }, changed: false };
         }
         if (input.selected && !input.selected.length && !includeWikiNotes) {
-          return { value: 'invalid_targets', changed: false };
+          return { value: { state: 'invalid_targets', changed: false }, changed: false };
         }
       } else if (input.selected && !input.selected.length && !hasWikiNotes) {
-        return { value: 'invalid_targets', changed: false };
+        return { value: { state: 'invalid_targets', changed: false }, changed: false };
       }
       if (input.selected) proposal.selected = [...new Set(input.selected)];
       if (input.decision === 'approve' && hasWikiNotes) {
         proposal.includeWikiNotes = includeWikiNotes;
       }
       proposal.state = input.decision === 'approve' ? 'approved' : 'rejected';
-      return { value: proposal.state };
+      return { value: { state: proposal.state, changed: true } };
     });
+  }
+
+  function decide(input: { id: string; version: string; owner: string; decision: 'approve' | 'reject';
+    selected?: string[]; includeWikiNotes?: boolean; card?: { nonce: string; messageId: string } }): string {
+    return decideWithOutcome(input).state;
   }
 
   let publishingSkills = false;
@@ -1304,6 +1309,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       return paired?.browser === browser && paired.owner === owner && deps.owner() === owner && paired.until > deps.now();
     },
     decide,
+    decideWithOutcome,
     processApplies,
     retryResultDelivery,
     refreshCard,

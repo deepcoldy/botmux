@@ -2026,11 +2026,17 @@ it('renders full wikiNotes with truncation badge and rollback notice, supports d
   expect(root.findAllByProps({ 'data-oncall-wiki-truncated': true })).toHaveLength(1);
   expect(root.findAllByProps({ 'data-oncall-wiki-rollback-notice': true }).length).toBeGreaterThan(0);
 
-  // Feishu preview card for mixed proposal aligns with real card: "Apply edits only" + Reject + Dashboard Wiki hint.
+  // Feishu preview card for mixed proposal mirrors the real four actions and updated Wiki help.
   const mixedPreviewActions = collectText(root.findByProps({ className: 'oncall-v2-preview-actions' }).children).join(' ');
   expect(mixedPreviewActions).toContain(t('botDefaults.oncallV2ApplyChangesOnly'));
+  expect(mixedPreviewActions).toContain(t('botDefaults.oncallV2ApplyWikiNotesOnly'));
+  expect(mixedPreviewActions).toContain(t('botDefaults.oncallV2ApplyChangesAndWiki'));
   expect(mixedPreviewActions).toContain(t('botDefaults.oncallV2Reject'));
   expect(mixedPreviewActions).not.toContain(t('botDefaults.oncallV2ApplyAll'));
+  expect(mixedPreviewActions.indexOf(t('botDefaults.oncallV2ApplyChangesOnly')))
+    .toBeLessThan(mixedPreviewActions.indexOf(t('botDefaults.oncallV2ApplyWikiNotesOnly')));
+  expect(mixedPreviewActions.indexOf(t('botDefaults.oncallV2ApplyWikiNotesOnly')))
+    .toBeLessThan(mixedPreviewActions.indexOf(t('botDefaults.oncallV2ApplyChangesAndWiki')));
   const mixedFeishuAside = collectText(root.findByProps({ className: 'oncall-v2-feishu' }).children).join(' ');
   expect(mixedFeishuAside).toContain(t('botDefaults.oncallV2FeishuHelpWithWiki'));
   expect(mixedFeishuAside).toContain(t('botDefaults.oncallV2FeishuTotalWithWiki', { edits: 1, notes: 2 }));
@@ -2076,7 +2082,7 @@ it('renders full wikiNotes with truncation badge and rollback notice, supports d
   });
   const woRoot = mounted!.root;
   const woPreviewActions = collectText(woRoot.findByProps({ className: 'oncall-v2-preview-actions' }).children).join(' ');
-  expect(woPreviewActions).toContain(t('botDefaults.oncallV2FeishuViewFullMarkdown'));
+  expect(woPreviewActions).toContain(t('botDefaults.oncallV2ApplyWikiNotes'));
   expect(woPreviewActions).toContain(t('botDefaults.oncallV2Reject'));
   expect(woPreviewActions).not.toContain(t('botDefaults.oncallV2ApplyAll'));
   expect(woPreviewActions).not.toContain(t('botDefaults.oncallV2ApplyChangesOnly'));

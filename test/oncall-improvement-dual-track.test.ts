@@ -827,6 +827,8 @@ describe('Oncall self-improvement dual-track wiki inbox routing', () => {
       // Omitting includeWikiNotes on mixed proposal approves edits only (includeWikiNotes === false).
       expect(rt.decide({ id: 'p-rt-mixed', version: 'vm1', owner, decision: 'approve', selected: ['team-role'] })).toBe('approved');
       expect(store.readProposal('p-rt-mixed')?.includeWikiNotes).toBe(false);
+      expect(rt.decideWithOutcome({ id: 'p-rt-mixed', version: 'vm1', owner, decision: 'approve', selected: ['team-role'] }))
+        .toEqual({ state: 'approved', changed: false });
       // Mixed proposal with selected: [] and includeWikiNotes omitted is rejected.
       expect(rt.decide({ id: 'p-rt-mixed-2', version: 'vm2', owner, decision: 'approve', selected: [] })).toBe('wiki_notes_confirmation_required');
       // Mixed proposal with selected: [] and includeWikiNotes: true approves wiki-only!

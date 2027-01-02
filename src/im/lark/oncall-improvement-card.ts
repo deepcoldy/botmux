@@ -57,7 +57,18 @@ export function droppedEditsSummary(dropped: ImprovementProposal['dropped'], eng
 export function buildOncallImprovementCard(proposal: ImprovementProposal, english: boolean, dashboardUrl?: string): string {
   const v = proposal.coverage;
   const refs = new Map(proposal.evidence.map(ref => [ref.id, ref]));
-  const items = proposal.edits.map(edit => {
+  const state = proposal.state;
+  const wikiInbox = proposal.wikiInbox;
+  const noteCount = proposal.wikiNotes?.length ?? 0;
+  // Terminal cards only show edits that were actually selected for applying;
+  // a Wiki-only approval stores selected: [] and leaves role/skill files untouched.
+  const applied = state === 'applied' || state === 'applying';
+  const selectedIds = proposal.selected;
+  const appliedEdits = applied && selectedIds
+    ? proposal.edits.filter(edit => selectedIds.includes(edit.targetId))
+    : proposal.edits;
+  const unappliedEditCount = proposal.edits.length - appliedEdits.length;
+  const items = appliedEdits.map(edit => {
     const label = edit.target.kind === 'role' ? (english ? 'Default role' : '默认角色') : basename(dirname(edit.target.path)) + '/SKILL.md';
     const references = edit.evidenceIds.map(id => {
       const ref = refs.get(id);
@@ -79,16 +90,24 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
     const preview = note.body.slice(0, 220);
     return `**${markdown(label)} · ${markdown(note.entity)}**\n${markdown(note.title)}\n${references.join(' · ')}\n${markdown(preview)}${note.body.length > preview.length ? '…' : ''}`;
   });
-  const noteCount = proposal.wikiNotes?.length ?? 0;
-  const wikiInbox = proposal.wikiInbox;
   const wikiInboxStatusLine = wikiInbox && wikiInbox.status !== 'pending'
     ? (english
         ? `Wiki inbox: ${wikiInbox.status} (${wikiInbox.notes.length} note(s))${wikiInbox.error ? ` · ${wikiInbox.error}` : ''}`
         : `Wiki 收件箱：${wikiInbox.status}（${wikiInbox.notes.length} 条笔记）${wikiInbox.error ? ` · ${wikiInbox.error}` : ''}`)
     : undefined;
   const wikiOnly = noteCount > 0 && proposal.edits.length === 0;
-  const state = proposal.state;
-  const stateLabel = state === 'applied' ? (english ? 'Changes applied' : '改动已应用')
+  const wikiWritten = wikiInbox?.status === 'applied' || wikiInbox?.status === 'partial';
+  const stateLabel = state === 'applied'
+    ? (proposal.edits.length === 0 && noteCount > 0
+        ? (english ? 'Wiki notes applied' : 'Wiki 笔记已应用')
+        : appliedEdits.length === 0 && noteCount > 0
+          ? (english ? 'Wiki notes applied only (edits not applied)' : '仅应用了 Wiki 笔记（改动未应用）')
+          : appliedEdits.length > 0 && noteCount > 0
+            ? (proposal.includeWikiNotes === true && wikiWritten
+                ? (english ? 'Changes and wiki notes applied' : '改动和 Wiki 笔记已应用')
+                : (english ? 'Changes applied (wiki notes not written)' : '改动已应用（Wiki 笔记未写入）'))
+            : (english ? 'Changes applied' : '改动已应用'))
+    : state === 'applying' ? (english ? 'Applying…' : '正在应用…')
     : state === 'rejected' ? (english ? 'Proposal rejected' : '提案已忽略')
     : state === 'conflict' ? (english ? 'Files changed. Review the Dashboard.' : '文件存在冲突，请在 Dashboard 查看。')
     : state === 'rolled_back'
@@ -131,11 +150,11 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
         ? [{ tag: 'div', text: { tag: 'plain_text', content: droppedEditsSummary(proposal.dropped, english)! } }] : []),
       { tag: 'div', text: { tag: 'plain_text', content: noteCount > 0
         ? (english
-            ? `${proposal.edits.length} change(s) and ${noteCount} wiki inbox note(s). This card shows summary previews only; view the full Markdown in Dashboard (Bot Defaults). Wiki inbox/ notes are not deleted automatically on rollback.`
-            : `共 ${proposal.edits.length} 项改动、${noteCount} 条 Wiki 收件箱笔记。飞书卡片仅显示摘要预览，完整 Markdown 可在 Dashboard（Bot 配置页）查看。Wiki inbox/ 笔记不会随回滚自动删除。`)
+            ? `${appliedEdits.length} change(s) and ${noteCount} wiki inbox note(s).${unappliedEditCount > 0 ? ` ${unappliedEditCount} change(s) were not applied.` : ''} This card shows summary previews only; view the full Markdown in Dashboard (Bot Defaults). Wiki inbox/ notes are not deleted automatically on rollback.`
+            : `共 ${appliedEdits.length} 项改动、${noteCount} 条 Wiki 收件箱笔记。${unappliedEditCount > 0 ? `另有 ${unappliedEditCount} 项改动未应用。` : ''}飞书卡片仅显示摘要预览，完整 Markdown 可在 Dashboard（Bot 配置页）查看。Wiki inbox/ 笔记不会随回滚自动删除。`)
         : (english
-            ? `${proposal.edits.length} change(s). Full diff and rollback in Bot Defaults.`
-            : `共 ${proposal.edits.length} 项改动。可在 Bot 配置页查看完整差异并回滚。`) } },
+            ? `${appliedEdits.length} change(s).${unappliedEditCount > 0 ? ` ${unappliedEditCount} change(s) were not applied.` : ''} Full diff and rollback in Bot Defaults.`
+            : `共 ${appliedEdits.length} 项改动。${unappliedEditCount > 0 ? `另有 ${unappliedEditCount} 项改动未应用。` : ''}可在 Bot 配置页查看完整差异并回滚。`) } },
       ...(dashboardUrl ? [{ tag: 'action', actions: [{
         tag: 'button', type: 'default', url: dashboardUrl,
         text: { tag: 'plain_text', content: noteCount > 0
