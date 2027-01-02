@@ -438,6 +438,50 @@ describe('personal substitute status reactions via private Bot user token', () =
     expect(silent.ops).toEqual([]);
   });
 
+  describe('unanswered', () => {
+    const ds = (messageIds: string[] = [message]) => ({
+      larkAppId: app, chatId: chat,
+      session: {
+        sessionId: 'session', substitutePersonalBridge: true,
+        replyTargets: Object.fromEntries(messageIds.map(id => [id, { substituteOwnerPolicy: policyFor(id) }])),
+      },
+    }) as unknown as DaemonSession;
+    const policyFor = (messageId: string): SubstituteOwnerTurnPolicy => ({
+      ...nativeGroupPolicy,
+      personalBridge: { ...nativeGroupPolicy.personalBridge!, source: { ...nativeGroupPolicy.personalBridge!.source!, messageId } },
+    });
+
+    it.each([true, false])('lists accepted turns until they are answered or ended (reactions shown: %s)', async enabled => {
+      const { state } = fixture({ reactionConfig: { enabled, processingEmoji: 'Get', doneEmoji: 'DONE' } });
+      const session = ds(['om_1', 'om_2', 'om_3']);
+      for (const id of ['om_1', 'om_2', 'om_3']) state.begin(app, chat, id, policyFor(id), 'session');
+      state.begin(app, chat, 'om_elsewhere', policyFor('om_elsewhere'), 'other session');
+      expect(state.unanswered(session)).toEqual(['om_1', 'om_2', 'om_3']);
+      state.delivered(app, chat, policyFor('om_1'));
+      state.endWorkerTurn(session, 'om_2');
+      expect(state.unanswered(session)).toEqual(['om_3']);
+      expect(['om_1', 'om_2', 'om_3'].map(id => state.isAnswered(session, id))).toEqual([true, false, false]);
+    });
+
+    it('leaves out a turn whose answer is on its way', () => {
+      const f = fixture({ policy: policyFor(message) });
+      f.begin();
+      const finish = f.state.beginWorkerDelivery(ds(), message);
+      expect(f.state.unanswered(ds())).toEqual([]);
+      finish();
+    });
+
+    it('learns a turn accepted before this daemon from its CLI, but not one that already ended', () => {
+      const f = fixture({ policy: policyFor(message) });
+      f.state.track(ds(), message);
+      expect(f.state.unanswered(ds())).toEqual([message]);
+      f.end();
+      f.state.track(ds(), message);
+      expect(f.state.unanswered(ds())).toEqual([]);
+      expect(f.ops).toEqual([]);
+    });
+  });
+
   it('freezes per-turn reaction config from policy.personalReaction across live config changes', async () => {
     let live: ResolvedPersonalSubstituteReactionConfig = {
       enabled: true, processingEmoji: 'OnIt', doneEmoji: 'THUMBSUP',

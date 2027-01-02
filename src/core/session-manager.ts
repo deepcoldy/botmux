@@ -59,6 +59,8 @@ import {
 } from '../im/lark/lark-errors.js';
 import { logger } from '../utils/logger.js';
 import { isNonHumanLarkSender } from '../utils/lark-sender.js';
+import { personalSubstituteStillAnswers } from './personal-substitute-runtime.js';
+import { giveUpUnstartedQuestions, reportQuestionsLostOnRestart } from './personal-substitute-start-failure.js';
 import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
 import { preparedOwner } from './codex-app-reboot-recovery.js';
 import { restorePreparedCodexAppWorker, forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, withWorkerSpawnRetry, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
@@ -4984,6 +4986,13 @@ function retrySessionWorkerSpawn<T>(
   });
 }
 
+/** See worker-pool's own check for queued starts. */
+function askerMayTalk(ds: DaemonSession, asker: Pick<TrustedCaller, 'requestUserOpenId' | 'requestUserUnionId'>): boolean {
+  return ds.session.substitutePersonalBridge
+    ? personalSubstituteStillAnswers(ds.larkAppId, { openId: asker.requestUserOpenId, unionId: asker.requestUserUnionId }, ds.chatType)
+    : canTalk(ds.larkAppId, ds.chatId, asker.requestUserOpenId, undefined, asker.requestUserUnionId, ds.chatType);
+}
+
 /**
  * Re-fork the given restored sessions to re-attach their surviving panes, but
  * staggered to avoid a thundering-herd CPU/IO spike when many sessions survive a
@@ -5016,6 +5025,8 @@ export async function staggeredRecoveryFork(
         `[${ds.session.sessionId.substring(0, 8)}] Recovery fork failed; retained for later retry: `
         + `${err instanceof Error ? err.message : String(err)}`,
       );
+      // Nobody in the chat of a bridged substitute can send the question again.
+      if (ds.session.substitutePersonalBridge) giveUpUnstartedQuestions(ds, err);
       continue;
     }
     if (++spawnedInBatch >= batchSize) {
@@ -6427,6 +6438,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
       // of scope here. (A cap-suspended `suspendedColdResume` row is naturally
       // covered by this same keep-for-lazy-cold-resume path.)
       logger.info(`[${tag}] ${backendType} backing session "${backendName}" is missing — keeping active for lazy cold-resume (transcript is still resumable)`);
+      reportQuestionsLostOnRestart(ds);
       continue;
     }
     if (probe === 'unknown') {
@@ -6550,14 +6562,14 @@ async function restoreActiveSessionsBeforeCapacityReady(
       if (owner && (missingBackend.has(ds) || liveBackendReattach.has(ds))) {
         if (!stillOwnsRestoreRegistration(ds) || ds.worker) return;
         try {
-          const caller = restorePreparedCodexAppWorker(ds, owner, liveBackendReattach.has(ds), caller =>
-            canTalk(ds.larkAppId, ds.chatId, caller.requestUserOpenId, undefined, caller.requestUserUnionId, ds.chatType));
+          const caller = restorePreparedCodexAppWorker(ds, owner, liveBackendReattach.has(ds), caller => askerMayTalk(ds, caller));
           if (caller) {
             await retrySessionWorkerSpawn(ds, () => forkWorker(ds, '', { resume: true, trustedCaller: caller }, { memoryNoticeAudience: 'owner-only' }), () => stillOwnsRestoreRegistration(ds));
             return;
           }
         } catch (error) {
           logger.warn('Prepared Codex App recovery failed for ' + ds.session.sessionId + ': ' + error);
+          if (ds.session.substitutePersonalBridge) throw error;
           return;
         }
       }
@@ -6579,8 +6591,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
         const candidate = deploymentContinuationCandidate(ds.session);
         if (candidate && !recoverExactNonCodex) {
           const caller = candidate.caller;
-          if (!canTalk(ds.larkAppId, ds.chatId, caller.requestUserOpenId, undefined,
-            caller.requestUserUnionId, ds.chatType)) return;
+          if (!askerMayTalk(ds, caller)) return;
           const claimed = claimDeploymentContinuation(ds.session, candidate,
             previous => sessionStore.updateDeploymentContinuation(ds.session, previous));
           if (!claimed) return;

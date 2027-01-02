@@ -1619,6 +1619,8 @@ export interface Session {
   /** Authenticated personal-bridge origin. Bot chat metadata and message
    * reactions are unavailable when the selected Bot is not in the chat. */
   substitutePersonalBridge?: true;
+  /** Its latest questions whose owner was told they went unanswered. */
+  substituteToldTurnIds?: string[];
   /** At least one admitted turn came from direct user-token group polling.
    * Durable independently of bounded per-turn replyTargets eviction. */
   nativeGroupSubstitute?: true;
@@ -4514,6 +4516,9 @@ export type WorkerToDaemonBase =
    *  re-queued to this one. The daemon shows it only on a backend-outage
    *  status card (the outcome of the turn the outage cut). */
   | { type: 'inflight_requeued'; count: number; message: string }
+  /** Turns the worker neither runs nor answers any more: their CLI died on them and its
+   *  successor was not given them again, or they waited for a worker too long. */
+  | { type: 'turns_abandoned'; turnIds: string[] }
   /** A launch actually injected the previously gated option. It resolves older
    * pending notices without producing a user-visible notification of its own. */
   | { type: 'cli_launch_notice_resolved'; turnId?: string; dispatchAttempt?: number; launchEpoch?: number;

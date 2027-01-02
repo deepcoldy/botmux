@@ -8,6 +8,7 @@ import type { TaskContinuationSourceRegistry } from '../src/core/task-continuati
 import {
   UNSENT_INPUT_MAX_AGE_MS,
   appendUnsentInputs,
+  discardUnsentInputs,
   isUnsentInputReplayable,
   saveUnsentInputs,
   settleTakenUnsentInputs,
@@ -85,6 +86,16 @@ describe('unsent input journal', () => {
     expect(takeUnsentInputs(path, { nowMs: UNSENT_INPUT_MAX_AGE_MS + 3_000 })).toEqual({
       inputs: [], expired: [], unconfirmed: [recent],
     });
+  });
+
+  it('discarding gives up both what is saved and what an earlier taker never settled', () => {
+    const path = join(dir, 'h.unsent.json');
+    saveUnsentInputs(path, [{ content: 'taken', turnId: 'om_taken' }], 1_000);
+    takeUnsentInputs(path, { nowMs: 2_000 });
+    saveUnsentInputs(path, [{ content: 'saved', turnId: 'om_saved' }, { content: 'unnamed' }], 3_000);
+    expect(discardUnsentInputs(path)).toEqual(['om_taken', 'om_saved']);
+    expect(takeUnsentInputs(path, { nowMs: 4_000 })).toEqual({ inputs: [], expired: [], unconfirmed: [] });
+    expect(discardUnsentInputs(path)).toEqual([]);
   });
 
   it('nothing to save removes an older file; a damaged file yields nothing', () => {
@@ -176,6 +187,19 @@ it('compacts 341 legacy scheduled inputs at worker restore and never resurrects 
   const afterCrash = takeUnsentInputs(path);
   expect(afterCrash).toEqual({ inputs: [], expired: [], unconfirmed: [inputs[340]] });
   expect(takeUnsentInputs(path)).toEqual({ inputs: [], expired: [], unconfirmed: [] });
+});
+
+it.each(['too old', 'possibly delivered already'])('names the turns it does not take back from its predecessor: %s', why => {
+  const path = join(dir, `abandoned-${why.length}.unsent.json`);
+  saveUnsentInputs(path, [{ turnId: 'om_lost', content: 'question' }], 0);
+  if (why !== 'too old') takeUnsentInputs(path, { nowMs: 1 });
+  const abandoned: unknown[] = [];
+  const scope = { sessionId: 's', restoredUnsentInputs: new Set(), unsentInputJournalPath: () => path,
+    takeUnsentInputs: (from: string) => takeUnsentInputs(from, { nowMs: why === 'too old' ? 30 * 86_400_000 : 2 }),
+    removeTakenUnsentInputs, settleTakenUnsentInputs, log: () => {}, send: () => {}, t: (x: string) => x,
+    reportAbandonedTurns: (turnIds: unknown[]) => abandoned.push(...turnIds) };
+  expect(loadWorkerFunction<any>('takeUnsentInputsFromPredecessor', scope)({ cliId: 'claude-code' })).toEqual([]);
+  expect(abandoned).toEqual(['om_lost']);
 });
 
 describe('trustedCaller.taskContinuation unsent journal recovery (#5261)', () => {

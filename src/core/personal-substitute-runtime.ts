@@ -97,6 +97,18 @@ export function resolveEffectiveSubstituteMode(larkAppId: string): EffectiveSubs
   return composeEffectiveSubstituteMode(larkAppId, bot.substituteMode, readGlobalConfig().personalSubstitute, bot);
 }
 
+/** Whether the substitute would still take a question it accepted earlier and has
+ * not started: nobody turned it off or excluded the asker in the meantime. */
+export function personalSubstituteStillAnswers(
+  larkAppId: string,
+  asker: { openId?: string; unionId?: string },
+  chatType: 'group' | 'p2p' | undefined,
+): boolean {
+  const config = resolveEffectiveSubstituteMode(larkAppId)?.personalSubstitute;
+  if (!config || (chatType === 'p2p' ? config.enableDm : config.enableGroup) === false) return false;
+  return !config.ignoredSenderOpenIds?.some(id => id === asker.openId || id === asker.unionId);
+}
+
 export interface PersonalSubstituteSenderIdentity {
   openId?: string;
   userId?: string;

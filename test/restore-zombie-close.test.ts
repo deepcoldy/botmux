@@ -68,7 +68,15 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
   deleteFrozenCards: vi.fn(),
 }));
 
+vi.mock('../src/core/personal-substitute-runtime.js', async () => ({
+  ...await vi.importActual<any>('../src/core/personal-substitute-runtime.js'),
+  personalSubstituteStillAnswers: vi.fn(),
+}));
 vi.mock('../src/core/worker-pool.js', () => ({
+  restorePreparedCodexAppWorker: vi.fn(),
+  discardUnstartedTurns: vi.fn(() => ['om_waiting']),
+  reconcileQueuedActivationOnWorkerDetach: vi.fn(),
+  SubstituteCliStoppedError: class extends Error {},
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   forkWorker: vi.fn(),
   // Restore forks go through the spawn-retry seam; tests mock forkWorker itself,
@@ -296,6 +304,7 @@ import {
   markReadonlyTaskContinuationInterruptedByRestart,
   forkAdoptWorker,
   forkWorker,
+  restorePreparedCodexAppWorker,
   setActiveSessionSafe,
 } from '../src/core/worker-pool.js';
 import { announceSessionRow } from '../src/core/session-activity.js';
@@ -304,6 +313,9 @@ import * as sessionStore from '../src/services/session-store.js';
 import { sessionKey } from '../src/core/types.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { logger } from '../src/utils/logger.js';
+import { canTalk } from '../src/im/lark/event-dispatcher.js';
+import { personalSubstituteStillAnswers } from '../src/core/personal-substitute-runtime.js';
+import { setSubstituteUnansweredReporter } from '../src/core/personal-substitute-start-failure.js';
 import { mutatePersistedSessionRow } from './helpers/session-store-disk.js';
 
 beforeEach(() => {
@@ -2473,6 +2485,36 @@ describe('restoreActiveSessions — deployment interrupted Codex turn', () => {
     const second = new Map<string, DaemonSession>(); wp.registry = second;
     await restoreActiveSessions(second);
     expect(forkWorker).not.toHaveBeenCalled();
+  });
+  it.each([
+    ['a bridged substitute', true, true], ['a bridged substitute turned off meanwhile', true, false], ['any other session', undefined, true],
+  ] as const)('resumes for a person outside the Bot roster only for a substitute that still answers them: %s', async (_name, bridged, answers) => {
+    const row = checkpoint(); probe.result = 'missing';
+    vi.mocked(personalSubstituteStillAnswers).mockReturnValueOnce(answers);
+    if (bridged) { row.substitutePersonalBridge = true; sessionStore.updateSession(row); }
+    const active = new Map<string, DaemonSession>(); wp.registry = active;
+    vi.mocked(forkWorker).mockClear();
+    vi.mocked(canTalk).mockReturnValue(false);
+    await restoreActiveSessions(active);
+    vi.mocked(canTalk).mockReset().mockReturnValue(true);
+    vi.mocked(personalSubstituteStillAnswers).mockReset();
+    expect(vi.mocked(forkWorker).mock.calls.length).toBe(bridged && answers ? 1 : 0);
+  });
+  it.each([true, undefined])('a prepared Codex App turn that cannot be woken: only a bridged substitute gives up what waits behind it (%s)', async bridged => {
+    bot.cliId = 'codex-app';
+    const row = makeActivePersistentSession('om_prepared');
+    Object.assign(row, { cliId: 'codex-app', cliSessionId: 'native-original', workerGeneration: 4, substitutePersonalBridge: bridged,
+      codexAppDispatchLedger: [{ state: 'prepared', dispatchId: 'd', turnId: 'om_task' }] });
+    sessionStore.updateSession(row);
+    probe.result = 'missing';
+    vi.mocked(restorePreparedCodexAppWorker).mockImplementationOnce(() => { throw new Error('thread is gone'); });
+    const told: string[] = [];
+    setSubstituteUnansweredReporter(question => { told.push(question.messageId); });
+    const active = new Map<string, DaemonSession>(); wp.registry = active;
+    await restoreActiveSessions(active);
+    setSubstituteUnansweredReporter(undefined);
+    expect(vi.mocked(restorePreparedCodexAppWorker)).toHaveBeenCalled();
+    expect(told).toEqual(bridged ? ['om_waiting'] : []);
   });
   it.each(['rejected', 'pre-ipc-error', 'post-ipc-error'] as const)('fences restore outcome %s', async outcome => {
     const row = checkpoint(); probe.result = 'missing';

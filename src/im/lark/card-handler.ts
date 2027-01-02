@@ -217,6 +217,7 @@ import { sendableCardLink } from './local-address-context.js';
 import type { ProjectInfo } from '../../services/project-scanner.js';
 import { createRepoWorktree, isValidBranchName, readWorktreeCurrentBranch, removeRepoWorktree, restoreDeletedWorktree, dirSuffixForBranch, pushWorktreeBranch, worktreeTargetPath } from '../../services/git-worktree.js';
 import { repinSessionWorkingDir } from '../../core/session-cwd.js';
+import { reportUnstartedQuestions } from '../../core/personal-substitute-start-failure.js';
 import { answerRestartWithoutWorkingDir, missingStartDir, reclaimUnstartedOpening, recoveryCardForm, workingDirRecoveryPending } from '../../core/working-dir-recovery.js';
 import { withCodexAppContext } from '../../utils/codex-app-context.js';
 import { configWriteFailureText, createSlashGroup, handleCommand, resolveBotDisabledPassthroughCommands, slashGroupReceiptText } from '../../core/command-handler.js';
@@ -263,7 +264,7 @@ import { busyCloseRefreshToast } from './close-busy-confirm.js';
 import { setSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
 import { resolveEffectiveSubstituteMode } from '../../core/personal-substitute-runtime.js';
 import { blocksAdoptRestart, cardAdoptMode, isSharedAdoptSession } from '../../core/shared-adopt.js';
-import { cancelQueuedWorkerTurn } from '../../core/worker-pool.js';
+import { cancelQueuedWorkerTurn, discardUnstartedTurns, unstartedTurnIds } from '../../core/worker-pool.js';
 import { codexAppFollowUpModeState } from '../../core/trusted-session-controller.js';
 import { GUEST_APPROVAL_ACTION } from './guest-approval-card.js';
 
@@ -1947,7 +1948,10 @@ export async function runAutoWorktreeCommit(deps: {
   targetSubdir?: string;
   prepareTurn?: (ds: DaemonSession, turnId: string) => Promise<void> | undefined;
 }): Promise<void> {
-  const { ds, anchor, larkAppId, baseDir, title, prompt, operatorOpenId, activeSessions, notify, prepareTurn, force, worktreePath, branch, reuseExisting, targetSubdir } = deps;
+  const { ds, anchor, larkAppId, baseDir, title, prompt, operatorOpenId, activeSessions, prepareTurn, force, worktreePath, branch, reuseExisting, targetSubdir } = deps;
+  // A substitute whose Bot is not in the chat cannot post there.
+  const unattended = ds.session.substitutePersonalBridge === true;
+  const notify = unattended ? () => undefined : deps.notify;
   ds.worktreeCreating = true;
   // #4961: decide the audience privacy posture ONCE for this commit. Group/topic
   // chats are public regardless of the operator; a private chat keeps raw
@@ -2097,7 +2101,7 @@ export async function runAutoWorktreeCommit(deps: {
       ds.session.autoWorktreeFallbackDir = baseDir;
       sessionStore.updateSession(ds.session);
     }
-    await runDetachedBotTurnAdmission(larkAppId, () => commitRepoSelection(
+    const committed = await runDetachedBotTurnAdmission(larkAppId, () => commitRepoSelection(
       {
         ds, rootId: anchor, larkAppId, operatorOpenId, activeSessions,
         // Never reached under suppressConfirmReply for a pendingRepo session.
@@ -2108,7 +2112,27 @@ export async function runAutoWorktreeCommit(deps: {
       pathBasename(targetDir),
       { suppressConfirmReply: true },
     ));
+    if (unattended && !committed && ds.pendingRepo) throw new Error('CLI start was refused');
   } catch (e) {
+    if (unattended && ds.pendingRepo && ds.session.status === 'active') {
+      // Nobody in that chat can pick another directory. Waiting here would
+      // swallow every later question, so close the session: the next question
+      // starts over with a worktree of its own.
+      logger.error(`[${tag(ds)}] auto-worktree start failed, session closed: ${e instanceof Error ? e.message : String(e)}`);
+      // Once closed, these never run again, whether or not clearing them was saved.
+      const unstarted = unstartedTurnIds(ds);
+      discardUnstartedTurns(ds);
+      ds.pendingRepo = false;
+      const key = activeSessionKey(ds);
+      if (activeSessions.get(key) === ds) activeSessions.delete(key);
+      try { sessionStore.closeSession(ds.session.sessionId); } catch { /* already closed */ }
+      publishClosedSessionPatch(
+        ds.session.sessionId,
+        ds.session.closedAt ? Date.parse(ds.session.closedAt) : undefined,
+      );
+      reportUnstartedQuestions(ds, unstarted, e);
+      return;
+    }
     if (e instanceof AutoWorktreeFailClosedError) {
       // Fail-closed: the spawn would run under the LOCAL oncall file sandbox
       // and the auto-worktree could not be created. Starting in the real

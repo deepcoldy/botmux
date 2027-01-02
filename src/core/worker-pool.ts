@@ -35,7 +35,7 @@ import {
   rollbackExecutionCapacityPreparedInput, reconcileExecutionCapacityWorkerExit, reconcileExecutionCapacityStaleSlots,
   rollbackExecutionCapacityUnspawnedStart, discardTransientUnspawnedExecutionCapacityRetry, releaseTransientWorkerSpawnRetryOwner,
   observeExecutionCapacityScreen, reconcileExecutionCapacity,
-  releaseExecutionCapacityAfterTeardown, releaseExecutionCapacityAfterSuspend, seedExistingExecutionCapacity, cancelWaitingExecutionCapacity,
+  CAPACITY_WAKE_PREFIX, abandonUnheldExecutionCapacity, giveUpInputsBehindHeldSlot, releaseExecutionCapacityAfterTeardown, releaseExecutionCapacityAfterSuspend, seedExistingExecutionCapacity, cancelWaitingExecutionCapacity,
   claimExecutionCapacityQueueNotice, finishExecutionCapacityQueueNotice, executionCapacityTrustedCaller, type CapacityRequest, type CapacityQueueNotice,
   TRANSIENT_WORKER_SPAWN_RETRY_REASON,
   executionCapacityRecoveryReceipt, refreshExecutionCapacityCloseReceipt, beginExecutionCapacityRecovery, bindExecutionCapacityWorker, assertExecutionCapacityDispatch, type ExecutionCapacityRecoveryReceipt,
@@ -269,7 +269,7 @@ import { workerExitDashboardEvent } from './worker-exit-dashboard-event.js';
 import type { WorkerOwnerDiagnostic } from './worker-owner-diagnostic.js';
 import { RETIRED_RUNTIME_SUCCESSOR_COOLDOWN_MS, WORKER_EXIT_RUNTIME_RETIRED } from './retired-runtime-exit.js';
 import { snapshotTaskContinuationSourceRegistry } from './task-continuation-caller.js';
-import { hasUnsentInputs, unsentInputJournalFile } from '../services/unsent-input-journal.js';
+import { hasUnsentInputs, unsentInputJournalFile, unsentInputTurnIds } from '../services/unsent-input-journal.js';
 import { checkWorkerAdmission, resolveWorkerAdmissionConfig, tierWorkerAdmission, type WorkerAdmissionDecision } from './worker-budget.js';
 import { MarginalAdmissionRescue } from './admission-reclaim.js';
 import { reclaimIdleWorkersForAdmissionAfterTurnDrain, unsettledReplyHoldUntil } from './idle-worker-sweeper.js';
@@ -323,13 +323,13 @@ import {
 import { effectiveReplyDelivery, resolveLegacyReplyDeliveryForSession } from './reply-delivery.js';
 import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, prunedEvictedAdmittedAtMs, substituteOwnerDeliveryDecision, isPersonalSubstituteTurn, isSubstituteTurn, normalizeBackgroundTaskPins, pickTurnReplyRequester, pickTurnReplyTarget, reconcileCronTaskReplyAnchors, rehomeReplyTargetState, replyTargetKey, resolveSessionReplyTarget } from './reply-target.js';
 import { personalReplyPolicy } from './personal-substitute-signature.js';
-import { personalFinalFormat } from './personal-substitute-reply-plan.js';
+import { personalFinalFormat, substituteChatName } from './personal-substitute-reply-plan.js';
 import { inertPersonalText } from './personal-substitute-sanitize.js';
 import { personalSubstituteReactions } from './personal-substitute-reactions.js';
 import { personalOwnerDeliveryRequestId, reconcileNativeThreadReceipt, sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError, type SubstituteOwnerFinalInput, type SubstituteOwnerFinalReceipt } from './substitute-owner-reply.js';
 import { checkOutboundText, OUTBOUND_CHECK_TRANSPORT, type CheckedText } from './outbound-check.js';
 import { substituteOwnerFailureNoticeKey, terminalSubstituteOwnerSendFailure } from './substitute-owner-send-policy.js';
-import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
+import { personalSubstituteStillAnswers, resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import {
   currentPersonalSubstituteOwnerDmTurnId,
   personalSubstituteOwnerDmCardIdentityConflict,
@@ -2254,6 +2254,7 @@ import { readDeferredTopicBinding, writeDeferredTopicBinding } from './deferred-
 import {
   currentDeviceIsolationFreezeLease,
   deferWorkerSpawnDuringDeviceIsolation,
+  deviceIsolationSpawnReleased,
 } from './device-isolation-activation.js';
 import {
   prepareAutomaticSessionTitle,
@@ -2701,6 +2702,13 @@ export async function publishLiveStreamingCard(
 export interface WorkerPoolCallbacks {
   /** Bot-owner diagnostics, separate from any task's conversation output. */
   onOwnerDiagnostic?: (ds: DaemonSession, diagnostic: WorkerOwnerDiagnostic) => void;
+  /** See {@link handOffSubstituteStartFailure}. */
+  onSubstituteStartFailed?: (ds: DaemonSession, turnIds: readonly string[], error: unknown) => void;
+  /** A question for a substitute whose Bot is not in the chat was handed to a
+   * worker, and its CLI will not answer it. `failure`: what the CLI said instead. */
+  onSubstituteQuestionUndelivered?: (ds: DaemonSession, turnId: string, failure?: string) => void;
+  /** The daemon is stopping: its workers exit, their CLIs wait for the next daemon. */
+  isShuttingDown?: () => boolean;
   /** Exact store-owning app, including boot with no live sessions. */
   larkAppId?: string;
   /** One plain-text message to the bot owner's DM (backend-outage summary). */
@@ -5472,6 +5480,123 @@ function reportWorkerOwnerDiagnostic(ds: DaemonSession, diagnostic: WorkerOwnerD
   catch (error) { logger.warn(`[${tag(ds)}] Owner diagnostic failed: ${String(error)}`); }
 }
 
+/** Receipt of a failed turn whose owner was told why instead. */
+const SUBSTITUTE_OWNER_TOLD = 'substitute_owner_told';
+
+/** The CLI ran and is gone. The message is the whole reason the owner reads. */
+export class SubstituteCliStoppedError extends Error {}
+
+/** Hand questions whose start failed after their caller was told they had been
+ * accepted to the daemon. Only for a substitute whose Bot is not in the chat:
+ * nobody there can read a notice or ask again. False for every other session. */
+function handOffSubstituteStartFailure(ds: DaemonSession, turns: string | readonly string[] | undefined, error: unknown): boolean {
+  if (!ds.session.substitutePersonalBridge) return false;
+  const turnIds = typeof turns === 'string' ? [turns] : turns ?? [];
+  callbacks?.onSubstituteStartFailed?.(ds, turnIds, error ?? 'CLI start was refused');
+  return true;
+}
+
+/** What a Bot would say in a chat it is not in goes to its owner instead. Nothing
+ * more about a question (`turnId`) the owner knows went unanswered. */
+function tellSubstituteOwner(ds: DaemonSession, message: string, turnId?: string): boolean {
+  if (!ds.session.substitutePersonalBridge) return false;
+  if (turnId && ds.session.substituteToldTurnIds?.includes(turnId)) return true;
+  const loc = localeForBot(ds.larkAppId);
+  void callbacks?.notifyOwner?.(ds.larkAppId, tr('personal_substitute.session_notice', {
+    chat: substituteChatName(ds.session, turnId ?? ds.currentTurnId) ?? tr('personal_substitute.unanswered_unknown_chat', undefined, loc),
+    message: message.replace(/<at id=[^>]*><\/at>\s*/gu, ''),
+  }, loc)).catch(error => logger.warn(`[${tag(ds)}] Owner notice failed: ${error instanceof Error ? error.message : String(error)}`));
+  return true;
+}
+
+/** Whether the delivery records, which outlive the daemon, account for this
+ * question: its answer arrived or is still to be sent, or its owner was told. */
+export function substituteOutcomeRecorded(ds: DaemonSession, turnId: string): boolean {
+  const { dataDir } = config.session;
+  return hasOutputDeliveryJournal(dataDir, ds.larkAppId)
+    && outputDeliveryJournal(dataDir, ds.larkAppId).forTurn(ds.session.sessionId, turnId).some(row =>
+      row.receipt?.status === 'delivered' || row.receipt?.owner === SUBSTITUTE_OWNER_TOLD || !!row.ownerSendFailure
+      || (row.state !== 'settled' && row.state !== 'rejected' && !!ownerBridgePolicy(ds, row.output)));
+}
+
+/** What such a substitute has not answered, including questions from before this
+ * daemon started that hold an execution slot or wait for one. */
+function unansweredSubstituteQuestions(ds: DaemonSession): string[] {
+  if (!ds.session.substitutePersonalBridge) return [];
+  const record = ds.session.executionCapacity && sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId);
+  const inputs = (record ? [...record.inFlight, ...record.pending] : []).map(input => input.turnId)
+    .filter(turnId => ds.session.replyTargets?.[turnId]?.substituteOwnerPolicy && !personalSubstituteReactions.isKnown(ds, turnId));
+  return [...new Set([...personalSubstituteReactions.unanswered(ds), ...inputs])]
+    .filter(turnId => !substituteOutcomeRecorded(ds, turnId));
+}
+
+/** Its CLI is gone, so none of its questions keeps the slot, or starts once
+ * there is one. Returns their turns. While its terminal may still run the slot
+ * stays taken; the queue releases it once that is gone. `keepWaiting`: what
+ * waits behind them is left alone meanwhile. */
+function releaseSubstituteCapacity(ds: DaemonSession, keepWaiting = false): string[] {
+  const { larkAppId, session: { sessionId } } = ds;
+  const read = () => sessionStore.readExecutionCapacityRecord(larkAppId, sessionId);
+  const record = ds.session.substitutePersonalBridge && ds.session.executionCapacity && read();
+  if (!record) return [];
+  if (!record.token) return abandonUnheldExecutionCapacity(larkAppId, sessionId);
+  if (ds.worker && !ds.worker.killed) return [];
+  if (!backingTerminalGone(ds)) return keepWaiting ? [] : giveUpInputsBehindHeldSlot(larkAppId, sessionId);
+  discardPendingCapacityObserver(ds);
+  const receipt = executionCapacityRecoveryReceipt(record, sessionStore.getOwnedSession(sessionId));
+  // Nobody attached the CLI of an earlier daemon, so only the record names its owner.
+  observeCapacity(ds, () => releaseExecutionCapacityAfterTeardown(larkAppId, sessionId, record.workerGeneration, record.token, receipt),
+    { token: record.token, ownerEpoch: record.ownerEpoch });
+  return read()?.token ? [] : [...record.inFlight, ...record.pending].map(input => input.turnId);
+}
+
+/** A CLI without a worker holds the slot, or what it did with its input is in doubt. */
+function substituteSlotInDoubt(ds: DaemonSession): boolean {
+  if (!ds.session.substitutePersonalBridge || !ds.session.executionCapacity || (ds.worker && !ds.worker.killed)) return false;
+  const record = sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId);
+  return record?.phase === 'reconciliation_required'
+    || (!!record?.token && record.inFlight.some(input => input.state !== 'prepared'));
+}
+
+/** How long a CLI that lost its worker may be attached again or end by itself. */
+const SUBSTITUTE_SLOT_GRACE_MS = 60_000;
+const substituteSlotInDoubtSince = new WeakMap<DaemonSession, number>();
+
+/** Elsewhere somebody in the chat closes a session whose last inputs are in
+ * doubt. Here the next question settles it; until it can, its reader keeps it. */
+function settleSubstituteSlotInDoubt(ds: DaemonSession): { lost: string[]; free: boolean } {
+  if (!substituteSlotInDoubt(ds)) return { lost: [], free: true };
+  const lost = releaseSubstituteCapacity(ds, true);
+  if (substituteSlotInDoubt(ds)) {
+    const since = substituteSlotInDoubtSince.get(ds) ?? Date.now();
+    substituteSlotInDoubtSince.set(ds, since);
+    if (Date.now() - since < SUBSTITUTE_SLOT_GRACE_MS) return { lost, free: false };
+    destroyOrphanedBackingSession(ds);
+    lost.push(...releaseSubstituteCapacity(ds));
+    if (substituteSlotInDoubt(ds)) return { lost, free: false };
+  }
+  substituteSlotInDoubtSince.delete(ds);
+  return { lost, free: true };
+}
+
+function backingTerminalGone(ds: DaemonSession): boolean {
+  const target = persistentBackendTargetForSession(ds);
+  return !target || (target.backendType === 'tmux'
+    ? TmuxBackend.probeSessionForTeardown(target.sessionName, target.socketName)
+    : probePersistentBackendTarget(target)) === 'missing';
+}
+
+/** The CLI of such a substitute will not run again until another question
+ * arrives. Parked, its worker would still hold the questions it has and answer
+ * them after their owner was told they were dropped; retire it instead. */
+function retireStoppedSubstitute(ds: DaemonSession, reason: unknown): boolean {
+  if (!ds.session.substitutePersonalBridge) return false;
+  const turnIds = unansweredSubstituteQuestions(ds);
+  killWorker(ds);
+  releaseSubstituteCapacity(ds);
+  return handOffSubstituteStartFailure(ds, turnIds, typeof reason === 'string' ? new SubstituteCliStoppedError(reason) : reason);
+}
+
 /** Background starts have no new request to reply to. A durable caller keeps
  * its own output lane; direct replies require the exact incoming turn id. */
 function publishWorkerStartupDiagnostic(
@@ -5480,6 +5605,7 @@ function publishWorkerStartupDiagnostic(
   opts: Pick<ForkWorkerOptions, 'memoryNoticeAudience' | 'onAdmissionBlocked'> = {},
 ): void {
   reportWorkerOwnerDiagnostic(ds, { kind: 'startup_failure', cliName, reason });
+  if (handOffSubstituteStartFailure(ds, turnId, reason)) return;
   if (opts.memoryNoticeAudience === 'owner-only') return;
   const content = tr('worker.startup_unavailable', undefined, localeForBot(ds.larkAppId));
   if (opts.onAdmissionBlocked) {
@@ -5893,6 +6019,7 @@ function notifyOrdinaryTurnRecoveryWaiting(
     windowNote: ordinaryRecoveryWindowNote(state, locale),
   }, locale);
   const logicalTurnId = state.logicalTurnId;
+  if (tellSubstituteOwner(ds, content, logicalTurnId)) return;
   const stillWaiting = (): boolean => ordinaryTurnRecoveryStillOwnsSession(ds)
     && ds.session.ordinaryTurnRecovery?.logicalTurnId === logicalTurnId
     && ds.session.ordinaryTurnRecovery.status === 'backoff';
@@ -6482,6 +6609,11 @@ async function sendTurnNotice(
   owns?: () => boolean,
 ): Promise<string | undefined> {
   if (owns?.() === false) return undefined;
+  if (ds.session.substitutePersonalBridge) {
+    if (notice.kind === 'turn_failure' && notice.turnId) callbacks?.onSubstituteQuestionUndelivered?.(ds, notice.turnId);
+    else tellSubstituteOwner(ds, notice.content);
+    return undefined;
+  }
   const beforeWrite = owns ? () => {
     if (!owns()) throw new Error('Turn notice no longer owns delivery');
   } : undefined;
@@ -6892,19 +7024,26 @@ function ordinaryRecoveryNoticeHost(ds: DaemonSession): RecoveryNoticeHost {
       sessionStore.updateSession(ds.session);
       return find(logicalTurnId);
     },
-    send: record => deliverTurnFailureCard(
-      ds,
-      record.logicalTurnId,
-      repeatedFailures => buildOrdinaryRecoveryNoticeCard(ds, record, repeatedFailures),
-      content => requireCallbacks().sessionReply(
-        sessionAnchorId(ds),
-        content,
-        'interactive',
-        ds.larkAppId,
+    send: record => {
+      if (ds.session.substitutePersonalBridge) {
+        requireCallbacks().onSubstituteQuestionUndelivered?.(ds, record.logicalTurnId,
+          tr(recoveryCauseI18nKey(record.causeErrorCode ?? record.errorCode), undefined, localeForBot(ds.larkAppId)));
+        return Promise.resolve(undefined);
+      }
+      return deliverTurnFailureCard(
+        ds,
         record.logicalTurnId,
-        { uuid: record.delivery.uuid },
-      ),
-    ),
+        repeatedFailures => buildOrdinaryRecoveryNoticeCard(ds, record, repeatedFailures),
+        content => requireCallbacks().sessionReply(
+          sessionAnchorId(ds),
+          content,
+          'interactive',
+          ds.larkAppId,
+          record.logicalTurnId,
+          { uuid: record.delivery.uuid },
+        ),
+      );
+    },
     canDeliver: () => ds.session.status === 'active' && ordinaryTurnRecoveryStillOwnsSession(ds),
   };
 }
@@ -7396,6 +7535,7 @@ export function ensureOrdinaryTurnRecoveryAttached(
         try { sessionStore.updateSession(ds.session); } catch { /* retain the previous in-memory routing */ }
       }
       if (!enqueued && silent) disarmSilentScheduledTurn(ds, dispatch.turnId);
+      if (enqueued && ds.session.substitutePersonalBridge) personalSubstituteReactions.reopen(ds, dispatch.logicalTurnId);
       clearPrepared();
       return enqueued;
     },
@@ -16221,7 +16361,10 @@ function backendOutageDeps(): BackendOutageDeps<DaemonSession> {
     },
     giveUp: (ds, { keepTerminal }) => {
       ds.managedTurnOrigin = undefined;
-      if (ds.worker && !ds.worker.killed) {
+      const lost = tr('personal_substitute.question_unconfirmed', undefined, localeForBot(ds.larkAppId));
+      if (retireStoppedSubstitute(ds, lost)) {
+        ds.lastScreenStatus = 'idle';
+      } else if (ds.worker && !ds.worker.killed) {
         // Keep the worker: inputs that arrived during the outage stay queued
         // in it, and the next message restarts the CLI (crash-loop contract).
         parkCrashDiagnosticWorker(ds, { terminal: keepTerminal });
@@ -23745,6 +23888,10 @@ function reportOrdinaryTurnUndelivered(
   // silent scheduled turn stays suppressed as before. (isMeetingDrivenTurn
   // supersedes the pre-Plan-B `vcMeetingReceiver` blanket check.)
   if (isMeetingDrivenTurn(ds, turnId) || isSilentScheduledTurn(ds, turnId)) return;
+  if (ds.session.substitutePersonalBridge) {
+    requireCallbacks().onSubstituteQuestionUndelivered?.(ds, turnId);
+    return;
+  }
   const loc = botLocale(getBot(ds.larkAppId).config);
   void requireCallbacks().sessionReply(
     sessionAnchorId(ds),
@@ -28040,14 +28187,16 @@ function recordAdmittedOrdinaryUserTurn(
   let recoveryBookkeepingSucceeded = false;
   if (isOrdinaryRecoveryTurnId(turnId)) {
     try {
+      // A scheduled fire takes over the slot of a failed turn still waiting
+      // for its continuation. Nobody took that turn over, and its notice
+      // promised a time: it gets its failure card instead of vanishing. So does
+      // a question to a bridged substitute: the next may come from anybody.
+      const waiting = ds.session.ordinaryTurnRecovery;
+      const supersededWait = waiting?.status === 'backoff' && waiting.logicalTurnId !== turnId
+        && (ds.session.substitutePersonalBridge || (opts.beginRecovery && parseScheduledTurnId(turnId) !== null
+          && isProviderRecoveryCli(sessionCliId(ds, getBot(ds.larkAppId).config))))
+        ? structuredClone(waiting) : undefined;
       if (opts.beginRecovery) {
-        // A scheduled fire takes over the slot of a failed turn still waiting
-        // for its continuation. Nobody took that turn over, and its notice
-        // promised a time: it gets its failure card instead of vanishing.
-        const waiting = ds.session.ordinaryTurnRecovery;
-        const supersededWait = waiting?.status === 'backoff' && waiting.logicalTurnId !== turnId
-          && parseScheduledTurnId(turnId) !== null && isProviderRecoveryCli(sessionCliId(ds, getBot(ds.larkAppId).config))
-          ? structuredClone(waiting) : undefined;
         // Freeze the fire's silent attribute onto the logical turn now: the
         // scheduler arms the runtime registry before dispatch, so it is readable
         // here, and only the persisted copy survives a restart. The exact input
@@ -28062,21 +28211,21 @@ function recordAdmittedOrdinaryUserTurn(
         if (recoveryBookkeepingSucceeded && codexCapacityRecoveryCli(sessionCliId(ds, getBot(ds.larkAppId).config))) {
           ds.codexRecoveryOwnedCodes = new Set(codexRecoverableErrorCodes(codexTurnSwitches(ds)));
         }
-        if (supersededWait && recoveryBookkeepingSucceeded) {
-          try {
-            enqueueOrdinaryRecoveryNotice(ds, {
-              ...supersededWait, status: 'attention_required', nextAttemptAt: undefined,
-              lastErrorCode: RECOVERY_SUPERSEDED_BY_SCHEDULE, alertSentAt: Date.now(), warningDispatched: true,
-            });
-          } catch (err) {
-            logger.error(`[${tag(ds)}] Could not record the notice of a recovery wait a scheduled fire took over: `
-              + `${err instanceof Error ? err.message : String(err)}`);
-          }
-        }
       } else {
         const state = cancelOrdinaryRecoveryForUserInput(ds.session, turnId);
         recoveryBookkeepingSucceeded = state?.status === 'cancelled'
           && state.cancelledByTurnId === turnId;
+      }
+      if (supersededWait && recoveryBookkeepingSucceeded) {
+        try {
+          enqueueOrdinaryRecoveryNotice(ds, {
+            ...supersededWait, status: 'attention_required', nextAttemptAt: undefined,
+            lastErrorCode: RECOVERY_SUPERSEDED_BY_SCHEDULE, alertSentAt: Date.now(), warningDispatched: true,
+          });
+        } catch (err) {
+          logger.error(`[${tag(ds)}] Could not record the notice of a recovery wait newer input took over: `
+            + `${err instanceof Error ? err.message : String(err)}`);
+        }
       }
     } catch (err) {
       logger.error(
@@ -28362,13 +28511,25 @@ interface ExecutionCapacityReceipt {
    * the ordinary drain. This is an in-memory receipt, not persisted schema. */
   unspawnedWorkerGeneration?: number;
 }
+/** Whether an earlier accepted request may still run. A substitute whose Bot is
+ * not in the chat admits people by its own rules; the Bot's talk roster does not
+ * know them. */
+function askerMayTalk(appId: string, row: DaemonSession['session'],
+  asker: Partial<Pick<TrustedCaller, 'requestUserOpenId' | 'requestUserUnionId'>>): boolean {
+  const { requestUserOpenId: openId, requestUserUnionId: unionId } = asker;
+  return row.substitutePersonalBridge
+    ? personalSubstituteStillAnswers(appId, { openId, unionId }, row.chatType)
+    : canTalk(appId, row.chatId, openId, undefined, unionId, row.chatType);
+}
 function queuedExecutionAllowed(appId: string, row: DaemonSession['session'], request: CapacityRequest): boolean {
   const caller = executionCapacityTrustedCaller(request);
-  if (!canTalk(appId, row.chatId, row.creatorOpenId, undefined, undefined, row.chatType)) return false;
+  // People who share such a substitute's session are admitted one by one.
+  if (!(row.substitutePersonalBridge && caller)
+    && !askerMayTalk(appId, row, { requestUserOpenId: row.creatorOpenId })) return false;
   if (!caller) return true;
   return caller.senderType === 'bot'
     ? evaluateBotTalk(appId, row.chatId, caller.requestUserOpenId, caller.requestUserUnionId, caller.senderAppId).allowed
-    : canTalk(appId, row.chatId, caller.requestUserOpenId, undefined, caller.requestUserUnionId, row.chatType);
+    : askerMayTalk(appId, row, caller);
 }
 const executionCapacityOwnerReceipts = new WeakMap<DaemonSession, { token: string; ownerEpoch?: string }>();
 const executionCapacityPendingObservers = new WeakMap<DaemonSession, {
@@ -28573,8 +28734,10 @@ function flushCapacityObservations(ds: DaemonSession): void {
     logger.error(`[${tag(ds)}] Execution capacity observation failed: ${String(error)}`);
   }
 }
-function observeCapacity(ds: DaemonSession, observe: (ownerEpoch?: string) => unknown): void {
-  const owner = executionCapacityPendingObservers.get(ds)?.receipt.recovery ?? executionCapacityOwnerReceipts.get(ds);
+function observeCapacity(
+  ds: DaemonSession, observe: (ownerEpoch?: string) => unknown,
+  owner: { token: string; ownerEpoch?: string } | undefined = executionCapacityPendingObservers.get(ds)?.receipt.recovery ?? executionCapacityOwnerReceipts.get(ds),
+): void {
   const token = owner?.token ?? ds.session.executionCapacity?.token;
   if (!token) return;
   const pending = executionCapacityObservations.get(ds) ?? [];
@@ -28596,7 +28759,7 @@ function withExecutionCapacityIpcBarrier(ds: DaemonSession, receipt: ExecutionCa
   assertExecutionCapacityDispatch(ds.larkAppId, ds.session.sessionId, receipt.token, receipt.requestId, generation, identity);
 }
 function capacityRequestFor(ds: DaemonSession, payload: string | CliTurnPayload, turnId: string | undefined, kind: CapacityRequest['kind']): CapacityRequest {
-  const id = turnId ?? `capacity-turn-${randomUUID()}`;
+  const id = turnId ?? `${CAPACITY_WAKE_PREFIX}${randomUUID()}`;
   const reply = frozenReplyContextForTurn(ds, turnId);
   return { id: JSON.stringify([kind, id, null]), kind, turnId: id,
     payload: structuredClone(typeof payload === 'string' ? { content: payload } : payload),
@@ -28757,14 +28920,17 @@ function capacityAdmissionFor(ds: DaemonSession, request: CapacityRequest, botCo
   if (executionCaller?.source === 'schedule_creator' && executionCaller.taskId
     && executionCaller.requestLarkAppId === ds.larkAppId) request.executionKind = 'scheduled';
   executionCapacitySessionOwners.set(ds.session.sessionId, ds);
+  const inDoubt = settleSubstituteSlotInDoubt(ds);
   // A finite cold-start budget must cover direct admission too, not only waiters
   // that happened to form while every slot was occupied. Route new cold workers
   // through the same durable drain; live-worker followups remain direct.
   const forceQueue = policy.enabled && Number.isFinite(policy.maxColdStartsPerDrain) && (!ds.worker || ds.worker.killed);
-  const admission = admitExecutionCapacity({
+  const admission = inDoubt.free ? admitExecutionCapacity({
     botId: ds.larkAppId, sessionId: ds.session.sessionId, request, policy, bootId: DAEMON_BOOT_ID, forceQueue,
-    retryOwner: transientWorkerSpawnRetryOwner(),
-  });
+    retryOwner: transientWorkerSpawnRetryOwner(), redelivers: ds.session.substitutePersonalBridge,
+  }) : { kind: 'rejected' as const, reason: 'submission_requires_reconciliation' };
+  const starts = admission.kind === 'dispatch' || admission.kind === 'waiting';
+  for (const turnId of inDoubt.lost) if (turnId !== request.turnId || !starts) callbacks?.onSubstituteQuestionUndelivered?.(ds, turnId);
   if (admission.kind === 'dispatch') executionCapacityOwnerReceipts.set(ds, { token: admission.token, ownerEpoch: admission.ownerEpoch });
   publishExecutionCapacity(ds);
   if (admission.kind === 'waiting') {
@@ -28800,7 +28966,7 @@ function notifyExecutionCapacityQueue(ds: DaemonSession, claimed?: ReturnType<ty
       return;
     }
   }
-  if (!notice) return;
+  if (!notice || ds.session.substitutePersonalBridge) return;
   // The existing native adapter preserves msgType=text, reply destination and
   // silent/private transport rules. Intent is committed before crossing it.
   const template = selectExecutionCapacityQueueNoticeTemplate(notice);
@@ -28889,7 +29055,8 @@ function notifyExecutionCapacityRejection(
     });
   }
   const rejectionHandled = opts.onExecutionCapacityRejected?.(classifyExecutionCapacityRejection(reason)) === true;
-  if (rejectionHandled || opts.notifyRejection === false || (!opts.turnId && !opts.hasUserContent) || !callbacks) return;
+  if (rejectionHandled || opts.notifyRejection === false || (!opts.turnId && !opts.hasUserContent) || !callbacks
+    || ds.session.substitutePersonalBridge) return;
   const canClose = canRequesterCloseSession(ds, opts);
   const noticeKey = executionCapacityRejectionNoticeKey(reason, { canClose });
   if (!noticeKey) return;
@@ -28962,6 +29129,7 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
     const admissions: Array<NonNullable<ReturnType<typeof dequeueExecutionCapacity>>> = [];
     const notices: Array<{ ds: DaemonSession; notice: NonNullable<ReturnType<typeof claimExecutionCapacityQueueNotice>> }> = [];
     const rejectedSubjects: Array<{ driver: NonNullable<ReturnType<typeof executionCapacitySubjectDriver>>; reason: string }> = [];
+    const dropped: Array<{ sessionId: string; turnId: string; reason: string }> = [];
     let terminalRecords: ExecutionCapacityState['records'] = {};
     let coldStartsPaced = false;
     let reconciledReleases: Array<{ sessionId: string; reason: string }> = [];
@@ -29137,6 +29305,9 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
           } : undefined,
           allowedSubject: (record, request) => executionCapacitySubjectDriver(record.sessionId)?.allowed(request) ?? true,
           allowed: (row, request) => queuedExecutionAllowed(appId, row, request),
+          onDropped: (sessionId, inputs, reason) => {
+            for (const { turnId } of inputs) dropped.push({ sessionId, turnId, reason });
+          },
         });
         if (!selected) break;
         const subjectDriver = executionCapacitySubjectDriver(selected.sessionId);
@@ -29182,6 +29353,15 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
     for (const ds of owners) publishExecutionCapacityProjection(ds);
     for (const { ds, notice } of notices) notifyExecutionCapacityQueue(ds, notice);
     for (const { driver, reason } of rejectedSubjects) driver.rejected?.(reason);
+    for (const { sessionId, turnId, reason } of dropped) {
+      const ds = findActiveBySessionId(sessionId);
+      if (!ds) continue;
+      const key = reason === 'capacity_wait_expired' ? 'personal_substitute.capacity_expired'
+        : reason === 'permission_revoked' ? 'personal_substitute.start_not_allowed'
+          : executionCapacityRejectionNoticeKey(reason);
+      handOffSubstituteStartFailure(ds, turnId, key
+        ? new SubstituteCliStoppedError(tr(key, undefined, localeForBot(ds.larkAppId))) : reason);
+    }
     // The reservation batch is committed before any external spawn/IPC/send.
     for (const selected of admissions) {
       const subjectDriver = executionCapacitySubjectDriver(selected.sessionId);
@@ -29199,6 +29379,11 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
       publishExecutionCapacity(ds);
       let onCapacityForkAdmission: ForkWorkerOptions['onAdmission'];
       let capacityForkAdmission: WorkerForkAdmission | undefined;
+      let lossReported = false;
+      const reportLoss = (error: unknown): void => {
+        if (!lossReported) handOffSubstituteStartFailure(ds, request.turnId, error);
+        lossReported = true;
+      };
       try {
         if (request.replyContext) {
           (ds.session.turnReplyContexts ??= {})[request.turnId] = structuredClone(request.replyContext);
@@ -29222,7 +29407,10 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
               catch (error) { logger.warn(`[${tag(ds)}] Queued input rejection callback failed: ${String(error)}`); }
             }
           }
-          if (!accepted) failExecutionCapacityStart(appId, selected.sessionId, selected.token, 'capacity_input_rejected', selected.ownerEpoch);
+          if (!accepted) {
+            failExecutionCapacityStart(appId, selected.sessionId, selected.token, 'capacity_input_rejected', selected.ownerEpoch);
+            reportLoss('capacity_input_rejected');
+          }
         } else if (ds.adoptedFrom && ds.session.projectImportSource !== 'resume_import') {
           const options = executionCapacityAdoptWaiters.get(`${ds.session.sessionId}:${request.id}`) ?? request.adoptOptions ?? {};
           executionCapacityAdoptWaiters.delete(`${ds.session.sessionId}:${request.id}`);
@@ -29242,6 +29430,7 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
           const reportFailure = (error?: unknown): void => {
             if (failureReported) return;
             failureReported = true;
+            reportLoss(error);
             if (options.onDeferredLaunchFailed) {
               options.onDeferredLaunchFailed(request.turnId, error);
               return;
@@ -29284,6 +29473,7 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
           onCapacityForkAdmission?.('rejected');
         }
         failExecutionCapacityStart(appId, selected.sessionId, selected.token, `capacity_start_failed: ${String(error)}`, selected.ownerEpoch);
+        reportLoss(error);
         logger.error(`[${tag(ds)}] Capacity dequeue failed: ${String(error)}`);
       }
       publishExecutionCapacity(ds);
@@ -31137,6 +31327,48 @@ export function reconcileQueuedActivationOnWorkerDetach(ds: DaemonSession): void
   }
 }
 
+/** Every turn this session holds that no CLI has taken: a staged opening, the
+ *  activation journal and the turns parked behind it, in arrival order. */
+export function unstartedTurnIds(ds: DaemonSession): string[] {
+  const { session } = ds;
+  return [...new Set([
+    ...(session.queued ? [session.pendingRepoSetup?.turnId] : []),
+    session.queuedActivationTurnId,
+    ...orderedQueuedActivationTail(ds).map(entry => entry.turnId),
+  ])].filter((turnId): turnId is string => !!turnId);
+}
+
+/** Give up {@link unstartedTurnIds}, and the turns a CLI that just failed had
+ *  taken. Returns what was given up, for a caller that will tell somebody about
+ *  it. All of it goes in one write; if that fails, turns the session holds stay
+ *  queued for the next start and are left out of the result. */
+export function discardUnstartedTurns(ds: DaemonSession, failedTurnIds: readonly string[] = []): string[] {
+  const { session } = ds;
+  const held = unstartedTurnIds(ds);
+  const turnIds = [...new Set([...failedTurnIds, ...held])];
+  if (turnIds.length === 0) return [];
+  const journal = snapshotQueuedActivationJournal(session);
+  const { queued, queuedActivationTail: tail, codexAppDispatchLedger: ledger } = session;
+  clearQueuedActivationJournal(session);
+  session.queued = false;
+  session.queuedActivationTail = undefined;
+  // Codex App replays its ledger on the next start, journal or not.
+  session.codexAppDispatchLedger = ledger?.filter(entry => !turnIds.includes(entry.turnId));
+  try {
+    sessionStore.updateSession(session);
+  } catch (err) {
+    restoreQueuedActivationJournal(session, journal);
+    Object.assign(session, { queued, queuedActivationTail: tail, codexAppDispatchLedger: ledger });
+    logger.error(
+      `[${tag(ds)}] Failed to give up unstarted turns; kept for the next start: `
+      + `${err instanceof Error ? err.message : String(err)}`,
+    );
+    return turnIds.filter(turnId => !held.includes(turnId) && !ledger?.some(entry => entry.turnId === turnId));
+  }
+  publishQueuedActivationStatePatch(ds);
+  return turnIds;
+}
+
 export function hasQueuedActivationAdmissionGate(ds: DaemonSession): boolean {
   return ds.session.queuedActivationPending === true
     || (ds.session.queuedActivationTail?.length ?? 0) > 0
@@ -31831,6 +32063,14 @@ function deferForkBehindDeviceIsolationFreeze(
   let skipped = false;
   const turnId = extractForkTurnId(resumeOrTurnId);
   const deferredSessionId = ds.session.sessionId;
+  // Only one start is kept per session. Behind it this question would vanish,
+  // and started ahead of it its CLI would be replaced.
+  const refuseBehindEarlier = (): never => {
+    reportAdmission('rejected');
+    throw new Error('An earlier question is still waiting for the CLI to be allowed to start');
+  };
+  const redelivered = !!turnId && !!ds.session.substitutePersonalBridge;
+  if (redelivered && deviceIsolationSpawnReleased(deferredSessionId)) refuseBehindEarlier();
   const deferred = deferWorkerSpawnDuringDeviceIsolation(deferredSessionId, () => {
     if (findActiveBySessionId(deferredSessionId) !== ds) {
       // The DaemonSession object is reused across same-anchor replacements.
@@ -31846,6 +32086,7 @@ function deferForkBehindDeviceIsolationFreeze(
     const reportReplayFailure = (error?: unknown): void => {
       if (replayFailureReported || !turnId || replayMemoryRejected) return;
       replayFailureReported = true;
+      handOffSubstituteStartFailure(ds, turnId, error);
       opts.onDeferredLaunchFailed?.(turnId, error);
     };
     try {
@@ -31907,6 +32148,7 @@ function deferForkBehindDeviceIsolationFreeze(
     reportAdmission('rejected');
     return true;
   }
+  if (skipped && redelivered) refuseBehindEarlier();
   logger.info(`[${tag(ds)}] worker spawn deferred during device credential activation`);
   reportAdmission('deferred');
   return true;
@@ -32807,8 +33049,7 @@ function forkWorkerPrepared(
   const continuationStillAllowed = (): boolean => {
     const claim = opts.deploymentContinuation;
     return !claim || (deploymentContinuationClaimCurrent(ds.session, claim)
-      && canTalk(ds.larkAppId, ds.chatId, claim.caller.requestUserOpenId, undefined,
-        claim.caller.requestUserUnionId, ds.chatType));
+      && askerMayTalk(ds.larkAppId, ds.session, claim.caller));
   };
   if (!continuationStillAllowed()) { reportAdmission('rejected'); return false; }
   const gatedPrompt = typeof promptInput === 'string' ? { content: promptInput } : promptInput;
@@ -33133,7 +33374,9 @@ function forkWorkerPrepared(
   const cb = requireCallbacks();
   const missingWorkingDirRefusal = (path: string, turnId: string | undefined): MissingWorkingDirError => {
     const error = new MissingWorkingDirError(path);
-    const publication = cb.onMissingWorkingDir?.(ds, path, { turnId });
+    // A bridged substitute's Bot cannot post in that chat; the caller tells the owner.
+    const publication = ds.session.substitutePersonalBridge
+      ? undefined : cb.onMissingWorkingDir?.(ds, path, { turnId });
     if (publication) error.recoveryPublication = publication;
     return error;
   };
@@ -33145,6 +33388,7 @@ function forkWorkerPrepared(
     const blockedTurnId = fallbackTurnId(ds, initTurnId);
     const content = tr('worker.traex_auto_model.catalog_empty', {}, botLocale(botCfg));
     logger.warn(`[${tag(ds)}] Refused TraeX launch with an empty model pool`);
+    if (ds.session.substitutePersonalBridge) throw new Error(content);
     if (opts.onAdmissionBlocked) {
       opts.onAdmissionBlocked({ content, ...(blockedTurnId ? { turnId: blockedTurnId } : {}) });
     } else if (prompt.length > 0 || initTurnId) {
@@ -33217,6 +33461,7 @@ function forkWorkerPrepared(
     logger.warn(`[${tag(ds)}] Memory pressure check degraded (fail-open): ${warning}`);
   }
   if (!admission.allowed) {
+    const memoryShortage = tr('personal_substitute.start_memory', undefined, botLocale(botCfg));
     const notifyBlocked = (decision: WorkerAdmissionDecision, reclaimed: number): void => {
       recordMemoryWaiting(ds, opts.memoryNoticeAudience === 'owner-only' ? initTurnId : fallbackTurnId(ds, initTurnId));
       publishWaitingStateChange(ds);
@@ -33225,6 +33470,7 @@ function forkWorkerPrepared(
       if (reclaimed > 0) logger.info(`[${tag(ds)}] Memory admission reclaimed ${reclaimed} idle session(s)`);
       try { cb.onMemoryAdmissionBlocked?.(ds, decision); }
       catch (error) { logger.warn(`[${tag(ds)}] Failed to report memory admission to owner: ${String(error)}`); }
+      if (ds.session.substitutePersonalBridge) return;
       // A blank re-attach has no current request. Never borrow its previous
       // reply target, even if a persisted queued turn is being recovered.
       if (opts.memoryNoticeAudience === 'owner-only') return;
@@ -33322,6 +33568,7 @@ function forkWorkerPrepared(
             reportDeferredLaunchFailed();
           }
           notifyBlocked(outcome.decision, outcome.reclaimed);
+          handOffSubstituteStartFailure(ds, initTurnId, memoryShortage);
           opts.onAdmission?.('rejected');
           return;
         }
@@ -33407,6 +33654,7 @@ function forkWorkerPrepared(
         if (!reentered) {
           reportDeferredLaunchFailed();
           notifyBlocked(outcome.decision, outcome.reclaimed);
+          handOffSubstituteStartFailure(ds, initTurnId, memoryShortage);
           if (reenteredAdmission !== 'rejected') opts.onAdmission?.('rejected');
         } else if (reenteredAdmission === 'rejected' && !reenteredMemoryRejected) {
           reportDeferredLaunchFailed();
@@ -33421,6 +33669,7 @@ function forkWorkerPrepared(
             reportDeferredLaunchFailed(error);
           }
           notifyBlocked(admission, 0);
+          handOffSubstituteStartFailure(ds, initTurnId, error);
           if (reenteredAdmission !== 'rejected') opts.onAdmission?.('rejected');
         }
       });
@@ -33428,6 +33677,8 @@ function forkWorkerPrepared(
     }
     if (initTurnId) opts.onHostMemoryAdmissionRejected?.(initTurnId);
     notifyBlocked(admission, opts.admissionReclaimedCount ?? 0);
+    // Whoever delivered the question still has it and can try again.
+    if (ds.session.substitutePersonalBridge) throw new Error(memoryShortage);
     reportAdmission('rejected');
     return true;
   }
@@ -35163,6 +35414,11 @@ function forkWorkerPrepared(
   initializeWorkerIpcBootstrap(worker);
   initMsg.scheduledRun = scheduledRunForWorker(ds, initMsg.turnId);
   initMsg.scheduledRuns = scheduledRunsForWorker(ds);
+  if (ds.session.substitutePersonalBridge) {
+    for (const turnId of unsentInputTurnIds(unsentInputJournalFile(config.session.dataDir, ds.session.sessionId))) {
+      personalSubstituteReactions.track(ds, turnId, true);
+    }
+  }
   // A journaled continuation carries a historical identity claim. Give its
   // successor only the daemon's current registry evidence for revalidation.
   initMsg.taskContinuationSourceRegistry = snapshotTaskContinuationSourceRegistry(ds.session);
@@ -35957,7 +36213,11 @@ function setupWorkerHandlers(
     msgType?: string,
     turnId?: string,
     opts?: Omit<WorkerSessionReplyOptions, 'sourceSessionId'>,
-  ) => scopedReplyTo(sessionAnchorId(ds), ds.larkAppId, content, msgType, turnId, opts);
+  ): Promise<string> => {
+    // Answers and their receipts carry an idempotency key; any other text is a notice.
+    if (msgType === 'text' && !opts?.uuid && tellSubstituteOwner(ds, content)) return Promise.resolve('');
+    return scopedReplyTo(sessionAnchorId(ds), ds.larkAppId, content, msgType, turnId, opts);
+  };
   let goalStatusCard: GoalStatusCardController | undefined;
   let goalCardEntity: { messageId: string; cardId: string } | undefined;
   const goalCardOwns = () => {
@@ -36343,7 +36603,7 @@ function setupWorkerHandlers(
 
     // 先认领五分钟去重窗口，再异步解析接手 Bot 的身份
     const quotaFallback = botCfg.quotaFallbackBot;
-    if (!quotaFallback?.enabled || !quotaFallback.kinds.includes(limit.kind)) return;
+    if (!quotaFallback?.enabled || !quotaFallback.kinds.includes(limit.kind) || ds.session.substitutePersonalBridge) return;
     const fallbackTurn = fallbackTurnId(ds, turnId);
     if (!claimQuotaFallbackEvent(ds.larkAppId, limit.kind)) {
       logger.info(
@@ -37238,6 +37498,7 @@ function setupWorkerHandlers(
   parkedWorkerStartupNoticeReset.set(worker, () => {
     startupState.failureNotified = false;
   });
+  let substituteStartFailure: { turnId: string | undefined; reason: string } | undefined;
   const notifyStartupFailure = async (
     reason: string,
     turnId?: string,
@@ -37258,7 +37519,8 @@ function setupWorkerHandlers(
     // (rememberLastCliInput) so later failures notify normally. Do NOT set
     // failureNotified here: a later generation failing after the flag clears
     // must still surface.
-    if (ds.suppressRecoveryCard) {
+    // A bridged substitute posts nothing in the chat; its questions still count.
+    if (ds.suppressRecoveryCard && !ds.session.substitutePersonalBridge) {
       logger.warn(
         `[${t}] Startup failure notification suppressed by suppressRecoveryCard `
         + `(session recovery mode) sid=${ds.session.sessionId}: ${reason}`,
@@ -37293,6 +37555,11 @@ function setupWorkerHandlers(
     }
     if (ds.streamCardId && ds.streamCardId !== CARD_POSTING_SENTINEL) {
       scheduleCardPatch(ds, buildStreamingCardJson(ds, 'interrupted'), undefined, { visibleStatus: 'interrupted' });
+    }
+    if (ds.session.substitutePersonalBridge) {
+      // An exiting worker can still take input; they all go once it is gone.
+      substituteStartFailure = { turnId, reason };
+      return;
     }
     const message = startupFailureNotice(ds, sessionCliDisplayName(ds, botCfg), reason, loc);
     try {
@@ -44023,6 +44290,8 @@ function setupWorkerHandlers(
         if (!frozenBudget.shouldRestart) {
           logger.warn(`[${t}] Frozen CLI auto-restart budget exhausted (reason=${frozenBudget.reason}, `
             + `count=${frozenBudget.next.count}); not restarting`);
+          if (msg.turnId) personalSubstituteReactions.track(ds, msg.turnId);
+          if (retireStoppedSubstitute(ds, tr('personal_substitute.question_unconfirmed', undefined, loc))) break;
           try {
             await scopedReply(
               tr('worker.cli_frozen_restart_budget_stopped', { count: frozenBudget.next.count }, loc),
@@ -44063,6 +44332,10 @@ function setupWorkerHandlers(
         // Read before any later step can move the screen state.
         const turnRunningAtExit = ds.lastScreenStatus === 'working';
         const idleAtExit = ds.lastScreenStatus === 'idle';
+        // An idle CLI still names the last turn it was given.
+        if (msg.turnId && ds.session.substitutePersonalBridge && !idleAtExit) {
+          personalSubstituteReactions.track(ds, msg.turnId);
+        }
         // A replacement Claude process can repaint working → idle without a model request.
         // Reset the old stretch/arm/retry on every confirmed current-process exit, even
         // while a compact claim is unsettled: keep that inFlight claim and its turnId
@@ -44229,6 +44502,7 @@ function setupWorkerHandlers(
             `[${t}] Codex App resume blocked by external active writer; preserving `
             + `thread ${thread.substring(0, 12)}`,
           );
+          const unanswered = unansweredSubstituteQuestions(ds);
           const suspended = suspendWorker(ds, 'codex_app_active_writer');
           if (!suspended) {
             // The runner process already exited and there is no safe live
@@ -44239,6 +44513,7 @@ function setupWorkerHandlers(
             ds.session.suspendedColdResume = true;
             sessionStore.updateSession(ds.session);
           }
+          releaseSubstituteCapacity(ds);
           if (!suppressExitUi) {
             const threadLabel = `${thread.substring(0, 16)}…`;
             const message = loc === 'zh'
@@ -44246,6 +44521,7 @@ function setupWorkerHandlers(
                 + 'BotMux 已保留原上下文，不会新建空会话；请在 App 侧释放该会话后，再发送一条消息重试恢复。'
               : `⚠️ Codex App thread (${threadLabel}) is currently held by another Codex App / app-server writer. `
                 + 'BotMux preserved the original context and did not create a fresh session; release it in the App, then send another message to retry.';
+            if (handOffSubstituteStartFailure(ds, unanswered, new SubstituteCliStoppedError(message))) break;
             try {
               await scopedReply(message, 'text', msg.turnId);
             } catch (replyErr) {
@@ -44419,7 +44695,7 @@ function setupWorkerHandlers(
             title: ds.session.title || ds.currentTurnTitle || '',
             turnInFlight: turnRunningAtExit,
             canPark: !!msg.canParkDiagnostic,
-            silent: suppressExitUi,
+            silent: suppressExitUi || !!ds.session.substitutePersonalBridge,
           });
           break;
         }
@@ -44485,12 +44761,14 @@ function setupWorkerHandlers(
             ds.managedTurnOrigin = undefined;
             resetStartingCardHealth(ds);
             restartCoordinator.failSession(key);
-            parkCrashDiagnosticWorker(ds, { terminal: false, failPending: true });
+            if (!retireStoppedSubstitute(ds, reason)) {
+              parkCrashDiagnosticWorker(ds, { terminal: false, failPending: true });
+            }
             ds.lastScreenStatus = 'interrupted';
             bumpStreamCardStatusRevision(ds);
             raiseDaemonAttention(ds, 'blocked', reason, msg.turnId);
             publishAttentionPatch(ds);
-            if (!suppressExitUi && !ds.suppressRecoveryCard) {
+            if (!suppressExitUi && (!ds.suppressRecoveryCard || ds.session.substitutePersonalBridge)) {
               scheduleCardPatch(ds, buildStreamingCardJson(ds, 'interrupted'), undefined, { visibleStatus: 'interrupted' });
               // Each explicit next-message retry owns a new bounded batch,
               // even though it reuses this Node worker's startupState.
@@ -44507,7 +44785,8 @@ function setupWorkerHandlers(
             : `crashed ${rc.count} times in 1 min`;
           logger.warn(`[${t}] ${sessionCliDisplayName(ds, botCfg)} ${reasonText}, not auto-restarting`);
           resetStartingCardHealth(ds);
-          const keepDiagnosticWorker = !!msg.canParkDiagnostic && !!ds.worker && !ds.worker.killed;
+          const keepDiagnosticWorker = !ds.session.substitutePersonalBridge
+            && !!msg.canParkDiagnostic && !!ds.worker && !ds.worker.killed;
           // Freeze the last streaming card so it doesn't stay at "working"
           // forever. Backends without a Web Terminal pass an empty read URL;
           // the card keeps snapshot/manage controls and omits terminal links.
@@ -44537,12 +44816,14 @@ function setupWorkerHandlers(
             );
             scheduleCardPatch(ds, frozenCard, undefined, { visibleStatus: 'idle' });
           }
+          const unanswered = unansweredSubstituteQuestions(ds);
           if (keepDiagnosticWorker) {
             parkCrashDiagnosticWorker(ds);
           } else {
             // Non-tmux or failed diagnostic parking: keep the historical
             // cleanup path so we do not leave an unusable worker around.
             killWorker(ds);
+            releaseSubstituteCapacity(ds);
           }
           const cliName = sessionCliDisplayName(ds, botCfg);
           // 卡片文案按停止原因分流：永久退出通道刻意跨 60s 窗口累计，两次崩溃
@@ -44577,6 +44858,7 @@ function setupWorkerHandlers(
               parts.push(`${tr('workerDiag.recentStderr', undefined, loc)}\n${stderrTail}`);
             }
           }
+          if (handOffSubstituteStartFailure(ds, unanswered, new SubstituteCliStoppedError(parts[0]))) break;
           if (!suppressExitUi) {
             try {
               await scopedReply(parts.join('\n\n'), 'text', undefined);
@@ -45413,6 +45695,18 @@ function setupWorkerHandlers(
         break;
       }
 
+      case 'turns_abandoned': {
+        if (!ownsLifecycleMutation()) break;
+        for (const turnId of msg.turnIds) {
+          // Its end will not be reported, so nothing else settles it or frees its slot.
+          settleAcceptedInputTurn(ds, turnId, undefined, true);
+          observeCapacity(ds, ownerEpoch => settleExecutionCapacityTurnWithOutcome(ds.larkAppId, ds.session.sessionId,
+            turnId, workerGeneration, undefined, ownerEpoch, { status: 'failed', inputsPending: executionCapacityInputsPending(ds) }).released);
+          if (ds.session.substitutePersonalBridge) cb.onSubstituteQuestionUndelivered?.(ds, turnId);
+        }
+        break;
+      }
+
       case 'cli_launch_notice_resolved': {
         resolveCliLaunchNoticeForSupportedLaunch({
           ds,
@@ -45500,6 +45794,12 @@ function setupWorkerHandlers(
           });
           break;
         }
+        if (msg.kind === 'structured_turn_not_collected' && msg.turnId && ds.session.substitutePersonalBridge) {
+          if (!ownsLifecycleMutation()) break;
+          cb.onSubstituteQuestionUndelivered?.(ds, msg.turnId);
+          if (msg.noticeId) worker.send({ type: 'structured_turn_not_collected_ack', turnId: msg.turnId, noticeId: msg.noticeId });
+          break;
+        }
         if (msg.kind === 'structured_turn_not_collected' && msg.noticeId && msg.turnId) {
           const turnId = msg.turnId;
           const noticeId = msg.noticeId;
@@ -45534,7 +45834,7 @@ function setupWorkerHandlers(
         if (msg.kind === 'structured_turn_not_collected' && msg.turnId?.startsWith('board:')) break;
         if (msg.kind === 'queued_behind_other_sender') {
           // Good news for the person waiting, not an attention event: no hook.
-          if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) break;
+          if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt) || ds.session.substitutePersonalBridge) break;
           try {
             await sendTurnNotice(ds, {
               kind: 'user_notify', turnId: fallbackTurnId(ds, msg.turnId), msgType: 'text',
@@ -45603,6 +45903,7 @@ function setupWorkerHandlers(
         // Older workers still send the 90s message. Keep the attention hook
         // above, but only the daemon's per-turn timer can post a quiet notice.
         if (msg.kind === 'codex_app_no_progress') break;
+        if (tellSubstituteOwner(ds, msg.message, noticeTurnId)) break;
         try {
           // An unsubmitted input with a readable screen goes out as a card with
           // the bottom of the terminal; everything else stays plain text.
@@ -45649,7 +45950,7 @@ function setupWorkerHandlers(
         // OnlyLoops still needs card reconciliation and waiter activation above.
         // Its in-turn guidance does not need a separate chat acknowledgement.
         if ((ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId) === 'onlyloops') break;
-        if (managedAuxUiSuppressed(msg.turnId, undefined) || silentTurnReactions(ds)) break;
+        if (managedAuxUiSuppressed(msg.turnId, undefined) || silentTurnReactions(ds) || ds.session.substitutePersonalBridge) break;
         try {
           await scopedReply(tr('worker.steer_accepted', undefined, loc), 'text', msg.turnId);
         } catch {
@@ -45774,6 +46075,13 @@ function setupWorkerHandlers(
         };
         const confirmedHostMembers = new Set<string>();
         if (msg.absorbedTurnIds?.length) {
+          if (ds.session.substitutePersonalBridge) {
+            // Whichever question the one answer quotes, the others get none of their own.
+            personalSubstituteReactions.fold(ds, msg.turnId, msg.absorbedTurnIds);
+            if (ds.session.substituteToldTurnIds?.includes(msg.turnId)) {
+              for (const turnId of msg.absorbedTurnIds) cb.onSubstituteQuestionUndelivered?.(ds, turnId);
+            }
+          }
           for (const memberId of msg.absorbedTurnIds) {
             if (!memberId || memberId === msg.turnId || turnHasCrossChatOrigin(memberId)) continue;
             const settledByLedger = hostSettledMemberInLedger(msg.turnId, msg.dispatchAttempt, memberId);
@@ -46532,6 +46840,11 @@ function setupWorkerHandlers(
           // A switched safety refusal is answered by its continuation: no
           // recovery notice and (via recoveryHandled) no failure card.
           if (!ordinaryHttpTerminal && !refusalSwitched) handleOrdinaryTurnRecoveryTerminal(ds.session, ordinaryRecoveryTerminal);
+          // Nothing sends a limited turn again by itself, and a chat the Bot is
+          // not in has no card to retry it from.
+          if (ds.session.substitutePersonalBridge && msg.status === 'failed' && msg.errorCode === 'provider_rate_limited') {
+            cb.onSubstituteQuestionUndelivered?.(ds, msg.turnId, tr(recoveryCauseI18nKey(msg.errorCode), undefined, loc));
+          }
           recoveryHandled = recoveryOwnsTerminal || refusalSwitched;
         } catch (err) {
           // Recovery projection is durable fail-closed state, but a temporary
@@ -50058,8 +50371,13 @@ function setupWorkerHandlers(
     // final repaint below must know the timer header was live.
     const hadOneShotTimerHeaderAtExit = currentWorker
       && ds.oneShotTimerLossPaintPending === true;
+    const retiredRuntimeExit = code === WORKER_EXIT_RUNTIME_RETIRED;
+    const unansweredAtExit = currentWorker ? unansweredSubstituteQuestions(ds) : [];
+    // Its successor starts right below and goes on with the same questions.
+    const handsOver = retiredRuntimeExit
+      && hasUnsentInputs(unsentInputJournalFile(config.session.dataDir, ds.session.sessionId));
     if (currentWorker) {
-      if (ds.session.substitutePersonalBridge || ds.session.substitutePersonalSession) {
+      if ((ds.session.substitutePersonalBridge || ds.session.substitutePersonalSession) && !handsOver) {
         personalSubstituteReactions.endSession(ds.session.sessionId);
       }
       cleanupPendingNativeAckReactions(ds);
@@ -50085,13 +50403,19 @@ function setupWorkerHandlers(
       ? taskContinuationWorkerExitRecovery(ds, workerGeneration)
       : undefined;
     const preReadyExit = !startupState.ready;
-    const retiredRuntimeExit = code === WORKER_EXIT_RUNTIME_RETIRED;
+    // Nothing restarts the CLI until another question arrives, so a bridged
+    // substitute gives up what it held. Whoever stops a worker on purpose
+    // detaches it first; one killed while attached could not be given an input.
+    const givesUpQuestions = !transferRetirement && !lifecycleRetirement && ds.session.status === 'active'
+      && !!ds.session.substitutePersonalBridge && !handsOver && callbacks?.isShuttingDown?.() !== true;
+    if (givesUpQuestions && unansweredAtExit.length > 0) {
+      // The CLI can outlive its worker in its terminal, and would still answer
+      // what its owner is about to be told was dropped.
+      destroyOrphanedBackingSession(ds);
+    }
     if (ds.session.executionCapacity && !transferRetirement && !lifecycleRetirement && ds.worker === worker) {
       const receipt = sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId);
-      const target = persistentBackendTargetForSession(ds);
-      const backingAbsent = !target || (target.backendType === 'tmux'
-        ? TmuxBackend.probeSessionForTeardown(target.sessionName, target.socketName)
-        : probePersistentBackendTarget(target)) === 'missing';
+      const backingAbsent = backingTerminalGone(ds);
       if (preReadyExit && receipt?.token && receipt.workerGeneration === workerGeneration
           && receipt.inFlight.every(input => input.state === 'prepared') && backingAbsent) {
         const token = receipt.token;
@@ -50383,6 +50707,13 @@ function setupWorkerHandlers(
         ds.oneShotTimerLossPaintPending = false;
         scheduleCardPatch(ds, buildStreamingCardJson(ds, 'interrupted'), undefined, { visibleStatus: 'interrupted' });
       }
+      if (givesUpQuestions) {
+        // A question that reached a CLI not ready yet would otherwise keep the slot.
+        releaseSubstituteCapacity(ds);
+        const turnIds = [...unansweredAtExit, ...(substituteStartFailure?.turnId ? [substituteStartFailure.turnId] : [])];
+        handOffSubstituteStartFailure(ds, turnIds, substituteStartFailure?.reason
+          ?? new SubstituteCliStoppedError(tr('personal_substitute.question_unconfirmed', undefined, loc)));
+      }
       if (preReadyExit && unexpectedWorkerExit && !retiredRuntimeExit) {
         const onPreReadyExit = startupState.onPreReadyExit;
         startupState.onPreReadyExit = undefined;
@@ -50456,6 +50787,7 @@ function setupWorkerHandlers(
           const lastStartAtMs = retiredRuntimeSuccessorStartedAt.get(ds);
           if (lastStartAtMs !== undefined && Date.now() - lastStartAtMs < RETIRED_RUNTIME_SUCCESSOR_COOLDOWN_MS) {
             logger.warn(`[${t}] Handed-over input waits for the next message: a successor was already started ${Math.round((Date.now() - lastStartAtMs) / 1000)}s ago`);
+            retireStoppedSubstitute(ds, tr('personal_substitute.question_unconfirmed', undefined, loc));
             return;
           }
           retiredRuntimeSuccessorStartedAt.set(ds, Date.now());
@@ -50464,6 +50796,7 @@ function setupWorkerHandlers(
             startRetiredRuntimeSuccessor(ds);
           } catch (err) {
             logger.error(`[${t}] Successor worker for handed-over input failed to start: ${err instanceof Error ? err.message : String(err)}`);
+            retireStoppedSubstitute(ds, err);
           }
         };
         void Promise.resolve(workerExitReconciled).then(
@@ -51017,6 +51350,13 @@ async function deliverFinalOutputWithOutputControl(
       + `(turn=${msg.turnId.substring(0, 24)}, reason=${finalOnlyGuardReason})`,
     );
     return { status: 'suppressed', owner: `superagent_final_only:${finalOnlyGuardReason}` };
+  }
+  if ((msg.turnFailed || msg.emptyCompletedNotice) && ds.session.substitutePersonalBridge) {
+    // Nobody in that chat can read the Bot's failure card. Settled before the
+    // ledger, which would keep a final without a message id for another attempt.
+    requireCallbacks().onSubstituteQuestionUndelivered?.(ds, msg.replyTurnId ?? msg.turnId, msg.content);
+    ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
+    return { status: 'suppressed', owner: SUBSTITUTE_OWNER_TOLD };
   }
   const dispatch = async (recoveredFinalPublication = false, knownFinalMessageId?: string): Promise<OutputReceipt | undefined> => {
     // The direct journal helper owns one outer drain across admission, ledger

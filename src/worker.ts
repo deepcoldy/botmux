@@ -18897,7 +18897,7 @@ let unwrittenRestartNote: {
 const RESTART_NOTE_CHECK_MS = 5_000;
 /** The newest note put on an input. That input queued again means its CLI died
  *  without taking it, also after the note was typed. */
-let lastRestartNote: { turnId: string; work: InterruptedWork; notify: (delivered: boolean) => void } | undefined;
+let lastRestartNote: { turnId: string; generation: number; work: InterruptedWork; notify: (delivered: boolean) => void } | undefined;
 /** What people were last asked to continue. A CLI dying on it again needs no second notice. */
 let noticedRestart: string | undefined;
 /** When this worker saw its previous CLI process end (exit callback, or its
@@ -19470,8 +19470,20 @@ function retireStartedCarryForConfirmedPrompt(confirmed: boolean): void {
   if (!confirmed) return;
   if (restartCarryRetireGeneration !== cliSpawnGeneration) return;
   restartCarryRetireGeneration = undefined;
-  const resumedStarted = inflightInputs.takeStartedCarryOver().length;
-  if (resumedStarted > 0) log(`Resumed conversation already holds ${resumedStarted} started input(s); not re-delivering them`);
+  const resumedStarted = inflightInputs.takeStartedCarryOver();
+  if (resumedStarted.length === 0) return;
+  log(`Resumed conversation already holds ${resumedStarted.length} started input(s); not re-delivering them`);
+  // The caller decides next, still synchronously, which of them the restart note continues.
+  if (typeof reportAbandonedTurns === 'function') {
+    queueMicrotask(() => reportAbandonedTurns(resumedStarted.map(item => item.turnId)
+      .filter(turnId => lastRestartNote?.generation !== cliSpawnGeneration || turnId !== lastRestartNote.turnId)));
+  }
+}
+
+/** Name the turns this worker neither runs nor answers any more. */
+function reportAbandonedTurns(turnIds: ReadonlyArray<string | undefined>): void {
+  const abandoned = [...new Set(turnIds.filter((turnId): turnId is string => !!turnId))];
+  if (abandoned.length > 0) send({ type: 'turns_abandoned', turnIds: abandoned });
 }
 
 /** First prompt of a resumed CLI: hand it the note and post the one notice.
@@ -19499,8 +19511,10 @@ function deliverRestartInterruptionNote(promptConfirmed = true): void {
   let delivered = false;
   let noticeTurnId: string | undefined;
   let turnClosed = false;
+  let continuesTurn = false;
   const notify = (noteDelivered: boolean) => {
     if (!noteDelivered) {
+      if (continuesTurn && typeof reportAbandonedTurns === 'function') reportAbandonedTurns([noticeTurnId]);
       // A turn still queued only passes on an earlier one's notice. Its own interruption is news.
       const asked = noticeTurnId && `${turnClosed ? 'closed' : 'queued'}:${noticeTurnId}`;
       if (asked && asked === noticedRestart && work.tasks.length === 0) return;
@@ -19542,6 +19556,7 @@ function deliverRestartInterruptionNote(promptConfirmed = true): void {
         input.enqueuedAt = Date.now();
       }
       pendingMessages.push(input);
+      continuesTurn = true;
       if (typeof restoredDeploymentTurnId === 'string' && input.turnId === restoredDeploymentTurnId
         && lastWrittenCliInput.content === '' && lastInitConfig?.deploymentContinuation) {
         input.noReplay = true;
@@ -19559,7 +19574,7 @@ function deliverRestartInterruptionNote(promptConfirmed = true): void {
   }
   turnClosed = true;
   settleRestartNote(false);
-  lastRestartNote = noticeTurnId ? { turnId: noticeTurnId, work, notify } : undefined;
+  lastRestartNote = noticeTurnId ? { turnId: noticeTurnId, generation: cliSpawnGeneration, work, notify } : undefined;
   awaitRestartNoteWrite(noticeTurnId, notify);
 }
 
@@ -21578,6 +21593,9 @@ function takeUnsentInputsFromPredecessor(cfg: Extract<DaemonToWorker, { type: 'i
     }
     coalescePendingScheduledInputs(inputs);
     if (inputs.length > 0) log(`Re-queued ${inputs.length} input(s) the previous worker never wrote to the CLI`);
+    if (unconfirmed.length + expired.length > 0 && typeof reportAbandonedTurns === 'function') {
+      reportAbandonedTurns([...unconfirmed, ...expired].map(input => input.turnId));
+    }
     if (unconfirmed.length > 0) {
       log(`${unconfirmed.length} restored input(s) of a worker that died while delivering them; reporting them as unconfirmed`);
       send({

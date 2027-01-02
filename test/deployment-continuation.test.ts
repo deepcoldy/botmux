@@ -375,6 +375,27 @@ it.each([
   expect(scope.pendingMessages).toEqual([newer]);
 });
 
+it.each([true, false])('a restart note the CLI never took gives up the turn it was to continue, not a question it rode on (continues: %s)', continues => {
+  let note: { notify: (delivered: boolean) => void } | undefined;
+  const abandoned: unknown[] = [];
+  const scope: any = {
+    lastWrittenCliInput: { turnId: 'om_started', content: 'first' },
+    pendingMessages: continues ? [] : [{ turnId: 'om_waiting', content: 'second' }],
+    pendingRestartInterruption: { turnOpen: true, tasks: [] }, cliSpawnGeneration: 2, reportedInterruptedTaskIds: new Set(),
+    mergeInterruptedWork: (_earlier: unknown, work: unknown) => work,
+    restartInterruptionNote: () => 'note', restartInterruptionNotice: () => 'notice', cliName: () => 'CLI',
+    restartNoteMayPrefix: () => true, prefixRestartNote: (input: any, text: string) => ({ content: `${text} ${input.content}` }),
+    restartNoteInput: (input: any, text: string) => ({ ...input, content: text }),
+    settleRestartNote: () => {}, log: () => {}, send: () => {},
+    awaitRestartNoteWrite: (_turnId: string, notify: (delivered: boolean) => void) => { note = { notify }; },
+    reportAbandonedTurns: (turnIds: unknown[]) => abandoned.push(...turnIds),
+  };
+  loadWorkerFunction<() => void>('deliverRestartInterruptionNote', scope)();
+  expect(abandoned).toEqual([]);
+  note!.notify(false);
+  expect(abandoned).toEqual(continues ? ['om_started'] : []);
+});
+
 it('requires positive ordinary input evidence even when another owner receipt is unavailable', () => {
   expect(recordDeploymentContinuation(row, { ...receipt, ordinaryInteractive: undefined }, context, persist)).toBe(false);
   row.durablePrimaryInputCommits = [{ version: 1, turnId: 'om_task', workerGeneration: 1, committedAt: new Date().toISOString(), dispatchAttempt: 1 }];

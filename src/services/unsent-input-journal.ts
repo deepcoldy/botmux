@@ -200,6 +200,19 @@ function readUnsentInputFile(path: string): SavedUnsentInput[] | null {
   });
 }
 
+/** Whose turns wait here for the next worker. */
+export function unsentInputTurnIds(path: string): string[] {
+  return (readUnsentInputFile(path) ?? []).flatMap(entry => entry.input.turnId ?? []);
+}
+
+/** Give up everything saved for a successor, including what an earlier one took
+ *  and never settled. Returns whose turns those were. */
+export function discardUnsentInputs(path: string): string[] {
+  const entries = [readUnsentInputFile(takenPath(path)), readUnsentInputFile(path)].flatMap(found => found ?? []);
+  for (const file of [takenPath(path), path]) rmSync(file, { force: true });
+  return [...new Set(entries.map(entry => entry.input.turnId).filter(turnId => turnId !== undefined))];
+}
+
 /** Take the saved inputs back: `inputs` to deliver (they move aside until
  *  {@link settleTakenUnsentInputs}), `expired` — those saved longer ago than
  *  `maxAgeMs`, and `unconfirmed` — inputs a previous taker may or may not have

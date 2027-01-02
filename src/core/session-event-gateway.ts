@@ -38,6 +38,8 @@ workerEvents.add('steer_progress');
 workerEvents.add('turn_native_anchor');
 workerEvents.add('scheduled_wait_cancelled');
 workerEvents.add('antigravity_oneshot_timers_sync');
+// Names earlier turns, not the one in scope; a new worker reports before it has a runtime.
+workerEvents.add('turns_abandoned');
 
 /** A trusted channel supplies producer identity. An event cannot self-upgrade
  * to the current execution instance merely because its IPC worker survived. */

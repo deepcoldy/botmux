@@ -754,7 +754,7 @@ import {
 } from './core/principal-lane-recovery.js';
 import { resolveRequesterAuthorizationIdentity } from './core/requester-authorization-identity.js';
 import { stagePendingRepoSetup, persistPendingRepoCardMessageId } from './core/pending-repo-journal.js';
-import { hasPendingSessionTurns, runSessionTurn } from './core/session-turn-queue.js';
+import { hasPendingSessionTurns, runSessionTurn, sessionTurnsDrained } from './core/session-turn-queue.js';
 import { setTerminalProxyPort, getTerminalProxyPort, setTerminalExternalPort } from './core/terminal-url.js';
 import { startTerminalProxy, type TerminalProxyHandle } from './core/terminal-proxy.js';
 import { authorizeTerminalStatusPage } from './core/terminal-write-auth.js';
@@ -1363,6 +1363,7 @@ import {
   withBotTurnAdmission,
   withBotTurnMutation,
 } from './core/bot-turn-mutation-gate.js';
+import { reconcileQueuedActivationOnWorkerDetach, unstartedTurnIds } from './core/worker-pool.js';
 import { buildPendingRawFollowUp, claimInitialUserTurn, isInitialUserTurnPending, markInitialUserTurnPending, releaseInitialUserTurn } from './core/initial-user-turn.js';
 import { applyQueuedCodexAppLegacyFallback, mergeQueuedCodexAppTurn } from './core/session-create.js';
 import { fillNativeTopicId, isNativeTopicId } from './core/native-topic-id.js';
@@ -1461,7 +1462,7 @@ import {
   type LegacyTMatesRetirementStartupNotice,
 } from './core/legacy-tmates.js';
 import { deliverLegacyTMatesNoticeWithFallback, registerLegacyTMatesOutboxDelivery, requestLegacyTMatesRetirementDelivery, scheduleLegacyTMatesRetirementRetry } from './core/legacy-tmates-delivery.js';
-import { MissingWorkingDirError, missingStartDir, publishWorkingDirRecovery, publishWorkingDirRecoveryConfirmation } from './core/working-dir-recovery.js';
+import { isTerminalMissingWorkingDirError, MissingWorkingDirError, missingStartDir, publishWorkingDirRecovery, publishWorkingDirRecoveryConfirmation } from './core/working-dir-recovery.js';
 import { ExistingAppServerAdoptRequiredError } from './core/existing-app-server.js';
 import {
   XpiSessionStoreBusyRetryScheduler,
@@ -1767,6 +1768,15 @@ import {
   PersonalSubstituteUnansweredAlerts,
   type PersonalSubstituteUnansweredQuestion,
 } from './core/personal-substitute-intake-health.js';
+import {
+  giveUpUnstartedQuestions,
+  isPersonalSubstituteSession,
+  reportSubstituteStartFailure,
+  reportUndeliveredQuestion,
+  reportUnstartedQuestions,
+  setSubstituteUnansweredReporter,
+} from './core/personal-substitute-start-failure.js';
+import { abandonUnheldExecutionCapacity, waitingExecutionCapacityTurns } from './services/execution-capacity.js';
 import {
   PersonalSubstituteNativeGroupPoller,
   type PersonalSubstituteNativeGroupThreadHint,
@@ -9030,19 +9040,40 @@ function tag(ds: DaemonSession): string {
   return ds.session.sessionId.substring(0, 8);
 }
 
+function turnsWaitingForSlot(ds: DaemonSession): string[] {
+  return ds.session.executionCapacity ? waitingExecutionCapacityTurns(ds.larkAppId, ds.session.sessionId) : [];
+}
+
 /** Keep the original ingress/adoption call stack pending until its synchronous
  * spawn either succeeds or exhausts the bounded retry. No ingress admission,
  * last-input bookkeeping or route release happens during the backoff window. */
 async function retryWorkerSpawn<T>(
   ds: DaemonSession,
   operation: (attempt: number) => T,
-  options: Pick<TransientWorkerSpawnRetryOptions, 'signal' | 'beforeRetry' | 'afterBackoff' | 'retryDelaysMs'> = {},
+  options: Pick<TransientWorkerSpawnRetryOptions, 'signal' | 'beforeRetry' | 'afterBackoff' | 'retryDelaysMs'> & {
+    /** The caller runs on the session's turn queue and keeps the input itself. */
+    keepsInputOnFailure?: true;
+  } = {},
 ): Promise<T> {
-  return withWorkerSpawnRetry(ds, operation, {
-    ...options,
-    shouldRetry: () => ds.session.status === 'active'
-      && (activeSessions.get(activeSessionKey(ds)) === ds || findActiveBySessionId(ds.session.sessionId) === ds),
-  });
+  const { keepsInputOnFailure, ...retryOptions } = options;
+  const isCurrent = (): boolean => ds.session.status === 'active'
+    && (activeSessions.get(activeSessionKey(ds)) === ds || findActiveBySessionId(ds.session.sessionId) === ds);
+  const spawn = () => withWorkerSpawnRetry(ds, operation, { ...retryOptions, shouldRetry: isCurrent });
+  if (keepsInputOnFailure || !isPersonalSubstituteSession(ds.session)) return spawn();
+  const waiting = turnsWaitingForSlot(ds);
+  try {
+    const started = await spawn();
+    // A grouped XPI turn also answers false, after queueing its input.
+    if (started !== false || !isCurrent() || ds.session.xpiSharedCwdAdmissionGroupId) return started;
+    const refused = new Error('CLI start was refused');
+    if (ds.session.substitutePersonalBridge) throw refused;
+    // The Bot is in this chat, and whatever refused the start answered there.
+    await settleFailedSubstituteStart(ds, refused, [], waiting);
+    return started;
+  } catch (err) {
+    await settleFailedSubstituteStart(ds, err, [], waiting);
+    throw err;
+  }
 }
 
 interface V3SavedWorkflowImInvocation {
@@ -30072,6 +30103,17 @@ async function resolvePinnedWorkingDir(ctx: {
   return { pinnedWorkingDir, oncallEntry, inheritedFrom, pinnedFromBotDefault };
 }
 
+/** Where a turn read from a chat its Bot is not in starts when nothing pinned a
+ * directory: the Bot's own. A directory picker would wait for a click nobody in
+ * that chat can make, so a missing directory fails the turn before it has a
+ * session. */
+function unattendedStartDir(larkAppId: string, pinnedWorkingDir: string | undefined): string {
+  const dir = getSessionWorkingDir({ larkAppId, workingDir: pinnedWorkingDir } as DaemonSession);
+  const [missing] = invalidWorkingDirs({ workingDir: dir });
+  if (missing) throw new MissingWorkingDirError(missing);
+  return dir;
+}
+
 /** A rotated session's successor continues the same task, so it starts in the
  * directory that session was working in (picked repo, worktree, `/cd`). */
 function rotatedSessionPinnedStart(rotatedFrom: Session | undefined): Awaited<ReturnType<typeof resolvePinnedWorkingDir>> | undefined {
@@ -30476,6 +30518,55 @@ function clearInitialStartClaim(ds: DaemonSession, token?: string): boolean {
   return true;
 }
 
+/** After a personal substitute's CLI failed to start. Its inbound readers settle
+ * a question once it is parked behind the opening, so an opening that keeps the
+ * route without a worker would swallow every later question. Let go of the route
+ * so the next one starts the CLI. */
+async function settleFailedSubstituteStart(
+  ds: DaemonSession, err: unknown, failedTurnIds: readonly string[] = [], waiting: readonly string[] = [],
+): Promise<void> {
+  const { larkAppId, session: { sessionId } } = ds;
+  const bridged = ds.session.substitutePersonalBridge;
+  const running = (): boolean => !!ds.worker && !ds.worker.killed;
+  let lost = failedTurnIds;
+  if (bridged && ds.session.executionCapacity && !running()) {
+    // At once: a question left in the queue for a slot starts as soon as there
+    // is one. Without `failedTurnIds` the one that failed is delivered again,
+    // and those that were `waiting` before it have not failed.
+    const dropped = abandonUnheldExecutionCapacity(larkAppId, sessionId, waiting);
+    if (failedTurnIds.length > 0) lost = [...failedTurnIds, ...dropped];
+  }
+  // What the session still holds runs with whatever starts next.
+  const held = unstartedTurnIds(ds);
+  const gone = lost.filter(turnId => !held.includes(turnId));
+  const claim = ds.initialStartClaimToken;
+  // A question whose prompt is still being built parks itself right after: take
+  // it along instead of leaving it behind an opening that is gone.
+  await sessionTurnsDrained(sessionId);
+  if (ds.session.status !== 'active') return;
+  const nextClaim = ds.initialStartClaimToken;
+  if (running() || (nextClaim !== undefined && nextClaim !== claim)) {
+    // Another question is starting the CLI again, or has, without the lost ones.
+    reportUnstartedQuestions(ds, gone, err);
+    return;
+  }
+  if (bridged) giveUpUnstartedQuestions(ds, err, lost);
+  else if (ds.session.queued) {
+    // The opening itself is still staged; the next question starts it first.
+    clearInitialStartClaim(ds);
+    return;
+  } else reconcileQueuedActivationOnWorkerDetach(ds);
+  clearInitialStartBuffers(ds);
+  ds.pendingTurnId = undefined;
+  ds.pendingRawInput = undefined;
+  ds.pendingRawInputEnqueuedAt = undefined;
+  ds.pendingRawTurnId = undefined;
+  // This CLI has seen nothing yet: the next question is its opening.
+  if (!ds.hasHistory && !(ds.lastCliInput ?? ds.session.lastCliInput)) markInitialUserTurnPending(ds);
+}
+
+export const __testOnly_settleFailedSubstituteStart = settleFailedSubstituteStart;
+
 /** True while a failed release still has work: the route is held, or a
  * durable tail entry is waiting for promotion. Do not key this only on
  * `initialStartPending` — inline promote can fail after the opening already
@@ -30819,7 +30910,7 @@ function startReplacementRuntimeAfterReclaim(ds: DaemonSession, promotedJournalR
             ? { trustedCaller: ds.session.queuedActivationInput.trustedCaller }
             : {}),
         },
-      ));
+      ), { keepsInputOnFailure: true });
       started = accepted && !!ds.worker && !ds.worker.killed;
       if (!started) {
         logger.warn(`[${tag(ds)}] Replacement runtime start rejected; parked activation kept for recovery`);
@@ -32304,6 +32395,14 @@ function forkReservedInitialSession(
   const admissionOpts = forkOptions;
   let openingAdmission: WorkerForkAdmission | undefined;
   let openingTurn: ReturnType<typeof noteOpeningTurnStarted> | undefined;
+  /** The CLI has this question by now, or is going to get it. Failing the delivery over a write would
+   * make its reader hand the same question to the CLI again. */
+  const saveStarted = (save: () => void): void => {
+    try { save(); } catch (error) {
+      if (!ds.session.substitutePersonalBridge || !openingAdmission || openingAdmission === 'rejected') throw error;
+      logger.error(`[${tag(ds)}] Could not save the started question ${turnId?.slice(0, 12)}: ${String(error)}`);
+    }
+  };
   if (turnId) {
     observeForkAdmission(admissionOpts, admission => {
       openingAdmission = admission;
@@ -32311,7 +32410,7 @@ function forkReservedInitialSession(
       const nativeAdmission = admission === 'accepted' && turnId
         ? nativeP2pAdmissionWrite(ds.session, turnId)
         : undefined;
-      if (nativeAdmission) sessionStore.updateSession(ds.session, nativeAdmission);
+      if (nativeAdmission) saveStarted(() => sessionStore.updateSession(ds.session, nativeAdmission));
     });
   }
   const openingRoute = trackOpeningRoute(ds);
@@ -32383,7 +32482,7 @@ function forkReservedInitialSession(
     openingTurn.markForkReturned(accepted);
     if (openingAdmission) openingTurn.onForkAdmission(openingAdmission);
   }
-  rememberLastCliInput(ds, userPrompt, input, turnId);
+  saveStarted(() => rememberLastCliInput(ds, userPrompt, input, turnId));
   if (turnId && trustedCaller) {
     setActiveInteractiveTurn(ds, turnId, trustedCaller);
   }
@@ -35744,8 +35843,17 @@ export const __testOnly_durablePrimaryWorkerAdmission = durablePrimaryWorkerAdmi
  * Lark 瞬时发送故障会被放大成同一任务再次入队、CLI 重复执行；改为「已接收，
  * 勿重发」的澄清。未接纳的失败保持原有重发提示。
  */
-async function notifyOrdinaryIngressFailure(ctx: RoutingContext, err: unknown): Promise<never> {
+async function notifyOrdinaryIngressFailure(ctx: RoutingContext, err: unknown): Promise<void> {
   if (ctx.personalBridgeInbound) {
+    if (isTerminalMissingWorkingDirError(err)) {
+      // Delivering it again cannot bring the directory back: settle it here. An
+      // admitted question was already handed over with its session's others.
+      if (!ctx.ingressAdmission?.admitted) {
+        const chatName = ctx.substituteTrigger?.personalEvidence?.bridge?.chatName;
+        reportSubstituteStartFailure(ctx.larkAppId, { messageId: ctx.messageId, ...(chatName ? { chatName } : {}) }, err);
+      }
+      return;
+    }
     logger.error(`[personal-substitute:${ctx.larkAppId}] inbound turn failed message=${ctx.messageId}: ${err instanceof Error ? err.message : String(err)}`);
     throw err;
   }
@@ -37379,7 +37487,9 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 它同样是用户显式选仓，所以 pinnedFromBotDefault 也翻成 false。
   // `/th` `/tw` 生命周期变体与头部 `/repo …` 相斥的组合已在 resolveTopicSpec 被拒，这里两者互斥成立。
   const headerWorktree = topicSpec?.worktree;
-  const pinnedWorkingDir = lifecycleWorkingDir ?? headerWorktree?.repoPath ?? topicSpec?.workingDir ?? headerDefaultStartDir ?? configPinnedWorkingDir;
+  const requestedWorkingDir = lifecycleWorkingDir ?? headerWorktree?.repoPath ?? topicSpec?.workingDir ?? headerDefaultStartDir ?? configPinnedWorkingDir;
+  const pinnedWorkingDir = ctx.personalBridgeInbound
+    ? unattendedStartDir(larkAppId, requestedWorkingDir) : requestedWorkingDir;
   const usesBotDefault = !lifecycleWorkingDir && !headerWorktree && !topicSpec?.workingDir && configPinnedFromBotDefault;
   const pinnedFromBotDefault = usesBotDefault && !headerStartInDefaultDir;
   // 写进会话记录（会被兄弟 bot 的 inherit 层继承）的只有「真的钉了目录」那两种来源。
@@ -37630,7 +37740,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   if (persistedWorkingDir) {
     bindSessionWorkingDir(ds.session, persistedWorkingDir, usesBotDefault && !autoWt);
     sessionStore.updateSession(ds.session);
-  } else if (headerStartInDefaultDir) {
+  } else if (pinnedWorkingDir) {
     ds.session.workingDirSource = 'bot-default';
   }
   if (topicContextResult.emittedTopicHint) {
@@ -37813,7 +37923,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
 
   // Show repo selection card
   if (await replyInvalidWorkingDirs(anchor, larkAppId, ds)) return;
-  const missingDir = ctx.nativeGroupSubstituteInbound ? undefined : missingStartDir(ds);
+  const missingDir = missingStartDir(ds);
   if (missingDir) {
     // 已 durable staging（picker）且通过放弃闸：缺目录选仓卡接管投递。
     markIngressAdmitted(ctx, ds);
@@ -37838,7 +37948,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     }
   }
   let repoCardPublished = false;
-  if (!ctx.nativeGroupSubstituteInbound && (projects.length > 0 || shouldConfirmTopicWithoutRepositories(ds))) {
+  if (projects.length > 0 || shouldConfirmTopicWithoutRepositories(ds)) {
     ds.initialStartPending = false; // pendingRepo/card now owns buffering
     if (projects.length > 0) lastRepoScan.set(chatId, projects);
     // 已 durable staging（picker）且通过放弃闸；接下来卡片发送失败不得诱导重发
@@ -41777,7 +41887,8 @@ async function handleThreadReplyAdmittedInner(
         : ds.session.pendingRepoSetup?.requiresConfirmation
           ? ds.repoCardMessageId ? 'card.topic_start.waiting' : 'card.topic_start.reopen'
           : ds.repoCardMessageId ? 'daemon.choose_repo_first' : 'daemon.choose_repo_no_card';
-      await sessionReply(anchor, tr(pendingReplyKey, undefined, localeForBot(larkAppId)), 'text', larkAppId);
+      // The Bot is not in a bridged chat and cannot post there.
+      if (!ctx.personalBridgeInbound) await sessionReply(anchor, tr(pendingReplyKey, undefined, localeForBot(larkAppId)), 'text', larkAppId);
       return;
     }
 
@@ -41890,7 +42001,7 @@ async function handleThreadReplyAdmittedInner(
     const pendingReplyKey = (ds.worktreeCreating || ds.pendingRepoCommitInFlight)
       ? 'daemon.worktree_building_wait'
       : ds.repoCardMessageId ? 'daemon.choose_repo_first' : 'daemon.choose_repo_no_card';
-    await sessionReply(anchor, tr(pendingReplyKey, undefined, localeForBot(larkAppId)), 'text', larkAppId);
+    if (!ctx.personalBridgeInbound) await sessionReply(anchor, tr(pendingReplyKey, undefined, localeForBot(larkAppId)), 'text', larkAppId);
     return;
   }
 
@@ -41948,6 +42059,23 @@ async function handleThreadReplyAdmittedInner(
       await notifyAssistantUnclaimed(larkAppId, autoCreateChatId);
       return;
     }
+    // Use the same layered oncall / inherit / default lookup as handleNewTopic
+    // so stale inherited peers are ignored consistently in both spawn paths.
+    // A workflow node of a run approved with --working-dir starts exactly in
+    // that (just range-checked) directory instead (design §15.4).
+    const workflowStart = workflowNodePinnedStart(workflowAdmission);
+    const resolveStart = async () => workflowStart
+      ?? (assistantSpawn.kind !== 'owner' ? rotatedSessionPinnedStart(rotatedFrom) : undefined)
+      ?? await resolvePinnedWorkingDir({
+        scope,
+        anchor,
+        chatId: autoCreateChatId,
+        chatType: autoCreateChatType,
+        larkAppId,
+        assistantWorkDir: assistantSpawn.kind === 'owner' ? assistantSpawn.workDir : undefined,
+      });
+    const unattendedStart = ctx.personalBridgeInbound ? await resolveStart() : undefined;
+    const unattendedDir = unattendedStart && unattendedStartDir(larkAppId, unattendedStart.pinnedWorkingDir);
     const threadTurnTitleText = ctx.forwardSeedData && followupTitleSource ? followupTitleSource : parsed.content;
     const autoCreateTitle = threadTurnTitleText.substring(0, 50);
     const session = sessionStore.createSession(autoCreateChatId, rootIdForStore, autoCreateTitle, autoCreateChatType, undefined, {
@@ -42040,21 +42168,9 @@ async function handleThreadReplyAdmittedInner(
       && !resolveEffectiveSubstituteMode(larkAppId)?.disableControlCard
       && !session.substituteControlCardSent;
 
-    // Use the same layered oncall / inherit / default lookup as handleNewTopic
-    // so stale inherited peers are ignored consistently in both spawn paths.
-    // A workflow node of a run approved with --working-dir starts exactly in
-    // that (just range-checked) directory instead (design §15.4).
-    const workflowStart = workflowNodePinnedStart(workflowAdmission);
-    const { pinnedWorkingDir, oncallEntry, inheritedFrom, pinnedFromBotDefault } = workflowStart
-      ?? (assistantSpawn.kind !== 'owner' ? rotatedSessionPinnedStart(rotatedFrom) : undefined)
-      ?? await resolvePinnedWorkingDir({
-        scope,
-        anchor,
-        chatId: autoCreateChatId,
-        chatType: autoCreateChatType,
-        larkAppId,
-        assistantWorkDir: assistantSpawn.kind === 'owner' ? assistantSpawn.workDir : undefined,
-      });
+    const { pinnedWorkingDir: boundWorkingDir, oncallEntry, inheritedFrom, pinnedFromBotDefault } =
+      unattendedStart ?? await resolveStart();
+    const pinnedWorkingDir = boundWorkingDir ?? unattendedDir;
     const autoWt = willAutoWorktree(larkAppId, pinnedWorkingDir, pinnedFromBotDefault);
     // Now we know the message will spawn or pend a real session — resolve
     // sender (may await contact API budget) since every downstream branch
@@ -42115,9 +42231,11 @@ async function handleThreadReplyAdmittedInner(
       workingDir: pinnedWorkingDir,
       ...(autoCreateRuntimeRoutingAnchor ? { runtimeRoutingAnchor: autoCreateRuntimeRoutingAnchor } : {}),
     };
-    if (pinnedWorkingDir) {
-      bindSessionWorkingDir(newDs.session, pinnedWorkingDir, pinnedFromBotDefault && !autoWt);
+    if (boundWorkingDir) {
+      bindSessionWorkingDir(newDs.session, boundWorkingDir, pinnedFromBotDefault && !autoWt);
       sessionStore.updateSession(newDs.session);
+    } else if (pinnedWorkingDir) {
+      newDs.session.workingDirSource = 'bot-default';
     }
     if (threadTopicContextResult.emittedTopicHint) {
       recordTopicContextHintPending(newDs, parsed.messageId, now);
@@ -42245,7 +42363,7 @@ async function handleThreadReplyAdmittedInner(
       projects = scanMultipleProjects(scanDirs2, 3, repoPickerScanOptions());
     }
     let repoCardPublished = false;
-    if (!ctx.nativeGroupSubstituteInbound && (projects.length > 0 || shouldConfirmTopicWithoutRepositories(newDs))) {
+    if (projects.length > 0 || shouldConfirmTopicWithoutRepositories(newDs)) {
       newDs.initialStartPending = false; // pendingRepo/card now owns buffering
       if (projects.length > 0) lastRepoScan.set(autoCreateChatId, projects);
       // 已 durable staging（picker）且通过放弃闸；卡片发送失败不得诱导重发。
@@ -42723,12 +42841,11 @@ async function handleThreadReplyAdmittedInner(
         }
       }
       else {
-        if ((ctx.nativeP2pSubstituteInbound === true || ctx.nativeGroupSubstituteInbound === true)) {
-          // A native durable-tail write can fail before any worker IPC. Do not
-          // turn that non-admission into a normal return: the poller would settle
-          // a message it must instead retry after the store fault heals.
-          throw new Error(ctx.nativeP2pSubstituteInbound
-            ? 'native_p2p_live_worker_admission_failed' : 'native_group_live_worker_admission_failed');
+        if (ctx.personalBridgeInbound) {
+          // A durable-tail write can fail before any worker IPC. Do not turn
+          // that non-admission into a normal return: the reader would settle a
+          // message it must instead retry after the store fault heals.
+          throw new Error('personal_substitute_live_worker_admission_failed');
         }
         logger.warn(`[${tag(ds)}] Inbound ${parsed.messageId} was not accepted by the live worker`);
         if (durablePrimaryRejectedLiveSendDisposition(!!ctx.durablePrimaryDispatch) === 'retry') {
@@ -43446,6 +43563,11 @@ async function handleThreadReplyAdmittedInner(
     // Fence by token so an older handler can never clear a newer generation.
     if (ownsInitialStartClaim() && !retainInitialStartClaim) {
       clearInitialStartClaim(ds!, initialStartClaimToken);
+      // What an earlier CLI left in the session was waiting for this start.
+      if (ds!.session.substitutePersonalBridge && !ctx.ingressAdmission?.admitted
+        && (!ds!.worker || ds!.worker.killed) && unstartedTurnIds(ds!).length > 0) {
+        void settleFailedSubstituteStart(ds!, 'CLI start was refused');
+      }
     }
     if (ctx.ingressAdmission?.admitted && !failedOpeningAdmissionPending) failedOpeningRelease?.commit();
     failedOpeningRelease?.settle();
@@ -47055,6 +47177,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   personalSubstituteUnansweredAlerts = new PersonalSubstituteUnansweredAlerts({
     ...personalSubstituteNotices, botName: () => getBot(cfg.larkAppId).botName ?? cfg.larkAppId,
   });
+  setSubstituteUnansweredReporter(question => personalSubstituteUnansweredAlerts?.report(question));
   const externalAuthorizer = externalActorAuthorizerFor(cfg.larkAppId, cfg.externalActorAuthorization);
   externalAuthorizationCoordinator?.close();
   externalAuthorizationCoordinator = undefined;
@@ -47146,6 +47269,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   initWorkerPoolWithPiDmResetObservers({
     onOwnerDiagnostic: (ds, diagnostic) =>
       workerOwnerDiagnostics.report(ds.larkAppId, ds.session.sessionId, diagnostic),
+    onSubstituteStartFailed: (ds, turnIds, error) => { void settleFailedSubstituteStart(ds, error, turnIds); },
+    onSubstituteQuestionUndelivered: reportUndeliveredQuestion,
+    isShuttingDown: () => daemonShuttingDown,
     larkAppId: cfg.larkAppId,
     // Owner DMs (backend-outage summary, quota-chain notices) go to the bot's
     // current owner (same resolution as the host-memory alert; apiOnly bots
