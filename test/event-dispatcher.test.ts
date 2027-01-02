@@ -13252,6 +13252,205 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     }));
   });
 
+  describe('personalSubstitute: a prefixed group question from the owner', () => {
+    const OWNER = 'ou_sub';
+    const self: TestMention = { key: '@_sub', name: 'Owner', id: { open_id: OWNER } };
+    const other: TestMention = { key: '@_other', name: 'Other', id: { open_id: 'ou_other' } };
+    const thisBot: TestMention = { key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } };
+    const setup = (patch: Record<string, unknown> = {}) => {
+      setupBotState({ allowedUsers: [USER_OPEN_ID, OWNER], regularGroupMentionMode: 'never' });
+      personalRuntimeFixture.global = {
+        enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: OWNER }],
+        transport: 'platform', requireMention: true, ...patch,
+      };
+      handlers.isSessionOwner.mockReturnValue(true);
+      mockGetChatMode.mockResolvedValue('group');
+    };
+    const text = (value: string) => ({ tag: 'text', text: value });
+    let sequence = 0;
+    const say = async (body: string, opts: { from?: string; mentions?: TestMention[]; post?: unknown[][]; forwardedIn?: string } = {}) => {
+      const id = `om_owner_question_${++sequence}`;
+      const event = makeUserMessageEvent({
+        senderOpenId: opts.from ?? OWNER, messageId: id, rootId: `${id}_root`, mentions: opts.mentions,
+        ...(opts.post ? { messageType: 'post' } : {}),
+        content: JSON.stringify(opts.post ? { title: '', content: opts.post } : { text: body }),
+      });
+      if (opts.forwardedIn) Object.assign(event.message, { upper_message_id: opts.forwardedIn });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+      const calls = [...handlers.handleNewTopic.mock.calls, ...handlers.handleThreadReply.mock.calls]
+        .filter(([data]) => data === event);
+      expect(calls.length).toBeLessThanOrEqual(1);
+      if (!calls[0]) return 'silent';
+      return calls[0][1].substituteTrigger?.promptText ?? 'ordinary';
+    };
+
+    it.each(['platform', 'plugin'].flatMap(transport => ['group', 'topic'].map(chatMode => ({ transport, chatMode }))))(
+      'needs no mention of the owner, in a $chatMode with $transport delivery', async ({ transport, chatMode }) => {
+        setup({ transport });
+        mockGetChatMode.mockResolvedValue(chatMode);
+        expect(await say('/ai answer')).toBe('answer');
+        expect(await say('@_sub /ai answer', { mentions: [self] })).toBe('answer');
+        expect(await say('/ai answer with @_other', { mentions: [other] })).toBe('answer with @Other');
+        expect(await say('@_sub @_other /ai answer', { mentions: [self, other] })).toBe('answer');
+        expect(await say('', { post: [[{ tag: 'text', text: '/ai answer' }]] })).toBe('answer');
+        // Same text as the other readers see: paragraphs stay apart, names stay in.
+        expect(await say('', { mentions: [other], post: [[{ tag: 'text', text: '/ai' }], [{ tag: 'text', text: 'answer ' },
+          { tag: 'at', user_id: '@_other', user_name: 'Other' }], [{ tag: 'text', text: 'please' }]] })).toBe('answer @Other\nplease');
+        // A post may open with names that its mention list does not have.
+        const everyone = { tag: 'at', user_id: 'all', user_name: 'Everyone' };
+        const me = { tag: 'at', user_id: '@_sub', user_name: 'Nickname Of Owner' };
+        for (const from of [OWNER, USER_OPEN_ID]) for (const opening of [[everyone, me], [me, everyone], [me, text(' '), everyone]]) {
+          expect(await say('', { from, mentions: [self], post: [[...opening, text(' /ai answer')]] })).toBe('answer');
+        }
+        // Nor does it have to list anybody: the owner may only be in the body.
+        for (const user_name of ['Owner', undefined]) {
+          expect(await say('', { post: [[{ tag: 'at', user_id: OWNER, user_name }, text(' /ai answer')]] })).toBe('answer');
+        }
+        // Raw keys preserve order even when two display names are identical.
+        const namesake = { ...other, name: 'Owner' };
+        expect(await say('', { mentions: [self, namesake], post: [[
+          { tag: 'at', user_id: '@_sub', user_name: 'Owner' },
+          { tag: 'at', user_id: '@_other', user_name: 'Owner' }, text(' /ai answer'),
+        ]] })).toBe('answer');
+        // Broadcast metadata may be absent even though its token is visible.
+        for (const opening of ['@_all @_sub', '@所有人 @Owner']) {
+          expect(await say(`${opening} /ai answer`, { mentions: [self] })).toBe('answer');
+        }
+        // Everybody else still has to mention them.
+        expect(await say('/ai answer', { from: USER_OPEN_ID })).toBe('ordinary');
+        expect(await say('@_sub /ai answer', { from: USER_OPEN_ID, mentions: [self] })).toBe('answer');
+      });
+
+    it('is not one when it opens with somebody else, has no prefix or was forwarded', async () => {
+      setup({ groupRequirePrefix: false, trustedSenderOpenIds: [OWNER] });
+      expect(await say('@_other /ai answer', { mentions: [other] })).toBe('ordinary');
+      for (const both of ['@_other @_sub', '@_other@_sub']) {
+        expect(await say(`${both} /ai answer`, { mentions: [other, self] })).toBe('silent');
+      }
+      // Equal display names are ambiguous in plain text and must not pick the owner by some().
+      expect(await say('@_other @_sub /ai answer', {
+        mentions: [{ ...other, name: 'Owner' }, self],
+      })).toBe('silent');
+      expect(await say('', { mentions: [other],
+        post: [[{ tag: 'at', user_id: '@_other', user_name: 'Other' }, { tag: 'text', text: ' /ai answer' }]] })).toBe('ordinary');
+      expect(await say('@_all /ai answer')).toBe('ordinary');
+      const at = (user_id: string, user_name?: string) => ({ tag: 'at', user_id, user_name });
+      expect(await say('', { post: [[at('all', 'Everyone'), text(' /ai answer')]] })).toBe('ordinary');
+      for (const opening of [
+        [at('ou_other', 'Other')], [at('ou_other')], [at('all', 'Everyone'), at('ou_other', 'Other')],
+      ]) {
+        expect(await say('', { post: [[...opening, at(OWNER, 'Owner'), text(' /ai answer')]] })).toBe('silent');
+      }
+      for (const body of ['answer', '/ai', '/aix answer']) expect(await say(body)).toBe('ordinary');
+      expect(await say('/ai answer', { forwardedIn: 'om_forward' })).toBe('ordinary');
+    });
+
+    it('does not answer for somebody else when nobody has to mention the owner', async () => {
+      setup({ requireMention: false });
+      expect(await say('/ai answer')).toBe('answer');
+      expect(await say('@_other /ai answer', { mentions: [other] })).toBe('silent');
+      expect(await say('@_other /ai answer', { from: USER_OPEN_ID, mentions: [other] })).toBe('answer');
+      // Mentioning the Bot is not speaking to somebody else: same as for everybody.
+      for (const from of [OWNER, USER_OPEN_ID]) expect(await say('@_bot_a /ai answer', { from, mentions: [thisBot] })).toBe('answer');
+    });
+
+    it('leaves a message that mentions this Bot to the Bot', async () => {
+      setup();
+      expect(await say('@_bot_a /ai answer', { mentions: [thisBot] })).toBe('ordinary');
+      expect(await say('/ai answer @_bot_a', { mentions: [thisBot] })).toBe('ordinary');
+      expect(await say('@_bot_a @_sub /ai answer', { mentions: [thisBot, self] })).toBe('answer');
+    });
+
+    it('stays silent instead of reaching the Bot when the substitute may not answer', async () => {
+      setup();
+      mockIsSubstituteEnabledForChat.mockReturnValue(false);
+      expect(await say('/ai answer')).toBe('silent');
+      mockIsSubstituteEnabledForChat.mockReturnValue(true);
+      personalRuntimeFixture.echo = true;
+      expect(await say('/ai answer')).toBe('silent');
+    });
+
+    it.each([
+      { inboundTransport: 'platform' }, { ignoredSenderOpenIds: [OWNER] }, { ignoreMentionsBetweenTargets: true },
+    ])('keeps its ordinary route when the substitute is set never to answer the owner: %o', async patch => {
+      setup(patch);
+      expect(await say('/ai answer')).toBe('ordinary');
+    });
+
+    it.each(['plugin', 'auto'].flatMap(inboundTransport => [false, true].map(allowExternal => ({ inboundTransport, allowExternal }))))(
+      'is left to the plugin under $inboundTransport with allowExternal=$allowExternal', async ({ inboundTransport, allowExternal }) => {
+        setup({ inboundTransport, allowExternal });
+        const lookups = mockGetChatModeWithFallback.mock.calls.length;
+        expect(await say('/ai answer')).toBe('silent');
+        // Given up before the topic's own session could pick it up.
+        expect(mockGetChatModeWithFallback.mock.calls.length).toBe(lookups);
+        // The plugin turns these down, so they stay here.
+        expect(await say('', { mentions: [other],
+          post: [[{ tag: 'at', user_id: '@_other', user_name: 'Other' }, { tag: 'text', text: ' /ai answer' }]] })).toBe('ordinary');
+        expect(await say('/ai answer @_bot_a', { mentions: [thisBot] })).toBe('ordinary');
+        expect(await say('/ai answer', { from: USER_OPEN_ID })).toBe('ordinary');
+      });
+
+    const legacy = { transport: 'plugin' };
+    it.each((['ws-first', 'other-first'] as const).flatMap(order => [
+      { order, copy: 'the plugin', config: legacy, expected: 'answer' },
+      { order, copy: 'the plugin without the sender ID', config: legacy, plugin: { sender: { senderType: 'user', isSelf: true } }, expected: 'answer' },
+      { order, copy: 'native polling', config: { transport: 'platform' }, native: true, expected: 'answer' },
+      { order, copy: 'the plugin that cannot read its image', config: legacy, plugin: { hasAttachments: true },
+        post: [[text('/ai answer')], [{ tag: 'img', image_key: 'img_1' }]], expected: 'answer' },
+      { order, copy: 'the plugin that knows no message ID', config: legacy,
+        plugin: { openMessageId: undefined, text: '/ai\nanswer @Other' }, mentions: [other],
+        post: [[text('/ai')], [text('answer '), { tag: 'at', user_id: '@_other', user_name: 'Other' }]], expected: 'answer @Other' },
+      // Only this Bot knows whom it addresses.
+      { order, copy: 'the plugin that lost whom it opens with', config: legacy, mentions: [other],
+        plugin: { text: '/ai answer', mentions: [{ openId: 'ou_other', isSelf: false }] }, text: '@_other /ai answer', expected: 'ordinary' },
+      // The plugin may not know this Bot by the ID the Bot knows itself by.
+      { order, copy: 'the plugin that missed the Bot mention', config: legacy, mentions: [thisBot],
+        plugin: { text: '/ai answer @BotA', mentions: [{ name: 'BotA', isSelf: false }] }, text: '/ai answer @_bot_a', expected: 'either' },
+      { order, copy: 'the plugin that missed the Bot mention and knows no message ID', config: legacy, mentions: [thisBot],
+        plugin: { openMessageId: undefined, text: '/ai\nanswer @BotA', mentions: [{ name: 'BotA', isSelf: false }] },
+        post: [[text('/ai')], [text('answer '), { tag: 'at', user_id: '@_bot_a', user_name: 'BotA' }]], expected: 'either' },
+    ]))('is answered exactly once beside $copy ($order)', async entry => {
+      setup(entry.config);
+      const personal = personalRuntimeFixture.global as any;
+      const id = `om_overlap_${++sequence}`;
+      const event = makeUserMessageEvent({
+        senderOpenId: OWNER, messageId: id, rootId: `${id}_root`, mentions: 'mentions' in entry ? entry.mentions : [],
+        ...('post' in entry ? { messageType: 'post' } : {}),
+        content: JSON.stringify('post' in entry ? { title: '', content: entry.post } : { text: 'text' in entry ? entry.text : '/ai answer' }),
+      }) as any;
+      event.message.create_time = String(Date.now());
+      const { createPersonalSubstituteInboundDelivery } = await import('../src/core/personal-substitute-inbound.js');
+      const { composeEffectiveSubstituteMode } = await import('../src/core/personal-substitute-runtime.js');
+      const handle = vi.fn(async () => {});
+      const deliver = createPersonalSubstituteInboundDelivery({
+        larkAppId: MY_APP_ID,
+        resolveMode: () => composeEffectiveSubstituteMode(MY_APP_ID, { enabled: false, targets: [] }, personal),
+        ownsSession: () => false, handleNewTopic: handle, handleThreadReply: handle,
+      });
+      const copy = () => deliver({
+        eventId: `evt_${id}`, providerMessageId: `provider_${id}`, openMessageId: id,
+        chatId: event.message.chat_id, providerChatId: event.message.chat_id, openChatId: event.message.chat_id,
+        chatType: 'group', chatMode: 'group', isExternal: false, rootMessageId: event.message.root_id,
+        sender: { openId: OWNER, senderType: 'user', isSelf: true }, mentions: [], text: '/ai answer',
+        hasAttachments: false, createdAtMs: Number(event.message.create_time), ...('plugin' in entry ? entry.plugin : {}),
+      }, 'native' in entry ? { nativeGroup: true, self: { openId: OWNER } } : { pluginId: 'reader', self: { openId: OWNER } });
+      const ws = async () => {
+        await capturedHandlers['im.message.receive_v1'](event);
+        await flushEventWork();
+      };
+      for (const run of entry.order === 'ws-first' ? [ws, copy, ws, copy] : [copy, ws, copy, ws]) await run();
+      const turns = [
+        ...[...handlers.handleNewTopic.mock.calls, ...handlers.handleThreadReply.mock.calls]
+          .filter(([data]) => data.message?.message_id === id),
+        ...handle.mock.calls as any[],
+      ].map(([, ctx]) => ctx.substituteTrigger?.promptText ?? 'ordinary');
+      expect(turns).toHaveLength(1);
+      if (entry.expected !== 'either') expect(turns).toEqual([entry.expected]);
+    });
+  });
+
   it('personalSubstitute: persisted owner echo does not re-trigger', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
     personalRuntimeFixture.global = {

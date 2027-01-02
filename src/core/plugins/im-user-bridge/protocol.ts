@@ -592,7 +592,7 @@ export interface ImUserBridgeInboundMessage {
   /** Present only for an explicitly opted-in, provider-verified self DM. */
   ownerSelfChat?: { chatId: string; peerOpenId: string };
   p2pPeer?: { chatId: string; peerOpenId: string; isOwnerSelfChat: boolean; isExternal: boolean };
-  /** Wire post for pre-claim echo detection only. Never sent to the model. */
+  /** Wire post for pre-claim echo and opening-address evidence. Never sent to the model. */
   postContent?: string;
   chatName?: string;
   isExternal: boolean;
@@ -1156,7 +1156,10 @@ export function parseImUserBridgeInboundMessage(
     chatMode: record.chatMode as 'group' | 'topic' | 'direct',
     ...(ownerSelfChat ? { ownerSelfChat } : {}),
     ...(p2pPeer ? { p2pPeer } : {}),
-    ...(senderRecord.isSelf && typeof record.postContent === 'string' ? { postContent: record.postContent } : {}),
+    // Opening-at order is also required when the sender is authenticated by a
+    // matching owner openId rather than the bridge's isSelf marker. The bounded
+    // bridge response already caps this field; it is never exposed to the model.
+    ...(typeof record.postContent === 'string' ? { postContent: record.postContent } : {}),
     ...(chatName ? { chatName } : {}),
     isExternal: record.isExternal as boolean,
     ...(record.forwarded === true ? { forwarded: true } : {}),

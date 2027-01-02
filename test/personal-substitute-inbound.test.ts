@@ -94,7 +94,7 @@ describe('owner questions received by the unified plugin', () => {
     expect(handle.mock.calls[0][1]).toMatchObject({
       anchor, chatId: 'oc_group', runtimeRoutingAnchor: anchor + '::personal-substitute:unrestricted',
       substituteTrigger: { promptText: '查一下测试状态', sessionLane: 'unrestricted',
-        personalEvidence: { targetMentioned: false, sender } },
+        personalEvidence: { targetMentioned: false, addressesSomebodyElse: false, sender } },
     });
   });
 
@@ -147,7 +147,7 @@ describe('owner questions received by the unified plugin', () => {
       expect(admit(ask({ text, parentMessageId: 'om_ask_parent', rootMessageId: 'om_root' }), policy).ok).toBe(false);
     });
 
-  it('binds the exception to a verified, internal, non-forwarded user and plugin route', () => {
+  it('binds the exception to a verified, internal, non-forwarded owner', () => {
     for (const patch of [
       { forwarded: true }, { isExternal: true }, { isExternal: undefined },
       { sender: { ...sender, openId: 'ou_other', userId: 'owner-user' } },
@@ -155,10 +155,14 @@ describe('owner questions received by the unified plugin', () => {
       { text: '@Other ask 查', mentions: [{ openId: 'ou_other', name: 'Other', isSelf: false }] },
     ]) expect(admit(ask(patch), policy).ok).toBe(false);
     for (const patch of [
-      { enableGroup: false }, { allowExternal: true },
-      { targets: [...legacy.targets, { openId: 'ou_other' }] }, { transport: 'plugin' as const },
-      { inboundTransport: undefined }, { inboundTransport: 'platform' as const }, { triggerPrefixes: [] },
+      { enableGroup: false }, { triggerPrefixes: [] },
+      { targets: [...legacy.targets, { openId: 'ou_other' }] },
     ]) expect(admit(ask(), { ...policy, ...patch }).ok).toBe(false);
+    for (const patch of [{ allowExternal: true }, { transport: 'plugin' as const }]) {
+      expect(admit(ask(), { ...policy, ...patch })).toMatchObject({ ok: true, promptText: '查一下测试状态' });
+    }
+    expect(admit(ask({ isExternal: true }), { ...policy, allowExternal: true })).toMatchObject({ ok: true, readOnly: true });
+    expect(admit(ask({ isExternal: true }), { ...policy, transport: 'plugin' })).toMatchObject({ ok: false, reason: 'external_blocked' });
     expect(admit(ask({ text: '  AsK\n 查 ' }), { ...policy, inboundTransport: 'auto' }))
       .toMatchObject({ ok: true, promptText: '查', readOnly: false });
   });
@@ -261,6 +265,121 @@ describe('owner questions received by the unified plugin', () => {
         { ...policy, enableDm: false, readOnlyTools: false }))
         .toMatchObject({ ok: false, reason: 'disabled' });
     }
+  });
+
+  it.each(['platform', 'plugin'] as const)('leaves the owner\'s direct question to the Bot with the Bot (sending through %s)', transport => {
+    const dedup = new PersonalSubstituteMessageDedupLedger();
+    const toBot = ask({ text: 'ask 查询 @BotA', mentions: [{ openId: 'ou_bot', name: 'BotA', isSelf: false }] });
+    expect(admit(toBot, { ...policy, transport }, { dedup, isDirectBotMention: () => true }))
+      .toMatchObject({ ok: false, reason: 'ordinary_bot_mention' });
+    expect(dedup.claimOrdinaryWithLease({
+      larkAppId: 'cli_target', source: 'bot-ws', chatId: 'oc_group', senderId: 'ou_owner',
+      text: toBot.text, createdAtMs: NOW, messageIds: [toBot.openMessageId],
+    }, NOW).claimed).toBe(true);
+  });
+
+  it('never takes what the owner says to somebody else, even when the plugin dropped the name', () => {
+    const other = { openId: 'ou_other', name: '同事', isSelf: false };
+    const self = { openId: 'ou_owner', name: '本人', isSelf: true };
+    const unnamed = { openId: 'ou_other', isSelf: false };
+    const everyone = { key: '@_all', name: '所有人', isSelf: false };
+    const post = (...nodes: unknown[]) => JSON.stringify({ title: '', content: [nodes] });
+    const question = { tag: 'text', text: 'ask 查询' };
+    for (const requireMention of [true, false]) {
+      const settings = { ...policy, transport: 'plugin' as const, inboundTransport: undefined, requireMention };
+      for (const patch of [
+        { text: '@同事 ask 查询', mentions: [other] },
+        { text: '@同事 @本人 ask 查询', mentions: [other, self] },
+        // Two different people with the same display name must not collapse into one.
+        { text: '@Sam @Sam ask 查询', mentions: [
+          { ...other, name: 'Sam' }, { ...self, name: 'Sam' },
+        ] },
+        { text: '@同事@本人 ask 查询', mentions: [other, self] },
+        { text: '@本人 王 ask 查询 @本人', mentions: [{ ...other, name: '本人 王' }, self] },
+        // A short other name is not "located" inside the owner's longer name.
+        { text: '@Ann Lee ask 查询', mentions: [{ ...other, name: 'Ann' }, { ...self, name: 'Ann Lee' }] },
+        { text: '@所有人 ask 查询', mentions: [everyone] },
+        { text: '@所有人 @同事 @本人 ask 查询', mentions: [everyone, other, self] },
+        { mentions: [unnamed] },
+        // The name is known, but not where it was.
+        { mentions: [other] },
+        { mentions: [unnamed], postContent: post({ tag: 'at', user_id: 'ou_other' }, question) },
+        // An old plugin may omit raw post evidence; an unlocated other still fails closed.
+        { text: '@本人 ask 查询', mentions: [unnamed, self] },
+        // An unnamed first node is still the addressee; a later owner must not excuse it.
+        { text: '@本人 ask 查询', mentions: [unnamed, self], postContent: post(
+          { tag: 'at', user_id: 'ou_other' },
+          { tag: 'at', user_id: 'ou_owner', user_name: '本人' }, question,
+        ) },
+      ]) {
+        const dedup = new PersonalSubstituteMessageDedupLedger();
+        expect(admit(ask(patch), settings, { dedup })).toMatchObject({ ok: false, reason: 'mention_required' });
+        // Another reader may know whom it addresses.
+        expect(admit(ask(), settings, { dedup })).toMatchObject({ ok: true });
+      }
+      for (const patch of [
+        { text: '@本人 @同事 ask 查询', mentions: [other, self] },
+        // Raw post keys disambiguate equal names: the owner is genuinely first here.
+        { text: '@Sam @Sam ask 查询', mentions: [
+          { ...other, name: 'Sam', key: '@_other' }, { ...self, name: 'Sam', key: '@_self' },
+        ], postContent: post(
+          { tag: 'at', user_id: '@_self', user_name: 'Sam' },
+          { tag: 'at', user_id: '@_other', user_name: 'Sam' }, question,
+        ) },
+        { text: '@所有人 @本人 ask 查询', mentions: [everyone, self] },
+        // A broadcast token remains known even if the bridge omits its mention row.
+        { text: '@所有人 @本人 ask 查询', mentions: [self] },
+        { text: '@_all @本人 ask 查询', mentions: [self] },
+        { text: 'ask 查询 @同事', mentions: [other] },
+        { text: 'ask 查询 @_user_1', mentions: [{ ...unnamed, key: '@_user_1' }] },
+        { text: 'ask 查询 @同事', mentions: [unnamed] },
+        { text: 'ask 查询', mentions: [unnamed], postContent: post(question, { tag: 'at', user_id: 'ou_other' }) },
+        { text: 'ask 查询', mentions: [{ openId: 'ou_owner', isSelf: true }], postContent: post({ tag: 'at', user_id: 'ou_owner' }, question) },
+      ]) expect(admit(ask(patch), settings), JSON.stringify(patch)).toMatchObject({ ok: true });
+      const toBoth = { text: '@BotA @本人 ask 查询', mentions: [{ openId: 'ou_bot', name: 'BotA', isSelf: false }, self] };
+      expect(admit(ask(toBoth), settings, { isDirectBotMention: m => m.mentions.some(mention => mention.openId === 'ou_bot') }))
+        .toMatchObject({ ok: true, promptText: '查询' });
+    }
+  });
+
+  it('keeps raw post evidence when the owner is authenticated by openId rather than isSelf', () => {
+    const other = { openId: 'ou_other', isSelf: false };
+    const self = { openId: 'ou_owner', name: '本人', isSelf: true };
+    const raw = ask({
+      sender: { ...sender, isSelf: false }, text: '@本人 ask 查询', mentions: [other, self],
+      postContent: JSON.stringify({ title: '', content: [[
+        { tag: 'at', user_id: 'ou_other' },
+        { tag: 'at', user_id: 'ou_owner', user_name: '本人' },
+        { tag: 'text', text: 'ask 查询' },
+      ]] }),
+    });
+    const parsed = parseImUserBridgeInboundMessage(raw);
+    expect(parsed.postContent).toBe(raw.postContent);
+    expect(admit(parsed, { ...policy, transport: 'plugin' as const, inboundTransport: undefined }))
+      .toMatchObject({ ok: false, reason: 'mention_required' });
+  });
+
+  it('leaves a question with an attachment to a reader that supports one, but keeps a forwarded one', () => {
+    const settings = { ...policy, transport: 'plugin' as const, inboundTransport: undefined };
+    const claimed = (patch: Partial<ImUserBridgeInboundMessage>) => {
+      const dedup = new PersonalSubstituteMessageDedupLedger();
+      expect(admit(ask(patch), settings, { dedup })).toMatchObject({ ok: false, reason: 'chat_not_allowed' });
+      return dedup.claimWithLease({
+        larkAppId: 'cli_target', source: 'bot-ws', chatId: 'oc_group', senderId: 'ou_owner',
+        text: ask().text, createdAtMs: NOW, messageIds: [ask().openMessageId],
+      }, NOW).claimed;
+    };
+    expect(claimed({ hasAttachments: true })).toBe(true);
+    expect(claimed({ forwarded: true })).toBe(false);
+    expect(claimed({ hasAttachments: true, forwarded: true })).toBe(false);
+  });
+
+  it('lets another copy answer after one that could not identify the owner', () => {
+    const dedup = new PersonalSubstituteMessageDedupLedger();
+    const anonymous = ask({ sender: { senderType: 'user', isSelf: true } });
+    expect(admit(anonymous, { ...policy, transport: 'plugin' }, { dedup })).toMatchObject({ ok: false, reason: 'mention_required' });
+    expect(admit(ask(), { ...policy, transport: 'plugin' }, { dedup })).toMatchObject({ ok: true });
+    expect(admit(ask(), { ...policy, transport: 'plugin' }, { dedup })).toMatchObject({ ok: false, reason: 'duplicate_pending' });
   });
 
   it('blocks an embedded owner signature and checks unsigned receipt IDs before leasing', () => {

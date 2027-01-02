@@ -308,16 +308,26 @@ export function matchOwnerBang(
   return { prefix, text: trimmed.slice(prefix.length).trimStart() };
 }
 
-/** Reserve the same owner request on WS and the bridge. Only the bridge can
- * subsequently prove that this is an internal, directly authored message. */
-export function matchUnifiedOwnerGroupQuestion(
-  mode: EffectiveSubstituteMode | undefined, _chatId: string, sender: PersonalSubstituteSenderIdentity, text: string,
+/** Whether a known ID of this sender, or of the owner it matches, is ignored. */
+function isIgnoredSender(mode: EffectiveSubstituteMode, sender: PersonalSubstituteSenderIdentity): boolean {
+  const owner = personalSubstituteOwnerTargetMatch(mode.targets, sender);
+  return [sender.openId, sender.userId, sender.unionId, owner?.openId, owner?.userId, owner?.unionId]
+    .some(id => !!id && mode.personalSubstitute?.ignoredSenderOpenIds?.includes(id) === true);
+}
+
+/** A prefixed group question from the authenticated owner. It needs no mention
+ * of the owner, whichever reader delivers it: requireMention binds everybody
+ * else. An unprefixed message, or a sender whose IDs do not all match the one
+ * configured owner, never qualifies, nor does an owner whom the substitute is
+ * configured never to answer. Callers still have to rule out a message that
+ * opens by addressing somebody else. */
+export function matchOwnerGroupQuestion(
+  mode: EffectiveSubstituteMode | undefined, sender: PersonalSubstituteSenderIdentity, text: string,
 ): PersonalSubstitutePrefixMatch | undefined {
   const config = mode?.personalSubstitute;
-  if (!mode || !config?.enabled || config.transport !== 'platform'
-      || personalSubstituteInboundRoute(config, 'group') !== 'plugin'
-      || config.enableGroup === false || !usesAllInternalGroups(config)
-      || sender.senderType !== 'user' || !sender.openId || sender.openId !== boundOwner(mode.targets)) return;
+  if (!mode || !config?.enabled || config.enableGroup === false
+      || sender.senderType !== 'user' || !personalSubstituteOwnerTargetMatch(mode.targets, sender)
+      || config.ignoreMentionsBetweenTargets === true || isIgnoredSender(mode, sender)) return;
   const match = matchPersonalSubstitutePrefix(text.trimEnd(), effectivePersonalSubstituteSceneTriggerPrefixes(config, 'group'));
   return match?.text ? match : undefined;
 }
@@ -383,6 +393,9 @@ export interface PersonalSubstituteGateInput {
   text: string;
   /** Whether the current event explicitly mentions a configured target. */
   targetMentioned: boolean;
+  /** The message opens by mentioning somebody other than the owner or this Bot.
+   * Frozen into personalEvidence by the inbound reader and replayed on re-check. */
+  addressesSomebodyElse?: boolean;
   /** Rich-text projection used only to recognize a quote-block signature. */
   signatureText?: string;
   now: number;
@@ -438,11 +451,12 @@ export function evaluatePersonalSubstituteGate(
   if (!config.enabled || mode.replyAsOwner !== true || mode.targets.length === 0) return denied('disabled');
   const bang = input.chatType === 'group' && !input.bridge && !input.targetMentioned
     ? matchOwnerBang(mode, input.chatId, sender, input.text) : undefined;
-  const ownerPrefix = input.chatType === 'group' && input.bridge
-    ? matchUnifiedOwnerGroupQuestion(mode, input.chatId, sender, input.text) : undefined;
+  const ownerQuestion = input.chatType === 'group'
+    ? matchOwnerGroupQuestion(mode, sender, input.text) : undefined;
   const selfChat = input.bridge?.ownerSelfChat;
   const humanDm = input.chatType === 'p2p' && config.enableDm !== false;
-  const signature = (ownerPrefix || selfChat || humanDm) && normalizeOwnerSendSignature(
+  const unifiedOwnerQuestion = ownerQuestion && !!input.bridge && usesAllInternalGroups(config);
+  const signature = (unifiedOwnerQuestion || selfChat || humanDm) && normalizeOwnerSendSignature(
     config.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   );
   // Echo suppression precedes every scene/sender early return. A known or
@@ -459,18 +473,7 @@ export function evaluatePersonalSubstituteGate(
 
   const senderOpenId = sender.openId;
   if (sender.senderType !== undefined && sender.senderType !== 'user') return denied('sender_ignored');
-  const matchedOwnerTarget = personalSubstituteOwnerTargetMatch(mode.targets, sender);
-  const ignoredIdentityValues = [
-    senderOpenId,
-    sender.userId,
-    sender.unionId,
-    matchedOwnerTarget?.openId,
-    matchedOwnerTarget?.userId,
-    matchedOwnerTarget?.unionId,
-  ].filter((value): value is string => !!value);
-  if (ignoredIdentityValues.some(id => config.ignoredSenderOpenIds?.includes(id))) {
-    return denied('sender_ignored');
-  }
+  if (isIgnoredSender(mode, sender)) return denied('sender_ignored');
   if (personalSubstituteOwnerIdentityConflict(mode.targets, sender)) {
     return denied('sender_ignored');
   }
@@ -527,7 +530,7 @@ export function evaluatePersonalSubstituteGate(
   // legacy defaults. group/dmRequirePrefix are preferences that only apply
   // while at least one trigger prefix is configured.
   const effectivePrefixes = effectivePersonalSubstituteSceneTriggerPrefixes(config, input.chatType);
-  const ordinary = ownerPrefix ?? matchPersonalSubstitutePrefix(input.text, effectivePrefixes);
+  const ordinary = ownerQuestion ?? matchPersonalSubstitutePrefix(input.text, effectivePrefixes);
   const configuredPrefix = bang && (!ordinary || bang.prefix.length > ordinary.prefix.length) ? bang : ordinary;
   const prefixRequired = requiresPersonalSubstitutePrefix(config, input.chatType);
   const platformPlugin = input.bridge && !input.bridge.nativeP2p && !input.bridge.nativeGroup
@@ -602,27 +605,23 @@ export function evaluatePersonalSubstituteGate(
     // Frozen prefixed evidence reaches the daemon consistency check below.
     // Initial native bare copies lack that evidence and still yield to a plugin.
     if (!bare && !configuredPrefix?.text && input.bridge?.prefixedRequest !== true) return denied('prefix_required');
-    // requireMention alone decides whether a group without the Bot needs the
-    // mention, in every inbound mode; the shared check below applies it. Opening
-    // with somebody else's mention still addresses that person, not the target.
+    // For a colleague, requireMention alone decides whether a group without the
+    // Bot needs the mention, in every inbound mode; the shared check below applies
+    // it. Opening with somebody else's mention still addresses that person.
     if (!input.targetMentioned && (input.bridge.leadingMention
-        || (!ownerPrefix && input.bridge.nativeGroup !== true))) return denied('mention_required');
+        || (!ownerQuestion && input.bridge.nativeGroup !== true))) return denied('mention_required');
   }
   const prefix = configuredPrefix;
   const explicitPrefix = !!prefix;
-  const directOwnerQuestion = ownerPrefix && input.bridge?.external === false
-    && (input.bridge.chatMode === 'group' || input.bridge.chatMode === 'topic')
-    && !input.bridge.forwarded && !input.bridge.leadingMention
-    // Native REST group intake has no synchronized plugin owner-prefix proof,
-    // so the owner follows requireMention there like everybody else.
-    && input.bridge.nativeGroup !== true;
   const nativeOwnerGroup = input.chatType === 'group' && input.bridge?.nativeGroup === true
     && isPersonalSubstituteNativeOwnerSender(mode, sender);
   if ((ownerSender || nativeOwnerGroup) && effectivePrefixes.length === 0 && !bare && !bang) {
     return denied('sender_ignored');
   }
-  if (input.chatType === 'group' && config.requireMention !== false && !input.targetMentioned
-      && !directOwnerQuestion && !bang) {
+  // requireMention binds everybody but the owner, whose prefixed question is for
+  // the substitute unless it opens by addressing somebody else.
+  if (input.chatType === 'group' && !bang && (ownerQuestion ? input.addressesSomebodyElse === true
+    : !input.targetMentioned && config.requireMention !== false)) {
     return denied('mention_required', explicitPrefix);
   }
   const trusted = !!senderOpenId && config.trustedSenderOpenIds?.includes(senderOpenId);

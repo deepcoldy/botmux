@@ -6,8 +6,8 @@ import {
   isSignedPersonalSubstituteMessage,
   isUnprefixedMentionlessCandidate,
   matchOwnerBang,
+  matchOwnerGroupQuestion,
   matchPersonalSubstitutePrefix,
-  matchUnifiedOwnerGroupQuestion,
   personalSubstituteOwnerIdentityConflict,
   personalSubstituteOwnerIdentityMatchesAnyTarget,
   personalSubstituteOwnerTargetMatch,
@@ -82,7 +82,7 @@ describe('personal substitute owner identity aliases', () => {
     { openId: 'ou_owner', userId: 'owner-user' },
   ];
 
-  it('recognizes owner bang and unified group prefix with same-open_id alias records', () => {
+  it('recognizes the owner bang and prefixed group question with same-open_id alias records', () => {
     const bangMode = mode({
       transport: 'platform',
       ownerBangChats: ['all-internal'],
@@ -92,16 +92,11 @@ describe('personal substitute owner identity aliases', () => {
       senderType: 'user', openId: 'ou_owner',
     }, '!hello')).toMatchObject({ prefix: '!', text: 'hello' });
 
-    const unifiedMode = mode({
-      transport: 'platform',
-      inboundTransport: 'plugin',
-      chatScope: 'all',
-      triggerPrefixes: ['/bot'],
-      targets,
-    });
-    expect(matchUnifiedOwnerGroupQuestion(unifiedMode, 'oc_group', {
-      senderType: 'user', openId: 'ou_owner',
-    }, '/bot hello')).toBeTruthy();
+    const current = mode({ triggerPrefixes: ['/bot'], targets });
+    for (const sender of [
+      { senderType: 'user', openId: 'ou_owner' },
+      { senderType: 'user', userId: 'owner-user' },
+    ]) expect(matchOwnerGroupQuestion(current, sender, '/bot hello')).toMatchObject({ text: 'hello' });
   });
 });
 
@@ -249,21 +244,6 @@ describe('personal substitute trigger gate', () => {
       mode: mode({ trustedSenderOpenIds: ['ou_sender'], ignoredSenderOpenIds: ['ou_sender'] }),
       text: 'please answer',
     }).reason).toBe('sender_ignored');
-  });
-
-  it('requires a target mention for native group owner prefixes', () => {
-    const result = gate({
-      mode: mode({ requireMention: true, groupRequirePrefix: true, triggerPrefixes: ['/bot'] }),
-      sender: { openId: 'ou_owner', senderType: 'user' },
-      text: '/bot hello',
-      targetMentioned: false,
-      bridge: {
-        nativeGroup: true,
-        external: false,
-        chatMode: 'group',
-      },
-    });
-    expect(result).toMatchObject({ ok: false, reason: 'mention_required', explicitPrefix: true });
   });
 
   it('requires an effective prefix in native groups despite relaxed or trusted policies', () => {
@@ -687,4 +667,102 @@ it('allows all-internal owner commands outside scheduled hours without widening 
     { ownerBangChats: [] }, { readOnlyTools: false }]) {
     expect(gate({ ...input, mode: mode({ ...config, ...patch }) }).ok).toBe(false);
   }
+});
+
+describe('mentioning the owner in a group, for every reader', () => {
+  const group = { external: false } as const;
+  const readers = [
+    { reader: 'Bot WS', config: { transport: 'platform' } },
+    { reader: 'Bot WS beside the legacy plugin', config: { transport: 'plugin' } },
+    { reader: 'native polling', config: { transport: 'platform' }, bridge: { ...group, nativeGroup: true } },
+    { reader: 'native polling under auto', config: { transport: 'platform', inboundTransport: 'auto' }, bridge: { ...group, nativeGroup: true } },
+    { reader: 'the plugin under auto', config: { transport: 'platform', inboundTransport: 'auto' }, bridge: group },
+    { reader: 'the plugin', config: { transport: 'platform', inboundTransport: 'plugin' }, bridge: group },
+    { reader: 'the plugin that also sends', config: { transport: 'plugin' }, bridge: group },
+  ] as const;
+  const matrix = readers.flatMap(entry => (['group', 'topic'] as const).flatMap(chatMode =>
+    [true, false].map(requireMention => ({ ...entry, chatMode, requireMention }))));
+  type Entry = (typeof matrix)[number];
+  const owner = { openId: 'ou_owner', senderType: 'user' };
+  const colleague = { openId: 'ou_colleague', senderType: 'user' };
+
+  function ask(
+    entry: Entry,
+    input: Partial<PersonalSubstituteGateInput>,
+    patch: Partial<PersonalSubstituteGlobalConfig> = {},
+  ) {
+    const bridge = 'bridge' in entry
+      ? { ...entry.bridge, chatMode: entry.chatMode, leadingMention: input.targetMentioned === true || input.addressesSomebodyElse === true }
+      : undefined;
+    return gate({
+      mode: mode({ ...entry.config, requireMention: entry.requireMention, triggerPrefixes: ['/bot'], ...patch }),
+      sender: owner, text: '/bot hello', targetMentioned: false,
+      ...input,
+      ...(bridge ? { bridge: { ...bridge, ...input.bridge } } : {}),
+    });
+  }
+
+  it.each(matrix)('answers the owner with or without it: $reader, $chatMode, requireMention=$requireMention', entry => {
+    expect(ask(entry, {})).toMatchObject({ ok: true, promptText: 'hello', explicitPrefix: true });
+    expect(ask(entry, { targetMentioned: true })).toMatchObject({ ok: true, promptText: 'hello' });
+  });
+
+  it.each(matrix)('leaves what the owner says to somebody else alone: $reader, $chatMode, requireMention=$requireMention', entry => {
+    for (const targetMentioned of [false, true]) {
+      expect(ask(entry, { addressesSomebodyElse: true, targetMentioned })).toMatchObject({ ok: false, reason: 'mention_required' });
+    }
+  });
+
+  it.each(matrix.filter(entry => entry.requireMention))('never takes the owner\'s unprefixed talk for a question: $reader, $chatMode', entry => {
+    const relaxed = { groupRequirePrefix: false, trustedSenderOpenIds: ['ou_owner'] };
+    for (const text of ['hello', '/bot', '/bot  ', '/botany hello', 'see /bot hello']) {
+      expect(ask(entry, { text }, relaxed).ok).toBe(false);
+    }
+    expect(ask(entry, {}, { ...relaxed, triggerPrefixes: [] }).ok).toBe(false);
+  });
+
+  it.each(matrix.filter(entry => entry.requireMention))('still requires it from everybody else: $reader, $chatMode', entry => {
+    expect(ask(entry, { sender: colleague })).toMatchObject({ ok: false, reason: 'mention_required' });
+    for (const addressesSomebodyElse of [false, true]) {
+      expect(ask(entry, { sender: colleague, targetMentioned: true, addressesSomebodyElse })).toMatchObject({ ok: true, promptText: 'hello' });
+    }
+  });
+
+  it.each(matrix.filter(entry => entry.requireMention))('exempts only a fully verified owner: $reader, $chatMode', entry => {
+    const targets = [{ openId: 'ou_owner', unionId: 'on_owner', userId: 'u_owner' }];
+    for (const sender of [
+      { openId: 'ou_owner', unionId: 'on_other', senderType: 'user' },
+      { openId: 'ou_other', unionId: 'on_owner', senderType: 'user' },
+      { openId: 'ou_owner', senderType: 'app' },
+      { openId: 'ou_owner' },
+      { isSelf: true, senderType: 'user' },
+      { openId: 'ou_other', isSelf: true, senderType: 'user' },
+    ]) expect(ask(entry, { sender }, { targets }).ok).toBe(false);
+    // Two people, or an app among the targets: nobody can be the one owner.
+    for (const ambiguous of [[...targets, { openId: 'ou_other' }], [...targets, { appId: 'cli_peer' }]]) {
+      expect(ask(entry, {}, { targets: ambiguous }).ok).toBe(false);
+    }
+  });
+
+  it.each(matrix.filter(entry => entry.requireMention))('keeps every other limit on the owner: $reader, $chatMode', entry => {
+    const signature = '本条消息由AI回答';
+    expect(ask(entry, { knownOwnerEcho: true }).reason).toBe('signed_owner_message');
+    for (const text of [`/bot hello\n${signature}`, `/bot hello\n> ${signature}`]) {
+      expect(ask(entry, { text }, { ownerSendSignature: signature }).reason).toBe('signed_owner_message');
+    }
+    expect(ask(entry, {}, { enableGroup: false }).reason).toBe('scene_disabled');
+    expect(ask(entry, {}, { ignoredSenderOpenIds: ['ou_owner'] }).reason).toBe('sender_ignored');
+    expect(ask(entry, {}, { ignoreMentionsBetweenTargets: true }).reason).toBe('sender_ignored');
+    expect(ask(entry, {}, { activeHours: { enabled: true, start: '01:00', end: '02:00' } }).reason).toBe('outside_active_hours');
+    if (!('bridge' in entry)) return;
+    expect(ask(entry, { hasAttachments: true }).reason).toBe('chat_not_allowed');
+    expect(ask(entry, { bridge: { forwarded: true } as any }).reason).toBe('chat_not_allowed');
+  });
+
+  it.each(matrix.filter(entry => !('inboundTransport' in entry.config) && entry.requireMention))(
+    'answers a question about the signature itself: $reader, $chatMode', entry => {
+      expect(ask(entry, { text: '/bot why does 本条消息由AI回答 show up' })).toMatchObject({ ok: true });
+      expect(ask(entry, { text: '/bot who writes 本条消息由AI回答' })).toMatchObject({ ok: true });
+      expect(ask(entry, { text: '/bot what is an AI' }, { ownerSendSignature: 'AI' })).toMatchObject({ ok: true });
+    });
 });

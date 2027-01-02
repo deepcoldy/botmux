@@ -106,7 +106,7 @@ import { isTopicHeader, parseTopicHeader } from '../../core/topic-header.js';
 import { commandTriggerArgs, matchCommandTrigger, type CommandTriggerMatch } from '../../services/command-trigger.js';
 import { shouldAutoStartOnNewTopic } from '../../core/auto-start.js';
 import { observeSecretaryV2OwnerMessage, tryHandleSecretaryV2Command } from '../../secretary-v2/command.js';
-import { extractPostListenerText, resolvePostBody, stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, isFooterOnlyBotCardMention, resolveNonsupportMessage, hasResolvedCardText, daemonCommandLanePreview, extractMessageTextForRouting, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
+import { extractPostListenerText, postWithoutOpeningMentions, isBroadcastMentionEntry, resolvePostBody, stripBotMentions, stripLeadingMentions, mentionOpenId, mentionAppId, extractMentionIdentities, extractResources, messageMentionsBot, isFooterOnlyBotCardMention, resolveNonsupportMessage, hasResolvedCardText, daemonCommandLanePreview, extractMessageTextForRouting, unwrapParagraphWrappedTextContent, normalizeInboundTextEvent, type MentionIdentity } from './message-parser.js';
 import { reportMentionDrop, type MentionDropReason } from './mention-drop-telemetry.js';
 import { matchesSubstituteKeywords } from '../../services/substitute-keywords.js';
 import { classifySubstituteIntent } from '../../core/plugins/substitute-intent/gateway.js';
@@ -172,7 +172,7 @@ import {
   isPersonalSubstituteOwnerSender,
   isSignedPersonalSubstituteMessage,
   matchOwnerBang,
-  matchUnifiedOwnerGroupQuestion,
+  matchOwnerGroupQuestion,
   isUnprefixedMentionlessCandidate,
   matchPersonalSubstitutePrefix,
   personalSubstituteTrustAdmission,
@@ -187,7 +187,10 @@ import {
   botReadOnlySessionRoutingAnchor,
 } from '../../core/bot-read-only-admission.js';
 import { ownsVisibleAnchor, resolveRoutingBotReadOnly, substituteRoutingReadOnly } from '../../core/bot-read-only-routing.js';
+import { nativeRoutingText, parseNativeInboundMentions } from '../../core/personal-substitute-native-mentions.js';
 import {
+  addressesSomebodyElse,
+  stripLeadingMentionNames,
   personalSubstituteMessageDedup,
   type PersonalSubstituteMessageDedupClaim,
 } from '../../core/personal-substitute-inbound.js';
@@ -3431,8 +3434,57 @@ function substituteTargetMatchesMention(target: {
 // 在话题外回复）。这类消息一律不触发替身，避免转发误触发。
 const SUBSTITUTE_TRIGGER_MESSAGE_TYPES = new Set(['text', 'post']);
 
+/** 分身判定用的正文，和轮询同一种写法：富文本按段换行并保留 @ 的名字。
+ * 几个入口看到的正文一致，才不会一个认得出前缀、另一个认不出。 */
+function personalRoutingText(message: any): string {
+  const content = message?.content;
+  if ((message?.message_type ?? message?.msg_type) !== 'post' || typeof content !== 'string') {
+    return (extractMessageTextForRouting(message) ?? '').trim();
+  }
+  return nativeRoutingText('post', content, message, parseNativeInboundMentions(message.mentions, content, 'post')).trim();
+}
+
+/** 去掉开头的 @。富文本按节点去，不靠名字：@所有人 不在 mentions 里，节点上的名字也可能对不上。 */
 function personalGateText(message: any): string {
-  return stripLeadingMentions((extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? []).trim();
+  const isPost = (message?.message_type ?? message?.msg_type) === 'post';
+  const content = (isPost ? postWithoutOpeningMentions(message.content) : undefined) ?? message?.content;
+  const routed = personalRoutingText({ ...message, content });
+  const broadcasts = substituteMentionIdentities(message).filter(isBroadcastMentionEntry);
+  // Only pre-strip broadcasts here; all other names retain stripLeadingMentions'
+  // established WS behavior. Known broadcast tokens work even without a row.
+  const withoutBroadcasts = stripLeadingMentionNames(routed, broadcasts);
+  return stripLeadingMentions(withoutBroadcasts, message?.mentions ?? []).trim();
+}
+
+/** 消息开头 @ 的是不是机主和本 Bot 以外的人。 */
+function opensToSomebodyElse(larkAppId: string, cfg: EffectiveSubstituteMode, message: any): boolean {
+  const isPost = (message.message_type ?? message.msg_type) === 'post';
+  return addressesSomebodyElse({
+    text: personalRoutingText(message), mentions: substituteMentionIdentities(message),
+    ...(isPost ? { postContent: message.content } : {}),
+  }, mention => cfg.targets.some(target => substituteTargetMatchesMention(target, mention))
+    || mentionsThisBot(larkAppId, { mentions: [mention] }));
+}
+
+function mentionsThisBot(larkAppId: string, message: any): boolean {
+  try { return messageMentionsBot(message, larkAppId, getBot(larkAppId).botOpenId); } catch { return false; }
+}
+
+/** 机主带触发前缀的群提问：不 @ 自己也是在问分身，不受 requireMention 约束。
+ * 开头 @ 了别人是在对那个人说话，转发来的不是机主在提问，都不算；没有入口能代答时也不算，照旧走普通路由。 */
+function isOwnerGroupQuestion(
+  larkAppId: string, cfg: EffectiveSubstituteMode | undefined, message: any, sender: any,
+): boolean {
+  const personal = cfg?.personalSubstitute;
+  return !!personal && message?.chat_type === 'group'
+    && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)
+    && personalSubstituteInboundRoute(personal, 'group') !== 'unavailable'
+    && !message.upper_message_id
+    && !!matchOwnerGroupQuestion(cfg, {
+      openId: sender?.sender_id?.open_id, userId: sender?.sender_id?.user_id,
+      unionId: sender?.sender_id?.union_id, senderType: sender?.sender_type,
+    }, personalGateText(message))
+    && !opensToSomebodyElse(larkAppId, cfg, message);
 }
 
 function isCardEnvelope(message: any): boolean {
@@ -3601,9 +3653,13 @@ export function resolveSubstituteTrigger(
   const ownerBang = chatType === 'group' && matchOwnerBang(cfg, message.chat_id, {
     senderType: sender?.sender_type, openId: sender?.sender_id?.open_id,
   }, text);
-  const candidate = mention ?? ((ownerBang || chatType === 'p2p' || cfg.personalSubstitute.requireMention === false)
+  const directBotMention = mentionsThisBot(larkAppId, message);
+  const candidate = mention ?? ((ownerBang || chatType === 'p2p' || cfg.personalSubstitute.requireMention === false
+      // 直接 @ 本 Bot 是在问 Bot 本身。
+      || (!directBotMention && isOwnerGroupQuestion(larkAppId, cfg, message, sender)))
     ? synthetic() : undefined);
   if (!candidate) return undefined;
+  const addressedElsewhere = chatType === 'group' && opensToSomebodyElse(larkAppId, cfg, message);
 
   const signatureText = extractPostSignatureText(message) ?? text;
   const senderIdentity = {
@@ -3623,6 +3679,7 @@ export function resolveSubstituteTrigger(
     text,
     signatureText,
     targetMentioned: !!mention,
+    addressesSomebodyElse: addressedElsewhere,
     now: Date.now(),
     stewardSignature,
     knownOwnerEcho: isPersonalSubstituteOwnerMessage(larkAppId, message.chat_id, message.message_id),
@@ -3638,6 +3695,7 @@ export function resolveSubstituteTrigger(
       ...(decision.ownerBang && { ownerBang: true as const }),
       chatType,
       targetMentioned: !!mention,
+      addressesSomebodyElse: addressedElsewhere,
       messageId: message.message_id,
       sender: senderIdentity,
       gateText: text,
@@ -3692,17 +3750,18 @@ function resolveSubstituteMention(
   return undefined;
 }
 
-/** 没有 @ 替身对象也会按分身提问处理的群消息：机主口令，或同时关掉“必须 @”和前缀后的任意消息。
- * 同时直接 @ 了本 bot 时，这两种都按普通提问处理。 */
+/** 没有 @ 替身对象也会按分身提问处理的群消息：机主口令、机主带前缀的提问，或同时关掉“必须 @”和前缀后的任意消息。
+ * 同时直接 @ 了本 bot 时按普通提问处理；关掉“必须 @”后，带前缀的提问仍归分身。 */
 function mentionlessSubstituteCandidates(
-  cfg: EffectiveSubstituteMode | undefined, message: any, chatId: string, sender: any,
-): { ownerBang: boolean; unprefixed: boolean } {
+  larkAppId: string, cfg: EffectiveSubstituteMode | undefined, message: any, chatId: string, sender: any,
+): { ownerBang: boolean; ownerQuestion: boolean; unprefixed: boolean } {
   const personal = cfg?.personalSubstitute;
   if (!personal || message?.chat_type !== 'group' || !SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)
-      || resolveSubstituteMention(cfg, message)) return { ownerBang: false, unprefixed: false };
+      || resolveSubstituteMention(cfg, message)) return { ownerBang: false, ownerQuestion: false, unprefixed: false };
   return {
     ownerBang: !!personal.ownerBangChats?.length && !!matchOwnerBang(
       cfg, chatId, { senderType: sender?.sender_type, openId: sender?.sender_id?.open_id }, personalGateText(message)),
+    ownerQuestion: isOwnerGroupQuestion(larkAppId, cfg, message, sender),
     // Explicitly disabling both @mention and prefix requirements makes every
     // supported group message an intent candidate. Mentionless routing always
     // uses the canonical human target: app-only target lists cannot synthesize a
@@ -7270,9 +7329,14 @@ export async function recoverIngressGapOnce(input: {
     if (!mode?.personalSubstitute || sender?.sender_type !== 'user'
         || !resolveSubstituteTrigger(larkAppId, message, mode, sender)) return undefined;
     if (messageMentionsBot(message, larkAppId, getBot(larkAppId).botOpenId) && !resolveSubstituteMention(mode, message)) {
-      const { ownerBang, unprefixed } = mentionlessSubstituteCandidates(mode, message, message.chat_id, sender);
+      const { ownerBang, unprefixed } = mentionlessSubstituteCandidates(larkAppId, mode, message, message.chat_id, sender);
       if (ownerBang || unprefixed || pluginReadsSubstituteGroups(mode.personalSubstitute)) return undefined;
     }
+    // 插件也在收的提问不在这里补：插件答过的会再答一遍，只由插件收件时 daemon 也不认补收来的这份。
+    const personal = mode.personalSubstitute;
+    if (personal.transport === 'platform' ? personalSubstituteInboundRoute(personal, 'group') !== 'bot-ws'
+      : !resolveSubstituteMention(mode, message) && !mentionsThisBot(larkAppId, message)
+        && isOwnerGroupQuestion(larkAppId, mode, message, sender)) return 'elsewhere';
     return Number(message.create_time) >= nativeReadPositionMs(0, Date.now()) ? 'answerable' : 'expired';
   };
   const buffers = new Map<string, any[]>();
@@ -11137,8 +11201,6 @@ export function createLarkEventDispatcherRuntime(
       const chatId = message.chat_id;
       const chatType = (message.chat_type === 'p2p' ? 'p2p' : 'group') as 'group' | 'p2p';
       const messageId = message.message_id;
-      const botGroupHistoryRecovery = chatType === 'group'
-        && data.__durableRecovery?.source === 'lark-history';
       if (isPersonalReplyEcho(larkAppId, message, sender)) return;
       // Active Bot threads can resume before normal substitute classification.
       // Reserve plugin questions before thread continuation or any WS lease.
@@ -11147,17 +11209,12 @@ export function createLarkEventDispatcherRuntime(
         const mode = resolveEffectiveSubstituteMode(larkAppId);
         const personal = mode?.personalSubstitute;
         if (personal?.transport === 'platform' && personal.enableGroup !== false && isSubstituteAllowedChat(mode, chatId)) {
-          const ownerQuestion = matchUnifiedOwnerGroupQuestion(mode, chatId, {
-            senderType: sender.sender_type, openId: sender.sender_id?.open_id,
-          }, extractMessageTextForRouting(message) ?? '');
+          const ownerQuestion = pluginReadsSubstituteGroups(personal) && isOwnerGroupQuestion(larkAppId, mode, message, sender);
           const owner = usesAllInternalGroups(personal) && mode && boundOwner(mode.targets);
           const mentionedQuestion = owner && resolveSubstituteMention(mode, message)?.observedMention?.openId === owner
             && (!requiresPersonalSubstitutePrefix(personal, 'group')
               || matchPersonalSubstitutePrefix(personalGateText(message), effectivePersonalSubstituteSceneTriggerPrefixes(personal, 'group'))?.text);
-          // History recovery has no later plugin/native replay: this Bot is in the
-          // scanned group, so the native poller excludes it. Continue to Bot WS
-          // admission and let the shared lease arbitrate any in-flight native copy.
-          if (!botGroupHistoryRecovery && (ownerQuestion || mentionedQuestion)
+          if ((ownerQuestion || mentionedQuestion)
               && !messageMentionsBot(message, larkAppId, getBot(larkAppId).botOpenId)) return;
         }
       }
@@ -12821,8 +12878,8 @@ export function createLarkEventDispatcherRuntime(
       // A mentionless explicit prefix is an addressed personal-substitute request,
       // including when per-chat/chat-mode gates prevent trigger resolution below.
       // Ordinary prefix-free chat must retain its normal Bot route.
-      const { ownerBang: ownerBangCandidate, unprefixed: personalMentionlessUnprefixedCandidate } =
-        mentionlessSubstituteCandidates(substituteCfg, message, chatId, sender);
+      const { ownerBang: ownerBangCandidate, ownerQuestion: ownerQuestionCandidate,
+        unprefixed: personalMentionlessUnprefixedCandidate } = mentionlessSubstituteCandidates(larkAppId, substituteCfg, message, chatId, sender);
       const personalMentionlessPrefixCandidate = chatType === 'group'
         && substituteCfg?.personalSubstitute?.requireMention === false
         && substituteCfg.personalSubstitute.enableGroup !== false
@@ -12944,14 +13001,14 @@ export function createLarkEventDispatcherRuntime(
       const personal = substituteCfg?.personalSubstitute;
       const unified = pluginReadsSubstituteGroups(personal);
       if (explicitlyMentionedThisBot && !substituteMention
-          && (ownerBangCandidate || unified || personalMentionlessUnprefixedCandidate)) {
+          && (ownerBangCandidate || unified || personalMentionlessUnprefixedCandidate
+            || (ownerQuestionCandidate && personal?.requireMention !== false))) {
         substituteTrigger = undefined;
         personalOrdinaryRouteNeedsDedup = !unified;
       }
-      // Yield live traffic before the shared lease. Bot-group history recovery must
-      // instead reach the Bot WS admission/shared lease: native polling excludes
-      // Bot-present groups, so there is no second reader after an early return.
-      if (!botGroupHistoryRecovery && substituteTrigger?.personalSubstitute
+      // Yield before the shared lease. Recovered history yields too: the daemon
+      // refuses a Bot WS copy of a question that another reader is set to answer.
+      if (substituteTrigger?.personalSubstitute
           && (unified || personal?.inboundTransport === 'platform')) return;
       if (substituteTrigger?.personalSubstitute === true && substituteTrigger.personalEvidence) {
         const evidence = substituteTrigger.personalEvidence;
@@ -13070,6 +13127,7 @@ export function createLarkEventDispatcherRuntime(
           && chatType === 'group'
           && (!!substituteMention
             || ownerBangCandidate
+            || ownerQuestionCandidate
             || personalMentionlessPrefixCandidate
             || (personalMentionlessUnprefixedCandidate && !!substituteChatMode))) {
         logger.info(`[personal-substitute:${larkAppId}] trigger gates kept message silent msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`);
@@ -14350,15 +14408,12 @@ export function createLarkEventDispatcherRuntime(
         ...(shouldDelayChatForwardSeed ? { forwardKind: 'chat-forward' as const } : {}),
       } satisfies PendingForwardTopicPayload;
       if (!substituteTrigger && personalOrdinaryRouteNeedsDedup && !personalDedupClaim) {
-        const gateText = stripLeadingMentions(
-          (extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? [],
-        ).trim();
         const claim = personalSubstituteMessageDedup(larkAppId).claimOrdinaryWithLease({
           larkAppId,
           source: 'bot-ws',
           chatId,
           senderId: senderOpenId ?? sender?.sender_id?.user_id ?? sender?.sender_id?.union_id ?? 'unknown',
-          text: gateText,
+          text: personalGateText(message),
           createdAtMs: Number(message.create_time) || Date.now(),
           eventId: typeof data?.header?.event_id === 'string' ? data.header.event_id : undefined,
           messageIds: [message.message_id],

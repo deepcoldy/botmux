@@ -3207,6 +3207,7 @@ export const zh = {
   'settings.saveError.invalid_personalSubstitute_nativeP2pReactionEmoji': '处理中表情编码无效：仅允许字母、数字和下划线，最长 128 个字符，没有保存。',
   'settings.saveError.invalid_personalSubstitute_nativeP2pDoneReactionEmoji': '完成表情编码无效：请留空关闭，或填写字母、数字和下划线（最长 128 个字符），没有保存。',
   'settings.personalSubstituteRequireMention': '群聊必须 @匹配对象',
+  'settings.personalSubstituteRequireMentionHelp': '只约束其他群成员。机主本人带触发前缀就能触发，不用 @ 自己；开头 @ 了别人时不触发。',
   'settings.personalSubstituteGroupPrefix': '群聊必须带触发前缀',
   'settings.personalSubstituteDmPrefix': '私聊必须带触发前缀',
   'settings.personalSubstituteGroupPrefixOptionalHelp': '无 Bot 群聊仍必须带有效前缀；此开关只放宽 Bot 所在群。',

@@ -2456,6 +2456,8 @@ export interface PersonalSubstituteTurnEvidence {
   ownerBang?: true;
   chatType: 'group' | 'p2p';
   targetMentioned: boolean;
+  /** Opening-addressee decision frozen by the authenticated inbound reader. */
+  addressesSomebodyElse?: boolean;
   /** Immutable inbound message ID for persisted owner-echo evidence. */
   messageId: string;
   /** Immutable inbound sender facts, used only for policy revalidation. */

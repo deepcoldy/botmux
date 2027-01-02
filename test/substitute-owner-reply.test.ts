@@ -7,7 +7,8 @@ import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES } from '../src/core/plugins/im-
 import type { ImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gateway.js';
 import { OutputDeliveryJournal, type OutputProviderEffectHooks } from '../src/services/output-delivery-journal.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
-import { isPersonalSubstituteOwnerMessage } from '../src/services/personal-substitute-state-store.js';
+import * as stateStore from '../src/services/personal-substitute-state-store.js';
+import { isPersonalSubstituteOwnerMessage, isPersonalSubstituteOwnerOutboundEcho } from '../src/services/personal-substitute-state-store.js';
 
 function gatewayWith(send: ReturnType<typeof vi.fn>, reachesSend = true): ImUserBridgeGateway {
   return {
@@ -330,6 +331,123 @@ describe('substitute owner-identity final delivery', () => {
     expect(send.mock.calls[0][1].text).toBe('answer\n\n本条消息由AI回答');
     await sendSubstituteOwnerFinal({ ...personalBase, ownerPolicy: { personal: true, ownerSendSignature: '' } });
     expect(send.mock.calls[1][1].text).toBe('answer');
+  });
+
+  it('recognizes an unsigned answer that comes back before the plugin returns its ID', async () => {
+    const owner = { openId: 'ou_owner', unionId: 'on_owner' };
+    const isEcho = (text: string, from = 'ou_owner') => isPersonalSubstituteOwnerOutboundEcho('cli_echo', {
+      message_type: 'text', chat_id: 'oc_chat', content: JSON.stringify({ text }), create_time: String(Date.now()),
+    }, { sender_type: 'user', sender_id: { open_id: from } });
+    const answer = (clientRequestId: string, text: string, outcome: Record<string, unknown>) => {
+      const during: boolean[] = [];
+      const send = vi.fn(async () => {
+        during.push(isEcho(text), isEcho(`${text} too`), isEcho(text, 'ou_other'));
+        return outcome;
+      });
+      return sendSubstituteOwnerFinal({
+        ...base, bot: { ...bot, larkAppId: 'cli_echo' }, text, clientRequestId,
+        global: { plugins: [], personalSubstitute: { enabled: true, targetBotAppId: 'cli_echo', transport: 'plugin' as const, targets: [owner] } },
+        ownerPolicy: { personal: true, transport: 'plugin', personalOwner: owner, ownerSendSignature: '' },
+        target: { mode: 'quote', rootMessageId: 'om_question' }, gateway: gatewayWith(send),
+      }).then(() => during, () => during);
+    };
+    await expect(answer('echo-sent', '/ai answers questions', {
+      ok: true, status: 200, pluginId: 'generic_lark_bridge', result: { ok: true, platform: 'lark', messageId: 'om_answer' },
+    })).resolves.toEqual([true, false, false]);
+    // Once the provider may have accepted the body, keep the evidence on failure.
+    await expect(answer('echo-uncertain', '/ai perhaps left', {
+      ok: false, code: 'plugin_im_user_bridge_timeout', providerAttempted: true,
+    })).resolves.toEqual([true, false, false]);
+    expect(isEcho('/ai perhaps left')).toBe(true);
+    // The owner may still type what was never sent.
+    await expect(answer('echo-unsent', '/ai never left', { ok: false, code: 'no_provider', providerAttempted: false }))
+      .resolves.toEqual([true, false, false]);
+    expect(isEcho('/ai never left')).toBe(false);
+  });
+
+  it.each(['commit', 'note'] as const)('blocks the provider when unsigned echo evidence fails at %s', async fault => {
+    const appId = `cli_echo_evidence_${fault}`;
+    const owner = { openId: 'ou_owner', unionId: 'on_owner' };
+    const text = `/ai unsent because ${fault}`;
+    const send = vi.fn();
+    const note = vi.spyOn(stateStore, 'notePersonalSubstituteOwnerOutbound');
+    const commit = vi.spyOn(stateStore, 'commitPersonalSubstituteOwnerOutbound');
+    if (fault === 'note') note.mockImplementationOnce(() => { throw new Error('fixture note failure'); });
+    else commit.mockReturnValueOnce(false);
+    const effectHooks = {
+      beforeProviderEffect: vi.fn(), providerRequestStarted: vi.fn(), providerRequestNotDelivered: vi.fn(),
+    };
+    try {
+      await expect(sendSubstituteOwnerFinal({
+        ...base, bot: { ...bot, larkAppId: appId }, text, clientRequestId: `echo-evidence-${fault}`,
+        global: { plugins: [], personalSubstitute: { enabled: true, targetBotAppId: appId, transport: 'plugin' as const, targets: [owner] } },
+        ownerPolicy: { personal: true, transport: 'plugin', personalOwner: owner, ownerSendSignature: '' },
+        target: { mode: 'quote', rootMessageId: 'om_question' }, gateway: gatewayWith(send), effectHooks,
+      })).rejects.toMatchObject({ code: 'local_journal_unavailable' });
+      expect(send).not.toHaveBeenCalled();
+      expect(effectHooks.providerRequestNotDelivered).toHaveBeenCalledOnce();
+      expect(isPersonalSubstituteOwnerOutboundEcho(appId, {
+        message_type: 'text', chat_id: 'oc_chat', content: JSON.stringify({ text }), create_time: String(Date.now()),
+      }, { sender_type: 'user', sender_id: { open_id: owner.openId, union_id: owner.unionId } })).toBe(false);
+    } finally {
+      note.mockRestore();
+      commit.mockRestore();
+    }
+  });
+
+  it('rolls back unsigned echo evidence when the pre-send authority fence throws', async () => {
+    const appId = 'cli_echo_pre_fence';
+    const owner = { openId: 'ou_owner', unionId: 'on_owner' };
+    const text = '/ai rejected before the provider';
+    let providerCalls = 0;
+    const gateway = {
+      send: async (_platform: string, _payload: unknown, options: any) => {
+        await options.beforeSend();
+        providerCalls += 1;
+        return { ok: true, status: 200, pluginId: 'generic_lark_bridge', result: { ok: true, platform: 'lark', messageId: 'om_unexpected' } };
+      },
+    } as unknown as ImUserBridgeGateway;
+    const effectHooks = {
+      beforeProviderEffect: vi.fn(), providerRequestStarted: vi.fn(), providerRequestNotDelivered: vi.fn(),
+    };
+    await expect(sendSubstituteOwnerFinal({
+      ...base, bot: { ...bot, larkAppId: appId }, text, clientRequestId: 'echo-pre-fence',
+      global: { plugins: [], personalSubstitute: { enabled: true, targetBotAppId: appId, transport: 'plugin' as const, targets: [owner] } },
+      ownerPolicy: { personal: true, transport: 'plugin', personalOwner: owner, ownerSendSignature: '' },
+      target: { mode: 'quote', rootMessageId: 'om_question' }, gateway, effectHooks,
+      assertCurrent: () => { throw new Error('stale session'); },
+    })).rejects.toMatchObject({ code: 'session_not_current' });
+    expect(providerCalls).toBe(0);
+    expect(effectHooks.providerRequestNotDelivered).toHaveBeenCalledOnce();
+    expect(isPersonalSubstituteOwnerOutboundEcho(appId, {
+      message_type: 'text', chat_id: 'oc_chat', content: JSON.stringify({ text }), create_time: String(Date.now()),
+    }, { sender_type: 'user', sender_id: { open_id: owner.openId, union_id: owner.unionId } })).toBe(false);
+  });
+
+  it('keeps unsigned echo evidence when the gateway fails after the authority fence', async () => {
+    const appId = 'cli_echo_post_fence';
+    const owner = { openId: 'ou_owner', unionId: 'on_owner' };
+    const text = '/ai provider outcome unknown';
+    const gateway = {
+      send: async (_platform: string, _payload: unknown, options: any) => {
+        await options.beforeSend();
+        throw new Error('provider outcome unknown');
+      },
+    } as unknown as ImUserBridgeGateway;
+    const effectHooks = {
+      beforeProviderEffect: vi.fn(), providerRequestStarted: vi.fn(), providerRequestNotDelivered: vi.fn(),
+    };
+    await expect(sendSubstituteOwnerFinal({
+      ...base, bot: { ...bot, larkAppId: appId }, text, clientRequestId: 'echo-post-fence',
+      global: { plugins: [], personalSubstitute: { enabled: true, targetBotAppId: appId, transport: 'plugin' as const, targets: [owner] } },
+      ownerPolicy: { personal: true, transport: 'plugin', personalOwner: owner, ownerSendSignature: '' },
+      target: { mode: 'quote', rootMessageId: 'om_question' }, gateway, effectHooks,
+    })).rejects.toThrow('provider outcome unknown');
+    expect(effectHooks.providerRequestStarted).toHaveBeenCalledOnce();
+    expect(effectHooks.providerRequestNotDelivered).not.toHaveBeenCalled();
+    expect(isPersonalSubstituteOwnerOutboundEcho(appId, {
+      message_type: 'text', chat_id: 'oc_chat', content: JSON.stringify({ text }), create_time: String(Date.now()),
+    }, { sender_type: 'user', sender_id: { open_id: owner.openId, union_id: owner.unionId } })).toBe(true);
   });
 
   it('fails a frozen personal turn closed when its global target is removed or switched', async () => {

@@ -5924,11 +5924,13 @@ async function prepareSubstituteModeAdmission(
   // hand-off must never be reinterpreted as a personal turn without evidence.
   let legacyBridgeGroupPrefixProof: { external: boolean } | undefined;
   const validateCurrent = (mode: ReturnType<typeof resolveEffectiveSubstituteMode>): string | undefined => {
+
     const result = validatePersonalSubstituteCurrentAdmission({
       larkAppId, bot, chatId, personalBridgeInbound, trigger, mode,
     });
     legacyBridgeGroupPrefixProof = result.legacyBridgeGroupPrefixProof;
     return result.rejection;
+
   };
 
   const initialMode = resolveEffectiveSubstituteMode(larkAppId);
