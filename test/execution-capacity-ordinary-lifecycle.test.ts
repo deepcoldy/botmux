@@ -12,10 +12,29 @@ import type { SessionContractBootstrap, ContractScope, RuntimeRef } from '../src
 import type { CapacityRequest } from '../src/services/execution-capacity.js';
 
 let dataDir: string;
-const external = vi.hoisted(() => ({ spawn: vi.fn(), probe: vi.fn() }));
+const external = vi.hoisted(() => ({ spawn: vi.fn(), probe: vi.fn(), failCapacityWrite: 0,
+  failWrite: undefined as ((row: any) => boolean) | undefined,
+  failCapacityChange: undefined as ((state: any) => boolean) | undefined, down: false }));
 vi.mock('../src/config.js', async original => {
   const actual = await original<typeof import('../src/config.js')>();
   return { ...actual, config: { ...actual.config, session: { get dataDir() { return dataDir; } } } };
+});
+// Session rows really go to SQLite; a case can make one write fail.
+vi.mock('../src/services/session-store.js', async original => {
+  const actual = await original<typeof import('../src/services/session-store.js')>();
+  return { ...actual, updateSession: (...args: Parameters<typeof actual.updateSession>) => {
+    if (external.down) throw new Error('database is locked');
+    if (external.failWrite?.(args[0])) { external.failWrite = undefined; throw new Error('database is locked'); }
+    return actual.updateSession(...args);
+  }, mutateExecutionCapacity: (...args: Parameters<typeof actual.mutateExecutionCapacity>) => {
+    if (external.down || external.failCapacityWrite > 0 && --external.failCapacityWrite === 0) throw new Error('database is locked');
+    const [bot, change, ...rest] = args;
+    return actual.mutateExecutionCapacity(bot, (state, rows) => {
+      const result = change(state, rows);
+      if (external.failCapacityChange?.(state)) { external.failCapacityChange = undefined; throw new Error('database is locked'); }
+      return result;
+    }, ...rest);
+  } };
 });
 vi.mock('../src/utils/logger.js', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
 // Only the external process/packaging port and backing observation are replaced.
@@ -37,12 +56,13 @@ vi.mock('../src/core/worker-budget.js', async original => {
     actual.checkWorkerAdmission(config, { platform: 'linux', totalMemoryBytes: 1024,
       readFile: (path: string) => path.endsWith('/meminfo') ? 'MemAvailable: 1 kB\n' : 'full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n' }) };
 });
-import { registerBot } from '../src/bot-registry.js';
+import { getBot, registerBot } from '../src/bot-registry.js';
 import { readGlobalConfig, invalidateGlobalConfigCache } from '../src/global-config.js';
 import { logger } from '../src/utils/logger.js';
 import * as store from '../src/services/session-store.js';
 import * as capacity from '../src/services/execution-capacity.js';
 import * as pool from '../src/core/worker-pool.js';
+import { startCodexAppThreadSession, startResumeImportSession } from '../src/core/command-handler.js';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../src/services/sqlite-compat.js';
 import { readWorkerProcessStart } from '../src/core/session-worker-identity.js';
 import { resolveExecutionConcurrencyPolicy } from '../src/core/execution-capacity-policy.js';
@@ -177,6 +197,7 @@ beforeEach(() => {
   mkdirSync(process.env.SESSION_DATA_DIR!, { recursive: true }); dataDir = mkdtempSync(join(process.env.SESSION_DATA_DIR!, 'ordinary-ordinary-'));
   configBefore = process.env.BOTMUX_GLOBAL_CONFIG_FILE; process.env.BOTMUX_GLOBAL_CONFIG_FILE = join(dataDir, 'private-global.json');
   writeConfig(false); sessions.clear(); workers.splice(0); physical.splice(0); evidence.splice(0); nextRow = 0;
+  external.failWrite = undefined; external.failCapacityChange = undefined; external.down = false;
   external.spawn.mockReset().mockImplementation(fakeWorker); external.probe.mockReset().mockReturnValue('unknown');
   vi.mocked(logger.error).mockClear(); vi.mocked(logger.warn).mockClear();
   registerBot({ larkAppId: APP, larkAppSecret: '', apiOnly: true, cliId: 'codex',
@@ -569,5 +590,515 @@ describe('ordinary capacity: real SQLite and native controller', () => {
     expect(releaseDeviceIsolationFreeze(lease.lease)).toBe(true); await microtasks(); expect(b.worker).not.toBeNull();
     await start(b, 'deferred-turn'); await terminal(b, 'deferred-turn'); note('queued-defer-settled-control', { after: committed(b), notices });
     expect(record(b).token).toBeUndefined(); expect(record(b).history[0].turnId).toBe('deferred-turn');
+  });
+});
+
+describe('a slot taken for an input its CLI gets later, or already has', () => {
+  /** A question for a person's stand-in, from a chat the Bot is not in: it is
+   * saved with the session before the CLI gets it. */
+  function savedFirst(ds: DaemonSession, turnId: string): void {
+    ds.session.replyTargets = { ...ds.session.replyTargets, [turnId]: {
+      rootMessageId: turnId, updatedAt: new Date().toISOString(), substituteOwnerDelivery: true,
+      substituteOwnerPolicy: { personal: true, transport: 'platform', personalBridge: {
+        providerChatId: ds.chatId, source: { chatType: 'p2p', messageId: turnId, nativeP2p: true },
+      } },
+    } };
+  }
+  /** The same message each time its source delivers it; only when it arrived differs. */
+  const arriving = (content: string, second: number) => ({ content, rerouteEnvelope: {
+    turnId: `om_${content}`, text: content, userPrompt: content, createdAt: new Date(second * 1000).toISOString() } });
+  const port = (ds: DaemonSession) => ds.worker as ExternalWorker;
+  const delivered = (ds: DaemonSession) => port(ds).messages
+    .filter(message => message.type === 'init' || message.type === 'message')
+    .filter(message => message.prompt || message.content).map(message => message.turnId);
+  async function accepted(ds: DaemonSession, turnId: string) {
+    scoped(port(ds), { type: 'queued_activation_submitted', sessionId: ds.session.sessionId,
+      activationToken: ds.session.queuedActivationToken, turnId }); await microtasks();
+  }
+  /** The write that puts the input into the session before its CLI gets it. */
+  const saves = (turnId: string) => (row: DaemonSession['session']) =>
+    !!row.queuedActivationTail?.some(entry => entry.turnId === turnId);
+  async function exit(ds: DaemonSession) {
+    const w = port(ds);
+    Object.assign(w, { exitCode: 1, connected: false }); w.emit('exit', 1, null); await microtasks();
+  }
+  /** A session whose CLI answered its first input, and holds no slot. */
+  async function idleSession(label: string) {
+    const ds = make(label);
+    expect(pool.forkWorker(ds, 'first', { resume: false, turnId: 'om_first' })).toBe(true);
+    await start(ds, 'om_first'); await terminal(ds, 'om_first');
+    expect(held()).toEqual([]);
+    return ds;
+  }
+  async function othersCanStart() {
+    const other = make('other');
+    expect(pool.forkWorker(other, 'other', { resume: false, turnId: 'om_other' })).toBe(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(other.worker).not.toBeNull();
+  }
+  let workingDir: string | undefined;
+  beforeEach(() => {
+    workingDir = undefined;
+    external.probe.mockReturnValue('missing');
+    pool.initWorkerPool({ larkAppId: APP, getSessionWorkingDir: () => workingDir ?? dataDir,
+      getActiveCount: () => [...sessions.values()].filter(ds => ds.worker).length,
+      onQueuedActivationSubmitted: async ds => pool.promoteQueuedActivationTail(ds),
+      closeSession: () => {}, sessionReply: async () => 'om_ordinary_no_transport' });
+    pool.resumeExecutionCapacityQueue();
+  });
+
+  for (const reports of ['every step', 'acceptance and the end', 'only the end']) {
+    it(`gives the slot back after every such input when the CLI reports ${reports}`, async () => {
+      const a = await idleSession('saved-first');
+      for (const turnId of ['om_second', 'om_third']) {
+        savedFirst(a, turnId);
+        expect(pool.sendWorkerInput(a, turnId, turnId)).toBe(true);
+        expect(record(a).token).toBeDefined();
+        if (reports === 'every step') await start(a, turnId, true);
+        if (reports !== 'only the end') await accepted(a, turnId);
+        await terminal(a, turnId);
+        if (reports === 'only the end') {
+          expect(record(a).inFlight).toEqual([]);
+          await accepted(a, turnId); await terminal(a, undefined);
+        }
+        expect(held()).toEqual([]);
+      }
+      expect(delivered(a)).toEqual(['om_first', 'om_second', 'om_third']);
+      await othersCanStart();
+    });
+  }
+
+  it('hands over the next input once the CLI accepted the one before it', async () => {
+    const a = await idleSession('accepted');
+    for (const turnId of ['om_second', 'om_third']) {
+      savedFirst(a, turnId);
+      expect(pool.sendWorkerInput(a, turnId, turnId)).toBe(true);
+    }
+    expect(delivered(a)).toEqual(['om_first', 'om_second']);
+    await accepted(a, 'om_second');
+    expect(record(a).phase).toBe('executing');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(delivered(a)).toEqual(['om_first', 'om_second', 'om_third']);
+    await accepted(a, 'om_third'); await terminal(a, 'om_second'); await terminal(a, 'om_third');
+    expect(held()).toEqual([]);
+  });
+
+  it('replays the input once when the CLI exits before accepting it', async () => {
+    const a = await idleSession('exit-early');
+    savedFirst(a, 'om_second');
+    expect(pool.sendWorkerInput(a, 'second', 'om_second')).toBe(true);
+    const old = a.worker;
+    await exit(a); await vi.advanceTimersByTimeAsync(1000);
+    expect(a.worker).not.toBe(old);
+    await ready(a);
+    expect(delivered(a)).toEqual(['om_second']);
+    await start(a, 'om_second', true); await accepted(a, 'om_second'); await terminal(a, 'om_second');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(delivered(a)).toEqual(['om_second']); expect(held()).toEqual([]);
+  });
+
+  it('does not run an input again once the CLI accepted it, and frees the slot when that CLI exits', async () => {
+    const a = await idleSession('exit-late');
+    savedFirst(a, 'om_second');
+    expect(pool.sendWorkerInput(a, 'second', 'om_second')).toBe(true);
+    await accepted(a, 'om_second');
+    const spawned = external.spawn.mock.calls.length;
+    await exit(a); await vi.advanceTimersByTimeAsync(5000);
+    expect(external.spawn.mock.calls.length).toBe(spawned); expect(held()).toEqual([]);
+    await othersCanStart();
+  });
+
+  it('gives the slot back when the input cannot be saved, and takes it when it comes again', async () => {
+    const a = await idleSession('save-fails');
+    savedFirst(a, 'om_second');
+    external.failWrite = saves('om_second');
+    expect(pool.sendWorkerInput(a, 'second', 'om_second')).toBe(false);
+    expect(held()).toEqual([]); expect(delivered(a)).toEqual(['om_first']);
+    expect(pool.sendWorkerInput(a, 'second', 'om_second')).toBe(true);
+    await start(a, 'om_second', true); await accepted(a, 'om_second'); await terminal(a, 'om_second');
+    expect(delivered(a)).toEqual(['om_first', 'om_second']); expect(held()).toEqual([]);
+  });
+
+  for (const again of ['later', 'at once']) {
+    it(`gives the slot back even when that cannot be saved at first, and takes the input when it comes again ${again}`, async () => {
+      const a = await idleSession('give-back-fails');
+      savedFirst(a, 'om_second');
+      external.failWrite = row => { external.down = saves('om_second')(row); return external.down; };
+      expect(pool.sendWorkerInput(a, 'second', 'om_second')).toBe(false);
+      expect(held()).toHaveLength(1);
+      external.down = false;
+      if (again === 'later') { await vi.advanceTimersByTimeAsync(1000); expect(held()).toEqual([]); }
+      expect(pool.sendWorkerInput(a, 'second', 'om_second')).toBe(true);
+      await start(a, 'om_second', true); await accepted(a, 'om_second'); await terminal(a, 'om_second');
+      expect(delivered(a)).toEqual(['om_first', 'om_second']); expect(held()).toEqual([]);
+    });
+  }
+
+  it('takes an input that could not be saved when it comes again while the CLI is still busy', async () => {
+    const a = await idleSession('busy-again');
+    savedFirst(a, 'om_second'); savedFirst(a, 'om_third');
+    expect(pool.sendWorkerInput(a, 'second', 'om_second')).toBe(true);
+    await accepted(a, 'om_second'); await start(a, 'om_second', true);
+    external.failWrite = saves('om_third');
+    expect(pool.sendWorkerInput(a, arriving('third', 1), 'om_third')).toBe(false);
+    expect(pool.sendWorkerInput(a, arriving('third', 2), 'om_third')).toBe(true);
+    await terminal(a, 'om_second'); await vi.advanceTimersByTimeAsync(1000);
+    await start(a, 'om_third', true); await accepted(a, 'om_third'); await terminal(a, 'om_third');
+    expect(delivered(a)).toEqual(['om_first', 'om_second', 'om_third']); expect(held()).toEqual([]);
+    // It has run by now, so coming a third time it is a repeat.
+    pool.sendWorkerInput(a, arriving('third', 2), 'om_third'); await vi.advanceTimersByTimeAsync(1000);
+    expect(delivered(a)).toEqual(['om_first', 'om_second', 'om_third']);
+  });
+
+  it('an input that could not be saved and then has to wait is sent once, when its turn comes', async () => {
+    const a = await idleSession('waits-again');
+    external.failWrite = saves('om_second');
+    savedFirst(a, 'om_second');
+    expect(pool.sendWorkerInput(a, arriving('second', 1), 'om_second')).toBe(false);
+    const b = make('busy');
+    expect(pool.forkWorker(b, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+    await start(b, 'om_busy');
+    expect(pool.sendWorkerInput(a, arriving('second', 2), 'om_second')).toBe(true);
+    await terminal(b, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+    await accepted(a, 'om_second'); await terminal(a, 'om_second');
+    expect(port(a).messages.filter(message => message.type === 'message').map(message => message.content)).toEqual(['second']);
+    expect(held()).toEqual([]);
+  });
+
+  it('a saved input runs in its slot even when its caller failed right after saving it', async () => {
+    const a = await idleSession('caller-fails');
+    savedFirst(a, 'om_second');
+    external.failCapacityWrite = 2;
+    try { pool.sendWorkerInput(a, 'second', 'om_second', { onDeferred: () => { throw new Error('caller failed'); } }); } catch { /* the caller's own */ }
+    expect(external.failCapacityWrite).toBe(0);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(delivered(a)).toEqual(['om_first', 'om_second']); expect(held()).toHaveLength(1);
+    await accepted(a, 'om_second'); await terminal(a, 'om_second');
+    expect(held()).toEqual([]);
+  });
+
+  it.each(['the cancelled compaction retry', 'the Codex App dispatch'])('gives the slot back when %s cannot be saved', async what => {
+    if (what === 'the Codex App dispatch') getBot(APP).config.cliId = 'codex-app';
+    const a = await idleSession('not-sent');
+    if (what === 'the cancelled compaction retry') {
+      a.session.idleAutoCompact = { enabled: true, retry: { stretch: 900_000, at: 1e12, attempts: 1 } } as DaemonSession['session']['idleAutoCompact'];
+    }
+    external.failWrite = () => true;
+    let sent: boolean | undefined;
+    try { sent = pool.sendWorkerInput(a, 'second', 'om_second'); } catch { sent = false; }
+    expect(sent).toBe(false); expect(external.failWrite).toBeUndefined();
+    expect(held()).toEqual([]);
+    expect(pool.sendWorkerInput(a, 'second', 'om_second')).toBe(true);
+    await start(a, 'om_second', true); await terminal(a, 'om_second');
+    expect(delivered(a)).toEqual(['om_first', 'om_second']); expect(held()).toEqual([]);
+  });
+
+  it('sends a saved input once writes work again', async () => {
+    const a = await idleSession('outage');
+    savedFirst(a, 'om_second');
+    external.failWrite = row => { external.down = saves('om_second')(row); return false; };
+    expect(pool.sendWorkerInput(a, 'second', 'om_second')).toBe(true);
+    external.failWrite = undefined;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(delivered(a)).toEqual(['om_first']);
+    external.down = false;
+    await vi.advanceTimersByTimeAsync(1000);
+    await start(a, 'om_second', true); await accepted(a, 'om_second'); await terminal(a, 'om_second');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(delivered(a)).toEqual(['om_first', 'om_second']); expect(held()).toEqual([]);
+  });
+
+  it('sends the input only once its worker is on record, so that its end frees the slot', async () => {
+    const a = await idleSession('record-fails');
+    savedFirst(a, 'om_second');
+    external.failCapacityWrite = 2;
+    expect(pool.sendWorkerInput(a, 'second', 'om_second')).toBe(true);
+    expect(external.failCapacityWrite).toBe(0);
+    await vi.advanceTimersByTimeAsync(1000);
+    await start(a, 'om_second', true); await accepted(a, 'om_second'); await terminal(a, 'om_second');
+    expect(delivered(a)).toEqual(['om_first', 'om_second']); expect(held()).toEqual([]);
+  });
+
+  it.each<[string, string, (row: ReturnType<typeof record>) => void]>([
+    ['holds another input', 'om_other', () => {}],
+    ['may still belong to a lost CLI', 'om_second', row => { row.phase = 'reconciliation_required'; }],
+    ['belongs to another daemon', 'om_second', row => { row.ownerEpoch = 'another'; }],
+  ])('does not hand a slot to the CLI of a saved input when it %s', async (_why, turnId, change) => {
+    const a = await idleSession('not-its-slot');
+    savedFirst(a, 'om_second');
+    expect(pool.sendWorkerInput(a, 'second', 'om_second')).toBe(true);
+    const { ownerEpoch } = record(a);
+    store.mutateExecutionCapacity(APP, rows => { change(rows.records[a.session.sessionId]!); });
+    const before = record(a);
+    capacity.bindExecutionCapacitySavedInput(APP, a.session.sessionId, turnId, undefined, 99, { pid: 1, ownerEpoch });
+    expect(record(a)).toEqual(before);
+  });
+
+  for (const write of ['its reply target', 'the input']) {
+    it(`a waiting input whose ${write} cannot be saved leaves the CLI its slot and its running input`, async () => {
+      const a = make('busy'); const b = make('waits');
+      expect(pool.forkWorker(a, 'first', { resume: false, turnId: 'om_first' })).toBe(true);
+      await start(a, 'om_first');
+      for (const turnId of ['om_ask', 'om_lost', 'om_next']) {
+        savedFirst(b, turnId);
+        expect(pool.forkWorker(b, turnId, { resume: true, turnId })).toBe(true);
+      }
+      await terminal(a, 'om_first'); await vi.advanceTimersByTimeAsync(1000);
+      await ready(b);
+      if (write === 'the input') for (const input of record(b).pending) expect(input.replyContext).toBeDefined();
+      external.failWrite = write === 'the input' ? saves('om_lost') : row => !!row.turnReplyContexts?.om_lost;
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(external.failWrite).toBeUndefined();
+      await accepted(b, 'om_ask');
+      await start(b, 'om_ask', true); await terminal(b, 'om_ask');
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(delivered(b)).toEqual(['om_ask', 'om_next']);
+      await accepted(b, 'om_next'); await terminal(b, 'om_next');
+      expect(held()).toEqual([]);
+      await othersCanStart();
+    });
+  }
+
+  for (const running of [false, true]) {
+    it(`a waiting input an idle CLI cannot get ${running ? 'keeps the slot for the one it is running' : 'gives the slot back'}`, async () => {
+      const b = await idleSession('idle'); const a = make('busy');
+      expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+      await start(a, 'om_busy');
+      for (const turnId of running ? ['om_ask', 'om_lost'] : ['om_lost']) {
+        savedFirst(b, turnId);
+        expect(pool.sendWorkerInput(b, turnId, turnId)).toBe(true);
+      }
+      external.failWrite = saves('om_lost');
+      await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+      if (running) {
+        await accepted(b, 'om_ask'); await vi.advanceTimersByTimeAsync(1000);
+        expect(held()).toHaveLength(1);
+        await terminal(b, 'om_ask');
+      }
+      expect(external.failWrite).toBeUndefined();
+      expect(delivered(b)).toEqual(running ? ['om_first', 'om_ask'] : ['om_first']); expect(held()).toEqual([]);
+      // Nobody is waiting for the answer to a queued input: the session shows it was dropped.
+      if (!running) expect(b.session.executionCapacity).toMatchObject({ phase: 'rejected', reason: expect.any(String) });
+      await othersCanStart();
+    });
+  }
+
+  it('a waiting input that an outage kept from its CLI gives the slot back once writes work again', async () => {
+    const b = await idleSession('idle'); const a = make('busy');
+    expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+    await start(a, 'om_busy');
+    savedFirst(b, 'om_lost');
+    expect(pool.sendWorkerInput(b, 'lost', 'om_lost')).toBe(true);
+    external.failWrite = row => { external.down = saves('om_lost')(row); return external.down; };
+    await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+    expect(external.down).toBe(true); expect(held()).toHaveLength(1);
+    external.down = false;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(delivered(b)).toEqual(['om_first']); expect(held()).toEqual([]);
+    await othersCanStart();
+  });
+
+  it('a waiting input that cannot be saved does not lock a CLI that was started without one', async () => {
+    external.probe.mockReturnValue('exists');
+    const a = make('busy'); const b = make('starting', true);
+    expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+    await start(a, 'om_busy');
+    expect(pool.forkWorker(b, '', true)).toBe(true);
+    for (const turnId of ['om_lost', 'om_next']) {
+      savedFirst(b, turnId);
+      expect(pool.forkWorker(b, turnId, { resume: true, turnId })).toBe(true);
+    }
+    external.failWrite = saves('om_lost');
+    await terminal(a, 'om_busy'); await microtasks();
+    await ready(b); await vi.advanceTimersByTimeAsync(5000);
+    expect(external.failWrite).toBeUndefined();
+    expect(delivered(b)).toEqual(['om_next']);
+    await accepted(b, 'om_next'); await terminal(b, 'om_next');
+    expect(held()).toEqual([]);
+    await othersCanStart();
+  });
+
+  it('an input that cannot be saved does not take the slot from a CLI whose background work goes on', async () => {
+    const a = make('background');
+    expect(pool.forkWorker(a, 'first', { resume: false, turnId: 'om_first' })).toBe(true);
+    await start(a, 'om_first');
+    scoped(port(a), { type: 'turn_terminal', sessionId: a.session.sessionId, turnId: 'om_first', status: 'completed', backgroundTasks: 1 });
+    await microtasks();
+    savedFirst(a, 'om_lost');
+    external.failWrite = saves('om_lost');
+    expect(pool.sendWorkerInput(a, 'lost', 'om_lost')).toBe(false);
+    expect(held()).toHaveLength(1);
+    await terminal(a, undefined); await vi.advanceTimersByTimeAsync(10_000);
+    expect(held()).toEqual([]);
+  });
+
+  it('does not take back an input that was handed over', async () => {
+    const a = make('handed-over');
+    expect(pool.forkWorker(a, 'ask', { resume: false, turnId: 'om_ask' })).toBe(true);
+    const before = record(a);
+    expect(before.inFlight.map(input => input.state)).toEqual(['attempted']);
+    expect(capacity.rollbackExecutionCapacityPreparedInput(APP, a.session.sessionId, before.token!, before.inFlight[0].id, 'test', before.ownerEpoch)).toBe(false);
+    expect(record(a)).toEqual(before);
+  });
+
+  it('a waiting start that breaks off once its process may exist waits for proof that it does not', async () => {
+    const a = make('busy'); const b = make('launching');
+    expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+    await start(a, 'om_busy');
+    expect(pool.forkWorker(b, 'ask', { resume: false, turnId: 'om_ask' })).toBe(true);
+    external.spawn.mockImplementationOnce(() => { external.failWrite = () => true; return fakeWorker(); });
+    await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+    expect(external.failWrite).toBeUndefined();
+    expect(record(b)).toMatchObject({ phase: 'reconciliation_required', inFlight: [{ turnId: 'om_ask', state: 'prepared' }] });
+    expect(held()).toHaveLength(1);
+  });
+
+  for (const [order, trouble] of [['start,start,ask'], ['start,ask,start'], ['ask,start,ask2'],
+    ['start,ask,start', 'the ledger'], ['start,ask,start', 'the caller']]) {
+    it(`a waiting start with nothing to say leaves the running CLI alone (${order}${trouble ? `, ${trouble} fails` : ''})`, async () => {
+      external.probe.mockReturnValue('exists');
+      const a = make('busy'); const b = make('woken', true);
+      expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+      await start(a, 'om_busy');
+      const admissions: string[] = [];
+      for (const step of order.split(',')) {
+        expect(step === 'start' ? pool.forkWorker(b, '', true, { onAdmission: value => {
+          admissions.push(value);
+          if (trouble === 'the caller' && value === 'accepted' && admissions.filter(seen => seen === value).length === 2) throw new Error('caller failed');
+        } }) : pool.forkWorker(b, step, { resume: true, turnId: step })).toBe(true);
+      }
+      if (trouble === 'the ledger') {
+        external.failCapacityChange = rows => rows.records[b.session.sessionId].history.some((input: CapacityRequest) => input.outcome === 'not_started');
+      }
+      await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+      const cli = await ready(b);
+      await vi.advanceTimersByTimeAsync(5000);
+      const asks = order.split(',').filter(step => step !== 'start');
+      expect(external.failCapacityChange).toBeUndefined();
+      expect(b.worker).toBe(cli); expect(delivered(b)).toEqual(asks);
+      expect(admissions.filter(value => value !== 'deferred')).toEqual(order.split(',').filter(step => step === 'start').map(() => 'accepted'));
+      for (const turnId of asks) { await start(b, turnId, true); await terminal(b, turnId); }
+      expect(held()).toEqual([]);
+      await othersCanStart();
+    });
+  }
+
+  it('a waiting input whose CLI hung up while it was being sent keeps the slot until that CLI is gone', async () => {
+    const b = await idleSession('breaks-off'); const a = make('busy');
+    expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+    await start(a, 'om_busy');
+    expect(pool.sendWorkerInput(b, 'ask', 'om_ask')).toBe(true);
+    const cli = port(b);
+    external.failCapacityChange = rows => {
+      if (rows.records[b.session.sessionId].inFlight.some((input: CapacityRequest) => input.state === 'attempted')) cli.connected = false;
+      return false;
+    };
+    await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+    expect(record(b)).toMatchObject({ phase: 'reconciliation_required', inFlight: [{ turnId: 'om_ask', state: 'attempted' }] });
+    await exit(b); await vi.advanceTimersByTimeAsync(120_000);
+    expect(held()).toEqual([]);
+    await othersCanStart();
+  });
+
+  it('a waiting input its CLI got is not undone by a caller that fails on the news', async () => {
+    const a = make('busy'); const b = make('waits');
+    expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+    await start(a, 'om_busy');
+    expect(pool.forkWorker(b, 'ask', { resume: false, turnId: 'om_ask' })).toBe(true);
+    expect(pool.forkWorker(b, 'next', { resume: true, turnId: 'om_next' }, {
+      onAdmission: value => { if (value === 'accepted') throw new Error('caller failed'); } })).toBe(true);
+    await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+    await start(b, 'om_ask'); await terminal(b, 'om_ask'); await vi.advanceTimersByTimeAsync(1000);
+    expect(delivered(b)).toEqual(['om_ask', 'om_next']); expect(record(b).phase).toBe('executing');
+    await start(b, 'om_next', true); await terminal(b, 'om_next');
+    expect(held()).toEqual([]);
+  });
+
+  it('a waiting start that cannot be looked at is refused, and the running CLI keeps its slot', async () => {
+    external.probe.mockReturnValue('exists');
+    const a = make('busy'); const b = make('woken', true);
+    expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+    await start(a, 'om_busy');
+    const admissions: string[] = [];
+    savedFirst(b, 'om_start');
+    expect(pool.forkWorker(b, 'ask', { resume: true, turnId: 'om_ask' })).toBe(true);
+    expect(pool.forkWorker(b, '', { resume: true, turnId: 'om_start' }, { onAdmission: value => admissions.push(value) })).toBe(true);
+    external.failWrite = row => !!row.turnReplyContexts?.om_start;
+    await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+    await start(b, 'om_ask'); await vi.advanceTimersByTimeAsync(5000);
+    expect(external.failWrite).toBeUndefined();
+    expect(admissions).toEqual(['deferred', 'rejected']); expect(held()).toHaveLength(1);
+    await terminal(b, 'om_ask');
+    expect(held()).toEqual([]);
+    await othersCanStart();
+  });
+
+  for (const conversation of ['a CLI conversation', 'a Codex App conversation']) {
+    it(`${conversation} continued while every slot is taken gets its own CLI once one is free`, async () => {
+      const b = await idleSession('continues'); const a = make('busy');
+      const before = b.worker;
+      expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+      await start(a, 'om_busy');
+      const target = '11111111-2222-4333-8444-555555555555';
+      const deps = { activeSessions: sessions, getActiveCount: () => sessions.size, lastRepoScan: new Map(),
+        sessionReply: async () => 'om_reply' } as unknown as Parameters<typeof startResumeImportSession>[2];
+      const run = conversation === 'a CLI conversation'
+        ? startResumeImportSession({ cliId: 'codex', cliSessionId: target, cwd: dataDir, title: 'Earlier', lastActivityAt: 1 } as never, b, deps, APP)
+        : startCodexAppThreadSession({ threadId: target, cwd: dataDir, name: 'Earlier', preview: 'x' } as never, b, deps, APP);
+      await vi.advanceTimersByTimeAsync(10); await run;
+      expect(b.worker).toBe(before);
+      await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+      expect(b.worker).not.toBe(before); expect(b.session.cliSessionId).toBe(target);
+    });
+  }
+
+  it('two waiting switches start one CLI between them', async () => {
+    const b = await idleSession('switches'); const a = make('busy');
+    const before = b.worker;
+    expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+    await start(a, 'om_busy');
+    const admissions: string[] = [];
+    for (let i = 0; i < 2; i++) expect(pool.forkWorker(b, '', true, { onAdmission: value => admissions.push(value) })).toBe(true);
+    const started = external.spawn.mock.calls.length;
+    await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+    await ready(b); await vi.advanceTimersByTimeAsync(5000);
+    expect(b.worker).not.toBe(before); expect(external.spawn.mock.calls.length - started).toBe(1);
+    expect(admissions.filter(value => value !== 'deferred')).toEqual(['accepted', 'accepted']);
+  });
+
+  it('a waiting switch that is refused leaves the running CLI its slot and the question it is on', async () => {
+    const b = await idleSession('switch-refused'); const a = make('busy');
+    const cli = b.worker;
+    expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+    await start(a, 'om_busy');
+    const admissions: string[] = [];
+    expect(pool.sendWorkerInput(b, 'ask', 'om_ask')).toBe(true);
+    expect(pool.forkWorker(b, '', true, { onAdmission: value => admissions.push(value) })).toBe(true);
+    workingDir = `${dataDir}/gone`;
+    await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+    expect(admissions).toEqual(['deferred', 'rejected']); expect(b.worker).toBe(cli);
+    expect(delivered(b)).toEqual(['om_first', 'om_ask']); expect(held()).toHaveLength(1);
+    await start(b, 'om_ask', true); await terminal(b, 'om_ask');
+    expect(held()).toEqual([]);
+    workingDir = undefined;
+    await othersCanStart();
+  });
+
+  it('a waiting adoption attaches to its pane even when the session already has a worker', async () => {
+    getBot(APP).config.apiOnly = false;
+    const a = make('busy'); const b = make('adopted', true);
+    expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+    await start(a, 'om_busy');
+    for (const pane of ['first', 'second']) {
+      b.adoptedFrom = { source: 'tmux', cliId: 'codex', tmuxTarget: `test:${pane}`, cwd: dataDir, sessionId: `native-${pane}` } as DaemonSession['adoptedFrom'];
+      b.session.adoptedFrom = b.adoptedFrom; store.updateSession(b.session);
+      expect(pool.forkAdoptWorker(b)).toBe('accepted');
+    }
+    expect(b.worker).toBeNull();
+    await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+    const attached = b.worker;
+    expect(attached).not.toBeNull();
+    await ready(b); await vi.advanceTimersByTimeAsync(1000);
+    expect(b.worker).not.toBe(attached);
   });
 });

@@ -16,7 +16,7 @@ import { resolveExecutionConcurrencyPolicy, normalizeExecutionConcurrencyConfig 
 import {
   admitExecutionCapacity, dequeueExecutionCapacity, markExecutionCapacityDispatch, settleExecutionCapacityTurn,
   observeExecutionCapacityScreen, observeExecutionCapacityInput, cancelWaitingExecutionCapacity,
-  failExecutionCapacityStart, reconcileExecutionCapacity, releaseExecutionCapacityAfterTeardown,
+  failExecutionCapacityStart, reconcileExecutionCapacity, releaseExecutionCapacityAfterTeardown, rollbackExecutionCapacityPreparedInput,
   claimExecutionCapacityQueueNotice, finishExecutionCapacityQueueNotice,
   flushExecutionCapacityTerminals, reconcileExecutionCapacityStaleSlots,
   executionCapacityRecoveryReceipt, beginExecutionCapacityRecovery,
@@ -216,6 +216,22 @@ describe('durable execution-capacity component', () => {
     expect(admit(row, 'same', p).kind).toBe('waiting');
     expect(admit(row, 'same', p).kind).toBe('duplicate');
     expect(state().records[row.sessionId].pending).toHaveLength(1);
+  });
+  it('takes an input that never started again while the session runs another, unless it was edited', () => {
+    const row = session(0);
+    dispatch(row, 'running');
+    const arriving = (second: number, text = 'again') => ({ ...request('again', text), payload: { content: text,
+      rerouteEnvelope: { turnId: 'again', text, userPrompt: text, createdAt: new Date(second * 1000).toISOString() } } });
+    const first = admit(row, 'again', policy(), arriving(1));
+    if (first.kind !== 'dispatch') throw new Error('dispatch fixture rejected');
+    rollbackExecutionCapacityPreparedInput(APP, row.sessionId, first.token, 'again', 'not_saved');
+    expect(admit(row, 'again', policy(), arriving(2, 'edited'))).toEqual({ kind: 'rejected', reason: 'input_id_conflict' });
+    // Whatever it takes to start it by now, not what it took the first time.
+    expect(admit(row, 'again', policy(), { ...arriving(2), kind: 'fork' }).kind).toBe('dispatch');
+    expect(state().records[row.sessionId].inFlight.map(input => [input.id, input.kind])).toEqual([['running', 'input'], ['again', 'fork']]);
+    markExecutionCapacityDispatch(APP, row.sessionId, first.token, 'again', 1);
+    finish(row, 'again');
+    expect(admit(row, 'again', policy(), arriving(2)).kind).toBe('duplicate');
   });
   it('rejects changed payloads for a reused request ID before every duplicate or retry path', () => {
     const p = policy({ totalPerBot: 1, defaultPerInitiator: 1 });

@@ -79,6 +79,9 @@ export interface CapacityRequest {
   turnId: string;
   dispatchAttempt?: number;
   resume?: ForkResumeOrTurnId;
+  /** An empty start queued while this worker generation was live: it is there to
+   * replace that CLI, not one started later. */
+  replacesGeneration?: number;
   forkOptions?: Pick<ForkWorkerOptions, 'memoryNoticeAudience' | 'deferDuringDeviceIsolation' | 'reattachLiveBackend' | 'deploymentContinuation'>;
   inputOptions?: { atMostOnce?: true; durablePrimaryInbox?: true; codexAppSteerable?: true; codexAppReceiveSteer?: true; codexAppSubstituteKey?: string; trustedCaller?: TrustedCaller; queueAfterActiveTurn?: true; purgeUndersizedImages?: true; notifyRejection?: false; failedTurnResendOf?: string };
   replyContext?: FrozenSessionReplyContext;
@@ -274,6 +277,12 @@ const CLOSED_CAPACITY_RECORD_RETENTION_MS = 24 * 60 * 60_000;
 function capacityPayloadDigest(payload: CliTurnPayload): string {
   return createHash('sha256').update(JSON.stringify(payload), 'utf8').digest('hex');
 }
+/** What an input says, without the time it arrived: that differs when one that
+ * was never sent is delivered again. */
+function capacityPayloadText(payload: CliTurnPayload): string {
+  return JSON.stringify(payload.rerouteEnvelope
+    ? { ...payload, rerouteEnvelope: { ...payload.rerouteEnvelope, createdAt: '' } } : payload);
+}
 function isCompactedEmptyPayload(payload: CliTurnPayload): boolean {
   return payload.content === '' && Object.keys(payload).length === 1;
 }
@@ -439,6 +448,16 @@ function releaseForegroundSlot(
   }
   return true;
 }
+/** Take back an input no worker was handed. The slot goes too, unless a CLI was
+ * started for it or other inputs hold it. Undefined: no such input. */
+function takeBackPreparedInput(record: ExecutionCapacityRecord, requestId: string, reason: string, emptyPhase: 'idle' | 'rejected' = 'idle'): boolean | undefined {
+  const idx = record.inFlight.findIndex(item => item.id === requestId && item.state === 'prepared');
+  if (idx < 0) return undefined;
+  const [removed] = record.inFlight.splice(idx, 1);
+  appendExecutionCapacityHistory(record, [{ ...removed, outcome: 'not_started' }]);
+  return !record.spawnAttempted && record.inFlight.length === 0
+    && releaseForegroundSlot(record, reason, record.pending.length ? {} : { phase: emptyPhase });
+}
 function releaseIfSettled(record: ExecutionCapacityRecord): boolean {
   if (!record.token || record.pending.length > 0 || record.inFlight.length > 0 || record.backgroundTasks !== 0) return false;
   record.token = undefined;
@@ -534,12 +553,14 @@ export function admitExecutionCapacity(args: {
     const payloadMatches = previous
       ? (previous.payloadSha256 !== undefined
           ? previous.payloadSha256 === capacityPayloadDigest(args.request.payload)
-          : JSON.stringify(previous.payload) === JSON.stringify(args.request.payload))
+          : previous.outcome === 'not_started'
+            ? capacityPayloadText(previous.payload) === capacityPayloadText(args.request.payload)
+            : JSON.stringify(previous.payload) === JSON.stringify(args.request.payload))
       : true;
     if (previous && !payloadMatches) return { kind: 'rejected', reason: 'input_id_conflict' };
-    if (previous && !transientUnspawnedRetry && (previous.outcome !== 'not_started' || held(record!))) return { kind: 'duplicate' };
+    if (previous && !transientUnspawnedRetry && previous.outcome !== 'not_started') return { kind: 'duplicate' };
     const admittedAt = finiteTimestamp(args.request.admittedAt, Date.now());
-    const input: CapacityRequest = previous ? { ...structuredClone(previous), state: 'prepared', outcome: undefined,
+    const input: CapacityRequest = previous && previous.outcome !== 'not_started' ? { ...structuredClone(previous), state: 'prepared', outcome: undefined,
       generation: undefined, admittedAt } : { ...structuredClone(args.request), admittedAt };
     input.trustedCaller = structuredClone(executionCapacityTrustedCaller(input));
     if (record?.phase === 'reconciliation_required') return { kind: 'rejected', reason: 'submission_requires_reconciliation' };
@@ -551,6 +572,7 @@ export function admitExecutionCapacity(args: {
         order: state.nextOrder++, pending: [], inFlight: [], history: [] };
       state.records[args.sessionId] = record;
     }
+    if (previous && held(record)) record.history = record.history.filter(candidate => candidate !== previous);
     if (held(record) && args.forceQueue && record.inFlight.length > 0) {
       record.pending.push(structuredClone(input));
       publish(rows, record);
@@ -858,6 +880,25 @@ export function bindExecutionCapacityWorker(botId: string, sessionId: string, to
     publish(rows, record);
   });
 }
+/** Record which live worker a session-saved input is about to be handed to. The
+ * activation queue sends it without the dispatch barrier above, and a slot taken
+ * while the CLI was already up knows no worker yet, so that worker's events
+ * could never settle the input. It stays `prepared`: the saved copy is replayed
+ * if the worker dies before the CLI takes it. */
+export function bindExecutionCapacitySavedInput(botId: string, sessionId: string, turnId: string, dispatchAttempt: number | undefined,
+  generation: number, worker: { pid?: number; procStart?: string; ownerEpoch?: string }): void {
+  mutateExecutionCapacity(botId, (state, rows) => {
+    const record = state.records[sessionId];
+    if (!record?.token || record.phase === 'reconciliation_required' || !capacityEpochMatches(record, worker.ownerEpoch)
+      || record.workerGeneration === generation
+      || !record.inFlight.some(input => input.state === 'prepared' && input.turnId === turnId
+        && input.dispatchAttempt === dispatchAttempt)) return;
+    record.workerGeneration = generation;
+    record.workerPid = worker.pid;
+    record.workerProcStart = worker.procStart;
+    publish(rows, record);
+  });
+}
 /** Return an unstarted reservation to its exact queue, never replay attempted work. */
 export function deferExecutionCapacityStart(botId: string, sessionId: string,
   receipt: { token: string; ownerEpoch?: string; requestId: string }, now: number, retryDelayMs: number,
@@ -955,10 +996,16 @@ export function discardTransientUnspawnedExecutionCapacityRetry(args: {
   });
 }
 
-export function failExecutionCapacityStart(botId: string, sessionId: string, token: string, reason: string, ownerEpoch?: string): void {
+/** `liveInputId`: the input a live worker was not handed. What that worker is
+ * already running keeps the slot; only the input itself is over. */
+export function failExecutionCapacityStart(botId: string, sessionId: string, token: string, reason: string, ownerEpoch?: string, liveInputId?: string): void {
   mutateExecutionCapacity(botId, (state, rows) => {
     const record = state.records[sessionId];
     if (!record || record.token !== token || !capacityEpochMatches(record, ownerEpoch)) return;
+    if (liveInputId !== undefined && !record.inFlight.some(input => input.id === liveInputId && input.state !== 'prepared')) {
+      if (takeBackPreparedInput(record, liveInputId, reason, 'rejected') !== undefined) publish(rows, record);
+      return;
+    }
     // Prepared describes input delivery, not process absence. A spawn intent
     // can already own a live worker before bootstrap/IPC; only the existing
     // exact recovery/teardown proof may release that reservation.
@@ -992,6 +1039,7 @@ export function observeExecutionCapacityInput(botId: string, sessionId: string, 
     for (const request of record.inFlight) if (request.turnId === turnId && request.dispatchAttempt === dispatchAttempt) {
       request.state = 'submitted';
       request.generation = generation;
+      if (record.phase === 'reserved') record.phase = 'executing';
     }
     record.lastProgressAt = Date.now();
     publish(rows, record);
@@ -1021,8 +1069,10 @@ export function settleExecutionCapacityTurnWithOutcome(
     }
     const now = options?.now ?? Date.now();
     const status = options?.status ?? 'completed';
+    // The worker holding this slot finished the turn, so a saved input it was
+    // never seen to accept has run as well.
     const completed = record.inFlight.filter(request => request.turnId === turnId
-      && request.generation === generation && request.dispatchAttempt === dispatchAttempt);
+      && (request.generation === generation || request.state === 'prepared') && request.dispatchAttempt === dispatchAttempt);
     for (const request of completed) archive(record, request);
     record.inFlight = record.inFlight.filter(request => !completed.includes(request));
     const matchesRecordedCompleted = record.lastCompletedTurn?.turnId === turnId
@@ -1131,14 +1181,8 @@ export function rollbackExecutionCapacityPreparedInput(
     const record = state.records[sessionId];
     if (!record?.token || record.token !== token || !capacityEpochMatches(record, ownerEpoch)
       || record.phase === 'reconciliation_required') return false;
-    const idx = record.inFlight.findIndex(item => item.id === requestId && item.state === 'prepared');
-    if (idx < 0) return false;
-    const [removed] = record.inFlight.splice(idx, 1);
-    appendExecutionCapacityHistory(record, [{ ...removed, outcome: 'not_started' }]);
-    let released = false;
-    if (!record.spawnAttempted && record.inFlight.length === 0) {
-      released = releaseForegroundSlot(record, reason);
-    }
+    const released = takeBackPreparedInput(record, requestId, reason);
+    if (released === undefined) return false;
     publish(rows, record);
     return released;
   });
