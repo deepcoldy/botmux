@@ -328,13 +328,16 @@ vi.mock('../src/services/substitute-chat-trust.js', () => ({
 
 const personalRuntimeFixture = vi.hoisted(() => ({
   global: undefined as undefined | import('../src/core/personal-substitute-config.js').PersonalSubstituteGlobalConfig,
+  overloadAlert: undefined as undefined | { enabled: boolean; targetBotAppId: string },
   echo: false,
 }));
 vi.mock('../src/global-config.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/global-config.js')>();
   return {
     ...actual,
-    readGlobalConfig: (options?: Parameters<typeof actual.readGlobalConfig>[0]) => personalRuntimeFixture.global
+    readGlobalConfig: (options?: Parameters<typeof actual.readGlobalConfig>[0]) => personalRuntimeFixture.overloadAlert
+      ? { hostOverloadAlert: personalRuntimeFixture.overloadAlert }
+      : personalRuntimeFixture.global
       ? { personalSubstitute: personalRuntimeFixture.global }
       : actual.readGlobalConfig(options),
   };
@@ -5858,6 +5861,10 @@ describe('Lark event dispatcher — durable primary processor', () => {
   it('resolves a chatless primary update into the receive chat partition before ACK', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID] });
     mockGetMessageDetail.mockResolvedValue({ items: [{
+      message_id: 'om_other_deleted_child',
+      chat_id: 'chat-other',
+      deleted: true,
+    }, {
       message_id: 'om_primary_chatless_edit',
       chat_id: 'chat-primary',
     }] });
@@ -5887,8 +5894,11 @@ describe('Lark event dispatcher — durable primary processor', () => {
       eventId: `im.message.updated_v1:${MY_APP_ID}:evt-primary-chatless-edit`,
       eventType: 'lark.im.message.updated_v1',
       partitionKey: `lark-message-routing:${MY_APP_ID}:chat-primary`,
-      data,
+      // The authoritative chat is persisted even before a later recall so
+      // redeliveries keep one payload shape and legacy rows can use their partition.
+      data: { ...data, message: { ...data.message, chat_id: 'chat-primary' } },
     });
+    expect(enqueuePrimary.mock.calls[0][0].authoritativeRecall).toBeUndefined();
     runtime.close();
   });
 
@@ -16999,6 +17009,74 @@ describe('im.message.receive_v1 — 话题里不 @ 回答待答问题卡（默�
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
   });
 
+  it('显式 --into 到未建 alias 的同群话题：chat-scope 活跃会话按 askTextReplyOnly 放行作答，不抢租约', async () => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'always', regularGroupReplyMode: 'chat',
+      soloGroupMentionBypass: false, chatManagerEnabled: true,
+    });
+    handlers.isSessionOwner.mockImplementation((anchor: string) => anchor === ASK_CHAT);
+    handlers.resolveReplyThreadAlias.mockReturnValue(null);
+    pendingAskLookup.fn = args => args.messageRootId === ASK_ROOT
+      ? [{ askId: 'ask-into-1', larkAppId: MY_APP_ID, chatId: ASK_CHAT, rootMessageId: null, cardRootMessageId: ASK_ROOT }]
+      : [];
+    topicLeaseRootActivity.value = 'active';
+    const event = topicReply({ text: '直接选方案 B', messageId: 'om_unat_into_no_alias' });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      scope: 'chat', anchor: ASK_CHAT, replyRootId: ASK_ROOT, askTextReplyOnly: true,
+    }));
+    expect(handlers.handleThreadReply.mock.calls[0]![1].topicLeaseClaim).toBeUndefined();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it.each(['never', 'ambient'] as const)('显式 --into 到未建 alias 的同群话题（mentionMode=%s 不 @）：折叠到待答卡会话，不穿透进 handleNewTopic', async regularGroupMentionMode => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID], regularGroupMentionMode, regularGroupReplyMode: 'chat',
+      soloGroupMentionBypass: false, chatManagerEnabled: true,
+    });
+    handlers.isSessionOwner.mockImplementation((anchor: string) => anchor === ASK_CHAT);
+    handlers.resolveReplyThreadAlias.mockReturnValue(null);
+    pendingAskLookup.fn = args => args.messageRootId === ASK_ROOT
+      ? [{ askId: 'ask-into-relax', larkAppId: MY_APP_ID, chatId: ASK_CHAT, rootMessageId: null, cardRootMessageId: ASK_ROOT }]
+      : [];
+    topicLeaseRootActivity.value = 'active';
+    const event = topicReply({ text: '批准执行', messageId: `om_unat_into_${regularGroupMentionMode}` });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      scope: 'chat', anchor: ASK_CHAT, replyRootId: ASK_ROOT, askTextReplyOnly: true,
+    }));
+    expect(handlers.handleThreadReply.mock.calls[0]![1].topicLeaseClaim).toBeUndefined();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it('显式 --into 到无独立会话话题且用户在话题内 @本bot 作答：折叠到原待答卡会话，不误建新会话', async () => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'always', regularGroupReplyMode: 'chat-topic',
+      soloGroupMentionBypass: false, chatManagerEnabled: true,
+    });
+    handlers.isSessionOwner.mockImplementation((anchor: string) => anchor === ASK_CHAT);
+    handlers.resolveReplyThreadAlias.mockReturnValue(null);
+    pendingAskLookup.fn = args => args.messageRootId === ASK_ROOT
+      ? [{ askId: 'ask-into-at', larkAppId: MY_APP_ID, chatId: ASK_CHAT, rootMessageId: null, cardRootMessageId: ASK_ROOT }]
+      : [];
+    const event = topicReply({ text: '@_user_1 批准执行', messageId: 'om_at_into_topic' });
+    event.message.mentions = [{ key: '@_user_1', id: { open_id: MY_OPEN_ID }, name: 'Bot' }];
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      scope: 'chat', anchor: ASK_CHAT, replyRootId: ASK_ROOT, askTextReplyOnly: true,
+    }));
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
   it('机器人发送的不 @ 话题回复不走作答放行', async () => {
     // 发送人真人判断（sender_type === 'user'）：机器人消息在群聊闸之前的 bot 分支
     // 已按「没 @ 本 bot 就忽略」处理，到不了这条放行，此用例只钉住最终行为。
@@ -20505,6 +20583,51 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
     expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
+  it('ends with the outcome of a slow process kill on the overload card although a newer click answered first', async () => {
+    const { handleOverloadCardAction } = await import('../src/im/lark/overload-card-actions.js');
+    const { registerOverloadNonce } = await import('../src/im/lark/overload-nonce.js');
+    const { buildOverloadAlertCard } = await import('../src/core/host-overload-alert.js');
+    personalRuntimeFixture.overloadAlert = { enabled: true, targetBotAppId: MY_APP_ID };
+    mockGetOwnerOpenId.mockReturnValue(USER_OPEN_ID);
+    const target = { pid: 4242, startToken: '777', name: 'vitest', memMB: 1 };
+    const st = {
+      nonce: 'overload-overlap', load15: 100, cpu: 1, mem: 0, reasons: ['load' as const], stopped: 0, idle: 0,
+      cleanedN: -1, suspendedN: -1, topProcs: [target],
+    };
+    registerOverloadNonce(st.nonce);
+    const button = (action: string) => JSON.parse(buildOverloadAlertCard(st)).elements
+      .flatMap((e: any) => e.actions ?? []).find((b: any) => b.value.action === action).value;
+    handlers.handleCardAction.mockImplementation(((data: any, larkAppId: string) => handleOverloadCardAction(
+      { value: data.action.value, larkAppId, operatorOpenId: data.operator.open_id, messageId: data.context.open_message_id },
+      {
+        countSessions: async () => ({ stopped: 0, idle: 0 }),
+        sweepSessions: async () => ({ affected: 0, skipped: 0 }),
+        endProcess: () => new Promise(resolve => { setTimeout(() => resolve({ status: 'still_running', state: 'D' }), 6_000); }),
+        // A refresh takes 700ms; the sample still lists the process.
+        capture: () => new Promise(resolve => { setTimeout(() => resolve({ topProcs: [target], at: Date.now() }), 700); }),
+      },
+    )) as any);
+    const click = (action: string) => capturedHandlers['card.action.trigger']({
+      action: { value: button(action) }, operator: { open_id: USER_OPEN_ID }, context: { open_message_id: 'om_overload' },
+    });
+
+    vi.useFakeTimers();
+    try {
+      const killing = click('overload_kill_process');
+      await vi.advanceTimersByTimeAsync(3_000);
+      await killing;
+      const refreshing = click('overload_refresh');
+      await vi.advanceTimersByTimeAsync(30_000);
+      await refreshing;
+    } finally {
+      vi.useRealTimers();
+      personalRuntimeFixture.overloadAlert = undefined;
+    }
+    const last = mockUpdateMessage.mock.calls.filter(([, messageId]: any[]) => messageId === 'om_overload').at(-1) as any[];
+    expect(last[2]).toContain('D 态');
+    expect(last[2]).not.toContain('正在结束');
+  });
+
   it.each(['error', 'warning'] as const)('delivers a DM fallback when a slow handler resolves to a %s toast after ACK', async toastType => {
     let release!: () => void;
     handlers.handleCardAction.mockReturnValue(new Promise(resolve => {
@@ -20665,6 +20788,21 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
     expect(handlers.handleCardAction).toHaveBeenCalledTimes(1);
     release();
     await first;
+  });
+
+  it('runs kill clicks for different processes on one card, but not the same one twice', async () => {
+    const releases: Array<() => void> = [];
+    handlers.handleCardAction.mockImplementation((() => new Promise(resolve => { releases.push(() => resolve(undefined)); })) as any);
+    const click = (pid: number, startToken: string) => capturedHandlers['card.action.trigger']({
+      action: { value: { action: 'overload_kill_process', pid, startToken } },
+      operator: { open_id: USER_OPEN_ID },
+      context: { open_message_id: 'om_overload_kill' },
+    });
+    const calls = [click(100, 'a'), click(200, 'a'), click(100, 'b')];
+    await expect(click(100, 'a')).resolves.toMatchObject({ toast: { type: 'info' } });
+    expect(handlers.handleCardAction).toHaveBeenCalledTimes(3);
+    releases.forEach(release => release());
+    await Promise.all(calls);
   });
 
   it('按稳定 eventId 抑制重复业务投递', async () => {

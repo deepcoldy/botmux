@@ -298,7 +298,7 @@ describe('app-runner terminal disposition per process kind', () => {
     return { turnId, status, disposition };
   }
 
-  const RUNNERS = ['minimax', 'dsh', 'mira', 'mir'];
+  const RUNNERS = ['minimax', 'dsh'];
   const SENTINELS = [BRIDGE_NOTHING_TO_SEND_SENTINEL, BRIDGE_NO_REPLY_SENTINEL_LEGACY];
 
   it.each(RUNNERS)('%s: a bare sentinel final is positive silence only in a native gateway core', async (cli) => {

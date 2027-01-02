@@ -73,6 +73,15 @@ export interface SessionTokenUsageSnapshot {
   out: number;
 }
 
+export interface TrustedDaemonOperateContext {
+  /** Exact bot/operate narrowing made by the ingress route. New-topic and
+   * thread deliberately differ for a user-stamped cross-ref peer. */
+  botSender: boolean;
+  /** Bot-locked union accepted by that route; undefined is authoritative and
+   * must not be replenished from the raw sender union. */
+  trustUnionId?: string;
+}
+
 export interface TrustedCaller {
   /** Host-observed listener input; its sender cannot replace a missing task binding. */
   observedByListener?: true;
@@ -115,6 +124,15 @@ export interface TrustedCaller {
    *  happens to hold such a mapping becomes a way for anyone who can make it
    *  speak to borrow that access, with the audit trail pointing at the bot. */
   senderType?: 'user' | 'bot';
+  /** Feishu-stamped app_id of a bot sender, used with requestUserUnionId for
+   * external-roster authorization. Present only for a positively identified
+   * bot whose signed event carried this evidence. Never substitute the
+   * receiver's requestLarkAppId or infer it from cross-ref / bot configuration. */
+  senderAppId?: string;
+  /** Exact daemon-command operate narrowing frozen by the ingress. Presence is
+   * authoritative, including botSender=false; absence marks a legacy record and
+   * must never be reconstructed by treating every cross-ref peer as an operator. */
+  daemonCommandOperate?: TrustedDaemonOperateContext;
   /**
    * Host-attested developer for an inbound peer-bot turn. This is deliberately
    * separate from requestUser*: the immediate caller remains the bot for
@@ -402,6 +420,9 @@ export interface ReplyTargetEntry {
     cardId: string;
     cardNonce?: string;
     ownerOpenId: string;
+    /** Every bounded update of the card failed, so it cannot be relied on to
+     * tell the owner. */
+    exhausted?: true;
   };
   /** Turn-window counterparts (sender + @-mentions, self bot excluded, deduped
    *  by open_id) accumulated across every message folded into this turn,
@@ -3429,6 +3450,7 @@ type DaemonToWorkerBase =
       traexAutoModel?: import('./services/traex-auto-model.js').TraexAutoModelConfig;
       resumeInWorkingDir?: true;
       codexAppProgress?: 'compact' | 'detailed';
+      cotMaxSegments?: number;
       cotShowThinking?: boolean;
       traexModelLoadCache?: true;
       codexModelPinApply?: import('./services/codex-model-selection.js').CodexModelPinApply }
@@ -3974,7 +3996,7 @@ export type WorkerToDaemonBase =
   /** Observability-only mid-turn native turn anchor reported when a structured
    *  transcript matches an owned user turn without changing input-consumption,
    *  replay, or activation gating. */
-  | { type: 'turn_native_anchor'; turnId: string; dispatchAttempt?: number; nativeTurnId: string }
+  | { type: 'turn_native_anchor'; turnId: string; dispatchAttempt?: number; nativeTurnId: string; nativeSessionId?: string }
   | { type: 'traex_native_context_receipt'; receipt: import('./core/traex-native-context.js').TraexNativeContextReceipt }
   /** The CLI's UserPromptSubmit hook submitted a prompt that is, or starts
    * with, the text this worker wrote for this turn. Read before the model
@@ -4159,6 +4181,14 @@ export type WorkerToDaemonBase =
       traexAutoModelRuntime?: import('./services/traex-auto-model.js').TraexAutoModelRuntimeState;
       /** True when re-seeded from historical pre-spawn conversation metadata rather than a live post-spawn turn. */
       seeded?: boolean;
+    }
+  /** Current native Pi transcript used by early-final rendering. This channel
+   *  carries no model value and never mutates activeModel; null marks a detach
+   *  or rotation gap so the daemon cannot fall back to an older native id. */
+  | {
+      type: 'pi_transcript_runtime';
+      path: string | null;
+      writableTreeRoot?: string;
     }
   /** Claude statusline effort.level, independent of the transcript's serving model.
    * null means the current native session has no usable effort reading. */
@@ -4405,7 +4435,7 @@ export type WorkerToDaemonBase =
    * settlement, final_output attribution, or durable receipts. */
   /** Cosmetic closure when a structured attribution lease retires without a task terminal. */
   | { type: 'turn_display_retired'; turnId: string; dispatchAttempt?: number; message: string; silent?: boolean; noticeId?: string }
-  | { type: 'thinking_update'; sessionId?: string; entries: CotEntry[]; turnId: string; dispatchAttempt?: number }
+  | { type: 'thinking_update'; sessionId?: string; entries: CotEntry[]; turnId: string; dispatchAttempt?: number; cotSegment?: number }
   /** A confirmed steer retired this exact timeline. Cosmetic only: this is
    * not a turn_terminal or a successful durable-delivery receipt. */
   | {

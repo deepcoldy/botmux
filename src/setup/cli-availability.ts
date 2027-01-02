@@ -8,6 +8,7 @@ import { dshWebConfiguration } from '../adapters/cli/dsh-web.js';
 import { parseWrapperCli } from './cli-selection.js';
 import type { CliLaunchMode } from '../core/cli-launch-mode.js';
 import { isLegacyTMatesWrapper, legacyTMatesUnavailableReason } from '../core/legacy-tmates.js';
+import { retiredCliNotice } from '../adapters/cli/retired-cli.js';
 
 export interface CliAvailabilityInput {
   cliId: CliId;
@@ -36,9 +37,11 @@ export type CliAvailabilityProbe = CliAvailability & { status: CliAvailabilitySt
 /** A shell-free PATH miss is only preliminary, including Forge doctor. */
 export function preliminaryCliAvailability(input: CliAvailabilityInput): CliAvailabilityProbe {
   const result = checkCliAvailability(input, { shellFallback: false });
-  // A removed integration is a definitive configuration error, not an
-  // inconclusive executable probe. Preserve its migration diagnostic.
-  if (isLegacyTMatesWrapper(input.wrapperCli)) return { ...result, status: 'unavailable' };
+  // A removed integration or retired CLI is a definitive configuration error,
+  // not an inconclusive executable probe. Preserve its migration diagnostic.
+  if (retiredCliNotice(input.cliId) || isLegacyTMatesWrapper(input.wrapperCli)) {
+    return { ...result, status: 'unavailable' };
+  }
   return { ...result, status: result.available && input.cliLaunchMode !== 'forge-traex' ? 'available' : 'unknown' };
 }
 
@@ -62,17 +65,15 @@ export function hasAgentLaunchConfigChanged(
  *
  * - wrapperCli replaces the adapter binary, so the wrapper's first token is
  *   the real executable (aiden/cjadk/ttadk/custom gateway);
- * - Codex App starts a bundled Node runner which then starts `codex`;
- * - Mir starts a bundled Node runner which then starts `mircli`.
+ * - Codex App starts a bundled Node runner which then starts `codex`.
  *
- * Mira and Riff are API-backed and therefore have no local CLI requirement.
+ * Riff is API-backed and therefore has no local CLI requirement.
  */
 function requiredCommand(input: CliAvailabilityInput, env: NodeJS.ProcessEnv = process.env): string | undefined {
   const wrapperBin = input.wrapperCli ? parseWrapperCli(input.wrapperCli)[0] : undefined;
   if (wrapperBin) return wrapperBin;
 
-  if (input.cliId === 'riff' || input.cliId === 'mira') return undefined;
-  if (input.cliId === 'mir') return input.cliPathOverride?.trim() || env.MIRCLI_BIN?.trim() || 'mircli';
+  if (input.cliId === 'riff') return undefined;
   if (input.cliId === 'linbo') return input.cliPathOverride?.trim() || env.LINBO_BIN?.trim() || 'linbo';
   if (input.cliId === 'arkloop') return input.cliPathOverride?.trim() || env.ARKLOOP_BIN?.trim() || 'arkloop';
   return rawCliExecutable(input.cliId, input.cliPathOverride);
@@ -143,6 +144,10 @@ export function checkCliAvailability(
   input: CliAvailabilityInput,
   opts: { shellFallback?: boolean } = {},
 ): CliAvailability {
+  const retiredReason = retiredCliNotice(input.cliId);
+  if (retiredReason) {
+    return { available: false, localExecutableRequired: false, reason: retiredReason };
+  }
   // The bare `botmux` binary exists, but the removed `tmates-runner`
   // subcommand cannot serve a handshake; report unavailable with a migration
   // diagnostic instead of a false positive from the wrapper's first token.
@@ -190,6 +195,10 @@ export async function checkCliAvailabilityAsync(
   opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number; shellFallback?: boolean } = {},
 ): Promise<CliAvailabilityProbe> {
   const env = opts.env ?? process.env;
+  const retiredReason = retiredCliNotice(input.cliId);
+  if (retiredReason) {
+    return { available: false, localExecutableRequired: false, status: 'unavailable', reason: retiredReason };
+  }
   if (isLegacyTMatesWrapper(input.wrapperCli)) {
     return {
       available: false,
@@ -336,8 +345,9 @@ export async function cliUnavailableMessageAfterRetry(
 }
 
 /**
- * 本机为什么起不了这个 Agent 的任何新会话：只在启动要用的可执行文件确实不存在、
- * 且像启动检查那样等一次再看仍不存在时返回原因，否则 undefined。
+ * 本机为什么起不了这个 Agent 的任何新会话：退役 CLI 直接返回迁移原因；其它情况
+ * 只在启动要用的可执行文件确实不存在、且像启动检查那样等一次再看仍不存在时返回原因，
+ * 否则 undefined。
  *
  * 判定必须比启动检查宽：返回原因就意味着本机每次启动都会失败。登录 shell 探测
  * 超时或出错只算「未知」；forge doctor 失败、启动配置非法也不算缺可执行文件，
@@ -347,6 +357,11 @@ export async function missingCliExecutableAfterRetry(
   input: CliAvailabilityInput,
   deps: { sleep?: (ms: number) => Promise<void> } = {},
 ): Promise<string | undefined> {
+  // A retired adapter is a definitive launch failure, not an API-only CLI with
+  // no executable to probe. Keep the daemon out of Feishu delivery before the
+  // missing-executable-only logic can mistake `undefined` for available.
+  const retiredReason = retiredCliNotice(input.cliId);
+  if (retiredReason) return retiredReason;
   const missing = async (): Promise<string | undefined> => {
     if (!checkCliAvailability(input, { shellFallback: false }).missingExecutable) return undefined;
     const probe = await checkCliAvailabilityAsync(input);

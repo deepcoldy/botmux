@@ -16,7 +16,7 @@ import {
   type ImUserBridgeGateway,
 } from './plugins/im-user-bridge/gateway.js';
 import { logger } from '../utils/logger.js';
-import type { OutputProviderEffectHooks, OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
+import type { OutputProviderEffectHooks, OutputProviderPayload, OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
 import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES, type ImUserBridgeAttachment, type ImUserBridgeSendRequest } from './plugins/im-user-bridge/protocol.js';
 import {
   DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
@@ -44,6 +44,7 @@ import {
 import { personalSubstituteNativeP2pOwner } from './personal-substitute-config.js';
 import { evaluateNativeOwnerSendGate } from './native-owner-send-policy.js';
 import { applyGuestToolPolicyToPersonalSubstitute } from './guest-tool-policy.js';
+import { resendableOwnerSendFailure } from './substitute-owner-send-policy.js';
 
 export class SubstituteOwnerSendError extends Error {
   readonly code: string;
@@ -76,6 +77,10 @@ export interface SubstituteOwnerFinalInput {
   /** Injectable private-Bot user-token transport; used only by native P2P. */
   privateBot?: OwnerBotUserDeps;
   effectHooks?: OutputProviderEffectHooks;
+  /** Where the output journal keeps the first request's body. Feishu collapses a
+   * repeat only when it is identical, and signature fields, the Bot name or the
+   * chat roster may change between two attempts. */
+  firstRequest?: { read(): OutputProviderPayload | undefined; save(payload: OutputProviderPayload): void };
   /** Production passes a fresh global reader so the provider-effect fence also
    * rejects a target switch that happened while the gateway was waiting. */
   readLiveGlobal?: () => Pick<GlobalConfig, 'plugins' | 'personalSubstitute'>;
@@ -196,7 +201,13 @@ function assertOwnerSendEnabled(
       throw new SubstituteOwnerSendError('not_enabled');
     }
     if (bridge && source?.replyTarget && (input.ownerPolicy.transport === 'platform' || source.nativeP2p)) {
-      const planned = source.chatMode && planPersonalReplyForAdmission(personal, {
+      // replyMode/dmReplyMode choose the form of the next question. This turn
+      // froze its own at admission, so re-plan with that form: only the position
+      // is re-proven here, and an edit made while the CLI ran cannot drop a
+      // finished answer.
+      const mode = source.replyTarget.mode;
+      const frozenForm = { ...personal, dmReplyMode: mode, ...(mode === 'plain' ? {} : { replyMode: mode }) };
+      const planned = source.chatMode && planPersonalReplyForAdmission(frozenForm, {
         ...source, chatId: input.chatId, chatMode: source.chatMode,
       }, {
         nativeP2p: source.nativeP2p,
@@ -332,10 +343,12 @@ function nativeThreadReceiptFields(
   };
 }
 
+type NativeThreadReceiptInput = Pick<SubstituteOwnerFinalInput, 'bot' | 'chatId' | 'target' | 'ownerPolicy'>;
+
 // The outbox can commit before either local write. Repeat both on recovery
 // without repeating the POST, even if the topic id still needs a root lookup.
 function writeNativeThreadReceipt(
-  input: SubstituteOwnerFinalInput, receipt: SubstituteOwnerFinalReceipt,
+  input: NativeThreadReceiptInput, receipt: SubstituteOwnerFinalReceipt,
   onError: (stage: 'settlement' | 'registration', error: unknown) => void,
 ): void {
   const source = input.ownerPolicy?.personalBridge?.source;
@@ -346,7 +359,9 @@ function writeNativeThreadReceipt(
     try { recordNativeP2pSettlement(input.bot.larkAppId, input.chatId, id, config.session.dataDir); }
     catch (error) { onError('settlement', error); }
   }
-  const epoch = receipt.nativeP2pEpoch;
+  // A personal-only receipt stores just message IDs. Rehydrate its epoch from
+  // the frozen turn, never from a newer global polling generation.
+  const epoch = receipt.nativeP2pEpoch ?? source.nativeP2pEpoch;
   if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0) {
     // Legacy receipts without a frozen epoch may settle their ids, but must not
     // re-enter a new polling generation. The chat-list discovery fallback remains.
@@ -366,7 +381,7 @@ function writeNativeThreadReceipt(
 }
 
 function recordNativeThreadReceipt(
-  input: SubstituteOwnerFinalInput, receipt: SubstituteOwnerFinalReceipt,
+  input: NativeThreadReceiptInput, receipt: SubstituteOwnerFinalReceipt,
 ): void {
   writeNativeThreadReceipt(input, receipt, (stage, _error) => {
     logger.warn(stage === 'settlement'
@@ -375,12 +390,11 @@ function recordNativeThreadReceipt(
   });
 }
 
-/** Run only after the provider receipt is durable. Both production callers invoke
- * this after sendSubstituteOwnerFinal: the guest draft stays recoverable, while a
- * delivered output effect replays this local write without dispatching another
+/** Run only after the provider receipt is durable. Every production caller
+ * reuses the committed receipt to finish local writes without dispatching another
  * POST. Raw local errors deliberately retain that recovery path. */
 export function reconcileNativeThreadReceipt(
-  input: SubstituteOwnerFinalInput, receipt: SubstituteOwnerFinalReceipt,
+  input: NativeThreadReceiptInput, receipt: SubstituteOwnerFinalReceipt,
 ): void {
   writeNativeThreadReceipt(input, receipt, (_stage, error) => { throw error; });
 }
@@ -407,6 +421,7 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
   const requestId = source && journaledSource ? phaseId(phase) : undefined;
   if (requestId) input = { ...input, clientRequestId: requestId };
   const prior = requestId ? journal?.personalDelivery(requestId) : undefined;
+  const resume = requestId ? journal?.personalDeliveryResume(requestId) : undefined;
   const receiptRecovery = prior !== undefined;
   assertOwnerSendEnabled(input, input.global, { receiptRecovery });
   const uncertain = (reason: string) => {
@@ -416,7 +431,10 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     return failure;
   };
   if (source && journaledSource && requestId) {
-    if (prior) {
+    // Another invocation is still waiting for Feishu. Its receipt is adopted by
+    // the caller's next attempt.
+    if (resume === 'in_flight') throw new SubstituteOwnerSendError('concurrent_delivery');
+    if (prior && resume !== 'retry') {
       if (prior.state === 'attempting') journal?.uncertainPersonalDelivery(requestId, 'interrupted_post');
       if (prior.state !== 'delivered' || !prior.messageId) throw uncertain(prior.reason || 'interrupted_post');
       if (prior.target !== target) throw new SubstituteOwnerSendError('reply_target_mismatch');
@@ -438,6 +456,14 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     catch { logger.error('[personal-substitute] could not settle uncertain delivery'); }
     return uncertain(code);
   };
+  // Every upstream answer after the POST leaves delivery unproven. The recorded
+  // uuid and body still make a bounded repeat safe, so only an answer that would
+  // not change ends the delivery here; the outer loop owns the other retries.
+  const postFailed = (code: string) => {
+    const failure = ambiguous(code);
+    if (resendableOwnerSendFailure(code)) failure.uncertain = false;
+    return failure;
+  };
   let nonDeliveryReported = false;
   const reportNotDelivered = (): void => {
     if (nonDeliveryReported) return;
@@ -446,15 +472,23 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
   };
   const assertDeliveryCurrent = (): void => {
     input.assertCurrent?.();
-    if (journal?.personalDelivery(input.clientRequestId)) {
-      throw new SubstituteOwnerSendError('concurrent_delivery');
-    }
     assertOwnerSendEnabled(input, input.readLiveGlobal?.() ?? input.global);
   };
-  const beforeSend = (identity?: OutputProviderRequestIdentity): void => {
+  const firstPayload = input.firstRequest?.read();
+  /** Nothing has left yet, so a local write that failed is worth another attempt. */
+  const persist = <T>(write: () => T): T => {
+    try { return write(); }
+    catch (error) {
+      if (error instanceof Error && error.message.startsWith('output_effect_')) throw error;
+      logger.error(`[personal-substitute] could not record the owner request: ${error instanceof Error ? error.message : String(error)}`);
+      throw new SubstituteOwnerSendError('local_journal_unavailable');
+    }
+  };
+  const beforeSend = (identity?: OutputProviderRequestIdentity, payload?: OutputProviderPayload): void => {
     try {
       assertDeliveryCurrent();
       input.effectHooks?.beforeProviderEffect();
+      if (payload) persist(() => input.firstRequest?.save(payload));
     } catch (error) {
       // Definite pre-send rejection: no provider request has been constructed.
       reportNotDelivered();
@@ -464,7 +498,7 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     // From this point every upstream HTTP status is ambiguous: the provider may
     // have accepted the owner message even when it answers 401/409/429/503.
     if (journal) {
-      if (!journal.beginPersonalDelivery(input.clientRequestId, input.chatId, phase, target)) {
+      if (!persist(() => journal.beginPersonalDelivery(input.clientRequestId, input.chatId, phase, target, identity))) {
         throw new SubstituteOwnerSendError('concurrent_delivery');
       }
       attempted = true;
@@ -510,6 +544,7 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
           owner: input.ownerPolicy.personalOwner,
         },
         beforeSend,
+        ...(firstPayload ? { firstPayload } : {}),
         beforeEcho: assertDeliveryCurrent,
         ...(input.signal ? { signal: input.signal } : {}),
       }, input.privateBot);
@@ -522,7 +557,7 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
         : new SubstituteOwnerSendError('private_bot_send_failed');
     }
     if (!outcome.ok) {
-      if (outcome.providerAttempted && source?.nativeP2p) throw ambiguous(outcome.code);
+      if (outcome.providerAttempted && source?.nativeP2p) throw postFailed(outcome.code);
       if (!outcome.providerAttempted) reportNotDelivered();
       logger.error(`[substitute] private Bot owner send failed code=${outcome.code} chat=${input.chatId} session=${input.sessionId}`);
       throw new SubstituteOwnerSendError(outcome.code);
@@ -553,6 +588,7 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
           }
         },
         beforeSend,
+        ...(firstPayload ? { firstPayload } : {}),
       }, input.platform);
     } catch (error) {
       if (error instanceof Error && error.message.startsWith('output_effect_')) throw error;
@@ -563,14 +599,11 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
         : new SubstituteOwnerSendError(errorCodeForPlatformFailure(error));
     }
     if (!outcome.ok) {
-      if (outcome.providerAttempted) throw ambiguous(outcome.code);
-      if (journal && attempted) {
-        // A final pre-POST deadline/cancellation fence is definite evidence that
-        // no provider effect started. Roll back both journals only while the
-        // personal row is still attempting; an observer's uncertain row wins.
-        if (!journal.cancelPersonalDelivery(input.clientRequestId)) throw ambiguous(outcome.code);
-        attempted = false;
-      }
+      if (outcome.providerAttempted) throw postFailed(outcome.code);
+      // A final pre-POST deadline/cancellation fence is definite evidence that
+      // no provider effect started. A row an observer already marked uncertain
+      // stays, and bounds the repeat of this same request.
+      if (attempted) journal?.cancelPersonalDelivery(input.clientRequestId);
       reportNotDelivered();
       logger.error(`[substitute] platform owner send failed code=${outcome.code} chat=${input.chatId} session=${input.sessionId}`);
       throw new SubstituteOwnerSendError(outcome.code);
@@ -620,7 +653,7 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     ...nativeThreadReceiptFields(input, openMessageId, threadId, true),
   };
   recordNativeThreadReceipt(input, receipt);
-  if (receiptFailed) throw ambiguous('receipt_persist_failed');
+  if (receiptFailed) throw postFailed('receipt_persist_failed');
   return receipt;
 }
 

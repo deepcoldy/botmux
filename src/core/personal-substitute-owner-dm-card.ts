@@ -74,6 +74,19 @@ export function personalSubstituteOwnerDmFrozenCard(
   };
 }
 
+/** Recipient of a one-off failure message about this exact turn: its frozen
+ * owner, only while still the single configured one. Independent of the live-card
+ * toggle, because a lost answer must be reported even to an owner without cards. */
+export function personalSubstituteOwnerNoticeRecipient(
+  ds: DaemonSession,
+  turnId: string,
+): PersonalSubstituteOwnerDmTarget | undefined {
+  const frozen = personalSubstituteOwnerDmFrozenCard(ds, turnId);
+  const mode = frozen && resolveEffectiveSubstituteMode(ds.larkAppId);
+  if (!mode || mode.personalSubstitute?.targetBotAppId !== ds.larkAppId) return undefined;
+  return personalSubstituteNativeP2pOwner({ targets: mode.targets })?.openId === frozen.openId ? frozen : undefined;
+}
+
 /** Exact durable proof that an already-published card still occupies an owner DM.
  * A current proof survives until a matching per-turn publication records withdrawal;
  * after replacement, the retained per-turn proof still protects late settlement. */
@@ -133,6 +146,29 @@ export function personalSubstituteOwnerDmTarget(
   return owner?.openId === frozen.openId ? frozen : undefined;
 }
 
+/** Resolve the turn recorded for the CURRENT owner-DM card publication.
+ *
+ * This is only a fallback for runtime fields that are absent on an opening or
+ * restored session. A retained publication for a replaced card, or one whose
+ * persisted nonce disagrees with the live card, proves nothing about the
+ * current card and must never lend it a turn. Legacy records without a nonce
+ * retain exact-message matching. */
+export function currentPersonalSubstituteOwnerDmTurnId(ds: DaemonSession): string | undefined {
+  const publication = ds.session.ownerDmStreamCard;
+  if (!publication || publication.messageId !== ds.streamCardId) return undefined;
+  if (publication.nonce !== undefined && publication.nonce !== ds.streamCardNonce) return undefined;
+  return publication.turnId;
+}
+
+/** The durable proof names the current owner-DM message, but its nonce cannot
+ * authenticate the runtime card. Such a card must stay untouched: rendering it
+ * as an ordinary session would expose bearer links and non-owner controls. */
+export function personalSubstituteOwnerDmCardIdentityConflict(ds: DaemonSession): boolean {
+  const publication = ds.session.ownerDmStreamCard;
+  if (!publication || publication.messageId !== ds.streamCardId) return false;
+  return publication.nonce !== undefined && publication.nonce !== ds.streamCardNonce;
+}
+
 /** Owner-DM cards are private control surfaces, not merely private renders.
  * Re-prove the verified callback operator, current card identity and exact
  * session/nonce before ANY action (including non-sensitive display actions). */
@@ -147,9 +183,11 @@ export function authorizePersonalSubstituteOwnerDmCardAction(
 ): boolean {
   if (!ds || ds.session.status !== 'active' || !input.operatorOpenId
     || !input.cardMessageId || !input.sessionId || !input.cardNonce) return false;
+  if (personalSubstituteOwnerDmCardIdentityConflict(ds)) return false;
   if (ds.streamCardId !== input.cardMessageId
     || ds.streamCardNonce !== input.cardNonce
     || ds.session.sessionId !== input.sessionId) return false;
-  const turnId = ds.streamCardDisplayTarget?.turnId ?? ds.currentTurnId;
+  const turnId = ds.streamCardDisplayTarget?.turnId ?? ds.currentTurnId
+    ?? currentPersonalSubstituteOwnerDmTurnId(ds);
   return personalSubstituteOwnerDmTarget(ds, turnId)?.openId === input.operatorOpenId;
 }

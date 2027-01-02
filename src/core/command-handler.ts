@@ -216,7 +216,7 @@ import { setChatStreamingCardPin } from '../services/pin-streaming-card-mode-sto
 import { setCotMode } from '../services/cot-mode-store.js';
 import { updateBotCardPrefs } from '../services/card-prefs-store.js';
 import { handleCotThinkingUpdate } from '../im/lark/cot-message.js';
-import { canOperate, canOperateBotSender, canRunDaemonCommand, canTalk, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver, loginRecoveryStillAllowed } from '../im/lark/event-dispatcher.js';
+import { canOperate, canOperateBotSender, botCanRunDaemonCommand, canRunDaemonCommand, canTalk, humanCanRunDaemonCommand, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver, loginRecoveryStillAllowed } from '../im/lark/event-dispatcher.js';
 import { IDLE_AUTO_COMPACT_MIN_CONTEXT_TOKENS, applyIdleAutoCompactSetting, idleAutoCompactMinutes, isIdleAutoCompactEnabled, parseIdleAutoCompactCommand } from './idle-auto-compact.js';
 import { buildSafeInsightReport } from '../services/insight/report.js';
 import { liveTraexHomeForDaemonSession } from './dashboard-rows.js';
@@ -609,7 +609,7 @@ export function resolvePassthroughCommands(larkAppId?: string, cliIdOverride?: s
   // ledger; the model still completes the text as an ordinary turn, but the
   // worker has no pending dispatch to attribute that final to and the session
   // remains stuck. Keep these messages on the normal structured turn path.
-  // Runner adapters (codex-app/mira/mir/dsh) speak a framed stdin protocol,
+  // Runner adapters (codex-app/dsh) speak a framed stdin protocol,
   // not an interactive TUI: a slash command through raw_input bypasses the
   // turn ledger and the runner rejects non-frame input, wedging the session.
   // ebsd is interactive but still has no raw surface: service mode requires the
@@ -5452,7 +5452,50 @@ export async function handleCommand(
             break;
           }
           if (ds.session.executionCapacity?.phase === 'reconciliation_required') {
-            await sessionReply(rootId, t('worker.execution_capacity_rejected.reconciliation_required', undefined, loc));
+            const larkStampedBot = message.senderType === 'app' || message.senderType === 'bot';
+            const botSender = scheduleOperateContext?.botSender
+              ?? (larkStampedBot || isKnownPeerBot(config.session.dataDir, ds.larkAppId, message.senderId));
+            const actorOpenId = scheduleOperateContext?.openId ?? message.senderId;
+            const trustedUnion = scheduleOperateContext
+              ? scheduleOperateContext.trustUnionId
+              : botSender ? message.senderUnionId : undefined;
+            const senderAppId = scheduleOperateContext
+              ? scheduleOperateContext.trustAppId
+              : larkStampedBot ? message.senderAppId : undefined;
+            let canClose = true;
+            try {
+              canClose = botSender
+                ? botCanRunDaemonCommand({
+                    larkAppId: ds.larkAppId,
+                    chatId: ds.chatId,
+                    senderOpenId: actorOpenId,
+                    senderUnionId: trustedUnion,
+                    cmd: '/close',
+                    chatType: ds.chatType,
+                    senderAppId,
+                    larkStampedBotSender: larkStampedBot,
+                  })
+                : humanCanRunDaemonCommand(
+                    ds.larkAppId,
+                    ds.chatId,
+                    actorOpenId ?? '',
+                    message.senderUnionId,
+                    '/close',
+                    ds.chatType,
+                  );
+            } catch {
+              canClose = false;
+            }
+            await sessionReply(
+              rootId,
+              t(
+                canClose
+                  ? 'worker.execution_capacity_rejected.reconciliation_required'
+                  : 'worker.execution_capacity_rejected.reconciliation_required_contact_admin',
+                undefined,
+                loc,
+              ),
+            );
             break;
           }
           await sessionReply(rootId, t('cmd.stop.no_worker', undefined, loc));

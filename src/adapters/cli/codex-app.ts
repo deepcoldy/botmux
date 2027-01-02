@@ -1,3 +1,5 @@
+import { join } from 'node:path';
+import { codexHome } from '../../services/codex-paths.js';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { resolveCommandEntry } from './registry.js';
 import { capabilitySlugs, type DebugModelCapabilities } from './model-catalog-json.js';
@@ -35,6 +37,12 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
   };
   return {
     id: 'codex-app',
+    // Use the same lazy config path as the standard Codex adapter.
+    // Worker and gateway own transport and turn identity.
+    mcpGateway: {
+      get configPath(): string { return join(codexHome(), 'config.toml'); },
+      format: 'codex-toml',
+    },
     emitsStructuredRateLimit: true,
     // Whole ~/.codex kept REAL (see codex.ts): under the deny-by-default file
     // sandbox a path not in authPaths doesn't exist, so codex can't open its

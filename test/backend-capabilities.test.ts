@@ -17,7 +17,7 @@ describe('backendSupportsWebTerminal', () => {
 
 describe('backendCliCompatibilityError', () => {
   it('fails closed for runner CLIs whose final/thread events require hidden OSC on zmx', () => {
-    for (const cliId of ['codex-app', 'mira', 'mir', 'dsh', 'dsh-web'] as const) {
+    for (const cliId of ['codex-app', 'dsh', 'dsh-web'] as const) {
       expect(backendCliCompatibilityError('zmx', cliId)).toContain('hidden OSC');
       expect(backendCliCompatibilityError('tmux', cliId)).toBeUndefined();
     }
@@ -25,7 +25,7 @@ describe('backendCliCompatibilityError', () => {
   });
 
   it('fails closed on hc only for the runner CLIs whose events travel in the terminal output', () => {
-    for (const cliId of ['mira', 'mir', 'dsh', 'minimax'] as const) {
+    for (const cliId of ['dsh', 'minimax'] as const) {
       expect(backendCliCompatibilityError('hc', cliId)).toContain(cliId);
       expect(backendCliCompatibilityError('tmux', cliId)).toBeUndefined();
     }

@@ -807,7 +807,7 @@ describe('personal bridge admission without a Bot in chat', () => {
     for (const position of [
       { threadId: 'bad', rootMessageId: 'om_root' }, { threadId: 'omt_topic' },
       { threadId: 'omt_topic', rootMessageId: 'om_trigger' },
-      { threadId: 'omt_topic', rootMessageId: 'om_root', parentMessageId: 'om_other' },
+      { threadId: 'omt_topic', rootMessageId: 'om_root', parentMessageId: 'om_trigger' },
     ]) {
       const input = message({
         chatType: 'p2p', chatMode: 'direct', chatId: 'oc_dm', openChatId: 'oc_dm', providerChatId: 'oc_dm',
@@ -1800,7 +1800,7 @@ describe('PersonalSubstituteInboundPoller lifecycle', () => {
       })),
       pollInbound: vi.fn(async (_platform: string, request: any, opts: any) => {
         cursors.push(request.since);
-        if (cursors.length <= 2) {
+        if (cursors.length === 1) {
           return {
             ok: true, status: 200, pluginId: 'generic',
             result: {
@@ -1833,9 +1833,9 @@ describe('PersonalSubstituteInboundPoller lifecycle', () => {
       reconcileIntervalMs: 60_000, sleep: async () => true,
     });
     poller.start();
-    await vi.waitFor(() => { expect(cursors).toHaveLength(3); });
+    await vi.waitFor(() => { expect(cursors).toHaveLength(2); });
     await poller.stop();
-    expect(cursors).toEqual(['now', 'now', 'cursor-1']);
+    expect(cursors).toEqual(['now', 'cursor-1']);
     expect(handlerCalls).toBe(2);
     expect(observedBridges[1]).toMatchObject({ providerChatId: '70001', chatId: 'oc_group' });
     expect(observedBridges[1].openChatId).toBeUndefined();
@@ -1858,7 +1858,7 @@ describe('PersonalSubstituteInboundPoller lifecycle', () => {
       })),
       pollInbound: vi.fn(async (_platform: string, request: any, opts: any) => {
         cursors.push(request.since);
-        if (cursors.length <= 2) {
+        if (cursors.length === 1) {
           return {
             ok: true, status: 200, pluginId: 'generic',
             result: {
@@ -1892,9 +1892,9 @@ describe('PersonalSubstituteInboundPoller lifecycle', () => {
       },
     });
     poller.start();
-    await vi.waitFor(() => { expect(cursors).toHaveLength(3); });
+    await vi.waitFor(() => { expect(cursors).toHaveLength(2); });
     await poller.stop();
-    expect(cursors).toEqual(['now', 'now', 'cursor-1']);
+    expect(cursors).toEqual(['now', 'cursor-1']);
     expect(handlerCalls).toBe(1);
   });
 
@@ -1912,8 +1912,8 @@ describe('PersonalSubstituteInboundPoller lifecycle', () => {
         return {
           ok: true, status: 200, pluginId: 'generic',
           result: {
-            ok: true, platform: 'lark', cursor: 'never-committed', self: { userId: 'owner-user' },
-            messages: [message({ eventId: 'retry', providerMessageId: '81003' })],
+            ok: true, platform: 'lark', cursor: pollCalls === 1 ? 'committed' : 'never-committed', self: { userId: 'owner-user' },
+            messages: pollCalls === 1 ? [] : [message({ eventId: 'retry', providerMessageId: '81003' })],
           },
         };
       }),
@@ -1939,7 +1939,7 @@ describe('PersonalSubstituteInboundPoller lifecycle', () => {
     poller.start();
     for (const [index, expectedDelay] of [1_000, 2_000, 4_000].entries()) {
       await vi.waitFor(() => { expect(delays).toHaveLength(index + 1); });
-      expect(pollCalls).toBe(index + 1);
+      expect(pollCalls).toBe(index + 2);
       expect(delays[index]).toBe(expectedDelay);
       if (index < 2) releases.shift()!();
     }
@@ -2117,5 +2117,247 @@ describe('inbound effective policy', () => {
     expect(policy.groupScope).toBe(groupScope);
     expect(policy.dmScope).toBe(dmScope);
     expect(policy.allowChatIds).toEqual([]);
+  });
+});
+
+describe('plugin intake that keeps going', () => {
+  const MINUTE = 60_000;
+  const reader = { pluginId: 'reader', ready: true, authenticated: true, capabilities: ['status', 'send', 'inbound'] };
+
+  /** A poller whose waits advance a shared clock instead of taking real time. */
+  function watched(
+    gateway: {
+      bridges?(now: number): unknown[];
+      poll?(since: string, now: number): { cursor: string; messages: unknown[] } | { code: string };
+    },
+    deliver: (message: ImUserBridgeInboundMessage, now: number) => Promise<void>,
+    patch: Record<string, unknown> = {},
+  ) {
+    const clock = { now: NOW };
+    const reports: string[] = [];
+    const states: string[] = [];
+    const unanswered: string[] = [];
+    const unansweredEvents: string[] = [];
+    const pass = async (ms: number) => {
+      clock.now += ms;
+      await new Promise(resolve => setTimeout(resolve, 0));
+      return true;
+    };
+    const poller = new PersonalSubstituteInboundPoller({
+      larkAppId: 'cli_target',
+      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_target' }),
+      enabledPluginIds: () => ['reader'],
+      gateway: {
+        probeStatus: async () => ({ platform: 'lark', available: true, bridges: gateway.bridges?.(clock.now) ?? [reader] }),
+        pollInbound: async (_platform: string, request: { since: string }) => {
+          const since = request.since;
+          const result = gateway.poll?.(since, clock.now) ?? { cursor: since, messages: [] };
+          // A long poll that has nothing to return takes its whole wait.
+          if (!('messages' in result) || result.messages.length === 0) await pass(20_000);
+          return 'code' in result ? { ok: false, status: 502, code: result.code, message: result.code }
+            : { ok: true, status: 200, pluginId: 'reader', result: { ok: true, platform: 'lark', self: { userId: 'owner-user' }, ...result } };
+        },
+      } as unknown as ImUserBridgeGateway,
+      deliver: async inbound => deliver(inbound, clock.now),
+      now: () => clock.now,
+      sleep: pass,
+      onIntakeState: state => {
+        const label = state.state === 'stalled' ? state.problem : state.state;
+        reports.push(label);
+        if (label !== 'working' && states.at(-1) !== label) states.push(label);
+      },
+      onUnanswered: question => {
+        unanswered.push(question.messageId);
+        unansweredEvents.push(question.eventId ?? question.messageId);
+      },
+      ...patch,
+    });
+    return { clock, reports, states, unanswered, unansweredEvents, poller };
+  }
+
+  const start = (since: string) => since === 'now' ? { cursor: 'c0', messages: [] } : undefined;
+
+  it('skips a message that can never be handled, tells the owner, and delivers the ones behind it', async () => {
+    const bad = message({ eventId: 'bad', providerMessageId: 'om_bad', openMessageId: 'om_bad' });
+    const next = message({ eventId: 'next', providerMessageId: 'om_next', openMessageId: 'om_next' });
+    const delivered: Array<{ id: string; at: number }> = [];
+    const handled = new Set<string>();
+    const run = watched({
+      poll: since => start(since) ?? (since === 'c0' ? { cursor: 'c1', messages: [bad, next] } : { cursor: since, messages: [] }),
+    }, async (inbound, now) => {
+      if (inbound.openMessageId === 'om_bad') throw new Error('fixture_cannot_handle');
+      if (handled.has(inbound.openMessageId!)) return;
+      handled.add(inbound.openMessageId!);
+      delivered.push({ id: inbound.openMessageId!, at: now - NOW });
+    });
+    run.poller.start();
+    try {
+      await vi.waitFor(() => expect(delivered).toHaveLength(1), { timeout: 4_000 });
+      expect(delivered[0].id).toBe('om_next');
+      expect(delivered[0].at).toBeGreaterThanOrEqual(MINUTE);
+      expect(delivered[0].at).toBeLessThan(3 * MINUTE);
+      expect(run.unanswered).toEqual(['om_bad']);
+      expect(run.states).toEqual(['ok']);
+    } finally { await run.poller.stop(); }
+  });
+
+  it('does not wait forever for a delivery that never returns', async () => {
+    const hanging = message({ eventId: 'hanging', providerMessageId: 'om_hanging', openMessageId: 'om_hanging' });
+    const next = message({ eventId: 'next', providerMessageId: 'om_next', openMessageId: 'om_next' });
+    const delivered: string[] = [];
+    const run = watched({
+      poll: since => start(since) ?? (since === 'c0' ? { cursor: 'c1', messages: [hanging, next] } : { cursor: since, messages: [] }),
+    }, async inbound => {
+      if (inbound.openMessageId === 'om_hanging') return new Promise<void>(() => {});
+      delivered.push(inbound.openMessageId!);
+    }, { deliveryTimeoutMs: 5 });
+    run.poller.start();
+    try { await vi.waitFor(() => expect(delivered).toContain('om_next'), { timeout: 4_000 }); } finally { await run.poller.stop(); }
+  });
+
+  it('does not hand over a message again that it already finished, answered or given up', async () => {
+    const inbound = (id: string) => message({ eventId: id, providerMessageId: `om_${id}`, openMessageId: `om_${id}` });
+    const attempts: string[] = [];
+    let recovered = false;
+    const run = watched({
+      poll: since => start(since) ?? (since === 'c0'
+        ? { cursor: 'c1', messages: [inbound('bad'), inbound('answered'), inbound('slow')] } : { cursor: since, messages: [] }),
+    }, async received => {
+      attempts.push(received.openMessageId!);
+      if (received.openMessageId === 'om_bad' && !recovered) throw new Error('fixture_cannot_handle');
+      if (received.openMessageId === 'om_slow' && !recovered) { recovered = true; throw new Error('fixture_busy'); }
+    });
+    run.poller.start();
+    try {
+      await vi.waitFor(() => expect(attempts.filter(id => id === 'om_slow')).toHaveLength(2), { timeout: 4_000 });
+      expect(run.unanswered).toEqual(['om_bad']);
+      // The owner was told that it is skipped, so it stays skipped.
+      expect(attempts.slice(attempts.indexOf('om_answered'))).toEqual(['om_answered', 'om_slow', 'om_slow']);
+    } finally { await run.poller.stop(); }
+  });
+
+  it('tracks failures independently for distinct events that share a provider message id', async () => {
+    const first = message({
+      eventId: 'shared-provider-a', providerMessageId: '9007199254740991', openMessageId: undefined,
+      chatId: 'oc_first', providerChatId: 'oc_first', openChatId: undefined, chatName: 'First chat',
+    });
+    const second = message({
+      eventId: 'shared-provider-b', providerMessageId: '9007199254740991', openMessageId: undefined,
+      chatId: 'oc_second', providerChatId: 'oc_second', openChatId: undefined, chatName: 'Second chat',
+    });
+    const attempts: string[] = [];
+    let releaseSecondThird: (() => void) | undefined;
+    const secondThird = new Promise<void>(resolve => { releaseSecondThird = () => resolve(); });
+    const run = watched({
+      poll: since => start(since) ?? (since === 'c0'
+        ? { cursor: 'c1', messages: [first, second] } : { cursor: since, messages: [] }),
+    }, async received => {
+      attempts.push(received.eventId);
+      if (received.eventId === second.eventId
+          && attempts.filter(id => id === second.eventId).length === 3) await secondThird;
+      throw new Error(`fixture_busy_${received.eventId}`);
+    });
+    run.poller.start();
+    try {
+      await vi.waitFor(() => expect(attempts.filter(id => id === second.eventId)).toHaveLength(3), { timeout: 4_000 });
+      // The third attempt is still in flight, so the second event has not had
+      // its own 60-second window and must not inherit the first one's outcome.
+      expect(run.unansweredEvents).toEqual([first.eventId]);
+      expect(run.unansweredEvents).not.toContain(second.eventId);
+    } finally {
+      releaseSecondThird?.();
+      await run.poller.stop();
+    }
+  });
+
+  it('shows that it is still at it with every handled message of a large batch', async () => {
+    const batch = [1, 2, 3].map(index => message({ eventId: `e${index}`, providerMessageId: `om_${index}`, openMessageId: `om_${index}` }));
+    const run = watched({ poll: since => since === 'now' ? { cursor: 'c0', messages: batch } : { cursor: since, messages: [] } }, async () => {});
+    run.poller.start();
+    try {
+      await vi.waitFor(() => expect(run.reports).toContain('ok'), { timeout: 4_000 });
+      expect(run.reports.slice(0, run.reports.indexOf('ok'))).toEqual(['working', 'working', 'working', 'working']);
+    } finally { await run.poller.stop(); }
+  });
+
+  it('keeps the first messages after a start while handling them fails', async () => {
+    const first = message({ eventId: 'first', providerMessageId: 'om_first', openMessageId: 'om_first' });
+    const delivered: string[] = [];
+    let polls = 0;
+    const run = watched({
+      // Only a poll that is waiting when the message arrives gets it.
+      poll: since => since === 'now' && ++polls === 1 ? { cursor: 'c1', messages: [first] } : { cursor: since, messages: [] },
+    }, async (received, now) => {
+      if (now - NOW < 45_000) throw new Error('fixture_busy');
+      delivered.push(received.openMessageId!);
+    });
+    run.poller.start();
+    try { await vi.waitFor(() => expect(delivered).toEqual(['om_first']), { timeout: 4_000 }); } finally { await run.poller.stop(); }
+  });
+
+  it('does not give up on a message because the poller was stopped', async () => {
+    const only = message({ eventId: 'only', providerMessageId: 'om_only', openMessageId: 'om_only' });
+    let fail: (() => void) | undefined;
+    const run = watched({
+      poll: since => start(since) ?? (since === 'c0' ? { cursor: 'c1', messages: [only] } : { cursor: since, messages: [] }),
+    }, async (_message, now) => {
+      if (now - NOW < 2 * MINUTE) throw new Error('fixture_busy');
+      return new Promise<void>((_resolve, reject) => { fail = () => reject(new Error('fixture_cut_off')); });
+    }, { sleep: async (ms: number) => { run.clock.now += Math.max(ms, MINUTE); return true; } });
+    run.poller.start();
+    await vi.waitFor(() => expect(fail).toBeDefined(), { timeout: 4_000 });
+    const stopped = run.poller.stop();
+    fail!();
+    await stopped;
+    expect(run.unanswered).toEqual([]);
+  });
+
+  it('reports a plugin that is not available, and that it is back', async () => {
+    const run = watched({ bridges: now => now - NOW < 10 * MINUTE ? [{ ...reader, ready: false }] : [reader] }, async () => {});
+    run.poller.start();
+    try { await vi.waitFor(() => expect(run.states).toEqual(['plugin_unavailable', 'ok']), { timeout: 4_000 }); } finally { await run.poller.stop(); }
+  });
+
+  it('reports a plugin whose reads keep failing', async () => {
+    const run = watched({ poll: () => ({ code: 'inbound_unavailable' }) }, async () => {});
+    run.poller.start();
+    try { await vi.waitFor(() => expect(run.states).toEqual(['plugin_unavailable']), { timeout: 4_000 }); } finally { await run.poller.stop(); }
+  });
+
+  it('reports a plugin signed in as somebody else instead of skipping its messages', async () => {
+    const handled = vi.fn(async (_data: unknown, ctx: { ingressAdmission?: { admitted: boolean } }) => { ctx.ingressAdmission!.admitted = true; });
+    const personal = { enabled: true, targetBotAppId: 'cli_target', transport: 'platform', inboundTransport: 'plugin' } as const;
+    let account = 'ou_somebody_else';
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode: () => mode(personal), ownsSession: () => false,
+      handleNewTopic: handled, handleThreadReply: handled,
+      admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), now: () => NOW, isKnownOwnerEcho: () => false },
+    });
+    const run = watched({
+      poll: since => start(since) ?? (since === 'c0' ? { cursor: 'c1', messages: [message()] } : { cursor: since, messages: [] }),
+    }, async inbound => deliver(inbound, { pluginId: 'reader', self: { openId: account } }), { readConfig: () => personal });
+    run.poller.start();
+    try {
+      await vi.waitFor(() => expect(run.clock.now - NOW).toBeGreaterThan(20 * MINUTE), { timeout: 4_000 });
+      expect(run.states).toEqual(['ok', 'plugin_account']);
+      expect(run.unanswered).toEqual([]);
+      expect(handled).not.toHaveBeenCalled();
+      account = 'ou_owner';
+      await vi.waitFor(() => expect(run.states).toEqual(['ok', 'plugin_account', 'ok']), { timeout: 4_000 });
+      expect(handled).toHaveBeenCalledOnce();
+    } finally { await run.poller.stop(); }
+  });
+
+  it.each([
+    { name: 'reading is switched off', config: { enabled: false }, expected: 'off' },
+    { name: 'automatic selection can read without a plugin', config: { transport: 'platform', inboundTransport: 'auto' }, expected: 'off' },
+    { name: 'a plugin was asked for explicitly', config: { transport: 'platform', inboundTransport: 'plugin' }, expected: 'plugin_unavailable' },
+    { name: 'the plugin in use went offline', config: { transport: 'platform', inboundTransport: 'auto' }, bridges: [{ ...reader, ready: false }], expected: 'plugin_unavailable' },
+  ])('tells a missing plugin from one that is not needed: $name', async ({ config, bridges = [], expected }) => {
+    const run = watched({ bridges: () => bridges }, async () => {}, {
+      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_target', ...config }),
+    });
+    run.poller.start();
+    try { await vi.waitFor(() => expect(run.states).toEqual([expected])); } finally { await run.poller.stop(); }
   });
 });

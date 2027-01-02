@@ -16,6 +16,7 @@ import type { DaemonSession } from './types.js';
 import { activeSessionKey, sessionAnchorId } from './types.js';
 import { persistStreamCardState } from './session-manager.js';
 import { fallbackTurnId, frozenReplyContextForTurn, replyTargetKey } from './reply-target.js';
+import { personalSubstituteOwnerDmCardIdentityConflict } from './personal-substitute-owner-dm-card.js';
 import {
   acquireResumeStreamingCardPostSlot,
   classifyStreamingCardPostError,
@@ -40,6 +41,9 @@ import {
 
 export type ResumeStreamingCardReconcileResult =
   | { status: 'committed'; reposted: boolean; messageId?: string }
+  /** The resume itself succeeded, but an owner-DM identity conflict requires
+   * leaving the exact current card untouched instead of using the public route. */
+  | { status: 'preserved' }
   | { status: 'superseded' };
 
 /**
@@ -53,6 +57,25 @@ export async function reconcileResumedStreamingCard(
   staleCardId: string,
   postCard: (cardJson: string, uuid?: string) => Promise<string>,
 ): Promise<ResumeStreamingCardReconcileResult> {
+  // Resume normally reposts through the caller's current public route. A
+  // conflicted owner-DM proof cannot authorize that downgrade, nor withdrawing
+  // the private predecessor. Leave both untouched for an exact later successor.
+  if (personalSubstituteOwnerDmCardIdentityConflict(ds)) {
+    // Preservation is not a lifecycle shortcut: resumeSession may have announced
+    // the row just before a close, transfer, replacement, or newer turn won.
+    // Only the still-active registry owner of this exact card may distinguish a
+    // safe preserved outcome from a genuinely superseded resume.
+    const preserved = canCommitStreamingCardPublication(ds, {
+      session: ds.session,
+      larkAppId: ds.larkAppId,
+      runtimeKey: activeSessionKey(ds),
+      anchorId: sessionAnchorId(ds),
+      expectedPriorCardId: ds.streamCardId,
+      expectedPriorNonce: ds.streamCardNonce,
+      expectedTurnGeneration: ds.streamCardTurnGeneration ?? 0,
+    });
+    return { status: preserved ? 'preserved' : 'superseded' };
+  }
   const botCfg = getBot(ds.larkAppId).config;
   const shouldRepost = !privateReplyEnabled(ds.session) && botCfg.disableStreamingCard !== true
     && !botCfg.noCardChats?.includes(ds.chatId);

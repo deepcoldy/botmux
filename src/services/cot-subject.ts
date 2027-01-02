@@ -12,17 +12,18 @@
  * 完整 input** 上取，随 CotEntry 下发；渲染层只做 80 字符的显示截断。
  */
 
-/** 按「对人类读者辨识度」排序的字段：`command` 覆盖 Claude 的 Bash 与 Codex 的
- *  local_shell_call action；`description` / `prompt` 兜住没有路径或命令的子代理 /
- *  任务类调用。 */
-export const COT_SUBJECT_FIELDS = [
-  'command', 'cmd', 'CommandLine', 'file_path', 'notebook_path', 'path', 'TargetFile', 'AbsolutePath',
-  'pattern', 'query', 'url', 'Url', 'skill', 'subject',
-  'toolAction', 'toolSummary', 'description', 'prompt', 'code',
-  // Antigravity subagent/swarm fields stay after the pre-existing fallbacks so
-  // this shared list does not change precedence for other transcript parsers.
-  'Role', 'name', 'title', 'Prompt', 'brief', 'action',
-] as const;
+import {
+  COT_TOOL_SUBJECT_FIELDS,
+  collapseDisplayWhitespace,
+  sanitizeToolSubject,
+  truncateDisplayText,
+} from './cot-tool-display.js';
+
+/** 按「对人类读者辨识度」排序的字段：优先显式 `toolSummary`，其后 `command`
+ *  覆盖 Claude 的 Bash 与 Codex 的 local_shell_call action；`description` /
+ *  `prompt` 兜住没有路径或命令的子代理 / 任务类调用；末尾兼容 Antigravity
+ *  subagent / swarm 字段。 */
+export const COT_SUBJECT_FIELDS = COT_TOOL_SUBJECT_FIELDS;
 
 /** Fields whose value is a filesystem path. Syntax-highlight language is derived
  *  only from these, never from `code`/`description`/`prompt` text that may end
@@ -47,7 +48,7 @@ export function isCodemodeToolName(name: string): boolean {
 
 /** 多行脚本折叠成单行：标题是一行不折行的文本。 */
 export function collapseSubject(s: string): string {
-  return s.replace(/\s+/g, ' ').trim();
+  return collapseDisplayWhitespace(s);
 }
 
 /** 从已解析的 input 对象取主题（Claude tool_use.input / codex action /
@@ -142,17 +143,17 @@ export function recoverSubjectFromTruncatedJson(raw: string): string | undefined
   return undefined;
 }
 
-/** 传输层截断（保留末尾省略号标记，与 truncateForCot 同形）。 */
+/** 传输层截断（UTF-16 代理对安全，保留末尾省略号标记）。 */
 export function boundSubjectForTransport(full: string): string {
-  return full.length > COT_SUBJECT_MAX_CHARS ? `${full.slice(0, COT_SUBJECT_MAX_CHARS)}…` : full;
+  return truncateDisplayText(full, COT_SUBJECT_MAX_CHARS);
 }
 
-/** 显示层：`display` 按标题布局上限截断，`full` 原样（供语言高亮看扩展名）。 */
+/** 显示层：`display` 经脱敏并按标题布局上限安全截断，`full` 原样（供语言高亮看扩展名）。 */
 export function boundSubjectForTitle(full: string): ToolSubject {
-  const f = collapseSubject(full);
+  const f = collapseDisplayWhitespace(full);
   if (f.length === 0) return { display: '', full: '' };
-  const display = f.length > COT_TOOL_TITLE_SUBJECT_MAX_CHARS
-    ? `${f.slice(0, COT_TOOL_TITLE_SUBJECT_MAX_CHARS)}…`
-    : f;
+  const display = sanitizeToolSubject(f, {
+    maxChars: COT_TOOL_TITLE_SUBJECT_MAX_CHARS,
+  });
   return { display, full: f };
 }

@@ -1011,7 +1011,9 @@ export function PersonalSubstituteSettingsEditor(props: {
   const hasDmTriggerPrefixes = parsePersonalSubstitutePrefixText(draft.dmTriggerPrefixes.join('\n')).length > 0;
   const groupPrefixEffective = hasGroupTriggerPrefixes && draft.groupRequirePrefix;
   const dmPrefixEffective = hasDmTriggerPrefixes && draft.dmRequirePrefix;
-  const pluginMentionRequired = independentInbound && !groupPrefixEffective;
+  // Groups without the Bot are read natively and follow this switch, even when
+  // the plugin is the primary reader; only plugin-only intake forces the mention.
+  const pluginMentionRequired = independentInbound && !groupPrefixEffective && !nativeGroupActive;
   const advancedSummary = [
     tr(draft.replyMode === 'quote'
       ? 'settings.personalSubstituteReplyModeQuote'

@@ -415,7 +415,7 @@ describe('Antigravity passthrough modal guard & bot-level disable', () => {
 
   it('suppresses adapter modal rules for CLIs with no raw passthrough surface such as riff', () => {
     setupBot({ cliId: 'antigravity' });
-    for (const cliId of ['riff', 'mira', 'mir', 'dsh', 'ebsd', 'minimax']) {
+    for (const cliId of ['riff', 'dsh', 'ebsd', 'minimax']) {
       expect(resolvePassthroughCommands(APP_ID, cliId).size).toBe(0);
       // With no bot blacklist configured, adapter-specific exclusion / bare-arg
       // rules stay suppressed on framed/structured runners.
@@ -436,7 +436,7 @@ describe('Antigravity passthrough modal guard & bot-level disable', () => {
     setupBot({ cliId: 'antigravity', disabledPassthroughCommands: ['/usage'] });
     // R5 ordering fix: the explicit deny wins for every CLI reaching the seam,
     // including runner-only CLIs and the compact-capable MiniMax/AtomCode.
-    for (const cliId of ['codex-app', 'riff', 'mira', 'mir', 'dsh', 'ebsd', 'minimax', 'atomcode']) {
+    for (const cliId of ['codex-app', 'riff', 'dsh', 'ebsd', 'minimax', 'atomcode']) {
       expect(classifyBlockedPassthroughCommand('/usage', APP_ID, cliId)).toMatchObject({
         kind: 'disabled_by_bot',
         cmd: '/usage',

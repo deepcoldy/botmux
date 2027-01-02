@@ -2594,6 +2594,26 @@ describe('Inbound card link targets across formats', () => {
     expect(out).toContain('备注：[变更记录](https://example.com/changelog)');
   });
 
+  it('drops only structurally proven feedback controls and keeps third-party id collisions', () => {
+    const cell = (element_id: string, text: string) => ({
+      tag: 'interactive_container', element_id, behaviors: [], elements: [{ tag: 'div', text: { tag: 'plain_text', content: text } }],
+    });
+    const feedback = (control: unknown) => ({
+      tag: 'column_set', element_id: 'botmux_feedback', columns: [{ tag: 'column', elements: [control] }],
+    });
+    const out = extractCardContent(JSON.stringify({ schema: '2.0', body: { elements: [
+      { tag: 'markdown', content: '正文' },
+      feedback(cell('botmux_act_fb_0', '好')),
+      feedback({ tag: 'button', text: { tag: 'plain_text', content: '好' }, behaviors: [] }),
+      cell('botmux_act_notice', 'Payment approved'),
+      { tag: 'markdown', element_id: 'botmux_feedback', content: '第三方同名正文' },
+      cell('botmux_feedback', '第三方容器正文'),
+      feedback({ tag: 'markdown', content: '同名混合正文' }),
+      cell('their_cell', '保留'),
+    ] } }));
+    expect(out).toBe('正文\nPayment approved\n第三方同名正文\n第三方容器正文\n同名混合正文\n保留');
+  });
+
   it('extracts interactive_container open_url targets without duplicating embedded URLs or leaking callback payloads', () => {
     const card = {
       schema: '2.0',

@@ -1,5 +1,5 @@
 import type { FeedbackPolicy } from './feedback-policy.js';
-import { FEEDBACK_FOOTER_PLACEMENT_CAPABILITY } from './feedback-storage-types.js';
+import { FEEDBACK_BUTTON_VARIANT_CAPABILITY, FEEDBACK_FOOTER_PLACEMENT_CAPABILITY } from './feedback-storage-types.js';
 
 export interface FeedbackFooterPlacementGateResult {
   policy: FeedbackPolicy | undefined;
@@ -7,12 +7,12 @@ export interface FeedbackFooterPlacementGateResult {
   reason?: 'capability_missing' | 'capability_check_failed';
 }
 
-async function storageHasFooterPlacement(dataDir: string): Promise<boolean> {
-  // Keep storage initialization out of every non-footer send. The selector's
-  // existing per-dataDir cache makes repeated footer checks share one opening.
+async function storageHas(dataDir: string, capability: string): Promise<boolean> {
+  // Keep storage initialization out of every send that does not need it. The
+  // selector's existing per-dataDir cache makes repeated checks share one opening.
   const { getFeedbackStorage } = await import('./feedback-storage.js');
   const storage = await getFeedbackStorage(dataDir);
-  return storage.capabilities?.includes(FEEDBACK_FOOTER_PLACEMENT_CAPABILITY) === true;
+  return storage.capabilities?.includes(capability) === true;
 }
 
 /**
@@ -34,10 +34,34 @@ export async function gateFeedbackFooterPlacement(input: {
     return next;
   };
   try {
-    const supported = await (input.hasFooterPlacement ?? (() => storageHasFooterPlacement(input.dataDir)))();
+    const supported = await (input.hasFooterPlacement ?? (() => storageHas(input.dataDir, FEEDBACK_FOOTER_PLACEMENT_CAPABILITY)))();
     if (supported) return { policy, downgraded: false };
     return { policy: standalone(), downgraded: true, reason: 'capability_missing' };
   } catch {
     return { policy: standalone(), downgraded: true, reason: 'capability_check_failed' };
   }
+}
+
+/**
+ * A backend that does not know `buttonVariant` drops it from the stored policy,
+ * so the first click would redraw a plain card with bordered buttons. Send such
+ * a card bordered from the start; clicks are recorded either way.
+ */
+export async function gateFeedbackButtonVariant(input: {
+  dataDir: string;
+  policy: FeedbackPolicy | undefined;
+  /** Test seam for backend capability negotiation; production uses the selector. */
+  hasButtonVariant?: () => Promise<boolean>;
+}): Promise<FeedbackFooterPlacementGateResult> {
+  const policy = input.policy;
+  if (policy?.buttonVariant !== 'plain') return { policy, downgraded: false };
+  let reason: FeedbackFooterPlacementGateResult['reason'] = 'capability_missing';
+  try {
+    if (await (input.hasButtonVariant ?? (() => storageHas(input.dataDir, FEEDBACK_BUTTON_VARIANT_CAPABILITY)))()) {
+      return { policy, downgraded: false };
+    }
+  } catch { reason = 'capability_check_failed'; }
+  const bordered = { ...policy };
+  delete bordered.buttonVariant;
+  return { policy: bordered, downgraded: true, reason };
 }

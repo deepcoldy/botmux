@@ -66,15 +66,6 @@ const AIDEN_X_CODEX: CliSelectOption = { key: 'aiden-x-codex', label: 'Aiden × 
 
 const AIDEN_VARIANTS: ReadonlyArray<CliSelectOption> = [AIDEN_NATIVE, AIDEN_X_CLAUDE, AIDEN_X_CODEX];
 
-// ─── Mira 选项 ───────────────────────────────────────────────────────────────
-// Mira 有两种形态（都是原生 cliId，无 wrapperCli），合并成一个「Mira」二级菜单：
-//   - Mira App  → cliId `mira`：直连 Mira Web API（云端编排 + 远程沙盒，聊天/搜索）
-//   - Mir CLI   → cliId `mir` ：本地 `mircli -p`（在用户机器上执行、操作工作区）
-const MIRA_APP: CliSelectOption = { key: 'mira', label: 'Mira App（Web API）', cliId: 'mira' };
-const MIRA_CLI: CliSelectOption = { key: 'mir', label: 'Mir CLI（本地 mircli）', cliId: 'mir' };
-
-const MIRA_VARIANTS: ReadonlyArray<CliSelectOption> = [MIRA_APP, MIRA_CLI];
-
 // ─── Codex 选项 ──────────────────────────────────────────────────────────────
 // 两种形态合并成一个「Codex」二级菜单（都是原生 cliId，无 wrapperCli）：
 //   - Codex     → cliId `codex`     ：标准 codex CLI
@@ -186,9 +177,6 @@ const EXTRA_GATEWAY_GROUPS: ReadonlyArray<CliSelectGroup> = [
 export const CLI_SELECT_TREE: ReadonlyArray<CliSelectGroup> = [
   ...CLI_OPTIONS.flatMap((o): CliSelectGroup[] => {
     if (o.id === 'aiden') return [{ key: 'aiden', label: 'Aiden', children: AIDEN_VARIANTS }];
-    // mira + mir collapse into one「Mira」二级菜单 at mira's position.
-    if (o.id === 'mira') return [{ key: 'mira', label: 'Mira', children: MIRA_VARIANTS }];
-    if (o.id === 'mir') return []; // already a child of the Mira group above
     // codex + codex-app collapse into one「Codex」二级菜单 at codex's position.
     if (o.id === 'codex') return [{ key: 'codex', label: 'Codex', children: CODEX_VARIANTS }];
     if (o.id === 'codex-app') return [];
@@ -221,8 +209,6 @@ export const CLI_SELECT_TREE: ReadonlyArray<CliSelectGroup> = [
 export const CLI_SELECT_OPTIONS: ReadonlyArray<CliSelectOption> = [
   ...CLI_OPTIONS.flatMap((o) => {
     if (o.id === 'aiden') return AIDEN_VARIANTS;
-    if (o.id === 'mira') return MIRA_VARIANTS;   // expands to Mira App + Mir CLI
-    if (o.id === 'mir') return [];               // already included via MIRA_VARIANTS
     if (o.id === 'codex') return CODEX_VARIANTS;  // expands to Codex + Codex App
     if (o.id === 'codex-app') return [];
     if (o.id === 'coco') return [...TRAE_VARIANTS, ...FORGE_VARIANTS]; // TRAE CLI 2.0 + legacy Coco + Forge x TraeX

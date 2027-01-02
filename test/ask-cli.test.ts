@@ -1135,8 +1135,93 @@ describe('botmux ask buttons — card shell and --timeout-default', () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-ask-shell-help-'));
     tempDirs.push(dir);
     const result = await runAsk(dir, ['ask', '--help']);
-    for (const text of ['--json', 'comment', 'defaultApplied', '--title', '--template', '--body-file', '--layout row', '--timeout-default']) {
+    for (const text of ['--json', 'comment', 'defaultApplied', '--title', '--template', '--body-file', '--layout row', '--timeout-default', '--into']) {
       expect(result.stdout).toContain(text);
     }
+  });
+});
+
+describe('botmux ask --into — CLI boundary', () => {
+  async function withIntoDaemon(
+    args: string[],
+    respond: (body: Record<string, unknown>, reqIndex: number) => { status: number; payload: unknown },
+    env: NodeJS.ProcessEnv = {},
+  ) {
+    const dataDir = mkdtempSync(join(tmpdir(), 'botmux-ask-into-cli-'));
+    tempDirs.push(dataDir);
+    const requests: Record<string, unknown>[] = [];
+    const server = createServer(async (req, res) => {
+      if (!isAskPost(req)) { req.resume(); res.writeHead(404).end(); return; }
+      const body = await readRequestBodyJson(req, { strict: true }) as Record<string, unknown>;
+      requests.push(body);
+      const { status, payload } = respond(body, requests.length - 1);
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const registryDir = join(dataDir, 'dashboard-daemons');
+      mkdirSync(registryDir, { recursive: true });
+      writeFileSync(join(registryDir, 'cli_test.json'), JSON.stringify({
+        larkAppId: 'cli_test', ipcPort: (server.address() as AddressInfo).port, lastHeartbeat: Date.now(),
+      }));
+      const result = await runAsk(dataDir, args, {
+        BOTMUX_WORKFLOW: undefined, BOTMUX_SEND_RELAY: undefined, BOTMUX_ORIGIN_CHANNEL_ID: undefined,
+        ...env,
+      });
+      return { result, requests };
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }
+
+  it.each([
+    ['space form', ['ask', 'buttons', '--into', 'om_topic_a', '--options', 'yes,no', '确认发版？']],
+    ['equals form', ['ask', 'buttons', '--into=om_topic_a', '--options', 'yes,no', '确认发版？']],
+    ['bare alias', ['ask', '--into', 'om_topic_a', '--options', 'yes,no', '确认发版？']],
+  ])('forwards intoRootMessageId without leaking it into prompt (%s) in chat-scope sessions', async (_label, args) => {
+    const { result, requests } = await withIntoDaemon(
+      args,
+      () => ({ status: 200, payload: { kind: 'answered', answers: [['yes']], by: 'ou_user', comment: null, timedOut: false } }),
+      { BOTMUX_SESSION_SCOPE: 'chat', BOTMUX_ROOT_MESSAGE_ID: '' },
+    );
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe('yes\n');
+    expect(requests[0]).toMatchObject({
+      rootMessageId: null,
+      intoRootMessageId: 'om_topic_a',
+      prompt: '确认发版？',
+    });
+    expect(requests.at(-1)).toMatchObject({
+      acknowledge: true,
+      intoRootMessageId: 'om_topic_a',
+    });
+  });
+
+  it.each([
+    ['missing value before flag', ['ask', 'buttons', '--into', '--quick', '--options', 'yes,no', '确认？']],
+    ['empty equals', ['ask', 'buttons', '--into=', '--options', 'yes,no', '确认？']],
+    ['non-om id', ['ask', 'buttons', '--into', 'oc_chat123', '--options', 'yes,no', '确认？']],
+    ['duplicate --into', ['ask', 'buttons', '--into', 'om_topic_a', '--into', 'om_topic_b', '--options', 'yes,no', '确认？']],
+  ])('rejects invalid --into (%s) with exit code 2 without contacting daemon', async (_label, args) => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-ask-into-bad-'));
+    tempDirs.push(dir);
+    const result = await runAsk(dir, args);
+    expect(result.status).toBe(2);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('--into');
+  });
+
+  it.each([
+    [403, 'into_chat_mismatch'],
+    [409, 'identity_conflict'],
+  ] as const)('fails fast without retrying on deterministic daemon HTTP %s (%s)', async (status, code) => {
+    const { result, requests } = await withIntoDaemon(
+      ['ask', 'buttons', '--into', 'om_other_chat', '--request-id', 'req-fixed', '--options', 'yes,no', '确认？'],
+      () => ({ status, payload: { ok: false, error: code } }),
+    );
+    expect(result.status).toBe(3);
+    expect(requests).toHaveLength(1);
+    expect(result.stderr).toContain(code);
   });
 });

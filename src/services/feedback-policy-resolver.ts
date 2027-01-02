@@ -1,5 +1,5 @@
 import type { BotConfig } from '../bot-registry.js';
-import { normalizeFeedbackPolicy, validateButtonAlign, validateButtonPlacement, validateReviewerEntries, type FeedbackButtonAlign, type FeedbackButtonPlacement, type FeedbackPolicy } from './feedback-policy.js';
+import { buttonLook, normalizeFeedbackPolicy, validateButtonAlign, validateButtonPlacement, validateButtonVariant, validateReviewerEntries, type FeedbackButtonAlign, type FeedbackButtonPlacement, type FeedbackButtonVariant, type FeedbackPolicy } from './feedback-policy.js';
 import { getTeam } from './team-store.js';
 import { listTeamGroups } from './team-groups-store.js';
 
@@ -21,9 +21,10 @@ export interface FeedbackPolicyLayer {
   allowReselect?: boolean;
   buttonAlign?: FeedbackButtonAlign;
   buttonPlacement?: FeedbackButtonPlacement;
+  buttonVariant?: FeedbackButtonVariant;
 }
 
-const TOP_LEVEL = new Set(['enabled', 'audience', 'reviewers', 'visibleSemantics', 'buttons', 'negativeFollowup', 'allowReselect', 'buttonAlign', 'buttonPlacement']);
+const TOP_LEVEL = new Set(['enabled', 'audience', 'reviewers', 'visibleSemantics', 'buttons', 'negativeFollowup', 'allowReselect', 'buttonAlign', 'buttonPlacement', 'buttonVariant']);
 const FOLLOWUP = new Set(['reasons', 'comment']);
 const COMMENT = new Set(['enabled', 'required', 'placeholder', 'maxLength']);
 
@@ -46,6 +47,7 @@ export function normalizeFeedbackPolicyLayer(raw: unknown): FeedbackPolicyLayer 
   if (input.allowReselect !== undefined && typeof input.allowReselect !== 'boolean') throw new Error('feedback.allowReselect must be boolean');
   if (input.buttonAlign !== undefined) validateButtonAlign(input.buttonAlign);
   if (input.buttonPlacement !== undefined) validateButtonPlacement(input.buttonPlacement);
+  if (input.buttonVariant !== undefined) validateButtonVariant(input.buttonVariant);
   if (input.reviewers !== undefined && !Array.isArray(input.reviewers)) throw new Error('feedback.reviewers must be an array');
   if (input.visibleSemantics !== undefined && !Array.isArray(input.visibleSemantics)) throw new Error('feedback.visibleSemantics must be an array');
   if (input.buttons !== undefined && !Array.isArray(input.buttons)) throw new Error('feedback.buttons must be an array');
@@ -81,6 +83,7 @@ export function normalizeFeedbackPolicyLayer(raw: unknown): FeedbackPolicyLayer 
     ...(input.allowReselect !== undefined ? { allowReselect: input.allowReselect } : {}),
     ...(input.buttonAlign !== undefined ? { buttonAlign: input.buttonAlign as FeedbackButtonAlign } : {}),
     ...(input.buttonPlacement !== undefined ? { buttonPlacement: input.buttonPlacement as FeedbackButtonPlacement } : {}),
+    ...(input.buttonVariant !== undefined ? { buttonVariant: input.buttonVariant as FeedbackButtonVariant } : {}),
   };
 
   // Validate the reviewer allowlist FORMAT here (a partial layer may carry
@@ -100,8 +103,15 @@ export function normalizeFeedbackPolicyLayer(raw: unknown): FeedbackPolicyLayer 
 function mergeLayer(target: Record<string, unknown>, raw: FeedbackPolicyLayer | undefined): void {
   if (!raw) return;
   const layer = normalizeFeedbackPolicyLayer(raw);
-  for (const field of ['enabled', 'audience', 'reviewers', 'visibleSemantics', 'buttons', 'allowReselect', 'buttonAlign', 'buttonPlacement'] as const) {
+  for (const field of ['enabled', 'audience', 'reviewers', 'visibleSemantics', 'buttons', 'allowReselect', 'buttonAlign', 'buttonPlacement', 'buttonVariant'] as const) {
     if (layer[field] !== undefined) target[field] = structuredClone(layer[field]);
+  }
+  // This layer did not ask for plain buttons, so a bad icon or color in it was
+  // let through. Another layer may turn them plain: drop it there, rather than
+  // have the merged policy fail and the whole row of buttons disappear.
+  if (layer.buttons !== undefined) {
+    target.buttons = (target.buttons as Record<string, unknown>[])
+      .map(({ icon, color, ...button }) => ({ ...button, ...buttonLook({ icon, color }, false, 'feedback.buttons') }));
   }
   if (layer.negativeFollowup) {
     const prior = (target.negativeFollowup ?? {}) as Record<string, unknown>;

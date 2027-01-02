@@ -8,10 +8,11 @@ export function updateInternalActiveRecord(directory:string,key:string,active:bo
  if(active)index.keys.add(key);else index.keys.delete(key);
 }
 export function listInternalActiveRecords<T>(input:{directory:string;scan:()=>T[];read:(key:string)=>T|undefined;
- revision?:()=>string;strong?:boolean;key:(record:T)=>string;active:(record:T)=>boolean;onError?:(key:string,error:unknown)=>void;now?:number;recoveryMs?:number}):T[]{
+ revision?:()=>string|undefined;strong?:boolean;key:(record:T)=>string;active:(record:T)=>boolean;onError?:(key:string,error:unknown)=>void;now?:number;recoveryMs?:number}):T[]{
  const now=input.now??Date.now();let index=indexes.get(input.directory);
  const revision=input.revision?.();
- if(!index||input.strong && index.revision!==revision||now<index.rebuiltAt||now-index.rebuiltAt>=(input.recoveryMs??300_000)){
+ // An undefined revision means "cannot prove nothing changed", never a match.
+ if(!index||input.strong && (revision===undefined||index.revision!==revision)||now<index.rebuiltAt||now-index.rebuiltAt>=(input.recoveryMs??300_000)){
   const records=input.scan();index={rebuiltAt:now,revision,keys:new Set(records.filter(input.active).map(input.key))};indexes.set(input.directory,index);
   return records.filter(input.active);
  }

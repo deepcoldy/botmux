@@ -754,7 +754,7 @@ function preflightQuotaFallbackTopology(
   return blocked;
 }
 
-/** Bots on a removed CLI (gemini) are skipped by the fleet; say why and how to fix. */
+/** Bots on a removed CLI are skipped by the fleet; say why and how to fix. */
 function preflightRetiredClis(bots: any[], action: 'start' | 'restart'): Set<string> {
   const retired = findRetiredCliBots(bots);
   if (retired.length > 0) {
@@ -8656,7 +8656,7 @@ async function requestReplyCardCorrection(
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'rotate' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'steward' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'reply-card-answered' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'rotate' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'steward' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'reply-card-answered' | 'cot-rotate' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -9969,7 +9969,11 @@ async function readReplyCardRenderSnapshotForSend(
   } catch { /* old/offline/isolated: retain local policy, omit unknown timing */ }
   const consoleUrl = buildReplyConsoleUrl();
   const traceUrl = buildReplyTraceUrl(session.sessionId);
-  const usage = applySendModelDisplayNames(larkAppId, await readCardUsageSnapshotForSend(session, larkAppId));
+  const rawUsage = await readCardUsageSnapshotForSend(session, larkAppId);
+  const piLiveModel = readSendPiLiveReplyModel(session, larkAppId, turnId, dispatchAttempt, resolveDataDir());
+  const usage = applySendModelDisplayNames(larkAppId, piLiveModel
+    ? { ...rawUsage, model: piLiveModel }
+    : rawUsage);
   const contextSharing = session.chatType === 'group'
     ? groupContextSharingStatus(larkAppId, session.chatId, resolveDataDir()) : undefined;
   return { usage, ...replyFooterPresentation(resolveReplyFooterPreferences(larkAppId), session.sessionId,
@@ -10843,6 +10847,8 @@ const ASK_HELP_BODY = [
   '  ask control describe|inspect|retire|release --control-file <file>   宿主受管控制，精确绑定原请求/轮/代次',
   '  ask buttons --mention <ou_id>        在卡片里 @ 该成员。仅本应用通讯录查得到的真人有效，',
   '                                       否则只丢掉 @，卡片照发',
+  '  ask buttons --into <om_xxx>          将独立确认卡发送到本群指定话题（仅同群有效，daemon 校验归属）；',
+  '                                       文字作答也限定在该话题内结算，且 --into 纳入 --request-id 调用身份',
   '  ask buttons [--multi] --options "a,b" "<问题>"',
   '                                       把选择题做成按钮卡片抛给飞书；--multi 返回逗号分隔的多个 key',
   '                                       （无 hook 的 CLI 用它把决策引到人；也可省略 buttons 走裸别名）',
@@ -11040,6 +11046,9 @@ ${SEND_HELP_BODY}
           [--limit N] [--hits N] [--since 时间] [--until 时间] [--bot name|appId] [--format json|text]
                                        按正文或归属标签检索；--tag 默认按层级前缀匹配，可不带关键词
                                        短语加双引号，例如：botmux topic search '"claude code"'
+  topic recent [--limit N] [--since 时间] [--until 时间] [--exclude-scheduled]
+               [--all-chats] [--include-p2p] [--format json|text]
+                                       按本机最近的收发消息列话题；群会话默认只查当前群，私聊默认隐藏
   topic show <anchor|messageId|threadId> [--limit N] [--format json|text]
   topic status                       查看话题索引状态
   topic reindex [--rebuild]           同步或重建话题索引
@@ -13889,6 +13898,7 @@ import { daemonUsageHasExtensionField, normalizeCardUsageSnapshot } from './cli/
 import { mergeStatuslineAndCostIntoCardUsage } from './services/card-statusline-merge.js';
 import { mergeCardFooterExtensionSegments } from './services/card-footer-extension.js';
 import { sessionTraexHome } from './services/transcript-resolver.js';
+import { readSendPiLiveReplyModel } from './services/pi-live-reply-model.js';
 import {
   resolveQuoteTarget,
   shouldSuppressImplicitReplyTarget,
@@ -18788,18 +18798,38 @@ async function cmdSend(
   feedbackPolicy = feedbackPolicyForScheduledSend({ policy: feedbackPolicy,
     requesterSubjectId: feedbackRequesterSubjectId,
     authenticatedTurnId: authoritativeOriginTurnCtx?.turnId, session: scheduledOrigin });
-  // Replying back into a followed cross-thread / cross-chat origin topic is a
-  // legitimate final delivery for that turn. Feedback controls belong to the
-  // origin session's chat, so omit them instead of refusing `--response-kind final`.
-  if (feedbackPolicy && effectiveResponseKind === 'final' && replyingToFollowedThread
-    && !asVoice && !sendTopLevel && !vcMeetingManagedSendOrigin) {
+  // A final answer delivered outside this turn's own conversation (a followed
+  // thread, another topic or chat, the group's top level, a voice or managed
+  // meeting message) is still a legitimate final delivery. Feedback controls
+  // belong to the turn's own conversation, so omit them there instead of
+  // refusing the send: turning feedback on must not stop an answer from going
+  // out. An `--into` that names the turn's own topic stays inside it.
+  if (feedbackPolicy && effectiveResponseKind === 'final'
+    && (replyingToFollowedThread || asVoice || sendTopLevel || !!vcMeetingManagedSendOrigin
+      || (sendInto ? !reachesTurnConversation({ mode: 'thread', rootMessageId: sendInto }) : !!overrideChatId))) {
     feedbackPolicy = undefined;
   }
+  const feedbackDowngradeHint = (reason?: string) => reason === 'capability_check_failed'
+    ? '当前进程读不到反馈存储（沙盒里的会话会这样），点击照常由常驻进程处理'
+    : 'Supabase 请重新生成并执行 botmux feedback storage supabase-schema SQL，然后重启常驻进程';
+  const feedbackDowngrade: import('./core/relayed-turn-delivery.js').FeedbackDeliveryDowngrade = {};
   if (feedbackPolicy?.buttonPlacement === 'footer' && effectiveResponseKind === 'final') {
     const { gateFeedbackFooterPlacement } = await import('./services/feedback-footer-placement.js');
     const gated = await gateFeedbackFooterPlacement({ dataDir: resolveDataDir(), policy: feedbackPolicy });
     feedbackPolicy = gated.policy;
-    if (gated.downgraded) console.error(`botmux send: 反馈存储未确认页脚内联能力（${gated.reason}），本次已降级为独立反馈行；Supabase 请重新生成并执行 botmux feedback storage supabase-schema SQL，然后重启常驻进程`);
+    if (gated.downgraded) {
+      feedbackDowngrade.buttonPlacement = 'standalone';
+      console.error(`botmux send: 反馈存储未确认页脚内联能力（${gated.reason}），本次已降级为独立反馈行；${feedbackDowngradeHint(gated.reason)}`);
+    }
+  }
+  if (feedbackPolicy?.buttonVariant === 'plain' && effectiveResponseKind === 'final') {
+    const { gateFeedbackButtonVariant } = await import('./services/feedback-footer-placement.js');
+    const gated = await gateFeedbackButtonVariant({ dataDir: resolveDataDir(), policy: feedbackPolicy });
+    feedbackPolicy = gated.policy;
+    if (gated.downgraded) {
+      feedbackDowngrade.buttonVariant = 'button';
+      console.error(`botmux send: 反馈存储未确认无边框按钮能力（${gated.reason}），本次已改用带边框按钮；${feedbackDowngradeHint(gated.reason)}`);
+    }
   }
   // Oncall is session-scoped even when the CLI's turn lease has retired.
   // Reuse a proven existing turn for card indexing without changing send authority.
@@ -18835,10 +18865,6 @@ async function cmdSend(
   if (feedbackPolicy && effectiveResponseKind === 'final' && feedbackPolicy.audience === 'requester' && !feedbackRequesterSubjectId) {
     try { scheduledSendAttempt?.fail(new Error('requester identity missing for final feedback')); } catch { /* best-effort */ }
     console.error('botmux send: 无法确认本次提问者身份，不能发送带反馈控件的最终回答');
-    process.exit(2);
-  }
-  if (feedbackPolicy && effectiveResponseKind === 'final' && (asVoice || sendTopLevel || !!overrideChatId || !!sendInto || !!vcMeetingManagedSendOrigin)) {
-    console.error('botmux send: --response-kind final 仅支持当前会话内的最终答案卡片');
     process.exit(2);
   }
   // Ambiguity gate for --mention-back. --mention-back means "@ back the one
@@ -20827,7 +20853,11 @@ async function cmdSend(
         // to correlate against.
         if (deliveryIpcPort && currentTurnId && targetChatId === s.chatId) {
           try {
-            const res = await postSessionCliIpc(deliveryIpcPort, sid, 'turn-delivery', { messageId, content: text, expectedTurnId: currentTurnId, attachmentsExpected: Math.max(0, files.length + videoAttachments.length - (pureFileSend || pureVideoSend ? 1 : 0)) });
+            const res = await postSessionCliIpc(deliveryIpcPort, sid, 'turn-delivery', {
+              messageId, content: text, expectedTurnId: currentTurnId,
+              attachmentsExpected: Math.max(0, files.length + videoAttachments.length - (pureFileSend || pureVideoSend ? 1 : 0)),
+              ...(Object.keys(feedbackDowngrade).length > 0 ? { feedbackDowngrade } : {}),
+            });
             if (!res.ok) {
               const detail = await res.json().catch(() => undefined) as { error?: string } | undefined;
               throw new Error(detail?.error ?? `HTTP ${res.status}`);
@@ -21053,6 +21083,24 @@ async function cmdSend(
         && (!scheduleRemoveSelfTaskId || scheduleSelfCleanup?.removed === true)
         && liveMarkerCtx?.markerPid) {
         advanceAfterPrimaryFinal(false);
+      }
+    }
+    // Mid-turn non-final send or multi-file distribution into the session's
+    // own chat/topic: notify the daemon once AFTER all attachments have landed
+    // so the active CoT bubble closes cleanly above the files and lazily
+    // restarts below them if the agent keeps working. Strictly best-effort.
+    // Deferred schedule runs keep their local deferred-topic sidecar with no
+    // daemon round-trip (and their turns are silent CoT turns), so they must
+    // not emit this call.
+    if (effectiveResponseKind !== 'final' && !replyingToFollowedThread
+      && targetChatId === s.chatId && !s.deferredScheduleRun) {
+      const cotRotatePort = resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
+      if (cotRotatePort) {
+        const cotRotateReason = (files.length + videoAttachments.length) > 0 ? 'multi_file_send' : 'mid_turn_send';
+        await postSessionCliIpc(cotRotatePort, sid, 'cot-rotate', {
+          ...(markerTurnId ? { expectedTurnId: markerTurnId } : {}),
+          reason: cotRotateReason,
+        }, AbortSignal.timeout(1_000)).catch(() => { /* cosmetic only */ });
       }
     }
     for (const u of uncertainAttachments) {
@@ -25550,7 +25598,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     process.exit(2);
   }
 
-  const { findMissingAskEnv, parseAskOptions, parseAskQuestionsFile, parseAskTimeoutSeconds, parseAskMention, parseAskRequestId, parseAskAnswererLabel,
+  const { findMissingAskEnv, parseAskOptions, parseAskQuestionsFile, parseAskTimeoutSeconds, parseAskMention, parseAskInto, parseAskRequestId, parseAskAnswererLabel,
     parseAskTitle, parseAskTemplate, parseAskBodyMarkdown, parseAskLayout, parseAskTimeoutDefault, AskArgsError } =
     await import('./core/ask-args.js');
   type AskJsonOutput = import('./core/ask-types.js').AskJsonOutput;
@@ -25589,6 +25637,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
   let questions;
   let timeoutMs;
   let mentionedOpenId;
+  let intoRootMessageId;
   let answererLabel;
   let requestId;
   let title;
@@ -25611,6 +25660,10 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     title = parseAskTitle(shellValue('--title', 'title_invalid'));
     template = parseAskTemplate(shellValue('--template', 'template_invalid'));
     layout = parseAskLayout(shellValue('--layout', 'layout_invalid'));
+    if (rest.filter(arg => arg === '--into' || arg.startsWith('--into=')).length > 1) {
+      throw new AskArgsError('into_invalid', '--into 只能指定一个话题根消息 ID');
+    }
+    intoRootMessageId = parseAskInto(shellValue('--into', 'into_invalid'));
     const bodyFile = shellValue('--body-file', 'body_invalid');
     const timeoutDefaultRaw = shellValue('--timeout-default', 'timeout_default_invalid'); // checked once options/timeout are known
     if (layout === 'row' && (multiSelect || hasQuestionsFile)) {
@@ -25741,6 +25794,8 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
     // `botmux ask --mention <open_id>`：daemon 确认对方是本应用通讯录里的真人后，在卡片
     // 问题前注入真实 <at> 让对方收到通知；确认不了就只丢掉 @（at 到 bot 会让整卡 100290）。
     ...(mentionedOpenId ? { mentionedOpenId } : {}),
+    // `botmux ask --into <om_xxx>`：显式把独立确认卡发进本群指定话题（daemon 校验同群归属）。
+    ...(intoRootMessageId ? { intoRootMessageId } : {}),
   };
 
   const protectAskWait = () => {
@@ -28169,8 +28224,6 @@ if (__entrySubcommand) {
   else if (__entrySubcommand === 'arkloop-runner') await import('./arkloop-runner.js');
   else if (__entrySubcommand === 'doubao-runner') await import('./doubao-runner.js');
   else if (__entrySubcommand === 'dsh-runner') await import('./dsh-runner.js');
-  else if (__entrySubcommand === 'mira-runner') await import('./mira-runner.js');
-  else if (__entrySubcommand === 'mir-runner') await import('./mir-runner.js');
   else if (__entrySubcommand === 'lark-tool-runner') {
     await import('./lark-tool-runner.js');
     process.exit(process.exitCode ?? 0);
@@ -30279,8 +30332,25 @@ switch (command) {
   case 'preset':   await cmdPreset(process.argv[3] ?? '', process.argv.slice(4)); break;
   case 'history':  await cmdHistory(process.argv.slice(3)); break;
   case 'topic': {
-    const { topicSearchCommand } = await import('./cli/topic-search.js');
+    const { topicSearchCommand, resolveChatNameWithBots } = await import('./cli/topic-search.js');
+    let chatNameClient: Promise<string[]> | undefined;
     process.exitCode = await topicSearchCommand(process.argv.slice(3), undefined, {
+      resolveChatName: async chatId => {
+        // Names are optional: a session without Feishu transport still gets the list.
+        if (turnTransportRefusalDetail('topic recent')) return null;
+        chatNameClient ??= (async () => {
+          const registry = await import('./bot-registry.js');
+          try { for (const config of registry.loadBotConfigs()) if (!config.apiOnly) registry.registerBot(config); }
+          catch { await registerSelfFromCredFile(); }
+          return registry.getAllBots().map(bot => bot.config.larkAppId);
+        })();
+        const { getChatName } = await import('./im/lark/client.js');
+        const appIds = await chatNameClient;
+        const currentAppId = process.env.BOTMUX_LARK_APP_ID;
+        const ordered = currentAppId && appIds.includes(currentAppId)
+          ? [currentAppId, ...appIds.filter(id => id !== currentAppId)] : appIds;
+        return resolveChatNameWithBots(chatId, ordered, (appId, target) => getChatName(appId, target, { timeoutMs: 5_000 }));
+      },
       beforeThreadRootLookup: async () => {
         // Only omt_ resolution needs Lark. Local index operations stay available
         // in no-transport sessions and never pay for credential registration.

@@ -19,6 +19,7 @@ import {
   listGroupContextMessages,
   getGroupContextHead,
   getGroupContextMessage,
+  lookupGroupContextChatId,
   markGroupContextMessageDeleted,
   pruneGroupContext,
   groupContextDbPath,
@@ -136,6 +137,25 @@ describe('upsert / seq 分配', () => {
     expect(() => upsertGroupContextMessage(APP, msg({ messageId: '' }))).toThrow(/messageId/);
     expect(() => upsertGroupContextMessage(APP, msg({ messageId: 'om_1', chatId: '' }))).toThrow(/chatId/);
     expect(getGroupContextHead(APP, CHAT).count).toBe(0);
+  });
+});
+
+describe('messageId 群归属反查', () => {
+  it('空库反查不会仅为撤回事件创建新数据库', () => {
+    expect(lookupGroupContextChatId(APP, 'om_missing')).toEqual({ kind: 'missing' });
+    expect(existsSync(groupContextDbPath(APP))).toBe(false);
+  });
+
+  it('只接受本 app 内的唯一 chat，重复 revision 不算歧义', () => {
+    upsertGroupContextMessage(APP, msg({ messageId: 'om_shared', text: 'v0' }));
+    upsertGroupContextMessage(APP, msg({ messageId: 'om_shared', text: 'v1' }));
+    upsertGroupContextMessage('cli_app_b', msg({ messageId: 'om_shared', sourceAppId: 'cli_app_b' }));
+
+    expect(lookupGroupContextChatId(APP, 'om_shared')).toEqual({ kind: 'unique', chatId: CHAT });
+    expect(lookupGroupContextChatId(APP, 'om_missing')).toEqual({ kind: 'missing' });
+
+    upsertGroupContextMessage(APP, msg({ messageId: 'om_shared', chatId: 'oc_other' }));
+    expect(lookupGroupContextChatId(APP, 'om_shared')).toEqual({ kind: 'ambiguous' });
   });
 });
 
@@ -416,6 +436,7 @@ describe('schema 迁移', () => {
     db.close();
 
     expect(getGroupContextMessage(APP, CHAT, 'om_old')).toMatchObject({ seq: 7, text: 'Legacy card', updateTime: 50 });
+    expect(lookupGroupContextChatId(APP, 'om_old')).toEqual({ kind: 'unique', chatId: CHAT });
     expect(getGroupContextMessage(APP, CHAT, 'om_old')?.cardContentVersion).toBeUndefined();
     expect(getGroupContextMessage(APP, CHAT, 'om_old')?.cardObservedAt).toBeUndefined();
     expect(getGroupContextMessage(APP, CHAT, 'om_old')?.conversationScope).toBeUndefined();
@@ -429,14 +450,14 @@ describe('schema 迁移', () => {
     expect((upgraded.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>).map(column => column.name)).toContain('card_observed_at');
     expect((upgraded.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>).map(column => column.name)).toContain('conversation_scope');
     expect((upgraded.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>).map(column => column.name)).toEqual(expect.arrayContaining(['mentions', 'raw_text']));
-    expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(5);
+    expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(6);
     upgraded.close();
   });
 
   it.each([
     ['a released v4 database (card_observed_at present, no mention columns)', false],
     ['a development v4 database that already carries the mention columns', true],
-  ])('upgrades %s to v5 and keeps legacy rows on the name-stripping fallback', async (_label, withColumns) => {
+  ])('upgrades %s to the latest schema and keeps legacy rows on the name-stripping fallback', async (_label, withColumns) => {
     const { openDatabaseSyncOrThrow } = await import('../src/services/sqlite-compat.js');
     const { mkdirSync } = await import('node:fs');
     const { dirname } = await import('node:path');
@@ -484,9 +505,9 @@ describe('schema 迁移', () => {
     const columns = (upgraded.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>).map(column => column.name);
     expect(columns).toEqual(expect.arrayContaining(['mentions', 'raw_text', 'card_observed_at', 'conversation_scope']));
     expect(columns.filter(name => name === 'mentions')).toHaveLength(1);
-    expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(5);
+    expect((upgraded.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(6);
     upgraded.close();
-    // Reopening a v5 database is a no-op.
+    // Reopening a v6 database is a no-op.
     expect(getGroupContextMessage(APP, CHAT, 'om_new')?.rawText).toBe('@_user_1 hi');
   });
 

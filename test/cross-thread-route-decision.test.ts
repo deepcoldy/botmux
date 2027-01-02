@@ -403,15 +403,17 @@ describe('cross-thread / cross-chat route decision hard-gate', () => {
     expect(res.requests).toHaveLength(1);
     expect(res.requests[0].path).toContain('/messages/om_followed_report/reply');
 
-    // Ordinary non-followed `--into` + `--response-kind final` with feedback stays refused.
+    // Ordinary non-followed `--into` + `--response-kind final` is sent there, without feedback buttons.
     const ordinaryDetour = runCapturedSend(
       ['--into', 'om_unrelated_topic', '--response-kind', 'final', '--no-mention', '绕道话题'],
       {},
       'om_ordinary_turn',
       { feedback: { enabled: true, audience: 'everyone' } },
     );
-    expect(ordinaryDetour.status).toBe(2);
-    expect(ordinaryDetour.requests).toEqual([]);
+    expect(ordinaryDetour.status, ordinaryDetour.stderr).toBe(0);
+    expect(ordinaryDetour.requests).toHaveLength(1);
+    expect(ordinaryDetour.requests[0].path).toContain('/messages/om_unrelated_topic/reply');
+    expect(JSON.stringify(ordinaryDetour.requests)).not.toContain('botmux_feedback');
   }, 40_000);
 
   it('rejects --reply-origin on normal turns and honors BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION=false kill-switch', () => {

@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import {
   principalLaneCapacityRejectionNoticeId,
@@ -21,11 +22,20 @@ beforeEach(() => {
   dataDir = mkdtempSync(join(tmpdir(), 'botmux-principal-lane-callbacks-'));
   previousDataDir = config.session.dataDir;
   config.session.dataDir = dataDir;
+  __testOnly_resetBotRegistry();
+  // This suite covers durable delivery, not authorization. Use an open bot so
+  // the expected /close guidance never depends on a registry lookup failure.
+  registerBot({
+    larkAppId: 'app-principal-lane-callbacks',
+    larkAppSecret: 'secret',
+    cliId: 'antigravity',
+  });
   sessionStore.init('app-principal-lane-callbacks');
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
+  __testOnly_resetBotRegistry();
   config.session.dataDir = previousDataDir;
   sessionStore.init('app-principal-lane-callbacks');
   rmSync(dataDir, { recursive: true, force: true });

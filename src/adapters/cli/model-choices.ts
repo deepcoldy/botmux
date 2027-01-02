@@ -49,8 +49,6 @@ export const CLI_MODEL_CHOICES: Readonly<Record<CliId, readonly string[] | undef
   ],
   'mtr': undefined,
   'hermes': undefined,
-  'mira': undefined,
-  'mir': undefined,
   'traex': [
     'Seed-Dogfooding-2.0',
     'Doubao-Seed-2.0-Code',

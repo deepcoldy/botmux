@@ -1399,7 +1399,7 @@ describe('CLI scripted manual setup end-to-end against loopback fake Feishu Open
         '--app-id', appId,
         '--app-secret', SYNTHETIC_SECRET,
         '--allowed-users', 'owner@example.com',
-        '--cli', 'mira',
+        '--cli', 'riff',
         '--working-dir', home,
         '--json',
       ], {

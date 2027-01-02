@@ -353,6 +353,31 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     expect(platform.post).not.toHaveBeenCalled();
   });
 
+  it('a request cancelled before it left does not bind the next one to its body', async () => {
+    const owner = { openId: 'ou_owner', unionId: 'on_owner' };
+    const global = { ...GLOBAL, personalSubstitute: { ...GLOBAL.personalSubstitute, targets: [owner] } };
+    const source = {
+      chatId: 'oc_group', chatType: 'group' as const, chatMode: 'group' as const, messageId: 'om_cancelled',
+      senderOpenId: 'ou_guest', internal: true as const, prefixedRequest: true as const, nativeGroup: true as const,
+    };
+    const platform = platformDeps();
+    const cancelled = new AbortController();
+    const input = {
+      ...BASE, global, target: { mode: 'quote' as const, rootMessageId: source.messageId }, platform,
+      ownerPolicy: { ...POLICY, personalOwner: owner, personalBridge: { providerChatId: 'oc_group', openChatId: 'oc_group', source } },
+    };
+    const begin = OutputDeliveryJournal.prototype.beginPersonalDelivery;
+    vi.spyOn(OutputDeliveryJournal.prototype, 'beginPersonalDelivery').mockImplementationOnce(function (this: OutputDeliveryJournal, ...args) {
+      const claimed = begin.apply(this, args);
+      cancelled.abort();
+      return claimed;
+    });
+    await expect(sendSubstituteOwnerFinal({ ...input, signal: cancelled.signal })).rejects.toMatchObject({ code: 'steward_request_cancelled' });
+    expect(platform.post).not.toHaveBeenCalled();
+    await expect(sendSubstituteOwnerFinal({ ...input, text: 'revised answer' })).resolves.toEqual({ messageId: 'om_platform' });
+    expect(platform.post).toHaveBeenCalledOnce();
+  });
+
   it('revalidates an owner self chat before grant and POST, including policy revocation and receipt aliases', async () => {
     const gateway = forbiddenGateway();
     const platform = platformDeps(vi.fn(async () => ({

@@ -3,7 +3,7 @@
 botmux is not tied to one AI coding tool. Each bot picks the CLI / agent it runs with `cliId`, and the adapter delivers Lark messages to it and brings the replies back. Switching CLIs means changing one field.
 
 - **Local CLIs**: every session is a real process on this machine. Under the default tmux backend you can `tmux attach` and watch it directly (pty / zellij / herdr backends differ).
-- **API / remote agents**: a few adapters (e.g. Mira App, riff, Remote Runner) don't start a local CLI process; they call a remote service. For minimal configs see [API / remote adapters](#remote-agents).
+- **API / remote agents**: a few adapters (e.g. riff, Remote Runner) don't start a local CLI process; they call a remote service. For minimal configs see [API / remote adapters](#remote-agents).
 
 **Use this page when**: you want to switch the underlying CLI, wire up a new tool, or check whether a CLI accepts a model.
 **No new adapter needed**: for gateways / launchers (aiden, ttadk, ccr, …) see [Wrapper / gateway integration](#wrapper--gateway-integration); for strictly Codex-compatible distributions see [Codex-compatible distributions](#codex-compatible-distributions).
@@ -74,8 +74,6 @@ The table lists the built-in adapters. "Default command" is the executable botmu
 | `relay` | Relay (new release of Seed) | `relay` | local process | ✅ |
 | `dsh` | DeepSeek Harness (see [below](#deepseek-harness-dsh)) | `dsh` | local process (SDK JSON-RPC) | ✅ |
 | `dsh-web` | DeepSeek Harness Web (see [below](#deepseek-harness-web-dsh-web)) | DSH Web Host | Official API Gateway (shared session) | ✅ |
-| `mir` | Mir CLI (local mircli, see [below](#mir-cli-and-the-mcp-bridge)) | `mircli` | local process | |
-| `mira` | Mira App | none | API / remote | |
 | `riff` | riff | none | cloud agent (API) | |
 | `mojo` | Mojo | `mojo` | API-driven (host execution / cloud sandbox) | ✅ |
 | `remote-runner` | Generic Remote Runner (see [protocol](https://github.com/deepcoldy/botmux/blob/master/docs/remote-runner.md)) | `botmux-remote-runner` | remote protocol | ✅ |
@@ -234,29 +232,13 @@ One bot can use `codexInstancePool` to configure multiple Codex login homes and 
 
 ## API / remote adapters {#remote-agents}
 
-The agents behind these four adapters don't run in a local terminal. `riff`, `mojo` and `remote-runner` are paired with the session backend of the same name automatically, so you don't need to set `backendType`.
+The agents behind these three adapters don't run in a local terminal. `riff`, `mojo` and `remote-runner` are paired with the session backend of the same name automatically, so you don't need to set `backendType`.
 
 | `cliId` | Minimal config | Sign-in |
 |---------|----------------|---------|
-| `mira` | `cliId` only | reads the local Mira.app login cookie |
 | `riff` | `cliId` + `riff.baseUrl` | a JWT, or the local ByteCloud sign-in |
 | `mojo` | `cliId` only, with `mojo` on PATH | local `mojo auth login`, or an injected JWT |
 | `remote-runner` | `cliId`, plus `cliPathOverride` when the provider isn't called `botmux-remote-runner` | handled by the provider |
-
-### Mira App
-
-In `botmux setup`, choose **Mira → Mira App (Web API)**; this writes `cliId: "mira"`. botmux calls Mira's Web API through a built-in runner, so no CLI is needed.
-
-```json
-{ "cliId": "mira" }
-```
-
-Sign-in:
-
-1. By default, open Mira.app on macOS and sign in. botmux uses the `sqlite3` command to read `mira_session` from `~/Library/Application Support/mira/Cookies`, so `sqlite3` must be installed.
-2. Not on macOS, or the cookies live elsewhere: set `MIRA_COOKIE_HEADER` (a full Cookie header) or `MIRA_SESSION` (just the `mira_session` value) in the daemon environment or the bot's `env`, or point `MIRA_COOKIE_DB` at the cookie database. These are credentials; never post them in chat.
-
-Without a cookie you get "Open Mira.app and sign in". The model ignores the `model` field and follows Mira's own settings. The local Mir CLI is a separate adapter; see [Mir CLI and the MCP Bridge](#mir-cli-and-the-mcp-bridge).
 
 ### riff
 
@@ -442,38 +424,6 @@ To add community plugins or switch model providers, edit that profile's `cordis.
 Select **DeepSeek Harness Web** (`cliId: "dsh-web"`) to connect BotMux and the browser to the same DSH Web Host. **Take over terminal** opens the current session in the native DSH Web UI, where you can continue the conversation. Lark replies follow the turns submitted by BotMux.
 
 Set `BOTMUX_DSH_WEB_URL` and `BOTMUX_DSH_WEB_TOKEN_FILE` for the BotMux daemon. BotMux submits prompts and follows events through the official DSH Gateway. Install the [navigation plugin](https://github.com/deepcoldy/botmux/tree/master/examples/dsh-web) for the takeover link and sign in to DSH Web. The Host supplies the model, tools, and credentials and must be able to access the session working directory. BotMux worker file sandboxing and read isolation are unavailable with this runtime.
-
-### Mir CLI and the MCP Bridge
-
-In `botmux setup`, choosing **Mira → Mir CLI (local mircli)** writes `cliId: "mir"` (the other item, "Mira App (Web API)", is `cliId: "mira"`). It runs `mircli -p --lean` locally, so the system user that runs the daemon must have finished Mir CLI sign-in and initialization. The rules are the same on DevBox, macOS and other Linux machines:
-
-- botmux can find `mircli`, or `cliPathOverride` points to its absolute path.
-- `~/.mira/config.json` already has a `device_id` (usually written by `mircli mcp --device-id <id>` or Mir CLI's own setup).
-- `miramcp` is in Mir CLI's standard location (e.g. `~/.local/bin/miramcp`), or `MIRAMCP_BIN` points to it.
-
-Before calling `mircli` for a message, botmux tries to start the MCP Bridge:
-
-```bash
-miramcp run --device-id <device_id>
-```
-
-If it's already running (checked via `~/.mira/miramcp/miramcp.pid` and local port `9801`), it isn't started again. To check its status:
-
-```bash
-mircli mcp status
-```
-
-To stop the auto-start, either put this in `~/.mira/config.json`:
-
-```json
-{"auto_start_bridge": false}
-```
-
-or disable it for the botmux process only:
-
-```bash
-MIRCLI_AUTO_START_MIRAMCP=0 botmux start
-```
 
 ### AtomCode
 

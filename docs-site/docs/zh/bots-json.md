@@ -665,7 +665,9 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | `replyFooterModel` | 开 | 最终答复页脚和飞书动态单卡处理中摘要行的模型名、思考强度和后端规格 |
 | `replyFooterUsage` | 开 | 页脚里的用量，只在 `usageDisplay: "footer"` 时显示（或与 `costDisplay` / `replyFooterTokens` / `replyFooterTemplate` 配合） |
 | `replyFooterTokens` | 关 | 在回复页脚展示会话累计 Token 消耗（`累计 ↑… ↓…`）与缓存命中率（`缓存命中 …%`）；独立于 `usageDisplay`，不泄露上下文占用或账号额度，仍受 `replyFooterEnabled` / `replyFooterUsage` 约束 |
-| `replyFooterTemplate` | 关（默认布局） | 自定义回复页脚模板（≤256 字符），支持 `{model}`、`{cost}`、`{tokens}`、`{tokensRaw}`、`{inputTokens}`、`{outputTokens}`、`{cacheHit}`、`{cacheHitPct}`、`{context}`、`{quota}`、`{credits}`、`{extension}`、`{waiting}`、`{duration}`、`{timing}`、`{usage}`、`{session}`、`{contextSharing}`、`{brand}`、`{console}`、`{extra}`（对应 `botmux send --footer-extra`）；空值段与空括号自动折叠，收件人固定在末尾 |
+| `replyFooterQuotaRemaining` | 关 | 将回复页脚的 5h / 7d 账号额度切换为剩余百分比（如 `5h 剩98% · 7d 剩17%`），替代默认已用百分比 |
+| `replyFooterQuotaReset` | 关 | 在回复页脚的 5h / 7d 账号额度后追加距离下次重置的紧凑倒计时（如 `5h 2% (4h17m) · 7d 83% (2d)`）；无有效未来重置时间时自动省略 |
+| `replyFooterTemplate` | 关（默认布局） | 自定义回复页脚模板（≤256 字符），支持 `{model}`、`{cost}`、`{tokens}`、`{tokensRaw}`、`{inputTokens}`、`{outputTokens}`、`{cacheHit}`、`{cacheHitPct}`、`{context}`、`{quota}`、`{quotaRemaining}`、`{quota5hPct}`、`{quota5hRemainingPct}`、`{quota5hReset}`、`{quota7dPct}`、`{quota7dRemainingPct}`、`{quota7dReset}`、`{credits}`、`{extension}`、`{waiting}`、`{duration}`、`{timing}`、`{usage}`、`{session}`、`{contextSharing}`、`{brand}`、`{console}`、`{extra}`（对应 `botmux send --footer-extra`）；空值段与空括号自动折叠，收件人固定在末尾 |
 | `replyFooterRecipients` | 开 | 「发送给」以及对应的 @ 通知；正文里的 @ 不受影响 |
 | `replyFooterSession` | 关 | 会话名；本会话有名字时只显示名字，没有名字时显示会话 ID 前 8 位，发出本会话话题时换回短 ID；没有可用短 ID 时省略 |
 | `replyFooterContextSharing` | 开 | 回复页脚和实时状态卡显示本机器人在本群的漏读提示与历史查阅状态；仅 `/context-sharing` 为 on/strict 时渲染，off 自动隐藏；私聊不显示。该键只控制展示 |
@@ -697,6 +699,8 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
   }
 }
 ```
+
+想让按钮少占地方，可以加 `"buttonPlacement": "footer"`（和签名同一行）和 `"buttonVariant": "plain"`（无边框），再给每个按钮配 `icon`（飞书图标标识，如 `thumbsup_outlined`）和 `color`（如 `green`）。这样按钮只显示图标，手机上也和签名排在一行，选中的那个会带 ✓。
 
 可以在 Dashboard「Bot 配置 → 消息卡片 → 最终回答反馈」里可视化编辑，或用 `/botconfig set feedback '<json>'`。反馈数据默认存在本机的 `botmux-feedback.sqlite`，Dashboard「反馈分析」页可以查看；想换成 PostgreSQL 或迁移数据，见[反馈数据存储与迁移](/feedback-storage)。实现细节见 [`docs/feedback-capability-current-implementation.md`](https://github.com/deepcoldy/botmux/blob/master/docs/feedback-capability-current-implementation.md)。
 

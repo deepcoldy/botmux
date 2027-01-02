@@ -771,10 +771,6 @@ describe('getCliDisplayName', () => {
     expect(getCliDisplayName('hermes')).toBe('Hermes');
   });
 
-  it('should return "Mira" for mira', () => {
-    expect(getCliDisplayName('mira')).toBe('Mira');
-  });
-
   it('should return "Pi" for pi', () => {
     expect(getCliDisplayName('pi')).toBe('Pi');
   });
@@ -1322,7 +1318,7 @@ describe('buildSessionCard', () => {
 
     it('does not include local-CLI open buttons when precise local resume is unavailable', () => {
       enableLocalCliOpen();
-      for (const cli of ['codex-app', 'mimocode', 'mira', 'mir', undefined] as const) {
+      for (const cli of ['codex-app', 'mimocode', undefined] as const) {
         const card = parse(buildSessionCard(SID, ROOT, URL, TITLE, cli));
         const actions = findActions(card);
         expect(actions.some((a: any) => a.value?.action === 'open_local_cli')).toBe(false);

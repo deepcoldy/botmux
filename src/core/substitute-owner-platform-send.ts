@@ -1,4 +1,4 @@
-import type { OutputProviderRequestIdentity, PersonalDeliveryPhase } from '../services/output-delivery-journal.js';
+import type { OutputProviderPayload, OutputProviderRequestIdentity, PersonalDeliveryPhase } from '../services/output-delivery-journal.js';
 import { personalFinalFormat, samePersonalTarget } from './personal-substitute-reply-plan.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
@@ -27,7 +27,9 @@ export interface SubstituteOwnerPlatformSendInput {
   /** Revalidate turn/config authority before asking for a credential. */
   beforeGrant(): void;
   /** The journal's exact external-effect boundary, called after the grant. */
-  beforeSend(identity: OutputProviderRequestIdentity): void;
+  beforeSend(identity: OutputProviderRequestIdentity, payload: OutputProviderPayload): void;
+  /** Body of an earlier request of this answer, repeated byte for byte. */
+  firstPayload?: OutputProviderPayload;
 }
 
 export type SubstituteOwnerPlatformSendDeps = OwnerPlatformSendDeps;
@@ -93,5 +95,6 @@ export async function sendSubstituteOwnerPlatform(
     ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
     beforeGrant: input.beforeGrant,
     beforeSend: input.beforeSend,
+    ...(input.firstPayload ? { firstPayload: input.firstPayload } : {}),
   }, overrides);
 }

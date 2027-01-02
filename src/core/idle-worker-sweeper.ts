@@ -33,6 +33,7 @@ import { hasPendingSessionTurns } from './session-turn-queue.js';
 import { isSharedAdoptSession } from './shared-adopt.js';
 import { lookupLatestSettledResultStrict } from '../services/async-trigger-store.js';
 import { CODEX_RATE_LIMIT_ERROR_CODE } from '../services/codex-transcript.js';
+import { hasBackgroundActivity } from './background-activity.js';
 
 export { DEFAULT_MAX_LIVE_WORKERS };
 export const IDLE_WORKER_SWEEP_MUTATION_ACQUIRE_TIMEOUT_MS = 1_000;
@@ -358,8 +359,9 @@ function hasUnsettledSuspendWork(ds: DaemonSession, now: number): boolean {
     || ds.idleAutoCompactPendingNotice !== undefined
     || ds.idleAutoCompactDispatchedTurnId !== undefined
     // Background tasks still running die with the CLI (same guard as the
-    // cap / TTL / admission candidates in suspendableIdleCandidates).
-    || (ds.backgroundTaskCount ?? 0) > 0
+    // cap / TTL / admission candidates in suspendableIdleCandidates). The
+    // zero-count cotHold channel covers a bounded Monitor / suppressed wake.
+    || hasBackgroundActivity(ds)
     || (ds.finalOutputDeliveriesInFlight?.size ?? 0) > 0
     || hasUnacceptedCliInput(ds)
     || !!ds.pendingSuspendReason
@@ -882,7 +884,7 @@ function canReclaimIdleWorker(ds: DaemonSession, now: number): boolean {
     && ds.lastScreenStatus === 'idle'
     // Background work dies with the CLI. An idle screen can also precede
     // input acceptance or the terminal and delivery of an accepted turn.
-    && !(ds.backgroundTaskCount && ds.backgroundTaskCount > 0)
+    && !hasBackgroundActivity(ds)
     && !authorizationContinuationHolds(ds, now)
     && !hasUnacceptedCliInput(ds)
     && !holdsReclaimForUnsettledTurn(ds, now);

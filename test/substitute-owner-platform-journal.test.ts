@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { personalOwnerDeliveryRequestId, sendSubstituteOwnerFinal, type SubstituteOwnerFinalInput } from '../src/core/substitute-owner-reply.js';
-import { OutputDeliveryJournal, type OutputProviderEffectHooks } from '../src/services/output-delivery-journal.js';
+import { LARK_SEND_AS_USER_RETRY_WINDOW_MS, OutputDeliveryJournal, type OutputProviderEffectHooks } from '../src/services/output-delivery-journal.js';
 import { ownerPlatformMessageUuid } from '../src/core/owner-platform-send.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 
 const EFFECT_OPTIONS = { idempotentProvider: 'lark-send-as-user' as const };
@@ -216,7 +217,7 @@ describe('platform owner idempotent journal recovery', () => {
     vi.useFakeTimers();
     const db = journal(directory());
     const saved = record(db);
-    expect(db.claim(saved.id, 'owner', Date.now(), 120_000)).toBe(true);
+    expect(db.claim(saved.id, 'owner', Date.now(), 2 * LARK_SEND_AS_USER_RETRY_WINDOW_MS)).toBe(true);
     const post = vi.fn().mockResolvedValue({ status: 503, json: { code: 503 } });
     const sender = dispatch(post);
     const invoke = () => db.effect(saved.id, 'owner', 'substitute-owner-final', sender.run, () => {}, EFFECT_OPTIONS);
@@ -225,12 +226,38 @@ describe('platform owner idempotent journal recovery', () => {
       await expect(invoke()).rejects.toMatchObject({ code: 'lark_send_http_503' });
       await expect(invoke()).rejects.toMatchObject({ code: 'lark_send_http_503' });
     } else {
-      await vi.advanceTimersByTimeAsync(61_000);
+      vi.setSystemTime(Date.now() + LARK_SEND_AS_USER_RETRY_WINDOW_MS);
     }
     await expect(invoke()).rejects.toThrow('output_effect_retry_exhausted');
     expect(post).toHaveBeenCalledTimes(budget === 'attempts' ? 3 : 1);
     // Exhaustion is rejected before another grant or provider-side preparation.
     expect(sender.deps.requestGrant).toHaveBeenCalledTimes(budget === 'attempts' ? 3 : 1);
+  });
+
+  it('keeps an unresolved request on record when a repeat never reaches Feishu', async () => {
+    vi.useFakeTimers();
+    const db = journal(directory());
+    const saved = record(db);
+    expect(db.claim(saved.id, 'owner', Date.now(), 2 * LARK_SEND_AS_USER_RETRY_WINDOW_MS)).toBe(true);
+    const post = vi.fn().mockResolvedValue({ status: 503, json: { code: 503 } });
+    const sender = dispatch(post);
+    const invoke = (run: (hooks: OutputProviderEffectHooks) => Promise<{ messageId: string }>) =>
+      db.effect(saved.id, 'owner', 'substitute-owner-final', run, () => {}, EFFECT_OPTIONS);
+    await expect(invoke(sender.run)).rejects.toMatchObject({ code: 'lark_send_http_503' });
+    await expect(invoke(hooks => sender.run({
+      ...hooks,
+      providerRequestStarted: request => {
+        hooks.providerRequestStarted(request);
+        hooks.providerRequestNotDelivered();
+        throw new Error('cancelled before the request');
+      },
+    }))).rejects.toThrow();
+    expect(post).toHaveBeenCalledOnce();
+    // Forgetting the first request would let different content out under a fresh record.
+    await expect(invoke(dispatch(post, { text: 'changed answer' }).run)).rejects.toThrow('output_effect_unknown');
+    vi.setSystemTime(Date.now() + LARK_SEND_AS_USER_RETRY_WINDOW_MS);
+    await expect(invoke(sender.run)).rejects.toThrow('output_effect_retry_exhausted');
+    expect(post).toHaveBeenCalledOnce();
   });
 
   it('does not let a late old-process response overwrite the recovered receipt', async () => {
@@ -264,5 +291,146 @@ describe('platform owner idempotent journal recovery', () => {
     expect(post).toHaveBeenCalledTimes(2);
     expect(recovered.hasDeliveredOwnerMessage('oc_group', 'om_new')).toBe(true);
     expect(recovered.hasDeliveredOwnerMessage('oc_group', 'om_old')).toBe(false);
+  });
+});
+
+describe('personal owner outbox', () => {
+  const target = JSON.stringify(['quote', 'om_source']);
+  const request = { provider: 'lark-send-as-user' as const, providerUuid: 'bm1_' + 'a'.repeat(46), requestFingerprint: 'a'.repeat(64) };
+  let dir: string;
+  let db: OutputDeliveryJournal;
+  const begin = (identity?: typeof request) => db.beginPersonalDelivery('request', 'oc_group', 'final', target, identity);
+  beforeEach(() => {
+    vi.useFakeTimers();
+    dir = mkdtempSync(join(tmpdir(), 'personal-outbox-'));
+    db = new OutputDeliveryJournal(dir, 'cli_target');
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('repeats an unresolved request only with identical bytes', () => {
+    expect(begin(request)).toBe(true);
+    db.uncertainPersonalDelivery('request', 'lark_send_network');
+    expect(() => begin({ ...request, requestFingerprint: 'b'.repeat(64) })).toThrow('output_effect_unknown');
+    expect(() => begin({ ...request, providerUuid: 'bm1_' + 'b'.repeat(46) })).toThrow('output_effect_unknown');
+    expect(() => begin()).toThrow('output_effect_unknown');
+    expect(db.personalDelivery('request')?.state).toBe('uncertain');
+    expect(begin(request)).toBe(true);
+  });
+
+  it('never repeats a request that left no identity', () => {
+    expect(begin()).toBe(true);
+    db.uncertainPersonalDelivery('request', 'interrupted_post');
+    expect(begin(request)).toBe(false);
+    expect(db.personalDeliveryResume('request')).toBe('blocked');
+  });
+
+  it('holds a second sender back while the first may still get its receipt', () => {
+    expect(begin(request)).toBe(true);
+    // Direct senders give a request 10 seconds.
+    vi.setSystemTime(Date.now() + 10_000);
+    expect(begin(request)).toBe(false);
+    expect(db.personalDeliveryResume('request')).toBe('in_flight');
+    db.confirmPersonalDelivery('request', 'om_answer');
+    expect(begin(request)).toBe(false);
+  });
+
+  it('accepts the same receipt again, but never another message', () => {
+    expect(begin(request)).toBe(true);
+    db.confirmPersonalDelivery('request', 'om_answer', 'om_open_answer');
+    db.confirmPersonalDelivery('request', 'om_answer');
+    expect(() => db.confirmPersonalDelivery('request', 'om_other')).toThrow('personal_delivery_receipt_conflict');
+    expect(db.personalDelivery('request')).toMatchObject({ state: 'delivered', messageId: 'om_answer', openMessageId: 'om_open_answer' });
+  });
+
+  it('retains native thread evidence when legacy dual journals both have the receipt', async () => {
+    expect(begin(request)).toBe(true);
+    db.confirmPersonalDelivery('request', 'om_answer', 'om_open_answer');
+    const saved = db.accept(outputSnapshot('cli_target', {
+      type: 'final_output', sessionId: 'session-platform', turnId: 'om_turn',
+      lastUuid: 'dual-receipt', content: 'answer',
+    }), { kind: 'im', context: {} as any, chatId: 'oc_group', chatType: 'group' });
+    expect(db.claim(saved.id, 'owner')).toBe(true);
+    await db.effect(saved.id, 'owner', 'substitute-owner-final', async hooks => {
+      hooks.beforeProviderEffect();
+      hooks.providerRequestStarted(request);
+      return { messageId: 'om_answer', openMessageId: 'om_open_answer', threadId: 'omt_answer', nativeP2pEpoch: 0 };
+    }, () => {}, EFFECT_OPTIONS);
+    expect(db.deliveredOwnerFinal([saved.id], 'request')).toEqual({
+      messageId: 'om_answer', openMessageId: 'om_open_answer', threadId: 'omt_answer', nativeP2pEpoch: 0,
+    });
+  });
+
+  it('ends repeating before Feishu forgets the first request after an hour', () => {
+    expect(begin(request)).toBe(true);
+    db.uncertainPersonalDelivery('request', 'lark_send_network');
+    // The repeat itself may take a while to arrive.
+    vi.setSystemTime(Date.now() + 60 * 60_000 - 30_000);
+    expect(begin(request)).toBe(false);
+  });
+
+  it('a clock stepped back behind the first request ends repeating', () => {
+    expect(begin(request)).toBe(true);
+    db.uncertainPersonalDelivery('request', 'lark_send_network');
+    vi.setSystemTime(Date.now() - 30 * 60_000);
+    expect(db.personalDeliveryResume('request')).toBe('blocked');
+    expect(begin(request)).toBe(false);
+  });
+
+  it('a clock stepped back behind a repeat does not pass its sender off as still waiting', () => {
+    expect(begin(request)).toBe(true);
+    db.uncertainPersonalDelivery('request', 'lark_send_network');
+    vi.setSystemTime(Date.now() + 10 * 60_000);
+    expect(begin(request)).toBe(true);
+    vi.setSystemTime(Date.now() - 5 * 60_000);
+    expect(db.personalDeliveryResume('request')).toBe('retry');
+  });
+
+  it.each([{ attempts: 0 }, { firstAttemptAt: -1 }, { firstAttemptAt: 'yesterday' }])(
+    'a damaged request record (%o) cannot justify a repeat', damage => {
+      expect(begin(request)).toBe(true);
+      db.uncertainPersonalDelivery('request', 'lark_send_network');
+      const raw = openDatabaseSyncOrThrow(db.filename);
+      raw.prepare('UPDATE personal_delivery_attempts SET value=?').run(
+        JSON.stringify({ ...request, attempts: 1, firstAttemptAt: Date.now(), ...damage }));
+      raw.close();
+      expect(db.personalDeliveryResume('request')).toBe('blocked');
+      expect(begin(request)).toBe(false);
+    });
+
+  it('a cancelled repeat neither erases the first request nor extends its window', () => {
+    expect(begin(request)).toBe(true);
+    db.uncertainPersonalDelivery('request', 'lark_send_network');
+    for (let i = 0; i < 5; i++) {
+      expect(begin(request)).toBe(true);
+      expect(db.cancelPersonalDelivery('request')).toBe(true);
+      expect(db.personalDelivery('request')?.state).toBe('uncertain');
+    }
+    expect(() => begin({ ...request, requestFingerprint: 'b'.repeat(64) })).toThrow('output_effect_unknown');
+    vi.setSystemTime(Date.now() + LARK_SEND_AS_USER_RETRY_WINDOW_MS);
+    expect(begin(request)).toBe(false);
+  });
+
+  it('forgets a first request that was cancelled before it left', () => {
+    expect(begin(request)).toBe(true);
+    expect(db.cancelPersonalDelivery('request')).toBe(true);
+    expect(db.personalDelivery('request')).toBeUndefined();
+    expect(begin({ ...request, requestFingerprint: 'b'.repeat(64) })).toBe(true);
+  });
+
+  it('bounds repeats across reopened journals', () => {
+    let sent = 0;
+    while (begin(request)) {
+      sent++;
+      db.uncertainPersonalDelivery('request', 'lark_send_network');
+      db.close();
+      db = new OutputDeliveryJournal(dir, 'cli_target');
+      if (sent > 20) break;
+    }
+    expect(sent).toBeGreaterThan(1);
+    expect(sent).toBeLessThan(10);
   });
 });

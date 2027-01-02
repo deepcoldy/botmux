@@ -9,6 +9,18 @@
 export const REPLY_CARD_FOOTER_ELEMENT_ID = 'botmux_reply_footer';
 export const REPLY_CARD_FOOTER_MARKER = '\u2063\u2063\u2063\u2063';
 
+/** Reading a card back from Feishu drops the footer's small `text_size` and
+ * takes the recipients out of its grey font, so a card redrawn from that copy
+ * shows a large black signature. Put both back, on a signed footer only. */
+export function restoreReplyFooterStyle(element: unknown): void {
+  const footer = element as { tag?: unknown; element_id?: unknown; text_size?: unknown; content?: unknown } | null | undefined;
+  if (footer?.element_id !== REPLY_CARD_FOOTER_ELEMENT_ID || footer.tag !== 'markdown' || footer.text_size !== undefined
+    || typeof footer.content !== 'string' || !footer.content.includes(REPLY_CARD_FOOTER_MARKER)) return;
+  footer.text_size = 'notation';
+  const text = footer.content.replace(/<font color=(['"])grey\1>([\s\S]*?)<\/font>/g, '$2');
+  if (!/<\/?font\b/.test(text)) footer.content = `<font color='grey'>${text}</font>`;
+}
+
 /** The「工作流 ›」sidebar entry button a workflow task card carries at the
  * right end of its signature row (design 2026-11-03 §11). It is navigation
  * chrome like the footer: the parser drops it, so a navigation link never

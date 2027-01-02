@@ -5,7 +5,7 @@ import {
   buildOverloadAlertCard,
   buildOverloadRecoveredCard,
   buildOverloadExpiredCard,
-  buildOverloadBrowserFailureCard,
+  withOverloadResult,
   initialOverloadCardState,
   computeOverloadThresholds,
   isValidEnterLoadRatio,
@@ -38,6 +38,9 @@ function thresholds(overrides: Partial<OverloadThresholds> = {}): OverloadThresh
 function healthy(overrides: Partial<HostReading> = {}): HostReading {
   return { load15: 3, memTotalBytes: 16 * GB, memFreeBytes: 12 * GB, ...overrides };
 }
+
+const failureCard = (st: OverloadCardState, target: string, detail: string, host?: string): string =>
+  buildOverloadAlertCard(withOverloadResult(st, { key: 'k', status: 'failed', target, detail }), host);
 
 describe('evaluateOverload — wall-clock rollback and non-finite timestamp resilience', () => {
   it('fails open on backward clock jump on healthy→overloaded edge and resets future anchor', () => {
@@ -380,7 +383,7 @@ describe('overload card bounding, deduplication, and payload budget', () => {
     expect(parsedState.browsers.length).toBe(restartBtns.length);
 
     // The failure card appends an extra note; it must stay within budget too.
-    const failJson = buildOverloadBrowserFailureCard(st, cjkLabel, '失败'.repeat(200), '主'.repeat(80));
+    const failJson = failureCard(st, cjkLabel, '失败'.repeat(200), '主'.repeat(80));
     expect(requestBytes(failJson)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
   });
 
@@ -403,7 +406,7 @@ describe('overload card bounding, deduplication, and payload budget', () => {
     const parsed = JSON.parse(cleanBtn.value.st);
     expect(parsed.browsers.length).toBe(restartBtns.length);
 
-    const failJson = buildOverloadBrowserFailureCard(st, '中'.repeat(16), '重启失败'.repeat(40));
+    const failJson = failureCard(st, '中'.repeat(16), '重启失败'.repeat(40));
     expect(requestBytes(failJson)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
   });
 
@@ -476,7 +479,7 @@ describe('card/text exception isolation, prototype safety, and Lark Markdown esc
     };
     const text = formatOverloadAlert(action);
     expect(text).not.toContain('native code');
-    expect(text).toContain('触发维度：CPU 负载');
+    expect(text.match(/触发维度：(.*)/)?.[1]).toMatch(/^系统负载[^+]*$/);
 
     const st = {
       nonce: 'n-proto',
@@ -514,7 +517,7 @@ describe('card/text exception isolation, prototype safety, and Lark Markdown esc
     const cardJson = buildOverloadAlertCard(corrupted);
     expect(cardJson).not.toContain('NaN');
     expect(cardJson).not.toContain('nullM');
-    expect(cardJson).toContain('load15 0.0 / 0 核 = 每核 0.00');
+    expect(cardJson).toContain('load15 0.0（0 核，每核 0.00）');
     expect(cardJson).toContain('内存已用 0%');
 
     const badAction = {
@@ -550,10 +553,9 @@ describe('card/text exception isolation, prototype safety, and Lark Markdown esc
     expect(memDiv.text.content).not.toContain('</at>');
     expect(memDiv.text.content).not.toContain('[click](https://evil.test)');
 
-    const failJson = buildOverloadBrowserFailureCard(st, payload, payload);
+    const failJson = failureCard(st, payload, payload);
     const failCard = JSON.parse(failJson);
-    const failNote = failCard.elements[failCard.elements.length - 1];
-    const failContent = String(failNote.elements[0].content);
+    const failContent = String(failCard.elements.find((e: any) => String(e.text?.content).startsWith('⚠️')).text.content);
     expect(failContent).not.toContain('<at');
     expect(failContent).not.toContain('</at>');
     expect(failContent).not.toContain('[click](https://evil.test)');

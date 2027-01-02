@@ -118,6 +118,18 @@ describe.each([sweepIdleWorkers, sweepIdleWorkersAsync])('terminal viewers and t
     ]);
   });
 
+  it('retains an idle worker with a zero-count Monitor hold and reclaims after the frame clears', async () => {
+    const held = ds('held', 'tmux', now - 120_000);
+    held.idleSinceAt = now - 120_000;
+    held.lastScreenCotHoldForBackground = true;
+    const sessions = new Map([['h', held]]);
+    expect(await sweep(sessions, { maxLiveWorkers: 1, idleTtlMs: 60_000, now })).toEqual([]);
+    held.lastScreenCotHoldForBackground = false;
+    expect(await sweep(sessions, { maxLiveWorkers: 1, idleTtlMs: 60_000, now })).toEqual([
+      { sessionId: 'held', reason: 'idle_ttl' },
+    ]);
+  });
+
   it('reclaims abandoned handshakes and replacement workers without inheriting old sockets', async () => {
     const abandoned = ds('abandoned', 'tmux', now - 80_000);
     const replaced = ds('replaced', 'tmux', now - 60_000);
@@ -349,6 +361,7 @@ describe('maintenance idle suspension', () => {
     ['agent attention', (d: any) => { d.agentAttention = { kind: 'decision', reason: 'pick', at: now }; }],
     ['usage limit', (d: any) => { d.usageLimit = { kind: 'rate_limited' }; }],
     ['background tasks still running', (d: any) => { d.backgroundTaskCount = 2; }],
+    ['zero-count bounded Monitor hold', (d: any) => { d.lastScreenCotHoldForBackground = true; }],
     ['final output delivery', (d: any) => { d.finalOutputDeliveriesInFlight = new Set([Promise.resolve()]); }],
     ['queued suspend reason', (d: any) => { d.pendingSuspendReason = 'manual_suspend'; }],
     ['queued suspend generation', (d: any) => { d.pendingSuspendGeneration = 0; }],
@@ -1123,6 +1136,7 @@ describe('live-worker cap for rate-limited Codex HTTP sessions', () => {
 
   it.each([
     ['background task', (session: any) => { session.backgroundTaskCount = 1; }],
+    ['zero-count Monitor hold', (session: any) => { session.lastScreenCotHoldForBackground = true; }],
     ['in-flight reply', (session: any) => { session.finalOutputDeliveriesInFlight = new Set([Promise.resolve()]); }],
     ['accepted input', (session: any) => { session.acceptedInputOverflow = true; }],
     ['queued input', (session: any) => { session.pendingRawInput = 'next prompt'; }],

@@ -68,6 +68,62 @@ describe('durable output owner', () => {
     expect(store.freezeTransport(snapshot.intentId, next.claim!, { ...body, content: 'different after restart' }, now + 10_001)).toEqual(body);
   });
 
+  it('retains the first outbound verdict across a database reopen', () => {
+    const path = root(); const now = Date.now();
+    const first = open(path);
+    first.accept(snapshot, target, 'ou_actor', now);
+    const claimed = first.claim(snapshot.intentId, now, 10_000)!;
+    const denied = { content: 'withheld notice', msgType: 'blocked', providerUuid: '' };
+    expect(first.freezeOutboundCheck(snapshot.intentId, claimed.claim!, denied, now)).toEqual(denied);
+    first.close();
+
+    const next = open(path);
+    const replay = next.claim(snapshot.intentId, now + 10_001)!;
+    expect(next.readOutboundCheck(snapshot.intentId)).toEqual(denied);
+    expect(next.freezeOutboundCheck(snapshot.intentId, replay.claim!, {
+      content: 'changed after restart', msgType: 'allowed', providerUuid: '',
+    }, now + 10_001)).toEqual(denied);
+  });
+
+  it('upgrades an unchecked transport only before a provider effect, then freezes the checked bytes', () => {
+    const store = open(root()); const now = Date.now();
+    store.accept(snapshot, target, 'ou_actor', now);
+    const first = store.claim(snapshot.intentId, now, 10_000)!;
+    const unchecked = { content: 'original card', msgType: 'interactive', providerUuid: 'stable_uuid' };
+    expect(store.freezeTransport(snapshot.intentId, first.claim!, unchecked, now)).toEqual(unchecked);
+    const checked = { ...unchecked, content: 'checked card', outboundChecked: true };
+    expect(store.freezeTransport(snapshot.intentId, first.claim!, checked, now)).toEqual(checked);
+    expect(store.freezeTransport(snapshot.intentId, first.claim!, { ...checked, content: 'later checked edit' }, now)).toEqual(checked);
+  });
+
+  it('fails closed instead of replacing an unchecked transport after a provider attempt', () => {
+    const store = open(root()); const now = Date.now();
+    store.accept(snapshot, target, 'ou_actor', now);
+    const claimed = store.claim(snapshot.intentId, now, 10_000)!;
+    const unchecked = { content: 'possibly sent original', msgType: 'interactive', providerUuid: 'stable_uuid' };
+    store.freezeTransport(snapshot.intentId, claimed.claim!, unchecked, now);
+    store.attempting(snapshot.intentId, claimed.claim!, now);
+    expect(() => store.freezeTransport(snapshot.intentId, claimed.claim!, {
+      ...unchecked, content: 'checked replacement', outboundChecked: true,
+    }, now + 1)).toThrow('gate_conflict');
+    expect(store.read(snapshot.intentId)?.transport).toEqual(unchecked);
+  });
+
+  it('preserves checked provenance through deterministic transport fallbacks', () => {
+    const store = open(root()); const now = Date.now();
+    store.accept(snapshot, target, 'ou_actor', now);
+    const claimed = store.claim(snapshot.intentId, now, 10_000)!;
+    store.freezeTransport(snapshot.intentId, claimed.claim!, {
+      content: 'checked card', msgType: 'interactive', providerUuid: 'stable_uuid', outboundChecked: true,
+    }, now);
+    store.replaceRejectedTransport(snapshot.intentId, claimed.claim!, {
+      content: 'checked plain text', msgType: 'text', providerUuid: 'fallback_uuid',
+    }, ['interactive'], now + 1);
+    expect(store.read(snapshot.intentId)?.transport).toEqual({
+      content: 'checked plain text', msgType: 'text', providerUuid: 'fallback_uuid', outboundChecked: true,
+    });
+  });
+
   it('does not transmit after a pre-effect cancellation', async () => {
     const store = open(root()); store.accept(snapshot, target, 'ou_actor');
     const deliver = vi.fn();

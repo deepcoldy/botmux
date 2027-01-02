@@ -97,8 +97,8 @@ import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 
 function writeSessionState(
-  event: { reason?: string } | undefined,
-  ctx?: { sessionManager?: {
+  event: { reason?: string; model?: { id?: string } } | undefined,
+  ctx?: { model?: { id?: string }; sessionManager?: {
     getSessionId?: () => string | undefined;
     getSessionFile?: () => string | undefined;
   } },
@@ -115,6 +115,9 @@ function writeSessionState(
     }
     if (!sessionId || typeof sessionId !== 'string') return;
     const reason = typeof event?.reason === 'string' && event.reason ? event.reason : undefined;
+    const selectedModel = ctx?.model ?? event?.model;
+    const runtimeModel = typeof selectedModel?.id === 'string' && selectedModel.id.trim()
+      && selectedModel.id.trim() !== '<synthetic>' ? selectedModel.id.trim() : undefined;
     // Captured before our declaration marker and before any later user turn:
     // an exact resumed-history boundary for a worker that attaches late.
     let sessionFileOffset: number | undefined;
@@ -125,6 +128,7 @@ function writeSessionState(
       sessionId,
       ...(typeof sessionFile === 'string' && sessionFile ? { sessionFile } : {}),
       ...(sessionFileOffset !== undefined ? { sessionFileOffset } : {}),
+      ...(runtimeModel ? { runtimeModel } : {}),
       ...(reason ? { reason } : {}),
       updatedAtMs: Date.now(),
     });
@@ -189,6 +193,7 @@ interface PiSessionEntryLike {
 }
 
 interface PiSessionContextLike {
+  model?: { id?: string };
   sessionManager?: {
     getSessionId?: () => string | undefined;
     getSessionFile?: () => string | undefined;
@@ -203,6 +208,8 @@ interface PiTurnBoundaryExtensionApi {
     ctx?: PiSessionContextLike,
   ) => void): void;
   setThinkingLevel?(level: string): void;
+  on(event: 'model_select', handler: (event: { source?: string; model?: { id?: string } }, ctx?: PiSessionContextLike) => void): void;
+  on(event: 'session_tree', handler: (event: unknown, ctx?: PiSessionContextLike) => void): void;
   on(event: 'agent_end', handler: (event: unknown, ctx?: PiSessionContextLike) => void): void;
   on(event: 'agent_settled', handler: (event: unknown, ctx?: PiSessionContextLike) => void): void;
   on(event: 'before_agent_start', handler: (event: PiBeforeAgentStartEvent | undefined) => { systemPrompt?: string | string[] } | void | Promise<{ systemPrompt?: string | string[] } | void>): void;
@@ -356,6 +363,17 @@ export default function registerBotmuxTurnBoundaryExtension(pi: PiTurnBoundaryEx
     } catch { /* see the agent_settled handler */ }
     entryBaseline = snapshotEntryBaseline(ctx);
   });
+
+  try {
+    pi.on('model_select', (event, ctx) => {
+      writeSessionState({ ...event, reason: event?.source === 'restore' ? 'model-restore' : 'model-select' }, ctx);
+    });
+  } catch { /* Older Pi without model_select keeps session_start behavior. */ }
+  try {
+    pi.on('session_tree', (event, ctx) => {
+      writeSessionState({ ...(event && typeof event === 'object' ? event : {}), reason: 'tree' }, ctx);
+    });
+  } catch { /* Older Pi without session_tree keeps session_start behavior. */ }
 
   pi.on('agent_end', (event, ctx) => {
     const stopReason = lastAssistantStopReason(event);

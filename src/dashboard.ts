@@ -479,7 +479,7 @@ import {
   enrichPacksForDashboard,
   sanitizeSkillForDashboard,
 } from './dashboard/skill-pack-response.js';
-import { effectiveDefaultWorkingDir, getBot, getLoadedConfigPath, loadBotConfigs, loadBotConfigsCached, parseBotConfigsFromText, type BotConfig, type SubstituteTarget, type VcMeetingAgentConfig } from './bot-registry.js';
+import { BotConfigNotFoundError, effectiveDefaultWorkingDir, getBot, getLoadedConfigPath, loadBotConfigs, loadBotConfigsCached, parseBotConfigsFromText, readBotConfigSnapshot as readBotDefaultsConfigSnapshot, type BotConfigSnapshot as BotDefaultsConfigSnapshot, type BotConfig, type SubstituteTarget, type VcMeetingAgentConfig } from './bot-registry.js';
 import { peekDeploymentIdentity } from './services/deployment-identity.js';
 import { botPersonalSubstituteOwnerTarget, deploymentPersonalSubstituteOwnerTarget } from './dashboard/personal-substitute-owner-defaults.js';
 import { findRetiredCliBots, retiredCli } from './adapters/cli/retired-cli.js';
@@ -3887,7 +3887,11 @@ async function listDashboardPluginsPayload(): Promise<Record<string, unknown>> {
   const globalSet = new Set(globalPlugins);
   const pinnedSet = new Set(normalizePluginIdList(readGlobalConfig().dashboard?.pinnedPlugins) ?? []);
   let botConfigs: BotConfig[] = [];
-  try { botConfigs = loadBotConfigs(); } catch { /* setup can render before bots.json exists */ }
+  try { botConfigs = loadBotConfigs(); } catch (error) {
+    // Only an absent config is an empty fleet during setup. Truncated,
+    // unreadable or invalid content must stay visible as an API failure.
+    if (!(error instanceof BotConfigNotFoundError)) throw error;
+  }
   const nameOf = dashboardBotNameLookup(botConfigs);
   const bots = botConfigs.map((bot, index) => {
     return {
@@ -3896,7 +3900,9 @@ async function listDashboardPluginsPayload(): Promise<Record<string, unknown>> {
       plugins: resolveEffectivePluginIds(bot, { plugins: globalPlugins }),
     };
   });
-  const gatewayAdapters = [...new Map(botConfigs.map(bot => {
+  // Disabled retired rows survive the loader as raw-slot placeholders. Keep
+  // them in the Bot list, but never construct their removed adapters.
+  const gatewayAdapters = [...new Map(botConfigs.filter(bot => !retiredCli(bot.cliId)).map(bot => {
     const adapter = createCliAdapterSync(bot.cliId, bot.cliPathOverride);
     return [adapter.id, inspectGatewayEntry(adapter)] as const;
   })).values()];
@@ -4360,7 +4366,7 @@ function configuredBotAgentFields(configs?: readonly BotConfig[]): Map<string, C
 }
 
 type QuotaFallbackStartupBlock = { reason: 'quota_fallback_cycle'; cycle: string[] };
-type RetiredCliStartupBlock = { reason: 'retired_cli'; cliId: string; replacement: string };
+type RetiredCliStartupBlock = { reason: 'retired_cli'; cliId: string; label: string; replacement?: string };
 
 /** File-backed Bot Defaults rows keep recovery possible when a daemon was
  * deliberately skipped during startup. The dashboard itself is online, so it
@@ -4368,12 +4374,11 @@ type RetiredCliStartupBlock = { reason: 'retired_cli'; cliId: string; replacemen
  * the unavailable daemon to proxy its own configuration. */
 async function configuredBotDefaultsRecoveryRows(
   onlineAppIds: ReadonlySet<string>,
-  snapshot: { configs: readonly BotConfig[]; raw: any[] } | undefined,
+  snapshot: BotDefaultsConfigSnapshot,
   audience: { hostOwner: boolean },
 ): Promise<any[]> {
   try {
-    const configs = snapshot?.configs ?? loadBotConfigs();
-    const raw = snapshot?.raw ?? await readRawConfig(requireConfigPath());
+    const { configs, raw, botIndexByConfig } = snapshot;
     const rawByAppId = new Map(raw.map(entry => [String(entry?.larkAppId ?? ''), entry]));
     const cycles = findQuotaFallbackCycles(raw);
     const blockByAppId = new Map<string, QuotaFallbackStartupBlock>();
@@ -4384,25 +4389,36 @@ async function configuredBotDefaultsRecoveryRows(
     }
     const persistedNames = readPersistedBotNameMap(config.session.dataDir);
     const nameOf = dashboardBotNameLookup(configs);
-    // The loader leaves rows on a removed CLI (gemini) out of `configs`; show
-    // them anyway so the owner sees why the Bot is down. They are parsed as
-    // the replacement CLI only to fill the row, then carry their real cliId.
+    // The loader leaves rows on a removed CLI out of `configs`; show them
+    // anyway so the owner sees why the Bot is down. Parse through a supported
+    // placeholder only to fill the row, then restore the real retired cliId.
+    // A CLI without a direct successor must not invent a replacement in the
+    // recovery payload: the placeholder is never exposed or applied.
     const retiredRows: Array<{ bot: BotConfig; botIndex: number; block: RetiredCliStartupBlock }> = [];
     for (const retired of findRetiredCliBots(raw)) {
       const entry = raw[retired.index];
-      const replacement = retiredCli(retired.cliId)!.replacement;
+      const metadata = retiredCli(retired.cliId)!;
+      const replacement = metadata.replacement;
       try {
-        const [parsed] = parseBotConfigsFromText(JSON.stringify([{ ...entry, cliId: replacement }]));
+        const placeholderCliId = replacement ?? 'claude-code';
+        const [parsed] = parseBotConfigsFromText(JSON.stringify([{ ...entry, cliId: placeholderCliId }]));
         if (!parsed) continue;
         retiredRows.push({
           bot: { ...parsed, cliId: retired.cliId as CliId },
           botIndex: retired.index,
-          block: { reason: 'retired_cli', cliId: retired.cliId, replacement },
+          block: {
+            reason: 'retired_cli', cliId: retired.cliId, label: metadata.label,
+            ...(replacement ? { replacement } : {}),
+          },
         });
       } catch { /* a row that is invalid besides its cliId stays hidden, as before */ }
     }
     return [
-      ...configs.map((bot, botIndex) => ({ bot, botIndex, block: blockByAppId.get(bot.larkAppId) as QuotaFallbackStartupBlock | RetiredCliStartupBlock | undefined })),
+      ...configs.map(bot => {
+        const botIndex = botIndexByConfig.get(bot);
+        if (botIndex === undefined) throw new Error('Parsed Bot is missing its raw config index');
+        return { bot, botIndex, block: blockByAppId.get(bot.larkAppId) as QuotaFallbackStartupBlock | RetiredCliStartupBlock | undefined };
+      }),
       ...retiredRows,
     ]
       .filter(({ bot }) => !onlineAppIds.has(bot.larkAppId))
@@ -10271,10 +10287,20 @@ const server = createServer(async (req, res) => {
     // 各配置项的写入走 PUT /api/bots/:appId/<field>，逐项代理到该 bot 的 daemon
 
     if (req.method === 'GET' && url.pathname === '/api/bots') {
-      let configs: readonly BotConfig[] = [];
-      try { configs = loadBotConfigsCached(); } catch { /* registry-only roster remains available */ }
-      let rawConfigs: any[] | undefined;
-      try { rawConfigs = await readRawConfig(requireConfigPath()); } catch { /* recovery rows degrade independently */ }
+      let snapshot: BotDefaultsConfigSnapshot;
+      try {
+        snapshot = readBotDefaultsConfigSnapshot();
+      } catch (error) {
+        // Only the registry's proven-absent classification is an empty fleet.
+        // Pinned-missing, unreadable, half-written or invalid files stay visible.
+        if (error instanceof BotConfigNotFoundError) {
+          snapshot = { configs: [], raw: [], botIndexByConfig: new Map() };
+        } else {
+          return jsonRes(res, 500, { ok: false, error: 'bot_config_unavailable' });
+        }
+      }
+      const configs = snapshot.configs;
+      const rawConfigs = snapshot.raw;
       const agentFields = configuredBotAgentFields(configs);
       // brand 是 bots.json 的 per-bot 字段（DaemonRegistry 心跳态不带它），
       // 从同一份配置快照按 appId 补进每个 descriptor, 供前端派生飞书后台深链 host;
@@ -10331,7 +10357,7 @@ const server = createServer(async (req, res) => {
       }));
       const recoveryRows = await configuredBotDefaultsRecoveryRows(
         new Set(onlineBots.map(bot => bot.larkAppId)),
-        rawConfigs ? { configs, raw: rawConfigs } : undefined,
+        snapshot,
         { hostOwner: legacyAuthed },
       );
       const out = [...onlineOut, ...recoveryRows]

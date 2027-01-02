@@ -5,10 +5,12 @@ import {
   applyFootprints,
   createSampleBudget,
   hostCpuTicks,
+  parseDarwinStartToken,
   parsePsBirthStamps,
   parsePsCpuTime,
   parsePsLine,
   parsePsTable,
+  parsePsTopTable,
   parseSwapusage,
   parseTopFootprints,
   parseTopMemBytes,
@@ -23,6 +25,36 @@ import { readProcessStartIdentity } from '../src/core/session-marker.js';
 const onDarwin = process.platform === 'darwin';
 
 describe('darwin resource parsers', () => {
+  it('parses the overload Top table, including paths with spaces and padded dates', () => {
+    const raw = [
+      '  501     1   501 2048000 187.4 R+   Tue Jul  1 22:59:26 2026 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '  777   501     0    1024   0,3 Us   Tue Jul 21 02:59:26 2026 /usr/sbin/mds',
+      'ps: warning',
+    ].join('\n');
+    expect(parsePsTopTable(raw)).toEqual([
+      { pid: 501, ppid: 1, uid: 501, rssBytes: 2048000 * 1024, cpuPct: 187.4, state: 'R', lstart: 'Tue Jul 1 22:59:26 2026',
+        executable: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' },
+      // macOS `U` is Linux `D`.
+      { pid: 777, ppid: 501, uid: 0, rssBytes: 1024 * 1024, cpuPct: 0.3, state: 'D', lstart: 'Tue Jul 21 02:59:26 2026',
+        executable: '/usr/sbin/mds' },
+    ]);
+  });
+
+  it('normalizes only a complete ps lstart birth token', () => {
+    expect(parseDarwinStartToken('  Tue Jul  1 22:59:26 2026\n')).toBe('Tue Jul 1 22:59:26 2026');
+    expect(parseDarwinStartToken('Tue Jul 1 22:59:26 2026 trailing')).toBeUndefined();
+    expect(parseDarwinStartToken('not-a-birth-token')).toBeUndefined();
+  });
+
+  it('never takes a name from a title that a macOS program wrote over its argv[0]', () => {
+    const executable = (comm: string) =>
+      parsePsTopTable(`5 1 0 1 0.0 S Tue Jul 21 02:59:26 2026 ${comm}`)[0].executable;
+    expect(executable('npm exec deploy --token=abc/SecretTail')).toBe('npm');
+    expect(executable('/opt/bin/node /srv/SecretTail')).toBe('/opt/bin/node');
+    expect(executable('/Applications/My App.app/Contents/MacOS/My App --key=abc/SecretTail'))
+      .toBe('/Applications/My App.app/Contents/MacOS/My App');
+  });
+
   it('converts os.cpus() millisecond times into centisecond ticks summed across cores', () => {
     const times = { user: 1_000, nice: 0, sys: 500, idle: 8_000, irq: 0 };
     const cpuList = [{ times }, { times }] as unknown as ReturnType<typeof import('node:os').cpus>;

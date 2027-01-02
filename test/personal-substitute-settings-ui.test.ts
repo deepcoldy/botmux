@@ -1342,6 +1342,27 @@ describe('PersonalSubstituteSettingsEditor', () => {
     });
   });
 
+  it.each([
+    { label: 'native groups on the default inbound', patch: {}, locked: false },
+    { label: 'native groups beside the plugin', patch: { inboundTransport: 'auto' }, locked: false },
+    { label: 'plugin-only groups', patch: { inboundTransport: 'plugin' }, locked: true },
+  ])('lets the mention switch follow the saved choice: $label', async ({ patch, locked }) => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => String(url).includes('platform-status')
+      ? platformResponse() : bridgeResponse([])));
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true, targetBotAppId: 'cli_self', transport: 'platform', enableGroup: true,
+      groupTriggerPrefixes: ['/bot'], groupRequirePrefix: false, requireMention: false,
+      targets: [{ openId: 'ou_owner', unionId: 'on_owner' }], ...patch,
+    }));
+    const mention = () => renderer.root.findByProps({ 'data-action': 'personal-substitute-require-mention' });
+    expect(mention().props).toMatchObject({ disabled: locked, checked: locked });
+    if (locked) return;
+    act(() => mention().props.onChange({ currentTarget: { checked: true } }));
+    expect(mention().props.checked).toBe(true);
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
+    expect(onSave.mock.calls.at(-1)![0]).toMatchObject({ requireMention: true });
+  });
+
   it('requires a fixed echo marker for bare plugin DMs in both the editor and strict configuration', async () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => String(url).includes('platform-status')
       ? platformResponse() : bridgeResponse([])));

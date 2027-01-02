@@ -54,8 +54,6 @@ import {
 import { createMtrAdapter, mtrSessionIdForBotmuxSession } from '../src/adapters/cli/mtr.js';
 import { GOAL_ENV } from '../src/workflows/v3/contract.js';
 import { createHermesAdapter } from '../src/adapters/cli/hermes.js';
-import { createMiraAdapter } from '../src/adapters/cli/mira.js';
-import { createMirAdapter } from '../src/adapters/cli/mir.js';
 import { createTraexAdapter, traexNativeSubagentHookConfig } from '../src/adapters/cli/traex.js';
 import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializePiTurnBoundaryExtension, piBotmuxHomeDir, canonicalSessionDataDir, effectiveProcessUid, ownerIsTrusted, extractAllPiExtensionArgvPaths, classifyVerifiedExtensionDir, resolveVerifiedPiExtensionRoots, isDaemonOwnedInitialPromptExtension, piTurnBoundaryExtensionFileName, PI_PLUGIN_DIR, PI_BUILTIN_SKILLS_DIR } from '../src/adapters/cli/pi.js';
 import { PI_TURN_BOUNDARY_EXTENSION_SOURCE } from '../src/adapters/cli/pi-turn-boundary-extension-data.js';
@@ -120,7 +118,7 @@ describe('createCliAdapterSync factory', () => {
     if (isRemoteCliId(id) && id !== 'remote-runner') expect(adapter.resolvedBin).toBe('');
     // dsh joins the bundled-Node-runner group (upstream #858): its resolvedBin is
     // the node binary, not the pinned path.
-    else if (id === 'codex-app' || id === 'mira' || id === 'mir' || id === 'dsh' || id === 'dsh-web' || id === 'minimax' || id === 'atomcode' || id === 'qodercli' || id === 'onlyloops' || id === 'linbo' || id === 'arkloop') expect(adapter.resolvedBin).toBe(process.execPath);
+    else if (id === 'codex-app' || id === 'dsh' || id === 'dsh-web' || id === 'minimax' || id === 'atomcode' || id === 'qodercli' || id === 'onlyloops' || id === 'linbo' || id === 'arkloop') expect(adapter.resolvedBin).toBe(process.execPath);
     else expect(adapter.resolvedBin).toBe(`/opt/${id}`);
   });
 });
@@ -134,7 +132,7 @@ describe('createCliAdapterSync factory', () => {
 
 describe('lazy binary resolution', () => {
   // Direct CLI adapters resolve their actual executable lazily. Runner-backed
-  // adapters (codex-app/mira) intentionally use process.execPath and are covered
+  // adapters (codex-app) intentionally use process.execPath and are covered
   // by their own buildArgs tests below.
   const DIRECT_CLI_IDS: CliId[] = ['claude-code', 'seed', 'aiden', 'coco', 'codex', 'cursor', 'genius', 'opencode', 'opencode2', 'mimocode', 'antigravity', 'mtr', 'hermes', 'traex', 'copilot', 'ebsd', 'kimi', 'grok', 'kiro-cli', 'reasonix', 'dsh-tui'];
 
@@ -302,7 +300,7 @@ describe('pi turn-boundary extension: queued input marker', () => {
         },
         appendEntry: vi.fn(),
       } as any);
-      expect(Object.keys(handlers).sort()).toEqual(['agent_end', 'agent_settled', 'before_agent_start', 'session_start']);
+      expect(Object.keys(handlers).sort()).toEqual(['agent_end', 'agent_settled', 'before_agent_start', 'model_select', 'session_start', 'session_tree']);
     });
   }
 });
@@ -1542,30 +1540,6 @@ describe('codex-app buildArgs', () => {
   });
 });
 
-describe('mira buildArgs', () => {
-  const adapter = createMiraAdapter();
-
-  it('spawns the node runner', () => {
-    const args = adapter.buildArgs({ sessionId: 'sess-mira', resume: false, model: 'kimi-k2.5' });
-    expect(adapter.resolvedBin).toBe(process.execPath);
-    expect(args[0]).toMatch(/mira-runner\.js$/);
-    expect(args).toContain('--session-id');
-    expect(args).toContain('sess-mira');
-    expect(args).not.toContain('--model');
-    expect(args).not.toContain('kimi-k2.5');
-  });
-
-  it('resumes with the persisted Mira session id', () => {
-    const args = adapter.buildArgs({
-      sessionId: 'sess-mira',
-      resume: true,
-      resumeSessionId: 'mira-session-123',
-    });
-    expect(args).toContain('--mira-session-id');
-    expect(args).toContain('mira-session-123');
-  });
-});
-
 describe('dsh buildArgs (runner model)', () => {
   const adapter = createDshAdapter('/opt/dsh/bin/dsh');
   const originalBridgeFlag = process.env.BOTMUX_DSH_ASK_BRIDGE;
@@ -2082,112 +2056,6 @@ describe('dsh-tui buildArgs (PTY TUI model)', () => {
       sendText: vi.fn(() => { throw new Error('paste failed'); }),
       sendSpecialKeys: vi.fn(() => true),
     } as unknown as PtyHandle, 'boom')).resolves.toEqual({ submitted: false });
-  });
-});
-
-describe('mir buildArgs (runner model)', () => {
-  const adapter = createMirAdapter();
-
-  it('spawns the mir-runner via node with --session-id', () => {
-    const args = adapter.buildArgs({ sessionId: 'sess-mir', resume: false });
-    expect(adapter.resolvedBin).toBe(process.execPath);
-    expect(args[0]).toMatch(/mir-runner\.js$/);
-    expect(args).toContain('--session-id');
-    expect(args).toContain('sess-mir');
-  });
-
-  it('forwards bot identity + locale to the runner', () => {
-    const args = adapter.buildArgs({
-      sessionId: 's', resume: false, botName: 'Mir', botOpenId: 'ou_x', locale: 'zh',
-    });
-    expect(args).toContain('--bot-name');
-    expect(args).toContain('Mir');
-    expect(args).toContain('--bot-open-id');
-    expect(args).toContain('ou_x');
-    expect(args).toContain('--locale');
-    expect(args).toContain('zh');
-    expect(args).not.toContain('--no-transport');
-    expect(adapter.buildArgs({ sessionId: 's', resume: false, noTransport: true })).toContain('--no-transport');
-  });
-
-  it('ignores model (mircli model is a global file, not a flag)', () => {
-    const args = adapter.buildArgs({ sessionId: 's', resume: false, model: 'opus4.6' });
-    expect(args).not.toContain('--model');
-    expect(args).not.toContain('opus4.6');
-  });
-
-  it('passes a cliPathOverride to the runner via --mircli-bin (absolute kept as-is)', () => {
-    const overridden = createMirAdapter('/opt/mircli/bin/mircli');
-    const args = overridden.buildArgs({ sessionId: 's', resume: false });
-    const idx = args.indexOf('--mircli-bin');
-    expect(idx).toBeGreaterThanOrEqual(0);
-    expect(args[idx + 1]).toBe('/opt/mircli/bin/mircli');
-  });
-
-  it('omits --mircli-bin when no cliPathOverride is configured', () => {
-    const args = adapter.buildArgs({ sessionId: 's', resume: false });
-    expect(args).not.toContain('--mircli-bin');
-  });
-
-  it('retains a symlinked mircli entry so --mircli-bin and sandbox exec paths stay identical', () => {
-    // Same defect class as codex-app above and dsh below: mir-runner.ts spawns
-    // `this.mircliBin || MIRCLI_BIN || 'mircli'` verbatim, while the file sandbox
-    // authorizes only dirname(realpath(bin)) (worker.ts `execDirs`) → a raw
-    // symlink path ENOENTs inside the sandbox. PR #4544 keeps the named entry
-    // for spawn + executableLinks topology; grants canonicalize downstream.
-    const root = mkdtempSync(join(tmpdir(), 'mircli-symlink-'));
-    try {
-      const realDir = join(root, 'releases', '2.0.0', 'bin');
-      mkdirSync(realDir, { recursive: true });
-      const realBin = join(realDir, 'mircli');
-      writeFileSync(realBin, '#!/bin/sh\n', { mode: 0o755 });
-      // Two hops, matching how versioned CLIs are usually installed.
-      const midDir = join(root, 'current', 'bin');
-      mkdirSync(midDir, { recursive: true });
-      const midBin = join(midDir, 'mircli');
-      symlinkSync(realBin, midBin);
-      const linkDir = join(root, 'local', 'bin');
-      mkdirSync(linkDir, { recursive: true });
-      const linkBin = join(linkDir, 'mircli');
-      symlinkSync(midBin, linkBin);
-
-      const symlinkAdapter = createMirAdapter(linkBin);
-      const canonicalReal = realpathSync(realBin);
-      expect(linkBin).not.toBe(canonicalReal); // the hazard exists in this fixture
-
-      const args = symlinkAdapter.buildArgs({ sessionId: 's', resume: false });
-      const idx = args.indexOf('--mircli-bin');
-      expect(idx).toBeGreaterThanOrEqual(0);
-      // Entry-retaining contract (PR #4544): the named symlink entry is spawned
-      // and used for link topology; the worker canonicalizes for sandbox grants.
-      expect(args[idx + 1]).toBe(linkBin);
-      expect(realpathSync(linkBin)).toBe(canonicalReal);
-      // The argv and the declared exec entry stay identical.
-      expect(symlinkAdapter.sandboxExtraExecPaths?.()).toEqual([linkBin]);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it('declares no sandbox exec path when there is no cliPathOverride', () => {
-    // Without an override the runner resolves `mircli` from PATH *inside* the
-    // sandbox, which the adapter cannot know here — so it declares nothing rather
-    // than guessing. Documents the remaining gap (tracked as a follow-up): that
-    // PATH entry may not be bind-mounted, and would still ENOENT.
-    expect(adapter.sandboxExtraExecPaths?.()).toEqual([]);
-  });
-
-  it('has no portable copy-paste resume command (mircli owns the session store)', () => {
-    expect(adapter.buildResumeCommand?.({ sessionId: 'sess-mir', cliSessionId: 'conv-abc' })).toBeNull();
-  });
-
-  it('readyPattern matches the runner prompt indicator', () => {
-    expect(adapter.readyPattern?.test('› ')).toBe(true);
-  });
-
-  it('injectsSessionContext (runner injects its own context) + empty systemHints', () => {
-    expect(adapter.injectsSessionContext).toBe(true);
-    expect(adapter.systemHints).toEqual([]);
   });
 });
 
@@ -5465,10 +5333,6 @@ describe('completionPattern', () => {
     expect(createCodexAppAdapter('/bin/codex').completionPattern).toBeUndefined();
   });
 
-  it('mira has no completionPattern', () => {
-    expect(createMiraAdapter().completionPattern).toBeUndefined();
-  });
-
   it('opencode has no completionPattern', () => {
     expect(createOpenCodeAdapter('/bin/opencode').completionPattern).toBeUndefined();
   });
@@ -5967,12 +5831,6 @@ describe('readyPattern', () => {
     expect(adapter.readyPattern!.test('›')).toBe(true);
   });
 
-  it('mira matches runner prompt indicator', () => {
-    const adapter = createMiraAdapter();
-    expect(adapter.readyPattern).toBeDefined();
-    expect(adapter.readyPattern!.test('›')).toBe(true);
-  });
-
   it('aiden has no readyPattern', () => {
     expect(createAidenAdapter('/bin/aiden').readyPattern).toBeUndefined();
   });
@@ -6188,12 +6046,6 @@ describe('systemHints', () => {
     expect(createCodexAppAdapter('/bin/codex').injectsSessionContext).toBe(true);
   });
 
-  it('mira has empty systemHints (runner injects API instructions)', () => {
-    expect(createMiraAdapter().systemHints).toEqual([]);
-    expect(createMiraAdapter().injectsSessionContext).toBe(true);
-    expect(createMiraAdapter().modelChoices).toBeUndefined();
-  });
-
   it('pi has empty systemHints (uses --append-system-prompt instead)', () => {
     expect(createPiAdapter('/bin/pi').systemHints).toEqual([]);
     expect(createPiAdapter('/bin/pi').injectsSessionContext).toBe(true);
@@ -6243,7 +6095,6 @@ describe('id property', () => {
     ['antigravity', () => createAntigravityAdapter('/bin/agy')],
     ['mtr', () => createMtrAdapter('/bin/mtr')],
     ['hermes', () => createHermesAdapter('/bin/hermes')],
-    ['mira', () => createMiraAdapter()],
     ['pi', () => createPiAdapter('/bin/pi')],
     ['copilot', () => createCopilotAdapter('/bin/copilot')],
     ['kiro-cli', () => createKiroCliAdapter('/bin/kiro-cli')],
@@ -6302,10 +6153,6 @@ describe('altScreen property', () => {
 
   it('hermes does not use alt screen', () => {
     expect(createHermesAdapter('/bin/hermes').altScreen).toBe(false);
-  });
-
-  it('mira does not use alt screen', () => {
-    expect(createMiraAdapter().altScreen).toBe(false);
   });
 
   it('pi native TUI uses alt screen', () => {
@@ -6374,11 +6221,6 @@ describe('buildResumeCommand', () => {
   it('codex-app has no copy-paste resume command', () => {
     const a = createCodexAppAdapter('/bin/codex');
     expect(a.buildResumeCommand?.({ sessionId: 'bm-x', cliSessionId: 'thread-1' })).toBeNull();
-  });
-
-  it('mira has no copy-paste resume command', () => {
-    const a = createMiraAdapter();
-    expect(a.buildResumeCommand?.({ sessionId: 'bm-x', cliSessionId: 'mira-session-1' })).toBeNull();
   });
 
   it('opencode emits `opencode -s <cliSessionId>` when known', () => {

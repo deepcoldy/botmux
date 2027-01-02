@@ -65,6 +65,8 @@ export interface UserBridgeInfo {
     id: string;
     name: string;
     avatarUrl?: string;
+    /** Server-derived only when the id shares the session Bot's app namespace. */
+    reactionOpenId?: string;
   };
 }
 
@@ -207,6 +209,8 @@ export interface HistoryMessageItem {
   updated?: boolean;
   updateTime?: number;
   reactions?: HistoryReaction[];
+  /** Completeness of the whole message reaction snapshot, including an empty one. */
+  reactionsComplete?: boolean;
   card?: HistoryCardData;
   children?: HistoryMessageItem[];
   /** Live write-through tail not yet confirmed by a remote page. */

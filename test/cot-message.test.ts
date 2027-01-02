@@ -2520,6 +2520,51 @@ describe('AG-UI event ordering and tool call parent binding', () => {
       vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true } } as any);
     }
   });
+  it('closes the previous segment bubble and opens a fresh bubble when cotSegment advances, then finalizes cleanly', async () => {
+    let createdCount = 0;
+    request.mockImplementation(async (req: any) => {
+      if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
+        createdCount += 1;
+        return { code: 0, data: { cot_id: `cot_seg_${createdCount}`, message_id: `om_cot_seg_${createdCount}` } };
+      }
+      return { code: 0, data: {} };
+    });
+
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([say('seg 0 step 1')]));
+    await flush();
+    expect(createdCount).toBe(1);
+
+    // Advance to segment 1 for the same turn: segment 0 receives RUN_FINISHED and segment 1 creates a new bubble.
+    handleCotThinkingUpdate(ds, { ...upd([say('seg 1 step 1')]), cotSegment: 1 });
+    await flush();
+    await flush();
+    expect(createdCount).toBe(2);
+
+    const putCalls = request.mock.calls
+      .map(([req]: any[]) => req)
+      .filter((req: any) => req.method === 'PUT' && req.url === '/open-apis/im/v1/message_cot');
+    const seg0Finished = putCalls.some((req: any) =>
+      req.data.cot_id === 'cot_seg_1'
+      && req.data.events.some((e: any) => e.event_type === 'RUN_FINISHED'));
+    expect(seg0Finished).toBe(true);
+
+    // Finalizing the turn settles the active segment 1 bubble.
+    expect(finalizeCotMessage(ds, 'om_turn1', 'completed')).toBe(true);
+    await flush();
+    const seg1Finished = request.mock.calls
+      .map(([req]: any[]) => req)
+      .filter((req: any) => req.method === 'PUT' && req.url === '/open-apis/im/v1/message_cot')
+      .some((req: any) =>
+        req.data.cot_id === 'cot_seg_2'
+        && req.data.events.some((e: any) => e.event_type === 'RUN_FINISHED'));
+    expect(seg1Finished).toBe(true);
+
+    // A late update for segment 2 after turn finalization must not spawn a zombie bubble.
+    expect(handleCotThinkingUpdate(ds, { ...upd([say('too late seg 2')]), cotSegment: 2 })).toBe(false);
+    await flush();
+    expect(createdCount).toBe(2);
+  });
 
   it('renders dedicated subagent and swarm labels and task icons', async () => {
     const ds = makeDs();
@@ -2538,7 +2583,6 @@ describe('AG-UI event ordering and tool call parent binding', () => {
     expect(swStart.icon).toBe('task');
     expect(swStart.title).toBe('Swarm 协作 · add billing-auditor');
   });
-
   it('skips CoT creation for non-Lark virtual chatIds such as schedule-private:*', async () => {
     const ds = makeDs({ chatId: 'schedule-private:52c23661' });
     expect(handleCotThinkingUpdate(ds, upd([think('scheduled step')]))).toBe(false);
@@ -2844,6 +2888,86 @@ describe('AG-UI event ordering and tool call parent binding', () => {
     const events = pushedEvents();
     expect(events.some(e => e.type === 'REASONING_MESSAGE_CONTENT')).toBe(false);
     expect(events.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta)).toEqual(['…']);
+  });
+
+  it('renders simplified MCP server/tool titles, friendly i18n labels, toolSummary priority, secret redaction, and prototype-safe names', async () => {
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([
+      {
+        kind: 'tool_call',
+        id: 'mcp-normal',
+        name: 'mcp_dataworks_dataworks_query',
+        args: JSON.stringify({ query: 'SELECT 1' }),
+      },
+      {
+        kind: 'tool_call',
+        id: 'mcp-compact',
+        name: 'mcp_dataworks_dataworks_query',
+        args: '',
+        subject: 'SELECT 1',
+        compact: true,
+      },
+      {
+        kind: 'tool_call',
+        id: 'mcp-search',
+        name: 'mcp_serena_find_symbol',
+        args: JSON.stringify({ query: 'parseToolName' }),
+      },
+      {
+        kind: 'tool_call',
+        id: 'summary-prio',
+        name: 'default_api:run_command',
+        args: JSON.stringify({
+          CommandLine: 'OPENAI_API_KEY=sk-proj-secret12345678 bun test',
+          toolSummary: '运行核心单测',
+        }),
+      },
+      {
+        kind: 'tool_call',
+        id: 'secret-redact',
+        name: 'Bash',
+        args: JSON.stringify({
+          command: 'curl -H "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret" https://api.test/v1?token=abc123',
+        }),
+      },
+      {
+        kind: 'tool_call',
+        id: 'ns-strip',
+        name: 'default_api:custom_deploy',
+        args: JSON.stringify({ subject: 'prod' }),
+      },
+      {
+        kind: 'tool_call',
+        id: 'proto-safe',
+        name: 'constructor',
+        args: JSON.stringify({ subject: 'safe' }),
+      },
+    ]));
+    await flush();
+
+    const startOf = (id: string) =>
+      pushedEvents().find(e => e.type === 'TOOL_CALL_START' && e.content.toolCallId === id)!.content;
+
+    expect(startOf('mcp-normal').title).toBe('dataworks/query · SELECT 1');
+    expect(startOf('mcp-normal').icon).toBe('default');
+
+    expect(startOf('mcp-compact').title).toBe('dataworks/query SELECT 1');
+
+    expect(startOf('mcp-search').title).toBe('serena/find_symbol · parseToolName');
+    expect(startOf('mcp-search').icon).toBe('search');
+
+    expect(startOf('summary-prio').title).toBe('执行命令 · 运行核心单测');
+    expect(startOf('summary-prio').icon).toBe('bash');
+
+    expect(startOf('secret-redact').title).toContain('Bearer [REDACTED]');
+    expect(startOf('secret-redact').title).toContain('token=[REDACTED]');
+    expect(startOf('secret-redact').title).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+    expect(startOf('secret-redact').title).not.toContain('abc123');
+
+    expect(startOf('ns-strip').title).toBe('调用 custom_deploy · prod');
+
+    expect(startOf('proto-safe').title).toBe('调用 constructor · safe');
+    expect(startOf('proto-safe').icon).toBe('default');
   });
 });
 

@@ -652,7 +652,9 @@ The footer is the small line at the bottom of an answer card: signature, model, 
 | `replyFooterModel` | on | Model name, reasoning effort and backend tier in final reply footers and the progress summary of unified Feishu cards |
 | `replyFooterUsage` | on | Usage in the footer; shows with `usageDisplay: "footer"` (or alongside `costDisplay` / `replyFooterTokens` / `replyFooterTemplate`) |
 | `replyFooterTokens` | off | Show session-cumulative token usage (`Total ↑… ↓…`) and cache hit rate (`Cache hit …%`) in reply footers; independent of `usageDisplay` without leaking context or quota metrics, still governed by `replyFooterEnabled` / `replyFooterUsage` |
-| `replyFooterTemplate` | unset (default layout) | Custom reply footer template (≤256 chars) supporting `{model}`, `{cost}`, `{tokens}`, `{tokensRaw}`, `{inputTokens}`, `{outputTokens}`, `{cacheHit}`, `{cacheHitPct}`, `{context}`, `{quota}`, `{credits}`, `{extension}`, `{waiting}`, `{duration}`, `{timing}`, `{usage}`, `{session}`, `{contextSharing}`, `{brand}`, `{console}`, and `{extra}` (from `botmux send --footer-extra`); empty segments and empty brackets collapse automatically, and recipients always stay last |
+| `replyFooterQuotaRemaining` | off | Render 5h / 7d account quota in reply footers as remaining percentage (`5h 98% left · 7d 17% left`) instead of used percentage |
+| `replyFooterQuotaReset` | off | Append compact reset countdowns (e.g. `5h 2% (4h17m) · 7d 83% (2d)`) beside 5h / 7d account quota in reply footers when a future reset timestamp is present |
+| `replyFooterTemplate` | unset (default layout) | Custom reply footer template (≤256 chars) supporting `{model}`, `{cost}`, `{tokens}`, `{tokensRaw}`, `{inputTokens}`, `{outputTokens}`, `{cacheHit}`, `{cacheHitPct}`, `{context}`, `{quota}`, `{quotaRemaining}`, `{quota5hPct}`, `{quota5hRemainingPct}`, `{quota5hReset}`, `{quota7dPct}`, `{quota7dRemainingPct}`, `{quota7dReset}`, `{credits}`, `{extension}`, `{waiting}`, `{duration}`, `{timing}`, `{usage}`, `{session}`, `{contextSharing}`, `{brand}`, `{console}`, and `{extra}` (from `botmux send --footer-extra`); empty segments and empty brackets collapse automatically, and recipients always stay last |
 | `replyFooterRecipients` | on | "Sent to" and its @ notification; @-mentions in the body are unaffected |
 | `replyFooterSession` | off | Session name. A named session shows only its name in its own chat/thread; an unnamed session shows the first 8 characters of its ID, replaced by that short ID when leaving the session. Omitted without a usable short ID |
 | `replyFooterContextSharing` | on | Show this bot's missed-message hint and history-lookup status for the group in reply footers and the live status card; rendered only for `/context-sharing` on/strict and hidden when off; never shown in DMs. Display only |
@@ -684,6 +686,8 @@ With `feedback.enabled: true`, final answer cards get three buttons (default "Co
   }
 }
 ```
+
+To take up less space, add `"buttonPlacement": "footer"` (same row as the signature) and `"buttonVariant": "plain"` (no border), and give each button an `icon` (a Feishu icon token such as `thumbsup_outlined`) and a `color` (such as `green`). The buttons then show as icons only, stay on the signature row on a phone too, and the chosen one gets a ✓.
 
 Edit it visually in Dashboard "Bot Config → Message Cards → Final answer feedback", or with `/botconfig set feedback '<json>'`. By default feedback is stored locally in `botmux-feedback.sqlite` and can be reviewed on the Dashboard "Feedback" page. To switch to PostgreSQL or migrate the data, see [Feedback storage & migration](/en/feedback-storage). Implementation notes: [`docs/feedback-capability-current-implementation.md`](https://github.com/deepcoldy/botmux/blob/master/docs/feedback-capability-current-implementation.md).
 

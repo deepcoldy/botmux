@@ -45,6 +45,7 @@ function session(overrides: {
   cliId?: string;
   lastScreenStatus?: DaemonSession['lastScreenStatus'];
   backgroundTaskCount?: number;
+  lastScreenCotHoldForBackground?: boolean;
   replyExecutionStarts?: DaemonSession['replyExecutionStarts'];
 } = {}): DaemonSession {
   return {
@@ -53,6 +54,9 @@ function session(overrides: {
     ...(overrides.adoptedFrom ? { adoptedFrom: overrides.adoptedFrom } : {}),
     ...(overrides.lastScreenStatus !== undefined ? { lastScreenStatus: overrides.lastScreenStatus } : {}),
     ...(overrides.backgroundTaskCount !== undefined ? { backgroundTaskCount: overrides.backgroundTaskCount } : {}),
+    ...(overrides.lastScreenCotHoldForBackground !== undefined
+      ? { lastScreenCotHoldForBackground: overrides.lastScreenCotHoldForBackground }
+      : {}),
     ...(overrides.replyExecutionStarts ? { replyExecutionStarts: overrides.replyExecutionStarts } : {}),
     session: {
       sessionId: overrides.sessionId ?? 's', status: 'active', workerGeneration: 1, title: 'task', rootMessageId: 'om_root',
@@ -118,6 +122,8 @@ describe('long-task reminder eligibility mirrors the per-turn auxiliary-card gat
     expect(canSendLongTaskReminder(session({ cliId: 'antigravity', lastScreenStatus: 'idle' }), 'om_human')).toBe(false);
     expect(canSendLongTaskReminder(session({ cliId: 'antigravity', lastScreenStatus: 'working' }), 'om_human')).toBe(true);
     expect(canSendLongTaskReminder(session({ cliId: 'antigravity', lastScreenStatus: 'idle', backgroundTaskCount: 1 }), 'om_human')).toBe(true);
+    // The zero-count cotHold channel is the same background-activity signal.
+    expect(canSendLongTaskReminder(session({ cliId: 'antigravity', lastScreenStatus: 'idle', lastScreenCotHoldForBackground: true }), 'om_human')).toBe(true);
 
     // Structured-bridge / turn-terminal CLI keeps transient idle eligible until turn_terminal.
     botConfigState.cliId = 'codex';

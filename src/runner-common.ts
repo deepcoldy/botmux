@@ -1,5 +1,5 @@
 /**
- * Boilerplate shared by the stdin-bridge runners (dsh / mir / mira / codex-app):
+ * Boilerplate shared by the stdin-bridge runners (dsh / codex-app):
  * the three terminal helpers over a {@link RunnerControlWriter} and the
  * `--flag value` argv loop. Per-runner argument sets, validation and the
  * runners' own control-marker plumbing stay in each runner.

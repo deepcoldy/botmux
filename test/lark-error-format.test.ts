@@ -104,6 +104,79 @@ describe('formatLarkError', () => {
     expect(formatLarkError(42)).toBeNull();
   });
 
+  it('preserves only whitelisted risk-control diagnostics from an empty 403 response', () => {
+    const line = formatLarkError({
+      name: 'AxiosError',
+      config: {
+        method: 'post',
+        url: 'https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal',
+        data: { app_secret: 'private-app-secret' },
+      },
+      response: {
+        status: 403,
+        data: '',
+        headers: {
+          'X-Lsc-Code': '100000',
+          'X-Lsc-Decision': '{"code":210001,"message":"Risk control blocked","private":"private-header"}',
+          'X-Tt-Logid': '2027010115170000ABCDEF0123456789',
+          Authorization: 'Bearer private-token',
+          'Set-Cookie': 'private-cookie',
+        },
+      },
+    });
+    expect(line).toContain('x_lsc_code=100000');
+    expect(line).toContain('lsc_decision_code=210001');
+    expect(line).toContain('risk_control=blocked');
+    expect(line).toContain('trace_id=20270101…6789');
+    expect(line).not.toContain('private-');
+    expect(line).not.toContain('2027010115170000ABCDEF0123456789');
+  });
+
+  it('does not infer risk control from HTTP 403 or an untrusted header value', () => {
+    const line = formatLarkError({
+      name: 'AxiosError',
+      response: {
+        status: 403,
+        headers: {
+          get: (name: string) => ({
+            'x-lsc-code': '100000 private-secret',
+            'x-lsc-decision': '{"code":999,"message":"Risk control blocked"}',
+            'x-tt-logid': 'private-secret',
+          }[name]),
+        },
+      },
+    });
+    expect(line).not.toContain('risk_control=blocked');
+    expect(line).not.toContain('x_lsc_code=');
+    expect(line).not.toContain('trace_id=');
+    expect(line).not.toContain('private-secret');
+  });
+
+  it('supports an AxiosHeaders getter without treating a gateway code alone as risk control', () => {
+    const headers = new Map([
+      ['x-lsc-code', '100000'],
+      ['x-lsc-decision', 'code=210001 / Risk control blocked'],
+    ]);
+    const error = { name: 'AxiosError', response: { status: 403, headers } };
+    expect(formatLarkError(error)).toContain('risk_control=blocked');
+    headers.delete('x-lsc-decision');
+    expect(formatLarkError(error)).not.toContain('risk_control=blocked');
+    headers.set('x-lsc-decision', '{"code":210001,"message":"unrelated rejection"}');
+    expect(formatLarkError(error)).not.toContain('risk_control=blocked');
+  });
+
+  it.each([400, 500, undefined])('does not label status %s as a risk-control block', (status) => {
+    const line = formatLarkError({
+      name: 'AxiosError',
+      response: {
+        status,
+        headers: { 'x-lsc-decision': '{"code":210001,"message":"Risk control blocked"}' },
+      },
+    });
+    expect(line).toContain('lsc_decision_code=210001');
+    expect(line).not.toContain('risk_control=blocked');
+  });
+
   it('falls back gracefully when url is absent', () => {
     const err = { name: 'AxiosError', status: 500, response: { status: 500, data: { code: 1, msg: 'boom' } } };
     expect(formatLarkError(err)).toBe('→ 500 code=1 "boom"');
