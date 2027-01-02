@@ -11073,7 +11073,7 @@ export async function startCodexAppThreadSession(
     const importedOpeningTakeover = captureAntigravitySharedOpeningTakeoverSnapshot(current.session);
     const importedCodexRuntime = captureCodexRuntime();
     try {
-      forkWorker(current, '', true);
+      forkWorker(current, '', true, { lifecycleEmptyStart: true });
     } catch (error) {
       const rollbackWriteOptions = antigravitySharedOpeningTakeoverWriteOptions(
         previousOpeningTakeover, importedOpeningTakeover,
@@ -11490,6 +11490,7 @@ export async function startAntigravitySharedConversationSession(
     let started: boolean;
     try {
       started = (deps.forkWorkerForSharedAdopt ?? forkWorker)(current, '', true, {
+        lifecycleEmptyStart: true,
         onAdmission: value => {
           admission = value;
           if (value === 'accepted') succeed();
@@ -12081,6 +12082,7 @@ export async function startResumeImportSession(
     let started: boolean;
     try {
       started = forkWorker(current, '', true, {
+        lifecycleEmptyStart: true,
         onAdmission: value => {
           admission = value;
           if (value === 'accepted') {

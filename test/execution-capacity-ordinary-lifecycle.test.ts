@@ -67,6 +67,7 @@ import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../src/services/
 import { readWorkerProcessStart } from '../src/core/session-worker-identity.js';
 import { resolveExecutionConcurrencyPolicy } from '../src/core/execution-capacity-policy.js';
 import { checkWorkerAdmission, tierWorkerAdmission, type WorkerAdmissionDecision } from '../src/core/worker-budget.js';
+import { readPersistedExecutionContract } from '../src/core/session-controller.js';
 import { acquireDeviceIsolationFreeze, releaseDeviceIsolationFreeze, resetDeviceIsolationActivationForTest } from '../src/core/device-isolation-activation.js';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 
@@ -231,6 +232,7 @@ afterEach(async context => {
     }
     await microtasks(); observer?.close(); observer = undefined;
     if (configBefore === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE; else process.env.BOTMUX_GLOBAL_CONFIG_FILE = configBefore;
+    store.__testOnly_setBeforeExecutionCapacityCommit(undefined);
     invalidateGlobalConfigCache(); vi.useRealTimers(); rmSync(dataDir, { recursive: true, force: true });
   }
 });
@@ -968,7 +970,7 @@ describe('a slot taken for an input its CLI gets later, or already has', () => {
         } }) : pool.forkWorker(b, step, { resume: true, turnId: step })).toBe(true);
       }
       if (trouble === 'the ledger') {
-        external.failCapacityChange = rows => rows.records[b.session.sessionId].history.some((input: CapacityRequest) => input.outcome === 'not_started');
+        external.failCapacityChange = rows => rows.records[b.session.sessionId].history.some((input: CapacityRequest) => input.outcome === 'not_started' || input.outcome === 'superseded');
       }
       await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
       const cli = await ready(b);
@@ -1100,5 +1102,376 @@ describe('a slot taken for an input its CLI gets later, or already has', () => {
     expect(attached).not.toBeNull();
     await ready(b); await vi.advanceTimersByTimeAsync(1000);
     expect(b.worker).not.toBe(attached);
+  });
+
+  it('a legacy queued empty start without a generation still replaces the original CLI', async () => {
+    const b = await idleSession('legacy-switch'); const a = make('busy');
+    const before = b.worker;
+    expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+    await start(a, 'om_busy');
+    const admissions: string[] = [];
+    expect(pool.forkWorker(b, '', false, { onAdmission: value => admissions.push(value) })).toBe(true);
+    store.mutateExecutionCapacity(APP, rows => {
+      const request = rows.records[b.session.sessionId].pending.at(-1);
+      expect(request?.payload.content).toBe('');
+      expect(request?.replacesGeneration).toBeDefined();
+      delete request!.replacesGeneration;
+    });
+    const started = external.spawn.mock.calls.length;
+    await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+    expect(external.spawn.mock.calls.length - started).toBe(1);
+    expect(b.worker).not.toBe(before);
+    await ready(b);
+    expect(admissions).toEqual(['deferred', 'accepted']);
+  });
+
+  it('a queued empty start from before coalescing markers still executes', async () => {
+    const b = make('previous-version-start', true); const a = make('busy');
+    expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+    await start(a, 'om_busy');
+    expect(pool.forkWorker(b, 'ask', { resume: true, turnId: 'om_ask' })).toBe(true);
+    expect(pool.forkWorker(b, '', { resume: true, turnId: 'om_switch' })).toBe(true);
+    store.mutateExecutionCapacity(APP, rows => {
+      const request = rows.records[b.session.sessionId].pending.find(input => input.turnId === 'om_switch');
+      expect(request?.replacesGeneration).toBeDefined();
+      delete request!.coalesceEmptyStart;
+    });
+    const started = external.spawn.mock.calls.length;
+    await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+    await ready(b);
+    const first = b.worker;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(external.spawn.mock.calls.length - started).toBe(2);
+    expect(b.worker).not.toBe(first);
+  });
+
+  it('does not coalesce different queued remote lifecycle intents', async () => {
+    const b = await idleSession('remote-intents'); const a = make('busy');
+    expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+    await start(a, 'om_busy');
+    const admissions: string[] = [];
+    expect(pool.forkWorker(b, '', { resume: true, turnId: 'om_orphan' }, {
+      remoteResumeMode: 'orphan-reconcile', onAdmission: value => admissions.push(`orphan:${value}`),
+    })).toBe(true);
+    expect(pool.forkWorker(b, '', { resume: true, turnId: 'om_reattach' }, {
+      remoteResumeMode: 'reattach', onAdmission: value => admissions.push(`reattach:${value}`),
+    })).toBe(true);
+    const started = external.spawn.mock.calls.length;
+    await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+    await ready(b); await vi.advanceTimersByTimeAsync(5000);
+    expect(external.spawn.mock.calls.length - started).toBe(2);
+    expect(b.initConfig?.remoteResumeMode).toBe('reattach');
+    expect(admissions.filter(value => value.endsWith(':accepted'))).toEqual(['orphan:accepted', 'reattach:accepted']);
+  });
+
+  it('does not coalesce an ordinary start into a following remote lifecycle start', async () => {
+    const b = await idleSession('ordinary-then-remote'); const a = make('busy');
+    expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+    await start(a, 'om_busy');
+    expect(pool.forkWorker(b, '', true)).toBe(true);
+    expect(pool.forkWorker(b, '', { resume: true, turnId: 'om_orphan' }, {
+      remoteResumeMode: 'orphan-reconcile',
+    })).toBe(true);
+    const started = external.spawn.mock.calls.length;
+    await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+    await ready(b); await vi.advanceTimersByTimeAsync(5000);
+    expect(external.spawn.mock.calls.length - started).toBe(2);
+    expect(b.initConfig?.remoteResumeMode).toBe('orphan-reconcile');
+  });
+
+  it('keeps a queued remote lifecycle intent after its in-memory waiter is lost', async () => {
+    const b = await idleSession('remote-persisted'); const a = make('busy');
+    expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+    await start(a, 'om_busy');
+    expect(pool.forkWorker(b, '', { resume: true, turnId: 'om_orphan' }, {
+      remoteResumeMode: 'orphan-reconcile',
+    })).toBe(true);
+    // Reinitialization models the callback-bearing waiter map being lost while
+    // the durable capacity request survives.
+    pool.initWorkerPool({ larkAppId: APP, getSessionWorkingDir: () => workingDir ?? dataDir,
+      getActiveCount: () => [...sessions.values()].filter(ds => ds.worker).length,
+      onQueuedActivationSubmitted: async ds => pool.promoteQueuedActivationTail(ds),
+      closeSession: () => {}, sessionReply: async () => 'om_ordinary_no_transport' });
+    pool.resumeExecutionCapacityQueue();
+    await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+    await ready(b);
+    expect(b.initConfig?.remoteResumeMode).toBe('orphan-reconcile');
+  });
+
+  it('does not coalesce ordinary empty starts with opposite resume directions', async () => {
+    const b = await idleSession('resume-directions'); const a = make('busy');
+    expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+    await start(a, 'om_busy');
+    const admissions: string[] = [];
+    expect(pool.forkWorker(b, '', false, { onAdmission: value => admissions.push(value) })).toBe(true);
+    expect(pool.forkWorker(b, '', true, { onAdmission: value => admissions.push(value) })).toBe(true);
+    const started = external.spawn.mock.calls.length;
+    await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+    await ready(b); await vi.advanceTimersByTimeAsync(5000);
+    expect(external.spawn.mock.calls.length - started).toBe(2);
+    expect(b.initConfig?.resume).toBe(true);
+    expect(admissions.filter(value => value === 'accepted')).toHaveLength(2);
+  });
+
+  it('does not coalesce distinct ordinary restart attempts', async () => {
+    const b = await idleSession('restart-attempts'); const a = make('busy');
+    expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+    await start(a, 'om_busy');
+    expect(pool.forkWorker(b, '', { resume: true, restartAttemptId: 'restart-one' })).toBe(true);
+    expect(pool.forkWorker(b, '', { resume: true, restartAttemptId: 'restart-two' })).toBe(true);
+    const started = external.spawn.mock.calls.length;
+    await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+    await ready(b); await vi.advanceTimersByTimeAsync(5000);
+    expect(external.spawn.mock.calls.length - started).toBe(2);
+    expect(b.initConfig?.restartAttemptId).toBe('restart-two');
+  });
+
+  it('does not redeliver an already accepted coalesced start', async () => {
+    const b = make('coalesced-redelivery', true); const a = make('busy');
+    expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+    await start(a, 'om_busy');
+    expect(pool.forkWorker(b, 'ask', { resume: true, turnId: 'om_ask' })).toBe(true);
+    const admissions: string[] = [];
+    expect(pool.forkWorker(b, '', { resume: true, turnId: 'om_switch' }, {
+      onAdmission: value => admissions.push(value),
+    })).toBe(true);
+    await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+    await ready(b); await vi.advanceTimersByTimeAsync(5000);
+    await start(b, 'om_ask', true); await terminal(b, 'om_ask'); await vi.advanceTimersByTimeAsync(1000);
+    const before = b.worker;
+    const started = external.spawn.mock.calls.length;
+    expect(pool.forkWorker(b, '', { resume: true, turnId: 'om_switch' }, {
+      onAdmission: value => admissions.push(`redelivery:${value}`),
+    })).toBe(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(external.spawn.mock.calls.length - started).toBe(0);
+    expect(b.worker).toBe(before);
+    expect(record(b).history.find(request => request.turnId === 'om_switch')).toMatchObject({
+      state: 'terminal', outcome: 'superseded',
+    });
+    expect(held()).toEqual([]);
+    await othersCanStart();
+  });
+
+  it('records raw reconcile ACK from production prompt_ready before a worker exit', async () => {
+    const a = await idleSession('raw-production-ack');
+    savedFirst(a, 'om_second');
+    expect(pool.sendWorkerInput(a, 'second', 'om_second')).toBe(true);
+    scoped(port(a), { type: 'turn_input_committed', turnId: 'om_second' }); await microtasks();
+    scoped(port(a), { type: 'turn_execution_started', turnId: 'om_second' }); await microtasks();
+    scoped(port(a), { type: 'native_input_consumed', turnId: 'om_second' }); await microtasks();
+    expect(readPersistedExecutionContract(a, 'om_second').phase).toBe('accepted');
+    store.mutateExecutionCapacity(APP, rows => {
+      const request = rows.records[a.session.sessionId].inFlight.find(input => input.turnId === 'om_second');
+      if (request) request.state = 'prepared';
+    });
+    a.pendingRawInput = '/clear'; a.pendingRawTurnId = 'om_second';
+    scoped(port(a), { type: 'prompt_ready' }); await microtasks();
+    const started = external.spawn.mock.calls.length;
+    await exit(a); await vi.advanceTimersByTimeAsync(5000);
+    expect(external.spawn.mock.calls.length - started).toBe(0);
+    expect(held()).toEqual([]);
+    await othersCanStart();
+  });
+
+  it('records Codex settlement ACK from production final_output before a worker exit', async () => {
+    const a = await idleSession('codex-settlement-production-ack');
+    savedFirst(a, 'om_second');
+    expect(pool.sendWorkerInput(a, 'second', 'om_second')).toBe(true);
+    a.session.codexAppGenerationCommits = [{ generation: 'gen-capacity', committedThrough: 1 }];
+    a.session.codexAppDispatchLedger = [];
+    store.updateSession(a.session);
+    scoped(port(a), { type: 'final_output', sessionId: a.session.sessionId, turnId: 'om_second',
+      content: '', lastUuid: 'uuid-second', suppressDelivery: true,
+      codexAppSettlement: { requestId: 'req-second', generation: 'gen-capacity', seq: 1, dispatchId: 'dispatch-second' } });
+    await microtasks();
+    const started = external.spawn.mock.calls.length;
+    await exit(a); await vi.advanceTimersByTimeAsync(5000);
+    expect(external.spawn.mock.calls.length - started).toBe(0);
+    expect(held()).toEqual([]);
+    await othersCanStart();
+  });
+
+  it('rolls back the activation journal and capacity acceptance in the same ACK transaction', async () => {
+    const a = await idleSession('atomic-ack');
+    savedFirst(a, 'om_second');
+    expect(pool.sendWorkerInput(a, 'second', 'om_second')).toBe(true);
+    store.__testOnly_setBeforeExecutionCapacityCommit(() => { throw new Error('injected ACK commit failure'); });
+    const accepted = await pool.handleQueuedActivationSubmittedAck({
+      ds: a, msg: { sessionId: a.session.sessionId, activationToken: a.session.queuedActivationToken! }, tag: 'atomic-ack-probe',
+      ownsLifecycleMutation: () => true, workerGeneration: a.workerGeneration ?? 0,
+      updateSession: session => store.updateSession(session),
+      onQueuedActivationSubmitted: async ds => pool.promoteQueuedActivationTail(ds),
+    });
+    expect(accepted).toBe(false);
+    store.__testOnly_setBeforeExecutionCapacityCommit(undefined);
+    expect(store.readSessionRowFromDisk(a.session.sessionId, APP)?.queuedActivationPending).toBe(true);
+    expect(record(a).inFlight).toMatchObject([{ turnId: 'om_second', state: 'prepared' }]);
+    pool.initWorkerPool({ larkAppId: APP, getSessionWorkingDir: () => workingDir ?? dataDir,
+      getActiveCount: () => [...sessions.values()].filter(ds => ds.worker).length,
+      onQueuedActivationSubmitted: async ds => pool.promoteQueuedActivationTail(ds),
+      closeSession: () => {}, sessionReply: async () => 'om_ordinary_no_transport' });
+    pool.resumeExecutionCapacityQueue();
+    expect(store.readSessionRowFromDisk(a.session.sessionId, APP)?.queuedActivationPending).toBe(true);
+    expect(record(a).inFlight).toMatchObject([{ turnId: 'om_second', state: 'prepared' }]);
+  });
+
+  it('rejects a stale epoch ACK without clearing the journal before exact recovery', async () => {
+    const a = await idleSession('stale-epoch-ack');
+    savedFirst(a, 'om_second');
+    expect(pool.sendWorkerInput(a, 'second', 'om_second')).toBe(true);
+    const old = capacity.executionCapacityRecoveryReceipt(record(a), store.getOwnedSession(a.session.sessionId));
+    const fresh = capacity.beginExecutionCapacityRecovery(APP, a.session.sessionId, old, pool.getDaemonBootId())!;
+    const onAcceptedInput = vi.fn();
+    const accepted = await pool.handleQueuedActivationSubmittedAck({
+      ds: a, msg: { sessionId: a.session.sessionId, activationToken: a.session.queuedActivationToken! }, tag: 'stale-epoch-probe',
+      ownsLifecycleMutation: () => true, workerGeneration: a.workerGeneration ?? 0,
+      updateSession: session => store.updateSession(session), onAcceptedInput,
+      onQueuedActivationSubmitted: async ds => pool.promoteQueuedActivationTail(ds),
+    });
+    expect(accepted).toBe(false);
+    expect(onAcceptedInput).not.toHaveBeenCalled();
+    store.updateSession(a.session);
+    expect(store.readSessionRowFromDisk(a.session.sessionId, APP)?.queuedActivationPending).toBe(true);
+    expect(record(a).inFlight).toMatchObject([{ turnId: 'om_second', state: 'prepared' }]);
+    capacity.reconcileExecutionCapacity(APP, a.session.sessionId, 'absent', pool.getDaemonBootId(), undefined,
+      { receipt: fresh, kind: 'backing_absent' });
+    expect(record(a).pending.map(request => request.turnId)).toContain('om_second');
+    expect(store.readSessionRowFromDisk(a.session.sessionId, APP)?.queuedActivationPending).toBe(true);
+  });
+
+  for (const mismatch of ['generation', 'dispatchAttempt'] as const) {
+    it(`rejects an ACK whose ${mismatch} does not match the capacity input`, async () => {
+      const a = await idleSession(`mismatch-${mismatch}`);
+      savedFirst(a, 'om_second');
+      expect(pool.sendWorkerInput(a, 'second', 'om_second', { dispatchAttempt: 1 })).toBe(true);
+      if (mismatch === 'dispatchAttempt') {
+        a.session.queuedActivationDispatchAttempt = 2;
+        store.updateSession(a.session);
+      }
+      const onAcceptedInput = vi.fn();
+      const accepted = await pool.handleQueuedActivationSubmittedAck({
+        ds: a, msg: { sessionId: a.session.sessionId, activationToken: a.session.queuedActivationToken! }, tag: 'mismatch-probe',
+        ownsLifecycleMutation: () => true,
+        workerGeneration: mismatch === 'generation' ? (a.workerGeneration ?? 0) + 1 : a.workerGeneration ?? 0,
+        updateSession: session => store.updateSession(session), onAcceptedInput,
+        onQueuedActivationSubmitted: async ds => pool.promoteQueuedActivationTail(ds),
+      });
+      expect(accepted).toBe(false);
+      expect(onAcceptedInput).not.toHaveBeenCalled();
+      expect(store.readSessionRowFromDisk(a.session.sessionId, APP)?.queuedActivationPending).toBe(true);
+      expect(record(a).inFlight).toMatchObject([{ turnId: 'om_second', state: 'prepared' }]);
+    });
+  }
+
+  it('keeps terminal background evidence when a late ACK is only an idempotent cleanup', async () => {
+    const a = await idleSession('late-ack-background');
+    savedFirst(a, 'om_second');
+    expect(pool.sendWorkerInput(a, 'second', 'om_second')).toBe(true);
+    scoped(port(a), { type: 'turn_terminal', sessionId: a.session.sessionId, turnId: 'om_second',
+      status: 'completed', backgroundTasks: 1 });
+    await microtasks();
+    await accepted(a, 'om_second');
+    expect(a.session.queuedActivationPending).toBeUndefined();
+    expect(store.readSessionRowFromDisk(a.session.sessionId, APP)?.queuedActivationPending).toBeUndefined();
+    expect(record(a).backgroundTasks).toBe(1);
+    expect(record(a).history.find(request => request.turnId === 'om_second')?.state).toBe('terminal');
+  });
+
+  it('persists the Session ACK even when the capacity projection does not change', async () => {
+    const a = await idleSession('projection-unchanged-ack');
+    savedFirst(a, 'om_second');
+    expect(pool.sendWorkerInput(a, 'second', 'om_second')).toBe(true);
+    await accepted(a, 'om_second');
+    savedFirst(a, 'om_third');
+    expect(pool.sendWorkerInput(a, 'third', 'om_third')).toBe(true);
+    const before = JSON.stringify(a.session.executionCapacity);
+    await accepted(a, 'om_third');
+    expect(JSON.stringify(a.session.executionCapacity)).toBe(before);
+    expect(a.session.queuedActivationPending).toBeUndefined();
+    expect(store.readSessionRowFromDisk(a.session.sessionId, APP)?.queuedActivationPending).toBeUndefined();
+    expect(record(a).inFlight.find(request => request.turnId === 'om_third')?.state).toBe('submitted');
+  });
+
+  it('executes a queued Codex App import after a reattach', async () => {
+    const b = await idleSession('reattach-then-import'); const a = make('busy');
+    expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+    await start(a, 'om_busy');
+    expect(pool.forkWorker(b, '', { resume: true, turnId: 'om_reattach' }, { reattachLiveBackend: true })).toBe(true);
+    const target = '11111111-2222-4333-8444-555555555555';
+    const deps = { activeSessions: sessions, getActiveCount: () => sessions.size, lastRepoScan: new Map(),
+      sessionReply: async () => 'om_reply' } as unknown as Parameters<typeof startCodexAppThreadSession>[2];
+    const run = startCodexAppThreadSession({ threadId: target, cwd: dataDir, name: 'Imported', preview: 'x' } as never, b, deps, APP);
+    await vi.advanceTimersByTimeAsync(10); await run;
+    const started = external.spawn.mock.calls.length;
+    await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+    await ready(b); await vi.advanceTimersByTimeAsync(5000);
+    expect(external.spawn.mock.calls.length - started).toBe(2);
+    expect(b.initConfig?.cliSessionId).toBe(target);
+  });
+
+  it('executes two different queued Codex App imports', async () => {
+    const b = await idleSession('two-imports'); const a = make('busy');
+    expect(pool.forkWorker(a, 'busy', { resume: false, turnId: 'om_busy' })).toBe(true);
+    await start(a, 'om_busy');
+    const deps = { activeSessions: sessions, getActiveCount: () => sessions.size, lastRepoScan: new Map(),
+      sessionReply: async () => 'om_reply' } as unknown as Parameters<typeof startCodexAppThreadSession>[2];
+    const targets = ['11111111-2222-4333-8444-555555555555', '66666666-7777-4333-8444-888888888888'];
+    for (const threadId of targets) {
+      const run = startCodexAppThreadSession({ threadId, cwd: dataDir, name: `Import ${threadId}`, preview: 'x' } as never, b, deps, APP);
+      await vi.advanceTimersByTimeAsync(10); await run;
+    }
+    const started = external.spawn.mock.calls.length;
+    await terminal(a, 'om_busy'); await vi.advanceTimersByTimeAsync(1000);
+    await ready(b); await vi.advanceTimersByTimeAsync(5000);
+    expect(external.spawn.mock.calls.length - started).toBe(2);
+    expect(b.initConfig?.cliSessionId).toBe(targets[1]);
+  });
+
+  it('preserves detached background when a synchronous spawn never creates a worker', async () => {
+    const a = make('unspawned-background');
+    expect(pool.forkWorker(a, 'first', { resume: false, turnId: 'om_first' })).toBe(true);
+    await start(a, 'om_first');
+    scoped(port(a), { type: 'screen_update', turnId: 'om_first', content: 'idle', status: 'idle', backgroundTasks: 1 });
+    await microtasks();
+    capacity.settleExecutionCapacityTurnWithOutcome(APP, a.session.sessionId, 'om_first', a.workerGeneration!, undefined,
+      record(a).ownerEpoch, { status: 'completed', deliveredFinal: { messageId: 'om_final' }, backgroundTasks: 1, releaseOnDeliveredFinal: true });
+    const input: CapacityRequest = { id: 'unspawned', kind: 'fork', payload: { content: '' }, turnId: 'om_unspawned', state: 'prepared', admittedAt: Date.now(), resume: true };
+    const grant = capacity.admitExecutionCapacity({ botId: APP, sessionId: a.session.sessionId, request: input, policy, bootId: pool.getDaemonBootId() });
+    if (grant.kind !== 'dispatch') throw new Error('fixture must reserve the replacement');
+    capacity.markExecutionCapacitySpawn(APP, a.session.sessionId, grant.token, 2, grant.ownerEpoch);
+    expect(capacity.rollbackExecutionCapacityUnspawnedStart({ botId: APP, sessionId: a.session.sessionId,
+      token: grant.token, ownerEpoch: grant.ownerEpoch, bootId: pool.getDaemonBootId(), reason: 'fixture_spawn_never_created' })).toBe(true);
+    expect(record(a)).toMatchObject({ backgroundTasks: 1, detachedBackgroundTasks: 1 });
+    expect(a.session.executionCapacity?.detachedBackgroundTasks).toBe(1);
+    expect(capacity.queryExecutionCapacity(APP).find(item => item.subject.subjectId === a.session.sessionId)?.detachedBackgroundTasks).toBe(1);
+    expect(capacity.summarizeExecutionCapacity(APP).detachedBackgroundTasksTotal).toBe(1);
+  });
+
+  it('restores detached background ownership when a new input cannot be saved', async () => {
+    const a = make('detached-background');
+    expect(pool.forkWorker(a, 'first', { resume: false, turnId: 'om_first' })).toBe(true);
+    await start(a, 'om_first');
+    scoped(port(a), { type: 'screen_update', turnId: 'om_first', content: 'idle', status: 'idle', backgroundTasks: 1 });
+    await microtasks();
+    capacity.settleExecutionCapacityTurnWithOutcome(APP, a.session.sessionId, 'om_first', a.workerGeneration!, undefined,
+      record(a).ownerEpoch, { status: 'completed', deliveredFinal: { messageId: 'om_final' }, backgroundTasks: 1, releaseOnDeliveredFinal: true });
+    await microtasks();
+    expect(held()).toEqual([]);
+    expect(record(a)).toMatchObject({ backgroundTasks: 1, detachedBackgroundTasks: 1 });
+    savedFirst(a, 'om_lost');
+    external.failWrite = saves('om_lost');
+    expect(pool.sendWorkerInput(a, 'lost', 'om_lost')).toBe(false);
+    expect(held()).toEqual([]);
+    expect(record(a)).toMatchObject({ phase: 'idle', backgroundTasks: 1, detachedBackgroundTasks: 1 });
+    expect(record(a).history.find(request => request.turnId === 'om_lost')).toMatchObject({ outcome: 'not_started' });
+    expect(pool.sendWorkerInput(a, 'lost', 'om_lost')).toBe(true);
+    await accepted(a, 'om_lost');
+    expect(record(a).backgroundTasks).toBeUndefined();
+    expect(record(a).detachedBackgroundTasks).toBeUndefined();
+    await terminal(a, 'om_lost');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(record(a)).toMatchObject({ backgroundTasks: 0 });
+    expect(record(a).detachedBackgroundTasks).toBeUndefined();
   });
 });

@@ -910,6 +910,7 @@ function sessionStatusText(value: unknown): string {
 }
 
 let testOnlyBeforeRowPersist: ((sessionId: string) => void) | undefined;
+let testOnlyBeforeExecutionCapacityCommit: (() => void) | undefined;
 let testOnlyAfterChatCreationFence: ((sessionId: string) => void) | undefined;
 let testOnlyBeforePrincipalLaneCreateTransaction: (() => void) | undefined;
 let testOnlyBeforePrincipalLaneWorktreeCommit: (() => void) | undefined;
@@ -918,6 +919,12 @@ let testOnlyAfterPrincipalLaneWorktreeCommit: (() => void) | undefined;
  *  through a node:fs mock; the sqlite-compat handle bypasses node:fs). */
 export function __testOnly_setBeforeRowPersist(hook: ((sessionId: string) => void) | undefined): void {
   testOnlyBeforeRowPersist = hook;
+}
+
+/** Failure injection after all capacity/session writes but before their shared
+ * SQLite COMMIT. Production code never assigns this hook. */
+export function __testOnly_setBeforeExecutionCapacityCommit(hook: (() => void) | undefined): void {
+  testOnlyBeforeExecutionCapacityCommit = hook;
 }
 
 /** Runs after the fenced row write and before any outer transaction commits. */
@@ -5108,6 +5115,7 @@ export function mutateExecutionCapacity<T>(
         upsertHistoryRow(store.db, dirty.record, maxSeq, item, serializedItem);
       }
     }
+    testOnlyBeforeExecutionCapacityCommit?.();
     return outcome;
   });
   // Transaction committed: normalized tables and the old-build rollback fence exist.
@@ -5125,6 +5133,23 @@ export function mutateExecutionCapacity<T>(
     }
   }
   return result;
+}
+
+/** Persist one fresh Session row in the exact same transaction as its capacity
+ * mutation. Runtime mirrors are updated by the caller only after this commits. */
+export function mutateExecutionCapacityWithSession<T>(
+  botId: string,
+  sessionId: string,
+  mutate: (state: ExecutionCapacityState, fresh: Map<string, Session>, row: Session) => T | undefined,
+): T | undefined {
+  return mutateExecutionCapacity(botId, (state, rows) => {
+    const row = rows.get(sessionId);
+    if (!row) throw new Error('execution capacity Session row missing');
+    const result = mutate(state, rows, row);
+    if (result === undefined) return undefined;
+    persistRow(row, { executionCapacityWrite: true });
+    return result;
+  });
 }
 
 export function executionCapacityOwnedBotId(): string | undefined {

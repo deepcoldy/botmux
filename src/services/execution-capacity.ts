@@ -7,7 +7,7 @@ import type { ExecutionCapacitySubject, ExecutionCapacityGrant } from '../workfl
 import type { CliTurnPayload, FrozenSessionReplyContext, Session, TrustedCaller } from '../types.js';
 import type { ForkResumeOrTurnId, ForkWorkerOptions } from '../core/worker-pool.js';
 import type { ExecutionConcurrencyPolicy } from '../core/execution-capacity-policy.js';
-import { mutateExecutionCapacity, readExecutionCapacityState, readExecutionCapacityRecord, freezeLegacySessionCreatorBirth, getOwnedSession } from './session-store.js';
+import { mutateExecutionCapacity, mutateExecutionCapacityWithSession, readExecutionCapacityState, readExecutionCapacityRecord, freezeLegacySessionCreatorBirth, getOwnedSession } from './session-store.js';
 import { claudePtyTerminalProofMatches, type ClaudePtyTerminalProof } from './claude-pty-capacity-recovery.js';
 
 export type ExecutionCapacityPhase = 'reserved' | 'executing' | 'waiting_for_capacity' | 'idle' | 'reconciliation_required' | 'cancelled' | 'rejected';
@@ -82,13 +82,16 @@ export interface CapacityRequest {
   /** An empty start queued while this worker generation was live: it is there to
    * replace that CLI, not one started later. */
   replacesGeneration?: number;
-  forkOptions?: Pick<ForkWorkerOptions, 'memoryNoticeAudience' | 'deferDuringDeviceIsolation' | 'reattachLiveBackend' | 'deploymentContinuation'>;
+  /** Only a newly admitted ordinary empty start may coalesce into an equivalent
+   * later worker. Legacy records and explicit lifecycle operations must dispatch. */
+  coalesceEmptyStart?: true;
+  forkOptions?: Pick<ForkWorkerOptions, 'memoryNoticeAudience' | 'deferDuringDeviceIsolation' | 'reattachLiveBackend' | 'deploymentContinuation' | 'remoteResumeMode'>;
   inputOptions?: { atMostOnce?: true; durablePrimaryInbox?: true; codexAppSteerable?: true; codexAppReceiveSteer?: true; codexAppSubstituteKey?: string; trustedCaller?: TrustedCaller; queueAfterActiveTurn?: true; purgeUndersizedImages?: true; notifyRejection?: false; failedTurnResendOf?: string };
   replyContext?: FrozenSessionReplyContext;
   state: 'prepared' | 'attempted' | 'submitted' | 'terminal';
   generation?: number;
   admittedAt: number;
-  outcome?: 'not_started' | 'cancelled' | 'rejected';
+  outcome?: 'not_started' | 'cancelled' | 'rejected' | 'superseded';
   /** Frozen pre-dispatch terminal evidence; the session can accept later turns. */
   terminalReason?: string;
   terminalAt?: number;
@@ -241,8 +244,8 @@ function reserve(state: ExecutionCapacityState, record: ExecutionCapacityRecord,
   record.reason = undefined;
   record.retryNotBefore = undefined;
   record.bootId = bootId;
-  record.backgroundTasks = undefined;
-  record.detachedBackgroundTasks = undefined;
+  // Keep the previous background ownership while the new request is merely
+  // prepared. A real worker/IPC/ACK boundary starts the new observation below.
   record.lastCompletedTurn = undefined;
   record.lastDeliveredAt = undefined;
   record.warmContinuation = undefined;
@@ -448,15 +451,25 @@ function releaseForegroundSlot(
   }
   return true;
 }
+function beginMainTaskBackgroundObservation(record: ExecutionCapacityRecord): void {
+  record.backgroundTasks = undefined;
+  record.detachedBackgroundTasks = undefined;
+}
 /** Take back an input no worker was handed. The slot goes too, unless a CLI was
  * started for it or other inputs hold it. Undefined: no such input. */
-function takeBackPreparedInput(record: ExecutionCapacityRecord, requestId: string, reason: string, emptyPhase: 'idle' | 'rejected' = 'idle'): boolean | undefined {
+function takeBackPreparedInput(record: ExecutionCapacityRecord, requestId: string, reason: string,
+  emptyPhase: 'idle' | 'rejected' = 'idle', outcome: 'not_started' | 'superseded' = 'not_started'): boolean | undefined {
   const idx = record.inFlight.findIndex(item => item.id === requestId && item.state === 'prepared');
   if (idx < 0) return undefined;
   const [removed] = record.inFlight.splice(idx, 1);
-  appendExecutionCapacityHistory(record, [{ ...removed, outcome: 'not_started' }]);
+  appendExecutionCapacityHistory(record, [{ ...removed, ...(outcome === 'superseded'
+    ? { state: 'terminal' as const, outcome, terminalReason: reason, terminalAt: Date.now(), terminalPreDispatch: true }
+    : { outcome }) }]);
   return !record.spawnAttempted && record.inFlight.length === 0
-    && releaseForegroundSlot(record, reason, record.pending.length ? {} : { phase: emptyPhase });
+    && releaseForegroundSlot(record, reason, {
+      preserveBackground: true,
+      ...(record.pending.length ? {} : { phase: emptyPhase }),
+    });
 }
 function releaseIfSettled(record: ExecutionCapacityRecord): boolean {
   if (!record.token || record.pending.length > 0 || record.inFlight.length > 0 || record.backgroundTasks !== 0) return false;
@@ -585,9 +598,8 @@ export function admitExecutionCapacity(args: {
         return { kind: 'waiting' };
       }
       record.inFlight.push(structuredClone(input));
-      // Every new main task must observe its own background state before release.
-      record.backgroundTasks = undefined;
-      record.detachedBackgroundTasks = undefined;
+      // Prepared delivery has not started a new main task yet; retain any old
+      // detached background ownership until the real execution boundary.
       record.lastCompletedTurn = undefined;
       record.lastProgressAt = Date.now();
       publish(rows, record);
@@ -739,8 +751,6 @@ export function dequeueExecutionCapacity(args: {
         followup.warmContinuation = undefined;
         followup.retryNotBefore = undefined;
         suppressPendingQueueNotice(followup);
-        followup.backgroundTasks = undefined;
-        followup.detachedBackgroundTasks = undefined;
         followup.lastCompletedTurn = undefined;
         followup.lastProgressAt = now;
         publish(rows, followup);
@@ -836,6 +846,7 @@ export function markExecutionCapacityDispatch(botId: string, sessionId: string, 
     record.workerProcStart = worker?.procStart;
     record.phase = 'executing';
     record.lastProgressAt = Date.now();
+    beginMainTaskBackgroundObservation(record);
     publish(rows, record);
   });
 }
@@ -877,6 +888,7 @@ export function bindExecutionCapacityWorker(botId: string, sessionId: string, to
     }
     record.workerPid = worker.pid;
     record.workerProcStart = worker.procStart;
+    beginMainTaskBackgroundObservation(record);
     publish(rows, record);
   });
 }
@@ -946,7 +958,7 @@ export function rollbackExecutionCapacityUnspawnedStart(args: {
       || record.inFlight.length === 0 || record.inFlight.some(input => input.state !== 'prepared')) return false;
     record.pending.unshift(...record.inFlight);
     record.inFlight = [];
-    releaseForegroundSlot(record, args.reason, { phase: 'waiting_for_capacity' });
+    releaseForegroundSlot(record, args.reason, { phase: 'waiting_for_capacity', preserveBackground: true });
     publish(rows, record);
     const retryKey = transientWorkerSpawnRetryOwnerKey(args.botId, args.sessionId, record.pending[0].id, args.bootId);
     if (args.reason.startsWith(`${TRANSIENT_WORKER_SPAWN_RETRY_REASON}:`)) {
@@ -1036,14 +1048,59 @@ export function observeExecutionCapacityInput(botId: string, sessionId: string, 
   mutateExecutionCapacity(botId, (state, rows) => {
     const record = state.records[sessionId];
     if (!record?.token || record.workerGeneration !== generation || !capacityEpochMatches(record, ownerEpoch)) return;
+    let accepted = false;
     for (const request of record.inFlight) if (request.turnId === turnId && request.dispatchAttempt === dispatchAttempt) {
       request.state = 'submitted';
       request.generation = generation;
       if (record.phase === 'reserved') record.phase = 'executing';
+      accepted = true;
     }
+    if (accepted) beginMainTaskBackgroundObservation(record);
     record.lastProgressAt = Date.now();
     publish(rows, record);
   });
+}
+/** Atomically persist the activation ACK's Session mutation and the matching
+ * capacity acceptance. A failed COMMIT leaves both durable shapes unchanged. */
+export function commitExecutionCapacityInputAcceptance(args: {
+  botId: string;
+  sessionId: string;
+  token: string;
+  ownerEpoch?: string;
+  turnId: string;
+  generation: number;
+  dispatchAttempt?: number;
+  updateSession: (row: Session) => void;
+}): boolean {
+  return mutateExecutionCapacityWithSession(args.botId, args.sessionId, (state, rows, row) => {
+    const record = state.records[args.sessionId];
+    if (record?.token !== args.token || record.workerGeneration !== args.generation
+      || !capacityEpochMatches(record, args.ownerEpoch)) return undefined;
+    let accepted = false;
+    for (const request of record.inFlight) if (request.turnId === args.turnId && request.dispatchAttempt === args.dispatchAttempt) {
+      request.state = 'submitted';
+      request.generation = args.generation;
+      if (record.phase === 'reserved') record.phase = 'executing';
+      accepted = true;
+    }
+    const acceptedInFlight = accepted;
+    if (!accepted) {
+      // A native terminal can arrive before the adapter's queued ACK. Its exact
+      // archived identity is already acceptance proof; retry remains idempotent.
+      accepted = record.history.some(request => request.turnId === args.turnId
+        && request.dispatchAttempt === args.dispatchAttempt && request.state === 'terminal'
+        && request.outcome === undefined && (request.generation === args.generation
+          || (request.generation === undefined && record.lastCompletedTurn?.turnId === args.turnId
+            && record.lastCompletedTurn.dispatchAttempt === args.dispatchAttempt
+            && record.lastCompletedTurn.generation === args.generation)));
+    }
+    if (!accepted) return undefined;
+    args.updateSession(row);
+    if (acceptedInFlight) beginMainTaskBackgroundObservation(record);
+    record.lastProgressAt = Date.now();
+    publish(rows, record);
+    return true;
+  }) === true;
 }
 export interface ExecutionCapacityTurnSettleOptions {
   status?: ExecutionCapacityCompletedTurn['status'];
@@ -1182,6 +1239,26 @@ export function rollbackExecutionCapacityPreparedInput(
     if (!record?.token || record.token !== token || !capacityEpochMatches(record, ownerEpoch)
       || record.phase === 'reconciliation_required') return false;
     const released = takeBackPreparedInput(record, requestId, reason);
+    if (released === undefined) return false;
+    publish(rows, record);
+    return released;
+  });
+}
+/** A coalesced start was satisfied by an equivalent live worker. Archive that
+ * exact request as a non-retryable terminal outcome, not an unsent failure. */
+export function supersedeExecutionCapacityPreparedInput(
+  botId: string,
+  sessionId: string,
+  token: string,
+  requestId: string,
+  reason: string,
+  ownerEpoch?: string,
+): boolean {
+  return mutateExecutionCapacity(botId, (state, rows) => {
+    const record = state.records[sessionId];
+    if (!record?.token || record.token !== token || !capacityEpochMatches(record, ownerEpoch)
+      || record.phase === 'reconciliation_required') return false;
+    const released = takeBackPreparedInput(record, requestId, reason, 'idle', 'superseded');
     if (released === undefined) return false;
     publish(rows, record);
     return released;
