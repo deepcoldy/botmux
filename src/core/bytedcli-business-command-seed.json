@@ -6212,6 +6212,53 @@
     }
   },
   {
+    "id": "slardar.web.flex.config.get.mix-profile",
+    "path": [
+      "slardar",
+      "web",
+      "flex",
+      "config",
+      "get"
+    ],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--origin": {
+        "type": "string",
+        "enum": ["https://slardar.bytedance.net"]
+      },
+      "--bid": {
+        "type": "string",
+        "enum": ["mix_h5"]
+      },
+      "--env": {
+        "type": "string",
+        "enum": ["production"]
+      },
+      "--site-type": {
+        "type": "string",
+        "enum": ["web"]
+      },
+      "--id": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+      }
+    },
+    "required": ["--bid", "--env", "--id"],
+    "positional": [],
+    "condition": "slardar.bytedance.net mix_h5 production web; read one saved Flex analysis config",
+    "inputFlags": [],
+    "match": {
+      "$op": "eq",
+      "args": [
+        { "$get": ["values", "--bid"] },
+        "mix_h5"
+      ]
+    },
+    "readRequiresCatalogProof": true
+  },
+  {
     "id": "slardar.web.chat.check-auth",
     "path": [
       "slardar",
@@ -6251,7 +6298,52 @@
     ],
     "positional": [],
     "condition": "Closed arguments; CN; isolated native process",
-    "inputFlags": []
+    "inputFlags": [],
+    "match": {
+      "$op": "eq",
+      "args": [{ "$op": "coalesce", "args": [{ "$get": ["values", "--follow-up-receipts"] }, { "$get": ["values", "--run-id"] }, ""] }, ""]
+    }
+  },
+  {
+    "id": "slardar.web.chat.get.follow-up-receipts",
+    "path": ["slardar", "web", "chat", "get"],
+    "aliases": [],
+    "effect": "read",
+    "execution": "isolated-native",
+    "flags": {
+      "--thread-id": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_./:-]{0,255}$",
+        "notPattern": "\\.\\."
+      },
+      "--follow-up-receipts": {
+        "type": "string",
+        "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$"
+      },
+      "--run-id": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+      }
+    },
+    "required": ["--thread-id"],
+    "positional": [],
+    "condition": "CN; one CAT request receipt or verified run result",
+    "inputFlags": [],
+    "match": {
+      "$op": "not",
+      "args": [{
+        "$op": "eq",
+        "args": [{ "$op": "coalesce", "args": [{ "$get": ["values", "--follow-up-receipts"] }, { "$get": ["values", "--run-id"] }, ""] }, ""]
+      }]
+    },
+    "validate": {
+      "$op": "and",
+      "args": [
+        { "$op": "eq", "args": [{ "$get": ["values", "--json"] }, "true"] },
+        { "$op": "not", "args": [{ "$op": "and", "args": [{ "$get": ["values", "--follow-up-receipts"] }, { "$get": ["values", "--run-id"] }] }] }
+      ]
+    },
+    "readRequiresCatalogProof": true
   },
   {
     "id": "slardar.web.chat.send",

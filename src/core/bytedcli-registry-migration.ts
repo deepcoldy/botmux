@@ -34,7 +34,11 @@ export function createLegacyBytedcliRegistry(privateRoot:string):BytedcliCommand
     if(!Array.isArray(bots))throw new Error('invalid_registry_migration_bots');
     for(const bot of bots)if(typeof bot?.larkAppId==='string')add(bot.triggerUserAuth?.bytedcliOperationPolicy,bot.larkAppId);
   }
-  return parseBytedcliCommandRegistry({...seed,custom,legacyCustomSources,legacyCustomBaseline});
+  // A host may have registered Flex get before it entered the shipped
+  // catalog. Keep that explicit policy during its first registry migration.
+  const business = seed.business.filter(entry => entry.id !== 'slardar.web.flex.config.get.mix-profile'
+    || !custom.some(row => row.declaration.path.join(' ') === entry.path.join(' ')));
+  return parseBytedcliCommandRegistry({...seed,business,custom,legacyCustomSources,legacyCustomBaseline});
 }
 
 export function legacyCustomFingerprint(rows:unknown):string {

@@ -373,6 +373,159 @@ describe('bounded host business execution', () => {
     const s = setup({ run: () => ({ stdout: Buffer.alloc(0), stderr: Buffer.from('failed after send'), exitCode: 1 }) });
     expect((await s.executor.execute(s.request(write()))).outcome).toBe('write_outcome_unknown');
   });
+  it('keeps safe native CAT error metadata while withholding output from an uncertain send', async () => {
+    const failure = { status: 'error', data: null, error: {
+      code: 'SLARDAR_CHAT_CREATE_RUN_ERROR', status_code: 504, request_id: 'cat-response-id',
+      message: 'Transport failure with active-secret',
+    } };
+    const s = isolated({ run: () => ({
+      stdout: Buffer.from(`${JSON.stringify({ event: 'user_input' })}\n${JSON.stringify(failure)}\n`),
+      stderr: Buffer.from('private request body with active-secret'), exitCode: 1,
+    }) });
+    const op = parseBytedcliOperation(['--json', 'slardar', 'web', 'chat', 'send',
+      '--thread-id', 'thread-123', '--input', '追问', '--stream']);
+    const upstream = { businessCode: failure.error.code, httpStatus: 504, logId: 'cat-response-id' };
+
+    const result = parseBytedcliExecResponse(await s.executor.execute(s.request(op)));
+    expect(result).toMatchObject({ outcome: 'write_outcome_unknown', failureCode: 'upstream_failed',
+      upstream, stdoutBase64: '', stderrBase64: '' });
+    expect(s.audit.at(-1)).toMatchObject({ dispatched: true, outcome: 'write_outcome_unknown', upstream });
+    expect(JSON.stringify(s.audit)).not.toContain('active-secret');
+    expect(s.dispatches).toHaveLength(1);
+  });
+  it('reports a Flex config HTTP error as a failed read with redacted diagnostics', async () => {
+    const failure = { status: 'error', data: null, error: {
+      code: 'SLARDAR_WEB_FLEX_GET_QUERY_CONFIG_ERROR', request_id: 'active-secret',
+      message: 'Failed to get web flex query config: HttpError: HTTP 400',
+    } };
+    const s = isolated({ run: () => ({ stdout: Buffer.from(JSON.stringify(failure)), stderr: Buffer.alloc(0), exitCode: 1 }) });
+    const op = parseBytedcliOperation(['--json', 'slardar', 'web', 'flex', 'config', 'get',
+      '--bid', 'mix_h5', '--env', 'production', '--id', 'saved-analysis']);
+    const upstream = { businessCode: failure.error.code, httpStatus: 400 };
+
+    const result = parseBytedcliExecResponse(await s.executor.execute(s.request(op)));
+    expect(result).toMatchObject({ outcome: 'failed', errorCode: 'upstream_failed', upstream,
+      effectiveIdentity: { kind: 'machine' }, exitCode: 1 });
+    expect(result.upstream).toEqual(upstream);
+    expect(s.audit.at(-1)).toMatchObject({ dispatched: true, effect: 'read', upstream });
+    expect(JSON.stringify(s.audit)).not.toContain('active-secret');
+    expect(Buffer.from(result.stdoutBase64, 'base64').toString()).not.toContain('active-secret');
+  });
+  it('projects only marked human CAT follow-up receipts from native chat state', async () => {
+    const requestId = '655dd391-04ed-4f38-8880-6a66a1a984ae';
+    const content = `private question\n\nCAT_FOLLOW_UP_ID=${requestId}`;
+    const s = isolated({ run: () => ({
+      stdout: Buffer.from(JSON.stringify({ status: 'success', data: {
+        thread_id: 'thread-123', result: 'private result', messages: [
+          { type: 'ai', content, response_metadata: { run_id: 'ignored-run' } },
+          { type: 'human', content, response_metadata: { run_id: 'matching-run', user_id: 'private user id' } },
+          { type: 'human', content: 'other question\nCAT_FOLLOW_UP_ID=cec63d53-f490-40b7-8bdb-790d7fe17422', response_metadata: { run_id: 'other-run' } },
+        ],
+      } })),
+      stderr: Buffer.from('private stderr'), exitCode: 0,
+    }) });
+    const op = parseBytedcliOperation(['--json', 'slardar', 'web', 'chat', 'get',
+      '--thread-id', 'thread-123', '--follow-up-receipts', requestId]);
+    const result = parseBytedcliExecResponse(await s.executor.execute(s.request(op)));
+    expect(result).toMatchObject({ outcome: 'completed', stderrBase64: '', effectiveIdentity: { kind: 'machine' } });
+    expect(JSON.parse(Buffer.from(result.stdoutBase64, 'base64').toString())).toEqual({
+      status: 'success', data: { thread_id: 'thread-123', follow_up_receipts: [{ request_id: requestId, run_id: 'matching-run' }] },
+      error: null,
+    });
+    expect(s.dispatches[0].argv).toContain('--full');
+    expect(s.dispatches[0].argv).not.toContain('--follow-up-receipts');
+  });
+
+  it('withholds full CAT output even when validation or the native command fails', async () => {
+    for (const exitCode of [0, 1]) {
+      const s = isolated({ run: () => ({
+        stdout: Buffer.from(JSON.stringify({ status: 'success', data: {
+          thread_id: 'different-thread', messages: [{ type: 'human', content: 'private question' }],
+        } })),
+        stderr: Buffer.from('private stderr'), exitCode,
+      }) });
+      const op = parseBytedcliOperation(['--json', 'slardar', 'web', 'chat', 'get',
+        '--thread-id', 'thread-123', '--follow-up-receipts', '655dd391-04ed-4f38-8880-6a66a1a984ae']);
+      const result = parseBytedcliExecResponse(await s.executor.execute(s.request(op)));
+      expect(result).toMatchObject({ errorCode: 'upstream_failed', stdoutBase64: '', stderrBase64: '' });
+    }
+  });
+  it('rejects a nonzero-exit CAT result even when its payload matches the queried thread', async () => {
+    const s = isolated({ run: () => ({
+      stdout: Buffer.from(JSON.stringify({ status: 'success', data: {
+        thread_id: 'thread-123', run_id: 'run-1', status: 'success', result: 'answer',
+        messages: [{ type: 'human', content: 'question\nCAT_FOLLOW_UP_ID=655dd391-04ed-4f38-8880-6a66a1a984ae',
+          response_metadata: { run_id: 'run-1' } }],
+      } })),
+      stderr: Buffer.from('private stderr'), exitCode: 1,
+    }) });
+    const op = parseBytedcliOperation(['--json', 'slardar', 'web', 'chat', 'get',
+      '--thread-id', 'thread-123', '--follow-up-receipts', '655dd391-04ed-4f38-8880-6a66a1a984ae']);
+    const result = parseBytedcliExecResponse(await s.executor.execute(s.request(op)));
+    expect(result).toMatchObject({ outcome: 'rejected', errorCode: 'upstream_failed',
+      stdoutBase64: '', stderrBase64: '' });
+    expect(s.dispatches).toHaveLength(1);
+    expect(s.audit.at(-1)).toMatchObject({ dispatched: true, outcome: 'rejected', errorCode: 'upstream_failed' });
+  });
+  it('fails closed when native chat state is unavailable but runs report a latest run', async () => {
+    // bytedcli 0.199.0 swallows chatGetState errors into messages: [] while the
+    // parallel chatGetRuns still returns the latest run.
+    for (const argv of [
+      ['--json', 'slardar', 'web', 'chat', 'get', '--thread-id', 'thread-123',
+        '--follow-up-receipts', '655dd391-04ed-4f38-8880-6a66a1a984ae'],
+      ['--json', 'slardar', 'web', 'chat', 'get', '--thread-id', 'thread-123', '--run-id', 'accepted-run'],
+    ]) {
+      const s = isolated({ run: () => ({
+        stdout: Buffer.from(JSON.stringify({ status: 'success', data: {
+          thread_id: 'thread-123', run_id: 'accepted-run', status: 'success', result: null, messages: [],
+        } })),
+        stderr: Buffer.from('private stderr'), exitCode: 0,
+      }) });
+      const result = parseBytedcliExecResponse(await s.executor.execute(s.request(parseBytedcliOperation(argv))));
+      expect(result).toMatchObject({ outcome: 'rejected', errorCode: 'upstream_failed',
+        stdoutBase64: '', stderrBase64: '' });
+      expect(s.dispatches).toHaveLength(1);
+    }
+  });
+  it('still returns empty receipts for a thread with no runs', async () => {
+    const s = isolated({ run: () => ({
+      stdout: Buffer.from(JSON.stringify({ status: 'success', data: {
+        thread_id: 'thread-123', run_id: null, status: null, result: null, messages: [],
+      } })),
+      stderr: Buffer.alloc(0), exitCode: 0,
+    }) });
+    const op = parseBytedcliOperation(['--json', 'slardar', 'web', 'chat', 'get',
+      '--thread-id', 'thread-123', '--follow-up-receipts', '655dd391-04ed-4f38-8880-6a66a1a984ae']);
+    const result = parseBytedcliExecResponse(await s.executor.execute(s.request(op)));
+    expect(result).toMatchObject({ outcome: 'completed', stderrBase64: '' });
+    expect(JSON.parse(Buffer.from(result.stdoutBase64, 'base64').toString())).toEqual({
+      status: 'success', data: { thread_id: 'thread-123', follow_up_receipts: [] }, error: null,
+    });
+  });
+  it('only returns a requested CAT answer when the run and message state agree', async () => {
+    const query = parseBytedcliOperation(['--json', 'slardar', 'web', 'chat', 'get',
+      '--thread-id', 'thread-123', '--run-id', 'matching-run']);
+    for (const [latestRun, latestHumanRun, expected] of [
+      ['matching-run', 'newer-run', { run_id: 'matching-run', status: 'success', result: null }],
+      ['newer-run', 'matching-run', {}],
+      ['matching-run', 'matching-run', { run_id: 'matching-run', status: 'success', result: 'answer' }],
+    ] as const) {
+      const s = isolated({ run: () => ({
+        stdout: Buffer.from(JSON.stringify({ status: 'success', data: {
+          thread_id: 'thread-123', run_id: latestRun, status: 'success', result: 'answer',
+          messages: [{ type: 'human', content: 'private question', response_metadata: { run_id: latestHumanRun } }],
+        } })),
+        stderr: Buffer.from('private stderr'), exitCode: 0,
+      }) });
+      const result = parseBytedcliExecResponse(await s.executor.execute(s.request(query)));
+      expect(result).toMatchObject({ outcome: 'completed', stderrBase64: '' });
+      expect(JSON.parse(Buffer.from(result.stdoutBase64, 'base64').toString())).toEqual({
+        status: 'success', data: { thread_id: 'thread-123', ...expected }, error: null,
+      });
+      expect(s.dispatches[0].argv).toContain('--full');
+      expect(s.dispatches[0].argv).not.toContain('--run-id');
+    }
+  });
   it('caps daemon reads at sixteen across sessions and permits only sixty-four waiters', async () => {
     let release!: () => void; const gate = new Promise<void>(r => release = r);
     const s = setup({ run: async () => { await gate; return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exitCode: 0 }; } });

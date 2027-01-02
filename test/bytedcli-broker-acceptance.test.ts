@@ -32,6 +32,11 @@ async function setup(options:{failResultAudit?:boolean;denyActorWrites?:readonly
   const account=JSON.parse(Buffer.from(token.split('.')[1],'base64url')).account;
   const operation=args.includes('close')?'write':'read';
   const denied=operation==='write' && ${JSON.stringify(options.denyActorWrites??[])}.includes(account);
+  if(args.includes('slardar')&&args.includes('chat')&&args.includes('--full')){
+   console.log(JSON.stringify({status:'success',data:{thread_id:'thread-1',messages:[
+    {type:'human',content:'test message\\nCAT_FOLLOW_UP_ID=655dd391-04ed-4f38-8880-6a66a1a984ae',response_metadata:{run_id:'accepted-run',user_id:'private-id'}},
+   ]},error:null}));process.exit(0);
+  }
   // Isolated Slardar reads and unregistered RPC probes expose only executable inputs. Their
   // stdout and durable host audit prove dispatch without host-side fake files.
   if(!args.includes('slardar')&&!args.includes('rpc-call'))fs.appendFileSync(${JSON.stringify(attemptsFile)},JSON.stringify({account,operation,denied})+'\\n');
@@ -94,6 +99,21 @@ async function setup(options:{failResultAudit?:boolean;denyActorWrites?:readonly
  waitProvider:()=>{providerGate=deferred();return {entered:entered.promise,release:providerGate.resolve};}};
 }
 const read=['codebase','repo','list'];const write=['codebase','mr','close','42','--repo','org/repo'];
+it('uses the normal client path to read one CAT follow-up receipt without returning the transcript', async () => {
+ const f = await setup();
+ f.grant(false);
+ const requestId = '655dd391-04ed-4f38-8880-6a66a1a984ae';
+ const argv = ['--json', 'slardar', 'web', 'chat', 'get', '--thread-id', 'thread-1'];
+ const result = await f.client([...argv, '--follow-up-receipts', requestId]);
+ expect(result.exitCode, result.stderr).toBe(0);
+ expect(JSON.parse(result.stdout)).toEqual({ status: 'success',
+  data: { thread_id: 'thread-1', follow_up_receipts: [{ request_id: requestId, run_id: 'accepted-run' }] }, error: null });
+ expect(f.mintedAccounts).toEqual(['machine']);
+ const unrestricted = await f.client([...argv, '--full']);
+ expect(unrestricted.exitCode).toBe(77);
+ expect(unrestricted.stdout).toBe('');
+ expect(f.dispatches).toHaveLength(1);
+});
 it('rejects a configuration replacement while an HTTP body is still arriving without looking up actor credentials',async()=>{
  const f=await setup(),store=new BytedcliRegistryStore(join(f.root,'private'),()=>createLegacyBytedcliRegistry(join(f.root,'private')));
  const before=store.read(),body=JSON.stringify({schema:'botmux.bytedcli-exec.v1',sessionId:'acceptance',requestId:'slow-config',argv:['auth','status']});

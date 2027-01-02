@@ -18,7 +18,7 @@ import { maskCredentialShapes } from './stuck-page-catalog.js';
 import { CREDENTIAL_TOKEN_PATTERNS, isJwtRun, redactJwtRuns, replaceDotRuns } from './credential-shapes.js';
 import { logger } from '../utils/logger.js';
 import { isolateBytedcliInvocation } from './bytedcli-isolated-process.js';
-import { isParsedBytedcliOperationPolicy, resolveBytedcliOperationRule } from './bytedcli-operation-policy-config.js';
+import { isParsedBytedcliOperationPolicy, resolveBytedcliOperationRule, SLARDAR_CHAT_FOLLOW_UP_RECEIPTS_ID } from './bytedcli-operation-policy-config.js';
 import type { BytedcliFrozenOperationPolicy } from './bytedcli-host-operation-policy.js';
 import {bytedcliCustomCommandMatches} from './bytedcli-custom-commands.js';
 import { bytedcliAuditCommand } from './bytedcli-audit-command.js';
@@ -173,6 +173,85 @@ function redactUpstreamDiagnostics(
     catch { return undefined; }
   }
 }
+
+function nativeFailureDiagnostics(stdout: Buffer, streaming: boolean): BytedcliUpstreamDiagnostics | undefined {
+  const start = Math.max(0, stdout.length - BYTEDCLI_EXEC_LIMITS.responseMetadataBytes);
+  if (start && !streaming) return undefined;
+  const output = stdout.subarray(start).toString('utf8').trimEnd();
+  // A streaming bytedcli handler can emit events before its final JSON error.
+  const boundary = streaming ? output.lastIndexOf('\n') : -1;
+  if (start && boundary < 0) return undefined;
+  try {
+    const envelope = JSON.parse(output.slice(boundary + 1));
+    const error = envelope?.error;
+    if (envelope?.status !== 'error' || envelope.data !== null || !error
+      || typeof error !== 'object' || Array.isArray(error)) return undefined;
+
+    const diagnostics: { httpStatus?: number; businessCode?: string; logId?: string } = {};
+    if (Number.isInteger(error.status_code) && error.status_code >= 100 && error.status_code <= 599) {
+      diagnostics.httpStatus = error.status_code;
+    } else if (typeof error.message === 'string') {
+      // Some bytedcli adapters wrap HttpError and retain only its text.
+      const wrapped = /(?:^|: )HttpError: HTTP ([45]\d{2})$/u.exec(error.message);
+      if (wrapped) diagnostics.httpStatus = Number(wrapped[1]);
+    }
+    if (typeof error.code === 'string' && /^[A-Z][A-Z0-9_]{0,127}$/.test(error.code)) {
+      diagnostics.businessCode = error.code;
+    }
+    if (typeof error.request_id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(error.request_id)) {
+      diagnostics.logId = error.request_id;
+    }
+    return Object.keys(diagnostics).length ? diagnostics : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function projectSlardarRunState(stdout: Buffer, query: { threadId: string; requestId?: string; runId?: string }): Buffer {
+  try {
+    const envelope = JSON.parse(stdout.toString('utf8'));
+    const data = envelope?.data;
+    if (envelope?.status === 'success' && data?.thread_id === query.threadId && Array.isArray(data.messages)) {
+      // bytedcli swallows a state-fetch failure into messages: [] while the
+      // parallel run list still reports a latest run. A run is created from a
+      // human message, so an empty message list alongside a non-null run_id
+      // means message state is unproven. Never project that as a successful
+      // empty receipt: a caller that treats "no receipt" as "not sent" could
+      // create a duplicate write.
+      if (data.messages.length === 0 && typeof data.run_id === 'string' && data.run_id) {
+        throw new BytedcliBrokerError('upstream_failed');
+      }
+      const runIds = new Set<string>();
+      const suffix = query.requestId && `\nCAT_FOLLOW_UP_ID=${query.requestId}`;
+      let latestHumanRun: unknown;
+      for (const message of data.messages) {
+        const role = message?.type ?? message?.role;
+        if (role !== 'human' && role !== 'user') continue;
+        const runId = message.response_metadata?.run_id;
+        latestHumanRun = runId;
+        if (suffix && typeof message.content === 'string' && message.content.endsWith(suffix)
+          && typeof runId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(runId)) runIds.add(runId);
+      }
+      const selectedRun = query.runId;
+      const status = data.status;
+      const validStatus = (typeof status === 'string' && /^[A-Za-z_]{1,32}$/.test(status)) || Number.isInteger(status);
+      // bytedcli fetches the run list and message state in parallel. Only the
+      // same human run in both responses can attest the returned answer.
+      const state = selectedRun && data.run_id === selectedRun ? {
+        run_id: selectedRun,
+        status: validStatus ? status : null,
+        result: latestHumanRun === selectedRun && typeof data.result === 'string' ? data.result : null,
+      } : {};
+      return Buffer.from(JSON.stringify({
+        status: 'success', data: { thread_id: query.threadId, ...state,
+          ...(query.requestId ? { follow_up_receipts: [...runIds].map(runId => ({ request_id: query.requestId, run_id: runId })) } : {}),
+        }, error: null,
+      }));
+    }
+  } catch { /* A malformed reply cannot provide receipts. */ }
+  throw new BytedcliBrokerError('upstream_failed');
+}
+
 const GLOBAL_OUTPUT_LIMIT = 128 * 1024 * 1024;
 async function joinOwnedWork(work: readonly Promise<unknown>[]): Promise<void> {
   const settled = await Promise.allSettled(work);
@@ -579,6 +658,21 @@ export class BytedcliExecutor {
         try { writeFileSync(fd, bytes); } finally { closeSync(fd); } return path;
       };
       let argv = [...request.operation.argv]; let inputBytes = 0;
+      const isSlardarReceiptRead = request.operation.id === SLARDAR_CHAT_FOLLOW_UP_RECEIPTS_ID;
+      let slardarQuery: { threadId: string; requestId?: string; runId?: string } | undefined;
+      if (isSlardarReceiptRead) {
+        const threadArg = argv.indexOf('--thread-id');
+        const receiptArg = argv.indexOf('--follow-up-receipts');
+        const runArg = argv.indexOf('--run-id');
+        const threadId = threadArg >= 0 ? argv[threadArg + 1] : undefined;
+        const requestId = receiptArg >= 0 ? argv[receiptArg + 1] : undefined;
+        const runId = runArg >= 0 ? argv[runArg + 1] : undefined;
+        if (!threadId || Boolean(requestId) === Boolean(runId) || api || git) {
+          throw new BytedcliBrokerError('unsupported_operation');
+        }
+        slardarQuery = { threadId, requestId, runId };
+        argv.splice(requestId ? receiptArg : runArg, 2, '--full');
+      }
       for (let index = 0; index < request.operation.stagedInputs.length; index++) {
         const input = request.operation.stagedInputs[index]!;
         const bytes = decodeBytedcliBase64(input.dataBase64, request.operation.inputLimitBytes - inputBytes); inputBytes += bytes.length;
@@ -656,8 +750,12 @@ export class BytedcliExecutor {
       const result = await bounded(trackedChild);
       outputReleased = true;
       enterStage('output_validation');
-      if (isBytedcliWriteLike(request.operation.effect) && result.exitCode !== 0
-        && !(git && (result as GitPushHostResult).writeRejected)) throw new BytedcliBrokerError('upstream_failed');
+      const failureDiagnostics = result.exitCode !== 0 && !api && !git && argv.includes('--json')
+        ? nativeFailureDiagnostics(result.stdout, argv.includes('--stream')) : undefined;
+      if (result.exitCode !== 0 && (isSlardarReceiptRead
+        || (isBytedcliWriteLike(request.operation.effect) && !(git && (result as GitPushHostResult).writeRejected)))) {
+        throw new BytedcliBrokerError('upstream_failed', failureDiagnostics);
+      }
       if (result.stdout.length + result.stderr.length > request.operation.outputLimitBytes) throw new BytedcliBrokerError('output_limit');
       if (heldOutput === 0) { // injected runners still obey the global budget
         heldOutput = result.stdout.length + result.stderr.length;
@@ -666,18 +764,23 @@ export class BytedcliExecutor {
       }
       await bounded(this.check(active)); const current = await bounded(lease.stillCurrent()); if (current) throw new BytedcliBrokerError(current);
       if (cli && !cli.stillCurrent()) throw new BytedcliBrokerError('executor_unavailable');
-      const stdout = redactBytedcliOutput(result.stdout, [lease.jwt]); const stderr = redactBytedcliOutput(result.stderr, [lease.jwt]);
+      const output = slardarQuery ? projectSlardarRunState(result.stdout, slardarQuery) : result.stdout;
+      const stdout = redactBytedcliOutput(output, [lease.jwt]);
+      const stderr = isSlardarReceiptRead ? Buffer.alloc(0) : redactBytedcliOutput(result.stderr, [lease.jwt]);
       if (stdout.length + stderr.length > request.operation.outputLimitBytes) throw new BytedcliBrokerError('output_limit');
+      const upstream = failureDiagnostics && redactUpstreamDiagnostics(failureDiagnostics, [lease.jwt]);
       const response: BytedcliExecResponse = Object.freeze({ schema: BYTEDCLI_EXEC_SCHEMA, requestId: request.requestId,
         operationId: request.operation.id, effectiveIdentity: identity, outcome: result.exitCode === 0 ? 'completed' : 'failed',
         operationEffect: request.operation.effect,
         ...(entry.commandDeclarations ? {commandDeclarations:entry.commandDeclarations} : {}),
         stdoutBase64: stdout.toString('base64'), stderrBase64: stderr.toString('base64'), exitCode: Math.max(0, Math.min(255, result.exitCode)),
+        ...(upstream ? { upstream } : {}),
         ...(result.exitCode !== 0 ? { errorCode: 'upstream_failed' as const } : {}) });
       enterStage('result_audit');
       try { await bounded(this.deps.audit.append({ ...auditBase, phase: 'result', outcome: response.outcome,
         resultRevision: 1, success: response.outcome === 'completed', dispatched, timestamp: new Date().toISOString(),
-        durationMs: Date.now() - started, exitCode: response.exitCode, ...(response.errorCode ? { errorCode: response.errorCode } : {}) })); }
+        durationMs: Date.now() - started, exitCode: response.exitCode, ...(response.errorCode ? { errorCode: response.errorCode } : {}),
+        ...(upstream ? { upstream } : {}) })); }
       catch { throw new BytedcliBrokerError('audit_unavailable'); }
       enterStage('final_validation');
       await bounded(this.check(active)); const finalCode = await bounded(lease.stillCurrent()); if (finalCode) throw new BytedcliBrokerError(finalCode);
