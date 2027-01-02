@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { CompactStatusTracker, COMPACT_STATUS_TIMEOUT_MS, type CompactStatusPhase } from '../src/core/compact-status.js';
+import { resolveAutoCompactPolicy } from '../src/services/auto-compact-policy.js';
 import { buildCompactStatusCard } from '../src/im/lark/compact-status-card.js';
 import { isClaudeFamilyCliId } from '../src/adapters/cli/types.js';
 import { sessionAnchorId } from '../src/core/types.js';
@@ -29,6 +30,7 @@ function daemonScope(overrides: Record<string, unknown> = {}) {
     localeForBot,
     buildCompactStatusCard,
     isClaudeFamilyCliId,
+    autoCompactPolicy: () => ({ enabled: true }),
     sessionStore: { updateSession },
     findActiveBySessionId: (sessionId: string) => activeSessions.get(sessionId),
     randomUUID,
@@ -39,6 +41,9 @@ function daemonScope(overrides: Record<string, unknown> = {}) {
   scope.patchCompactStatusCard = loadDaemonFunction<
     (entry: { messageId?: string; larkAppId: string }, phase: CompactStatusPhase) => void
   >('patchCompactStatusCard', scope);
+  scope.warnCardlessCompactStatusInterruption = loadDaemonFunction<
+    (entry: { sessionId: string; messageId?: string }) => void
+  >('warnCardlessCompactStatusInterruption', scope);
   scope.persistPendingCompactStatus = loadDaemonFunction<
     (ds: unknown, pending: unknown) => void
   >('persistPendingCompactStatus', scope);
@@ -207,6 +212,112 @@ describe('daemon compaction status card', () => {
 
     expect(updateMessage).toHaveBeenCalledTimes(1);
     expect(cardBody(updateMessage.mock.calls[0]![2] as string)).toBe(t('compact_status.card.interrupted'));
+  });
+
+  it('supersedes a pending visible card when the next compaction is silent', async () => {
+    let notify: 'all' | 'none' = 'all';
+    const { scope, sessionReply, updateMessage, compactStatusTracker, activeSessions } = daemonScope({
+      autoCompactPolicy: () => ({ enabled: true, notify }),
+    });
+    const ds = liveDaemonSession();
+    const persisted = ds.session as { pendingCompactStatus?: { messageId?: string; turnId?: string } };
+    activeSessions.set('sess-compact-status', ds);
+
+    scope.startCompactStatus(ds, 'auto-compact:old');
+    await vi.advanceTimersByTimeAsync(0);
+    notify = 'none';
+    scope.startCompactStatus(ds, 'auto-compact:new');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(updateMessage).toHaveBeenCalledTimes(1);
+    expect(updateMessage.mock.calls[0]![1]).toBe('om_status_card');
+    expect(cardBody(updateMessage.mock.calls[0]![2] as string)).toBe(t('compact_status.card.interrupted'));
+    expect(compactStatusTracker.peek('sess-compact-status')?.turnId).toBe('auto-compact:new');
+    expect(compactStatusTracker.peek('sess-compact-status')?.messageId).toBeUndefined();
+    expect(persisted.pendingCompactStatus?.turnId).toBe('auto-compact:new');
+    expect(persisted.pendingCompactStatus).toBeDefined();
+    expect(persisted.pendingCompactStatus?.messageId).toBeUndefined();
+
+    scope.settleCompactStatus('sess-compact-status', 'completed');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(updateMessage).toHaveBeenCalledTimes(1);
+    expect(compactStatusTracker.peek('sess-compact-status')).toBeUndefined();
+    expect(persisted.pendingCompactStatus).toBeUndefined();
+  });
+
+  it.each(['none', 'all'] as const)('logs when a %s compaction supersedes a silent one', async (nextNotify) => {
+    let notify: 'all' | 'none' = 'none';
+    const warn = vi.fn();
+    const { scope, sessionReply, updateMessage, compactStatusTracker } = daemonScope({
+      autoCompactPolicy: () => ({ enabled: true, notify }),
+      logger: { info: vi.fn(), warn, debug: vi.fn(), error: vi.fn() },
+    });
+    const ds = liveDaemonSession();
+    const persisted = ds.session as { pendingCompactStatus?: { turnId?: string } };
+
+    scope.startCompactStatus(ds, 'auto-compact:old');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(warn).not.toHaveBeenCalled();
+    notify = nextNotify;
+    scope.startCompactStatus(ds, 'auto-compact:new');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(sessionReply).toHaveBeenCalledTimes(nextNotify === 'all' ? 1 : 0);
+    expect(updateMessage).not.toHaveBeenCalled();
+    expect(compactStatusTracker.peek('sess-compact-status')?.turnId).toBe('auto-compact:new');
+    expect(persisted.pendingCompactStatus?.turnId).toBe('auto-compact:new');
+  });
+
+  it('logs a terminal warning when a silent compaction times out', async () => {
+    const warn = vi.fn();
+    const { scope, sessionReply, updateMessage, compactStatusTracker, activeSessions } = daemonScope({
+      autoCompactPolicy: () => ({ enabled: true, notify: 'none' }),
+      logger: { info: vi.fn(), warn, debug: vi.fn(), error: vi.fn() },
+    });
+    const ds = liveDaemonSession();
+    const persisted = ds.session as { pendingCompactStatus?: unknown };
+    activeSessions.set('sess-compact-status', ds);
+
+    scope.startCompactStatus(ds, 'auto-compact:silent');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(compactStatusTracker.peek('sess-compact-status')?.messageId).toBeUndefined();
+    expect(warn).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(COMPACT_STATUS_TIMEOUT_MS + 1);
+    scope.sweepCompactStatusTimeouts();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(updateMessage).not.toHaveBeenCalled();
+    expect(compactStatusTracker.peek('sess-compact-status')).toBeUndefined();
+    expect(persisted.pendingCompactStatus).toBeUndefined();
+  });
+
+  it('logs a terminal warning when a silent compaction is interrupted', async () => {
+    const warn = vi.fn();
+    const { scope, sessionReply, updateMessage, compactStatusTracker, activeSessions } = daemonScope({
+      autoCompactPolicy: () => ({ enabled: true, notify: 'none' }),
+      logger: { info: vi.fn(), warn, debug: vi.fn(), error: vi.fn() },
+    });
+    const ds = liveDaemonSession();
+    const persisted = ds.session as { pendingCompactStatus?: unknown };
+    activeSessions.set('sess-compact-status', ds);
+
+    scope.startCompactStatus(ds, 'auto-compact:silent');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(persisted.pendingCompactStatus).toBeDefined();
+    scope.settleCompactStatus('sess-compact-status', 'interrupted');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(updateMessage).not.toHaveBeenCalled();
+    expect(compactStatusTracker.peek('sess-compact-status')).toBeUndefined();
+    expect(persisted.pendingCompactStatus).toBeUndefined();
   });
 
   it('never blocks on a card it cannot post (fail open)', async () => {
@@ -425,6 +536,56 @@ describe('daemon auto-compact trigger', () => {
     expect(deliverPassthroughToExistingSession.mock.calls[0]![1]).toBe('/compact');
     expect(sessionReply).toHaveBeenCalledTimes(1);
     expect(cardBody(sessionReply.mock.calls[0]![1] as string)).toBe(t('compact_status.card.compacting'));
+  });
+
+  it('compacts without announcing it when notify is none', async () => {
+    const deliverPassthroughToExistingSession = vi.fn(() => true);
+    const { scope, sessionReply, updateMessage, updateSession, compactStatusTracker, activeSessions } = daemonScope({
+      deliverPassthroughToExistingSession,
+      reconcileAutoCompactAwaySummaryDeferral: vi.fn(),
+      autoCompactCoordinator: {
+        observe: (observation: { trigger: (threshold: number) => boolean }) => {
+          expect(observation.trigger(75)).toBe(true);
+        },
+      },
+      autoCompactPolicy: () => ({ enabled: true, threshold: 75, notify: 'none' }),
+      autoCompactThreshold: () => 75,
+      autoCompactPercent: () => 80,
+      autoCompactMaxTokens: () => undefined,
+      idleAutoCompactContextTokens: () => 385_776,
+      autoCompactEligible: () => true,
+      autoCompactBlockers: () => [],
+      autoCompactSnapshot: () => ({}),
+    });
+    const ds = liveDaemonSession();
+    const persisted = ds.session as { pendingCompactStatus?: { messageId?: string } };
+    activeSessions.set('sess-compact-status', ds);
+
+    loadDaemonFunction<(ds: unknown, status: string) => void>('observeAutoCompact', scope)(ds, 'idle');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(compactStatusTracker.peek('sess-compact-status')?.phase).toBe('compacting');
+    expect(compactStatusTracker.peek('sess-compact-status')?.messageId).toBeUndefined();
+    expect(persisted.pendingCompactStatus).toBeDefined();
+    expect(persisted.pendingCompactStatus?.messageId).toBeUndefined();
+    expect(updateSession).toHaveBeenCalled();
+
+    (scope.settleCompactStatus as (id: string, phase: CompactStatusPhase) => void)('sess-compact-status', 'completed');
+
+    expect(deliverPassthroughToExistingSession).toHaveBeenCalledTimes(1);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(updateMessage).not.toHaveBeenCalled();
+    expect(compactStatusTracker.peek('sess-compact-status')).toBeUndefined();
+    expect(persisted.pendingCompactStatus).toBeUndefined();
+  });
+
+  it('feeds both config layers into the policy', () => {
+    const scope = {
+      readGlobalConfig: () => ({ dashboard: { autoCompactEnabled: true, autoCompactThreshold: 60, autoCompactNotify: 'none' } }),
+      getBot: () => ({ config: { autoCompact: { threshold: 75 } } }),
+      resolveAutoCompactPolicy,
+    };
+    expect(loadDaemonFunction<(ds: unknown) => unknown>('autoCompactPolicy', scope)(liveDaemonSession()))
+      .toEqual({ enabled: true, threshold: 75, notify: 'none' });
   });
 
   it('does not announce a compaction the worker refused to take', async () => {

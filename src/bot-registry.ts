@@ -1983,7 +1983,8 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * the machine-wide `dashboard.autoCompact*` fields in config.json;
    * unset fields inherit them (services/auto-compact-policy.ts).
    * `maxTokens: 0` or `null` disables a global absolute cap for this bot
-   * without falling back to it. Missing on both layers = off.
+   * without falling back to it. `notify: 'none'` compacts without posting
+   * the status card. Missing on both layers = off.
    */
   autoCompact?: AutoCompactConfig;
   /**

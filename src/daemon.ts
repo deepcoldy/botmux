@@ -732,7 +732,6 @@ import {
 import { assertMessageTopicAvailable, assertSendTopicsAvailable, TopicSendError } from './cli/topic-send-guard.js';
 import { getMessageDetail as getTopicMessageDetail } from './im/lark/client.js';
 import { computeSoloSessionForBot, effectiveReplyDelivery } from './core/reply-delivery.js';
-import { supportsSubstituteDelivery } from './core/personal-substitute-target-policy.js';
 import {
   bindPrincipalLaneAdmissionKeys,
   principalLanePendingAdmissionKey,
@@ -754,7 +753,7 @@ import {
 } from './core/principal-lane-recovery.js';
 import { resolveRequesterAuthorizationIdentity } from './core/requester-authorization-identity.js';
 import { stagePendingRepoSetup, persistPendingRepoCardMessageId } from './core/pending-repo-journal.js';
-import { hasPendingSessionTurns, runSessionTurn } from './core/session-turn-queue.js';
+import { hasPendingSessionTurns, runSessionTurn, sessionTurnsDrained } from './core/session-turn-queue.js';
 import { setTerminalProxyPort, getTerminalProxyPort, setTerminalExternalPort } from './core/terminal-url.js';
 import { startTerminalProxy, type TerminalProxyHandle } from './core/terminal-proxy.js';
 import { authorizeTerminalStatusPage } from './core/terminal-write-auth.js';
@@ -1363,6 +1362,7 @@ import {
   withBotTurnAdmission,
   withBotTurnMutation,
 } from './core/bot-turn-mutation-gate.js';
+import { reconcileQueuedActivationOnWorkerDetach, unstartedTurnIds } from './core/worker-pool.js';
 import { buildPendingRawFollowUp, claimInitialUserTurn, isInitialUserTurnPending, markInitialUserTurnPending, releaseInitialUserTurn } from './core/initial-user-turn.js';
 import { applyQueuedCodexAppLegacyFallback, mergeQueuedCodexAppTurn } from './core/session-create.js';
 import { fillNativeTopicId, isNativeTopicId } from './core/native-topic-id.js';
@@ -1461,7 +1461,7 @@ import {
   type LegacyTMatesRetirementStartupNotice,
 } from './core/legacy-tmates.js';
 import { deliverLegacyTMatesNoticeWithFallback, registerLegacyTMatesOutboxDelivery, requestLegacyTMatesRetirementDelivery, scheduleLegacyTMatesRetirementRetry } from './core/legacy-tmates-delivery.js';
-import { MissingWorkingDirError, missingStartDir, publishWorkingDirRecovery, publishWorkingDirRecoveryConfirmation } from './core/working-dir-recovery.js';
+import { isTerminalMissingWorkingDirError, MissingWorkingDirError, missingStartDir, publishWorkingDirRecovery, publishWorkingDirRecoveryConfirmation } from './core/working-dir-recovery.js';
 import { ExistingAppServerAdoptRequiredError } from './core/existing-app-server.js';
 import {
   XpiSessionStoreBusyRetryScheduler,
@@ -1716,28 +1716,19 @@ import { substituteReadOnlyMcpTools, substituteReadOnlySessionAdmission, substit
 import { guestGuardSupport } from './core/guest-guard/support.js';
 import { createGuestGuardDaemon, type GuardedSession } from './core/guest-guard/daemon.js';
 import { guestCliCommands } from './core/guest-guard/prompt.js';
-import { planPersonalReplyForAdmission, samePersonalTarget } from './core/personal-substitute-reply-plan.js';
 import {
-  evaluatePersonalSubstituteGate,
-  isPersonalSubstituteNativeOwnerColleagueDm,
   isPersonalSubstituteOwnerSender,
-  personalSubstituteOwnerIdentityConflict,
-  personalSubstituteOwnerIdentityMatchesAnyTarget,
-  personalSubstituteTargetIsCurrent,
   personalSubstituteTrustAdmission,
   resolveNativePersonalSubstituteSenderOpenId,
   resolveEffectiveSubstituteMode,
 } from './core/personal-substitute-runtime.js';
 import {
-  personalSubstituteNativeP2pActive,
-  personalSubstituteNativeP2pOwner,
   personalSubstituteNativeP2pOwnerTransport,
-  personalSubstituteNativeGroupActive,
   resolvePersonalSubstituteReactionConfig,
 } from './core/personal-substitute-config.js';
 import { freezePersonalSubstituteOwnerDmCardContext } from './core/personal-substitute-owner-dm-card.js';
 import { nativeP2pAdmissionWrite } from './core/personal-substitute-native-p2p-admission.js';
-import { personalSubstituteInboundRoute } from './core/personal-substitute-inbound-source.js';
+import { validatePersonalSubstituteCurrentAdmission, validatePersonalSubstituteTrustLane } from './core/personal-substitute-current-admission.js';
 import {
   personalSubstituteSessionLaneForTurn,
   personalSubstituteSessionLaneMatches,
@@ -1768,13 +1759,20 @@ import {
   type PersonalSubstituteUnansweredQuestion,
 } from './core/personal-substitute-intake-health.js';
 import {
+  giveUpUnstartedQuestions,
+  isPersonalSubstituteSession,
+  reportSubstituteStartFailure,
+  reportUndeliveredQuestion,
+  reportUnstartedQuestions,
+  setSubstituteUnansweredReporter,
+} from './core/personal-substitute-start-failure.js';
+import { abandonUnheldExecutionCapacity, waitingExecutionCapacityTurns } from './services/execution-capacity.js';
+import {
   PersonalSubstituteNativeGroupPoller,
   type PersonalSubstituteNativeGroupThreadHint,
 } from './core/personal-substitute-native-group-poller.js';
 import { PersonalSubstituteNativeGroupMembership } from './core/personal-substitute-native-group-membership.js';
 import { nativeSubstituteIngressGapHandlers } from './core/personal-substitute-native-ownership.js';
-import { isPersonalSubstituteOwnerMessage } from './services/personal-substitute-state-store.js';
-import { isSubstituteEnabledForChat } from './services/substitute-chat-toggle-store.js';
 import { resolveSubstituteChatTrust } from './services/substitute-chat-trust.js';
 import { pluginCommandGateway } from './core/plugins/commands/runtime.js';
 import type { PluginCommandTable } from './core/plugins/commands/gateway.js';
@@ -5924,151 +5922,13 @@ async function prepareSubstituteModeAdmission(
   const bot = effectiveBot;
   // Freeze the ingress source before any await or trigger mutation. A legacy
   // hand-off must never be reinterpreted as a personal turn without evidence.
-  const personalSource = trigger.personalSubstitute === true || trigger.ownerPolicy?.personal === true;
   let legacyBridgeGroupPrefixProof: { external: boolean } | undefined;
   const validateCurrent = (mode: ReturnType<typeof resolveEffectiveSubstituteMode>): string | undefined => {
-    legacyBridgeGroupPrefixProof = undefined;
-    const personalCurrent = mode?.personalSubstitute !== undefined;
-    if (personalSource !== personalCurrent) return 'personal_policy_changed';
-    if (personalSource && !trigger.personalEvidence) return 'personal_policy_changed';
-    if (personalSource && mode?.personalSubstitute && trigger.personalEvidence) {
-      const evidence = trigger.personalEvidence;
-      const source = evidence.bridge;
-      const nativeP2p = source?.nativeP2p === true;
-      const nativeGroup = source?.nativeGroup === true;
-      const nativeDirect = nativeP2p || nativeGroup;
-      if (nativeP2p && nativeGroup) return 'personal_inbound_changed';
-      if (source?.unprefixedRequest && (nativeDirect || source.prefixedRequest || !source.reactionPluginId || !source.replyPlan
-          || (source.ownerSelfChat && trigger.ownerPolicy?.ownerSendSignature !== mode.ownerSendSignature))) {
-        return 'personal_inbound_changed';
-      }
-      if ((source?.ownerSelfChat || source?.p2pPeer || source?.unprefixedRequest) && personalBridgeInbound !== true) {
-        return 'personal_inbound_changed';
-      }
-      if (source?.replyPlan) {
-        const plan = planPersonalReplyForAdmission(mode.personalSubstitute, { ...source, chatId, chatType: evidence.chatType,
-          messageId: evidence.messageId, ownerSelfChat: !!source.ownerSelfChat },
-        { ...(nativeP2p ? { nativeP2p: true as const } : {}),
-          ...(nativeGroup ? { nativeGroup: true as const } : {}) });
-        if (!plan || (source.openChatId ?? source.providerChatId) !== chatId
-            || (source.openMessageId ?? source.providerMessageId) !== evidence.messageId
-            || plan.anchor !== source.replyPlan.anchor || plan.scope !== source.replyPlan.scope
-            || !samePersonalTarget(plan.target, source.replyPlan.target)) return 'personal_inbound_changed';
-      }
-      const evidenceChatIds = evidence.bridge
-        ? [...new Set([evidence.bridge.openChatId, evidence.bridge.providerChatId, evidence.bridge.chatId, chatId].filter((id): id is string => !!id))]
-        : [chatId];
-      const evidenceMessageIds = evidence.bridge
-        ? [...new Set([evidence.bridge.openMessageId, evidence.bridge.providerMessageId, evidence.messageId].filter((id): id is string => !!id))]
-        : [evidence.messageId];
-      if (!personalSubstituteTargetIsCurrent(trigger.target, mode.targets)) {
-        return 'personal_gate_target_changed';
-      }
-      const ownerIdentityConflict = personalSubstituteOwnerIdentityConflict(mode.targets, evidence.sender);
-      const ownerMatchesTarget = personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, evidence.sender);
-      const externalNativePrefixAllowed = source?.externalPrefixedRequest === true
-        && source?.external === true
-        && mode.personalSubstitute.allowExternal === true;
-      if (nativeP2p) {
-        const nativeOwner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
-        if (evidence.chatType !== 'p2p' || !personalSubstituteNativeP2pActive(mode.personalSubstitute)
-            || !nativeOwner?.openId
-            || nativeOwner.openId !== trigger.target.openId
-            || evidence.sender.senderType !== 'user'
-            || ownerIdentityConflict) {
-          return 'personal_native_p2p_changed';
-        }
-      }
-      if (nativeGroup) {
-        const nativeOwner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
-        const nativeGroupRejected = evidence.chatType !== 'group'
-            || (source?.chatMode !== 'group' && source?.chatMode !== 'topic')
-            || !personalSubstituteNativeGroupActive(mode.personalSubstitute)
-            || (source?.chatMode === 'topic' && !isNativeTopicId(source.threadId))
-            || !nativeOwner?.openId || nativeOwner.openId !== trigger.target.openId
-            || evidence.sender.senderType !== 'user'
-            || ownerIdentityConflict
-            // Every native-group sender, not only the owner, needs frozen proof
-            // of an explicit prefix. A relaxed live preference or trusted sender
-            // cannot revive a stale/replayed bare turn while it waits in queue.
-            || (source?.prefixedRequest !== true && !externalNativePrefixAllowed);
-        if (nativeGroupRejected) {
-          return 'personal_native_group_changed';
-        }
-      }
-      const expectedTransport = nativeDirect
-        ? personalSubstituteNativeP2pOwnerTransport(mode.personalSubstitute)
-        : mode.personalSubstitute.transport ?? 'plugin';
-      if ((trigger.ownerPolicy?.transport ?? 'plugin') !== expectedTransport) {
-        return 'personal_transport_changed';
-      }
-      if (!nativeDirect) {
-        const route = personalSubstituteInboundRoute(mode.personalSubstitute, evidence.chatType);
-        if (route === 'unavailable' || (evidence.bridge ? route !== 'plugin'
-          : mode.personalSubstitute.transport === 'platform' && route !== 'bot-ws')) {
-          return 'personal_inbound_changed';
-        }
-      }
-      if ((mode.personalSubstitute.transport === 'platform' && !nativeDirect)
-          && (trigger.target.appId || (!trigger.target.openId && !trigger.target.unionId))) {
-        return 'personal_owner_identity_required';
-      }
-      if (!evidence.bridge && evidence.chatType === 'group' && !isSubstituteEnabledForChat(larkAppId, chatId)) {
-        return 'personal_gate_chat_disabled';
-      }
-      const decision = evaluatePersonalSubstituteGate({
-        mode,
-        chatType: evidence.chatType,
-        chatId,
-        chatIds: evidenceChatIds,
-        bridge: evidence.bridge,
-        sender: evidence.sender,
-        text: evidence.gateText,
-        targetMentioned: evidence.targetMentioned,
-        knownOwnerEcho: evidenceMessageIds.some(messageId => evidenceChatIds.some(evidenceChatId =>
-          isPersonalSubstituteOwnerMessage(larkAppId, evidenceChatId, messageId))),
-        now: Date.now(),
-        stewardSignature: bot.steward?.ownerSendSignature,
-        hasAttachments: evidence.hasAttachments,
-      });
-      if (!decision.ok) {
-        const senderExplicitlyBlocked = (!!evidence.sender.openId
-          && mode.personalSubstitute.ignoredSenderOpenIds?.includes(evidence.sender.openId) === true)
-          || mode.personalSubstitute.ignoreMentionsBetweenTargets === true;
-        if (nativeGroup && ownerMatchesTarget && !senderExplicitlyBlocked
-            && (source?.prefixedRequest === true || source?.externalPrefixedRequest === true)
-            && decision.reason === 'sender_ignored' && !decision.explicitPrefix) {
-          return 'personal_policy_changed';
-        }
-        return `personal_gate_${decision.reason}`;
-      }
-      if (decision.ownerBang !== evidence.ownerBang) return 'personal_policy_changed';
-      // The native-group owner exemption above trusts the ingress-verified
-      // prefix evidence; require the live gate to still see that prefix.
-      if (nativeGroup && ownerMatchesTarget
-          && (source?.prefixedRequest === true || source?.externalPrefixedRequest === true)
-          && !decision.explicitPrefix) {
-        return 'personal_policy_changed';
-      }
-      // Legacy generic bridge groups could lack proof even after a valid gate:
-      // plugin transport never froze it, and external platform proof covered
-      // only nativeGroup. Recover just the non-native shape whose complete
-      // current gate and authored-request evidence still pass.
-      if (personalBridgeInbound === true && !nativeDirect && evidence.chatType === 'group'
-          && source?.prefixedRequest !== true && source?.replyPlan
-          && decision.explicitPrefix && !decision.ownerBang && !!decision.promptText?.trim()
-          && evidence.sender.senderType === 'user' && !evidence.hasAttachments && !source.forwarded
-          && (source.external === false
-            || (source.external === true && mode.personalSubstitute.allowExternal === true))) {
-        legacyBridgeGroupPrefixProof = { external: source.external === true };
-      }
-    }
-    if ((mode?.replyAsOwner === true || mode?.readOnlyTools === true)
-      && !supportsSubstituteDelivery(bot, mode.readOnlyTools === true
-        || trigger.personalEvidence?.bridge?.external === true)) {
-      return 'owner_reply_transcript_unsupported';
-    }
-    return undefined;
+    const result = validatePersonalSubstituteCurrentAdmission({
+      larkAppId, bot, chatId, personalBridgeInbound, trigger, mode,
+    });
+    legacyBridgeGroupPrefixProof = result.legacyBridgeGroupPrefixProof;
+    return result.rejection;
   };
 
   const initialMode = resolveEffectiveSubstituteMode(larkAppId);
@@ -6127,6 +5987,7 @@ async function prepareSubstituteModeAdmission(
     : undefined;
   trigger.ownerPolicy = trigger.replyAsOwner ? {
     personal: mode?.personalSubstitute !== undefined,
+    ...(trigger.personalEvidence ? { personalEvidence: structuredClone(trigger.personalEvidence) } : {}),
     ...(mode?.personalSubstitute ? {
       ...(trigger.personalEvidence?.ownerBang && { ownerBang: true as const }),
       transport: nativeDirectSource
@@ -6144,7 +6005,9 @@ async function prepareSubstituteModeAdmission(
           || nativeDirectSource) && trigger.ownerPolicy?.replyFormat
         ? { replyFormat: trigger.ownerPolicy.replyFormat } : {}),
       personalOwner: {
+        ...(trigger.target.appId ? { appId: trigger.target.appId } : {}),
         ...(trigger.target.openId ? { openId: trigger.target.openId } : {}),
+        ...(trigger.target.userId ? { userId: trigger.target.userId } : {}),
         ...(trigger.target.unionId ? { unionId: trigger.target.unionId } : {}),
       },
       ...(freezePersonalSubstituteOwnerDmCardContext(trigger)
@@ -6188,46 +6051,15 @@ async function prepareSubstituteModeAdmission(
       },
     } : {}),
   } : undefined;
-  if (mode?.personalSubstitute) {
-    const evidenceSender = trigger.personalEvidence?.sender;
-    // Native direct evidence must use the same all-ID-consistent matcher as
-    // ingress. The legacy plugin/W S predicate may accept a partial alias ID.
-    const ownerSender = !!trigger.personalEvidence && (nativeDirectSource
-      ? !!evidenceSender
-        && personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, evidenceSender)
-      : isPersonalSubstituteOwnerSender(mode, trigger.personalEvidence.sender));
-    const colleagueAudience = !!trigger.personalEvidence
-      && isPersonalSubstituteNativeOwnerColleagueDm(mode, {
-        chatType: trigger.personalEvidence.chatType,
-        chatId,
-        sender: trigger.personalEvidence.sender,
-        bridge: trigger.personalEvidence.bridge,
-      });
-    const admission = personalSubstituteTrustAdmission(mode.personalSubstitute, trust!, {
-      ownerSender,
-      scene: trigger.personalEvidence?.chatType,
-      colleagueAudience,
-    });
-    if (!admission.allow) return 'external_chat_disabled';
-    const readOnly = admission.readOnly || trigger.personalEvidence?.ownerBang === true;
-    const sessionLane = personalSubstituteSessionLaneForTurn(
-      readOnly, mode.personalSubstitute, trigger.personalEvidence?.chatType ?? 'group',
-    );
-    // Routing selected a process slot before the async trust/policy revalidation.
-    // Never overwrite that evidence with a different privilege level: a config or
-    // trust flip keeps this delivery silent instead of entering the wrong process.
-    if (requestedSessionLane !== undefined && requestedSessionLane !== sessionLane) {
-      return 'personal_policy_changed';
-    }
-    trigger.sessionLane = sessionLane;
-    // External/unknown personal turns always use the cropped read-only snapshot,
-    // even when the operator disabled the broader internal read-only preset.
-    if (sessionLane === 'guarded') trigger.guestGuard = trust!;
-    else if (readOnly) trigger.readOnly = trust!;
-  } else if (mode?.readOnlyTools === true) {
-    if (bot.guestToolPolicy === 'guarded') trigger.guestGuard = trust!;
-    else trigger.readOnly = trust!;
-  }
+  const laneDecision = validatePersonalSubstituteTrustLane({
+    bot, chatId, trigger, mode, trust: trust!, requestedSessionLane,
+  });
+  if (laneDecision.rejection) return laneDecision.rejection;
+  if (laneDecision.sessionLane) trigger.sessionLane = laneDecision.sessionLane;
+  // External/unknown personal turns always use the cropped read-only snapshot,
+  // even when the operator disabled the broader internal read-only preset.
+  if (laneDecision.guarded) trigger.guestGuard = trust!;
+  else if (laneDecision.readOnly) trigger.readOnly = trust!;
   if (trigger.guestGuard) return restrictedLaneUnsupportedReason(bot, 'guarded');
   return trigger.readOnly ? restrictedLaneUnsupportedReason(bot, 'read-only') : undefined;
 }
@@ -9030,19 +8862,40 @@ function tag(ds: DaemonSession): string {
   return ds.session.sessionId.substring(0, 8);
 }
 
+function turnsWaitingForSlot(ds: DaemonSession): string[] {
+  return ds.session.executionCapacity ? waitingExecutionCapacityTurns(ds.larkAppId, ds.session.sessionId) : [];
+}
+
 /** Keep the original ingress/adoption call stack pending until its synchronous
  * spawn either succeeds or exhausts the bounded retry. No ingress admission,
  * last-input bookkeeping or route release happens during the backoff window. */
 async function retryWorkerSpawn<T>(
   ds: DaemonSession,
   operation: (attempt: number) => T,
-  options: Pick<TransientWorkerSpawnRetryOptions, 'signal' | 'beforeRetry' | 'afterBackoff' | 'retryDelaysMs'> = {},
+  options: Pick<TransientWorkerSpawnRetryOptions, 'signal' | 'beforeRetry' | 'afterBackoff' | 'retryDelaysMs'> & {
+    /** The caller runs on the session's turn queue and keeps the input itself. */
+    keepsInputOnFailure?: true;
+  } = {},
 ): Promise<T> {
-  return withWorkerSpawnRetry(ds, operation, {
-    ...options,
-    shouldRetry: () => ds.session.status === 'active'
-      && (activeSessions.get(activeSessionKey(ds)) === ds || findActiveBySessionId(ds.session.sessionId) === ds),
-  });
+  const { keepsInputOnFailure, ...retryOptions } = options;
+  const isCurrent = (): boolean => ds.session.status === 'active'
+    && (activeSessions.get(activeSessionKey(ds)) === ds || findActiveBySessionId(ds.session.sessionId) === ds);
+  const spawn = () => withWorkerSpawnRetry(ds, operation, { ...retryOptions, shouldRetry: isCurrent });
+  if (keepsInputOnFailure || !isPersonalSubstituteSession(ds.session)) return spawn();
+  const waiting = turnsWaitingForSlot(ds);
+  try {
+    const started = await spawn();
+    // A grouped XPI turn also answers false, after queueing its input.
+    if (started !== false || !isCurrent() || ds.session.xpiSharedCwdAdmissionGroupId) return started;
+    const refused = new Error('CLI start was refused');
+    if (ds.session.substitutePersonalBridge) throw refused;
+    // The Bot is in this chat, and whatever refused the start answered there.
+    await settleFailedSubstituteStart(ds, refused, [], waiting);
+    return started;
+  } catch (err) {
+    await settleFailedSubstituteStart(ds, err, [], waiting);
+    throw err;
+  }
 }
 
 interface V3SavedWorkflowImInvocation {
@@ -9467,7 +9320,7 @@ function autoCompactPolicy(ds: DaemonSession) {
   return resolveAutoCompactPolicy(
     dashboard
       ? { enabled: dashboard.autoCompactEnabled, threshold: dashboard.autoCompactThreshold,
-          maxTokens: dashboard.autoCompactMaxTokens }
+          maxTokens: dashboard.autoCompactMaxTokens, notify: dashboard.autoCompactNotify }
       : undefined,
     getBot(ds.larkAppId).config.autoCompact,
   );
@@ -9610,6 +9463,12 @@ function patchCompactStatusCard(entry: CompactStatusEntry, phase: CompactStatusP
   }
 }
 
+/** A silent or not-yet-posted entry has no card to show its terminal state. */
+function warnCardlessCompactStatusInterruption(entry: CompactStatusEntry): void {
+  if (entry.messageId) return;
+  logger.warn(`[compact-status] compaction of session ${entry.sessionId.substring(0, 12)} was interrupted before completion`);
+}
+
 /**
  * Persist (or clear) the pending status on the session row.
  *
@@ -9671,14 +9530,17 @@ function settleCompactStatus(sessionId: string, phase: CompactStatusPhase): void
     }
   }
   if (!entry) return;
+  if (phase === 'interrupted') warnCardlessCompactStatusInterruption(entry);
   patchCompactStatusCard(entry, phase);
   const ds = findActiveBySessionId(sessionId);
   if (ds?.session.pendingCompactStatus) persistPendingCompactStatus(ds, undefined);
 }
 
 /**
- * Post the "compacting" card for a compaction this daemon just started and
- * remember it until the completion signal (or the timeout) arrives.
+ * Track a compaction this daemon just started until its completion signal (or
+ * timeout), and post the "compacting" card unless notification is `none`.
+ * Silent entries still arm, supersede and persist so their terminal outcome is
+ * settled and logged without creating a topic message.
  */
 function startCompactStatus(ds: DaemonSession, turnId?: string): void {
   try {
@@ -9706,6 +9568,7 @@ function startCompactStatus(ds: DaemonSession, turnId?: string): void {
     if (replaced) {
       // A second compaction superseded the first one: close the old card
       // instead of leaving it on "compacting" forever.
+      warnCardlessCompactStatusInterruption(replaced);
       patchCompactStatusCard(replaced, 'interrupted');
     }
     persistPendingCompactStatus(ds, {
@@ -9715,6 +9578,10 @@ function startCompactStatus(ds: DaemonSession, turnId?: string): void {
       startedAtMs: now,
       deadlineMs: entry.deadlineMs,
     });
+    if (autoCompactPolicy(ds).notify === 'none') {
+      logger.info(`[${tag(ds)}] auto-compact started; status card not posted (notify=none)`);
+      return;
+    }
     void sessionReply(
       entry.anchor,
       buildCompactStatusCard({ phase: 'compacting' }, localeForBot(ds.larkAppId)),
@@ -30072,6 +29939,17 @@ async function resolvePinnedWorkingDir(ctx: {
   return { pinnedWorkingDir, oncallEntry, inheritedFrom, pinnedFromBotDefault };
 }
 
+/** Where a turn read from a chat its Bot is not in starts when nothing pinned a
+ * directory: the Bot's own. A directory picker would wait for a click nobody in
+ * that chat can make, so a missing directory fails the turn before it has a
+ * session. */
+function unattendedStartDir(larkAppId: string, pinnedWorkingDir: string | undefined): string {
+  const dir = getSessionWorkingDir({ larkAppId, workingDir: pinnedWorkingDir } as DaemonSession);
+  const [missing] = invalidWorkingDirs({ workingDir: dir });
+  if (missing) throw new MissingWorkingDirError(missing);
+  return dir;
+}
+
 /** A rotated session's successor continues the same task, so it starts in the
  * directory that session was working in (picked repo, worktree, `/cd`). */
 function rotatedSessionPinnedStart(rotatedFrom: Session | undefined): Awaited<ReturnType<typeof resolvePinnedWorkingDir>> | undefined {
@@ -30476,6 +30354,55 @@ function clearInitialStartClaim(ds: DaemonSession, token?: string): boolean {
   return true;
 }
 
+/** After a personal substitute's CLI failed to start. Its inbound readers settle
+ * a question once it is parked behind the opening, so an opening that keeps the
+ * route without a worker would swallow every later question. Let go of the route
+ * so the next one starts the CLI. */
+async function settleFailedSubstituteStart(
+  ds: DaemonSession, err: unknown, failedTurnIds: readonly string[] = [], waiting: readonly string[] = [],
+): Promise<void> {
+  const { larkAppId, session: { sessionId } } = ds;
+  const bridged = ds.session.substitutePersonalBridge;
+  const running = (): boolean => !!ds.worker && !ds.worker.killed;
+  let lost = failedTurnIds;
+  if (bridged && ds.session.executionCapacity && !running()) {
+    // At once: a question left in the queue for a slot starts as soon as there
+    // is one. Without `failedTurnIds` the one that failed is delivered again,
+    // and those that were `waiting` before it have not failed.
+    const dropped = abandonUnheldExecutionCapacity(larkAppId, sessionId, waiting);
+    if (failedTurnIds.length > 0) lost = [...failedTurnIds, ...dropped];
+  }
+  // What the session still holds runs with whatever starts next.
+  const held = unstartedTurnIds(ds);
+  const gone = lost.filter(turnId => !held.includes(turnId));
+  const claim = ds.initialStartClaimToken;
+  // A question whose prompt is still being built parks itself right after: take
+  // it along instead of leaving it behind an opening that is gone.
+  await sessionTurnsDrained(sessionId);
+  if (ds.session.status !== 'active') return;
+  const nextClaim = ds.initialStartClaimToken;
+  if (running() || (nextClaim !== undefined && nextClaim !== claim)) {
+    // Another question is starting the CLI again, or has, without the lost ones.
+    reportUnstartedQuestions(ds, gone, err);
+    return;
+  }
+  if (bridged) giveUpUnstartedQuestions(ds, err, lost);
+  else if (ds.session.queued) {
+    // The opening itself is still staged; the next question starts it first.
+    clearInitialStartClaim(ds);
+    return;
+  } else reconcileQueuedActivationOnWorkerDetach(ds);
+  clearInitialStartBuffers(ds);
+  ds.pendingTurnId = undefined;
+  ds.pendingRawInput = undefined;
+  ds.pendingRawInputEnqueuedAt = undefined;
+  ds.pendingRawTurnId = undefined;
+  // This CLI has seen nothing yet: the next question is its opening.
+  if (!ds.hasHistory && !(ds.lastCliInput ?? ds.session.lastCliInput)) markInitialUserTurnPending(ds);
+}
+
+export const __testOnly_settleFailedSubstituteStart = settleFailedSubstituteStart;
+
 /** True while a failed release still has work: the route is held, or a
  * durable tail entry is waiting for promotion. Do not key this only on
  * `initialStartPending` — inline promote can fail after the opening already
@@ -30819,7 +30746,7 @@ function startReplacementRuntimeAfterReclaim(ds: DaemonSession, promotedJournalR
             ? { trustedCaller: ds.session.queuedActivationInput.trustedCaller }
             : {}),
         },
-      ));
+      ), { keepsInputOnFailure: true });
       started = accepted && !!ds.worker && !ds.worker.killed;
       if (!started) {
         logger.warn(`[${tag(ds)}] Replacement runtime start rejected; parked activation kept for recovery`);
@@ -32304,6 +32231,14 @@ function forkReservedInitialSession(
   const admissionOpts = forkOptions;
   let openingAdmission: WorkerForkAdmission | undefined;
   let openingTurn: ReturnType<typeof noteOpeningTurnStarted> | undefined;
+  /** The CLI has this question by now, or is going to get it. Failing the delivery over a write would
+   * make its reader hand the same question to the CLI again. */
+  const saveStarted = (save: () => void): void => {
+    try { save(); } catch (error) {
+      if (!ds.session.substitutePersonalBridge || !openingAdmission || openingAdmission === 'rejected') throw error;
+      logger.error(`[${tag(ds)}] Could not save the started question ${turnId?.slice(0, 12)}: ${String(error)}`);
+    }
+  };
   if (turnId) {
     observeForkAdmission(admissionOpts, admission => {
       openingAdmission = admission;
@@ -32311,7 +32246,7 @@ function forkReservedInitialSession(
       const nativeAdmission = admission === 'accepted' && turnId
         ? nativeP2pAdmissionWrite(ds.session, turnId)
         : undefined;
-      if (nativeAdmission) sessionStore.updateSession(ds.session, nativeAdmission);
+      if (nativeAdmission) saveStarted(() => sessionStore.updateSession(ds.session, nativeAdmission));
     });
   }
   const openingRoute = trackOpeningRoute(ds);
@@ -32383,7 +32318,7 @@ function forkReservedInitialSession(
     openingTurn.markForkReturned(accepted);
     if (openingAdmission) openingTurn.onForkAdmission(openingAdmission);
   }
-  rememberLastCliInput(ds, userPrompt, input, turnId);
+  saveStarted(() => rememberLastCliInput(ds, userPrompt, input, turnId));
   if (turnId && trustedCaller) {
     setActiveInteractiveTurn(ds, turnId, trustedCaller);
   }
@@ -35744,8 +35679,17 @@ export const __testOnly_durablePrimaryWorkerAdmission = durablePrimaryWorkerAdmi
  * Lark 瞬时发送故障会被放大成同一任务再次入队、CLI 重复执行；改为「已接收，
  * 勿重发」的澄清。未接纳的失败保持原有重发提示。
  */
-async function notifyOrdinaryIngressFailure(ctx: RoutingContext, err: unknown): Promise<never> {
+async function notifyOrdinaryIngressFailure(ctx: RoutingContext, err: unknown): Promise<void> {
   if (ctx.personalBridgeInbound) {
+    if (isTerminalMissingWorkingDirError(err)) {
+      // Delivering it again cannot bring the directory back: settle it here. An
+      // admitted question was already handed over with its session's others.
+      if (!ctx.ingressAdmission?.admitted) {
+        const chatName = ctx.substituteTrigger?.personalEvidence?.bridge?.chatName;
+        reportSubstituteStartFailure(ctx.larkAppId, { messageId: ctx.messageId, ...(chatName ? { chatName } : {}) }, err);
+      }
+      return;
+    }
     logger.error(`[personal-substitute:${ctx.larkAppId}] inbound turn failed message=${ctx.messageId}: ${err instanceof Error ? err.message : String(err)}`);
     throw err;
   }
@@ -37379,7 +37323,9 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 它同样是用户显式选仓，所以 pinnedFromBotDefault 也翻成 false。
   // `/th` `/tw` 生命周期变体与头部 `/repo …` 相斥的组合已在 resolveTopicSpec 被拒，这里两者互斥成立。
   const headerWorktree = topicSpec?.worktree;
-  const pinnedWorkingDir = lifecycleWorkingDir ?? headerWorktree?.repoPath ?? topicSpec?.workingDir ?? headerDefaultStartDir ?? configPinnedWorkingDir;
+  const requestedWorkingDir = lifecycleWorkingDir ?? headerWorktree?.repoPath ?? topicSpec?.workingDir ?? headerDefaultStartDir ?? configPinnedWorkingDir;
+  const pinnedWorkingDir = ctx.personalBridgeInbound
+    ? unattendedStartDir(larkAppId, requestedWorkingDir) : requestedWorkingDir;
   const usesBotDefault = !lifecycleWorkingDir && !headerWorktree && !topicSpec?.workingDir && configPinnedFromBotDefault;
   const pinnedFromBotDefault = usesBotDefault && !headerStartInDefaultDir;
   // 写进会话记录（会被兄弟 bot 的 inherit 层继承）的只有「真的钉了目录」那两种来源。
@@ -37630,7 +37576,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   if (persistedWorkingDir) {
     bindSessionWorkingDir(ds.session, persistedWorkingDir, usesBotDefault && !autoWt);
     sessionStore.updateSession(ds.session);
-  } else if (headerStartInDefaultDir) {
+  } else if (pinnedWorkingDir) {
     ds.session.workingDirSource = 'bot-default';
   }
   if (topicContextResult.emittedTopicHint) {
@@ -37813,7 +37759,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
 
   // Show repo selection card
   if (await replyInvalidWorkingDirs(anchor, larkAppId, ds)) return;
-  const missingDir = ctx.nativeGroupSubstituteInbound ? undefined : missingStartDir(ds);
+  const missingDir = missingStartDir(ds);
   if (missingDir) {
     // 已 durable staging（picker）且通过放弃闸：缺目录选仓卡接管投递。
     markIngressAdmitted(ctx, ds);
@@ -37838,7 +37784,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     }
   }
   let repoCardPublished = false;
-  if (!ctx.nativeGroupSubstituteInbound && (projects.length > 0 || shouldConfirmTopicWithoutRepositories(ds))) {
+  if (projects.length > 0 || shouldConfirmTopicWithoutRepositories(ds)) {
     ds.initialStartPending = false; // pendingRepo/card now owns buffering
     if (projects.length > 0) lastRepoScan.set(chatId, projects);
     // 已 durable staging（picker）且通过放弃闸；接下来卡片发送失败不得诱导重发
@@ -41777,7 +41723,8 @@ async function handleThreadReplyAdmittedInner(
         : ds.session.pendingRepoSetup?.requiresConfirmation
           ? ds.repoCardMessageId ? 'card.topic_start.waiting' : 'card.topic_start.reopen'
           : ds.repoCardMessageId ? 'daemon.choose_repo_first' : 'daemon.choose_repo_no_card';
-      await sessionReply(anchor, tr(pendingReplyKey, undefined, localeForBot(larkAppId)), 'text', larkAppId);
+      // The Bot is not in a bridged chat and cannot post there.
+      if (!ctx.personalBridgeInbound) await sessionReply(anchor, tr(pendingReplyKey, undefined, localeForBot(larkAppId)), 'text', larkAppId);
       return;
     }
 
@@ -41890,7 +41837,7 @@ async function handleThreadReplyAdmittedInner(
     const pendingReplyKey = (ds.worktreeCreating || ds.pendingRepoCommitInFlight)
       ? 'daemon.worktree_building_wait'
       : ds.repoCardMessageId ? 'daemon.choose_repo_first' : 'daemon.choose_repo_no_card';
-    await sessionReply(anchor, tr(pendingReplyKey, undefined, localeForBot(larkAppId)), 'text', larkAppId);
+    if (!ctx.personalBridgeInbound) await sessionReply(anchor, tr(pendingReplyKey, undefined, localeForBot(larkAppId)), 'text', larkAppId);
     return;
   }
 
@@ -41948,6 +41895,23 @@ async function handleThreadReplyAdmittedInner(
       await notifyAssistantUnclaimed(larkAppId, autoCreateChatId);
       return;
     }
+    // Use the same layered oncall / inherit / default lookup as handleNewTopic
+    // so stale inherited peers are ignored consistently in both spawn paths.
+    // A workflow node of a run approved with --working-dir starts exactly in
+    // that (just range-checked) directory instead (design §15.4).
+    const workflowStart = workflowNodePinnedStart(workflowAdmission);
+    const resolveStart = async () => workflowStart
+      ?? (assistantSpawn.kind !== 'owner' ? rotatedSessionPinnedStart(rotatedFrom) : undefined)
+      ?? await resolvePinnedWorkingDir({
+        scope,
+        anchor,
+        chatId: autoCreateChatId,
+        chatType: autoCreateChatType,
+        larkAppId,
+        assistantWorkDir: assistantSpawn.kind === 'owner' ? assistantSpawn.workDir : undefined,
+      });
+    const unattendedStart = ctx.personalBridgeInbound ? await resolveStart() : undefined;
+    const unattendedDir = unattendedStart && unattendedStartDir(larkAppId, unattendedStart.pinnedWorkingDir);
     const threadTurnTitleText = ctx.forwardSeedData && followupTitleSource ? followupTitleSource : parsed.content;
     const autoCreateTitle = threadTurnTitleText.substring(0, 50);
     const session = sessionStore.createSession(autoCreateChatId, rootIdForStore, autoCreateTitle, autoCreateChatType, undefined, {
@@ -42040,21 +42004,9 @@ async function handleThreadReplyAdmittedInner(
       && !resolveEffectiveSubstituteMode(larkAppId)?.disableControlCard
       && !session.substituteControlCardSent;
 
-    // Use the same layered oncall / inherit / default lookup as handleNewTopic
-    // so stale inherited peers are ignored consistently in both spawn paths.
-    // A workflow node of a run approved with --working-dir starts exactly in
-    // that (just range-checked) directory instead (design §15.4).
-    const workflowStart = workflowNodePinnedStart(workflowAdmission);
-    const { pinnedWorkingDir, oncallEntry, inheritedFrom, pinnedFromBotDefault } = workflowStart
-      ?? (assistantSpawn.kind !== 'owner' ? rotatedSessionPinnedStart(rotatedFrom) : undefined)
-      ?? await resolvePinnedWorkingDir({
-        scope,
-        anchor,
-        chatId: autoCreateChatId,
-        chatType: autoCreateChatType,
-        larkAppId,
-        assistantWorkDir: assistantSpawn.kind === 'owner' ? assistantSpawn.workDir : undefined,
-      });
+    const { pinnedWorkingDir: boundWorkingDir, oncallEntry, inheritedFrom, pinnedFromBotDefault } =
+      unattendedStart ?? await resolveStart();
+    const pinnedWorkingDir = boundWorkingDir ?? unattendedDir;
     const autoWt = willAutoWorktree(larkAppId, pinnedWorkingDir, pinnedFromBotDefault);
     // Now we know the message will spawn or pend a real session — resolve
     // sender (may await contact API budget) since every downstream branch
@@ -42115,9 +42067,11 @@ async function handleThreadReplyAdmittedInner(
       workingDir: pinnedWorkingDir,
       ...(autoCreateRuntimeRoutingAnchor ? { runtimeRoutingAnchor: autoCreateRuntimeRoutingAnchor } : {}),
     };
-    if (pinnedWorkingDir) {
-      bindSessionWorkingDir(newDs.session, pinnedWorkingDir, pinnedFromBotDefault && !autoWt);
+    if (boundWorkingDir) {
+      bindSessionWorkingDir(newDs.session, boundWorkingDir, pinnedFromBotDefault && !autoWt);
       sessionStore.updateSession(newDs.session);
+    } else if (pinnedWorkingDir) {
+      newDs.session.workingDirSource = 'bot-default';
     }
     if (threadTopicContextResult.emittedTopicHint) {
       recordTopicContextHintPending(newDs, parsed.messageId, now);
@@ -42245,7 +42199,7 @@ async function handleThreadReplyAdmittedInner(
       projects = scanMultipleProjects(scanDirs2, 3, repoPickerScanOptions());
     }
     let repoCardPublished = false;
-    if (!ctx.nativeGroupSubstituteInbound && (projects.length > 0 || shouldConfirmTopicWithoutRepositories(newDs))) {
+    if (projects.length > 0 || shouldConfirmTopicWithoutRepositories(newDs)) {
       newDs.initialStartPending = false; // pendingRepo/card now owns buffering
       if (projects.length > 0) lastRepoScan.set(autoCreateChatId, projects);
       // 已 durable staging（picker）且通过放弃闸；卡片发送失败不得诱导重发。
@@ -42723,12 +42677,11 @@ async function handleThreadReplyAdmittedInner(
         }
       }
       else {
-        if ((ctx.nativeP2pSubstituteInbound === true || ctx.nativeGroupSubstituteInbound === true)) {
-          // A native durable-tail write can fail before any worker IPC. Do not
-          // turn that non-admission into a normal return: the poller would settle
-          // a message it must instead retry after the store fault heals.
-          throw new Error(ctx.nativeP2pSubstituteInbound
-            ? 'native_p2p_live_worker_admission_failed' : 'native_group_live_worker_admission_failed');
+        if (ctx.personalBridgeInbound) {
+          // A durable-tail write can fail before any worker IPC. Do not turn
+          // that non-admission into a normal return: the reader would settle a
+          // message it must instead retry after the store fault heals.
+          throw new Error('personal_substitute_live_worker_admission_failed');
         }
         logger.warn(`[${tag(ds)}] Inbound ${parsed.messageId} was not accepted by the live worker`);
         if (durablePrimaryRejectedLiveSendDisposition(!!ctx.durablePrimaryDispatch) === 'retry') {
@@ -43446,6 +43399,13 @@ async function handleThreadReplyAdmittedInner(
     // Fence by token so an older handler can never clear a newer generation.
     if (ownsInitialStartClaim() && !retainInitialStartClaim) {
       clearInitialStartClaim(ds!, initialStartClaimToken);
+      // What an earlier CLI left in the session was waiting for this start.
+      if (ds!.session.substitutePersonalBridge && !ctx.ingressAdmission?.admitted
+        && (!ds!.worker || ds!.worker.killed) && unstartedTurnIds(ds!).length > 0) {
+        void settleFailedSubstituteStart(ds!, 'CLI start was refused').catch(error => {
+          logger.error(`[${tag(ds!)}] Substitute start-failure settlement failed: ${String(error)}`);
+        });
+      }
     }
     if (ctx.ingressAdmission?.admitted && !failedOpeningAdmissionPending) failedOpeningRelease?.commit();
     failedOpeningRelease?.settle();
@@ -47055,6 +47015,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   personalSubstituteUnansweredAlerts = new PersonalSubstituteUnansweredAlerts({
     ...personalSubstituteNotices, botName: () => getBot(cfg.larkAppId).botName ?? cfg.larkAppId,
   });
+  setSubstituteUnansweredReporter(question => personalSubstituteUnansweredAlerts?.report(question));
   const externalAuthorizer = externalActorAuthorizerFor(cfg.larkAppId, cfg.externalActorAuthorization);
   externalAuthorizationCoordinator?.close();
   externalAuthorizationCoordinator = undefined;
@@ -47146,6 +47107,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   initWorkerPoolWithPiDmResetObservers({
     onOwnerDiagnostic: (ds, diagnostic) =>
       workerOwnerDiagnostics.report(ds.larkAppId, ds.session.sessionId, diagnostic),
+    onSubstituteStartFailed: (ds, turnIds, error) => {
+      void settleFailedSubstituteStart(ds, error, turnIds).catch(settlementError => {
+        logger.error(`[${tag(ds)}] Substitute start-failure settlement failed: ${String(settlementError)}`);
+      });
+    },
+    onSubstituteQuestionUndelivered: reportUndeliveredQuestion,
+    isShuttingDown: () => daemonShuttingDown,
     larkAppId: cfg.larkAppId,
     // Owner DMs (backend-outage summary, quota-chain notices) go to the bot's
     // current owner (same resolution as the host-memory alert; apiOnly bots

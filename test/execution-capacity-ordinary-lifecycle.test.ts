@@ -34,6 +34,15 @@ vi.mock('../src/services/session-store.js', async original => {
       if (external.failCapacityChange?.(state)) { external.failCapacityChange = undefined; throw new Error('database is locked'); }
       return result;
     }, ...rest);
+  }, mutateExecutionCapacityWithSession: (...args: Parameters<typeof actual.mutateExecutionCapacityWithSession>) => {
+    if (external.down || external.failCapacityWrite > 0 && --external.failCapacityWrite === 0) throw new Error('database is locked');
+    const [bot, sessionId, change] = args;
+    return actual.mutateExecutionCapacityWithSession(bot, sessionId, (state, rows, row) => {
+      const result = change(state, rows, row);
+      if (external.failWrite?.(row)) { external.failWrite = undefined; throw new Error('database is locked'); }
+      if (external.failCapacityChange?.(state)) { external.failCapacityChange = undefined; throw new Error('database is locked'); }
+      return result;
+    });
   } };
 });
 vi.mock('../src/utils/logger.js', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
