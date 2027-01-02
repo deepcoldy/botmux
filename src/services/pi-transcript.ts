@@ -87,6 +87,23 @@ import {
 
 const PI_SESSIONS_ROOT = join(homedir(), '.pi', 'agent', 'sessions');
 const SESSION_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Matches Pi's `@file` argv expansion wrapper around Botmux's own
+ *  `pi-initial-prompts/<session>/initial.prompt.md` file. Scoped to that path
+ *  so literal `<file ...>` text sent in chat or multi-`@file` terminal
+ *  invocations are never altered. */
+const PI_INITIAL_PROMPT_FILE_EXPANSION_RE =
+  /^<file name="((?:[^"]*[\\/])?pi-initial-prompts[\\/][^\\/"<>]+[\\/]initial\.prompt\.md)">\r?\n([\s\S]*)\r?\n<\/file>\r?\n?$/;
+
+/** Unwrap Pi's `@file` argv expansion when it wraps Botmux's initial prompt
+ *  file so `CodexBridgeQueue.exactlyMatchesUserInput` sees the original prompt
+ *  body and publishes `turn_native_anchor`. Empty bodies fall back to the raw
+ *  text so a user record is never silently dropped. */
+export function unwrapPiInitialPromptFileExpansion(text: string): string {
+  const match = PI_INITIAL_PROMPT_FILE_EXPANSION_RE.exec(text);
+  if (!match) return text;
+  const unwrapped = match[2].trim();
+  return unwrapped.length > 0 ? unwrapped : text;
+}
 
 export interface PiSessionPersistenceOwner {
   turnId?: string;
@@ -1233,8 +1250,9 @@ export function drainPiTranscript(
     const role = obj.message.role;
 
     if (role === 'user') {
-      const content = joinTextContent(obj.message.content);
-      if (!content) continue;
+      const rawContent = joinTextContent(obj.message.content);
+      if (!rawContent) continue;
+      const content = unwrapPiInitialPromptFileExpansion(rawContent);
       // A user record can mean two very different things, and only one of them
       // ends the held error's turn:
       //
