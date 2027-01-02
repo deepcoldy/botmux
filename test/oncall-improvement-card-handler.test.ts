@@ -197,4 +197,39 @@ describe('handleCardAction stale card recovery with a real runtime', () => {
     expect(updated.map(proposal => proposal.state)).toEqual(['rejected']);
     expect(processSpy).not.toHaveBeenCalled();
   });
+
+  it('retries when a repeated refresh arrives after the failing attempt finished but before its cleanup', async () => {
+    const refreshAttempts: string[] = [];
+    const updated: ImprovementProposal[] = [];
+    let firstStarted!: () => void;
+    const firstStartedPromise = new Promise<void>(resolve => { firstStarted = resolve; });
+    let failFirst!: () => void;
+    const { store, rejectEvent, processSpy, real } = await setup(proposal => {
+      refreshAttempts.push(proposal.state);
+      if (refreshAttempts.length === 1) {
+        firstStarted();
+        return new Promise<void>((_, reject) => { failFirst = () => reject(new Error('feishu update failed')); });
+      }
+      updated.push(proposal);
+      return Promise.resolve();
+    });
+
+    const first = await handleCardAction(rejectEvent, deps, appId);
+    expect(first.toast.type).toBe('info');
+    const firstAck = first.afterAck();
+    await firstStartedPromise;
+
+    failFirst();
+    let lateRefresh!: Promise<void>;
+    queueMicrotask(() => {
+      queueMicrotask(() => { lateRefresh = real.refreshCard('prop-real'); });
+    });
+    await firstAck;
+    await lateRefresh;
+
+    expect(store.readProposal('prop-real')?.state).toBe('rejected');
+    expect(refreshAttempts).toEqual(['rejected', 'rejected']);
+    expect(updated.map(proposal => proposal.state)).toEqual(['rejected']);
+    expect(processSpy).not.toHaveBeenCalled();
+  });
 });

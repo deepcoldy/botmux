@@ -785,7 +785,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     } finally { if (checking === entry) checking = undefined; }
   }
 
-  type CardRefreshFlight = { promise: Promise<void>; rerun: boolean };
+  type CardRefreshFlight = { promise: Promise<boolean>; trailing?: Promise<boolean> };
   const cardRefreshFlights = new Map<string, CardRefreshFlight>();
   async function refreshCardOnce(id: string): Promise<boolean> {
     try {
@@ -815,25 +815,41 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     } catch { /* Decisions and batch outcomes are persisted independently of the DM. */ return false; }
   }
 
+  function startCardRefresh(id: string): Promise<boolean> {
+    const flight: CardRefreshFlight = { promise: Promise.resolve(false) };
+    const promise = refreshCardOnce(id).then(ok => {
+      if (cardRefreshFlights.get(id) === flight) cardRefreshFlights.delete(id);
+      return ok;
+    });
+    flight.promise = promise;
+    cardRefreshFlights.set(id, flight);
+    return promise;
+  }
+
   async function refreshCard(id: string): Promise<void> {
-    const active = cardRefreshFlights.get(id);
-    if (active) {
-      // Coalesce overlapping refreshes: if the in-flight attempt fails, run one
-      // trailing refresh after it settles; if it succeeds, do not write again.
-      active.rerun = true;
-      await active.promise;
+    for (;;) {
+      const active = cardRefreshFlights.get(id);
+      if (!active) {
+        await startCardRefresh(id);
+        return;
+      }
+      // Coalesce overlapping refreshes: wait for the in-flight attempt. If it
+      // succeeds, do not write again; if it fails, run one trailing refresh
+      // shared by every caller that overlapped this failed attempt.
+      const ok = await active.promise;
+      if (ok) return;
+      if (active.trailing) {
+        await active.trailing;
+        return;
+      }
+      // A new flight may have started after this one settled; join it rather
+      // than overwriting it.
+      const current = cardRefreshFlights.get(id);
+      if (current && current !== active) continue;
+      active.trailing = startCardRefresh(id);
+      await active.trailing;
       return;
     }
-    const entry: CardRefreshFlight = { promise: Promise.resolve(), rerun: false };
-    cardRefreshFlights.set(id, entry);
-    entry.promise = (async () => {
-      let ok = await refreshCardOnce(id);
-      while (!ok && entry.rerun) {
-        entry.rerun = false;
-        ok = await refreshCardOnce(id);
-      }
-    })().finally(() => { cardRefreshFlights.delete(id); });
-    await entry.promise;
   }
 
   function refreshSettledWikiCards(): void {
