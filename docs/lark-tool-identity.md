@@ -9,6 +9,10 @@ Botmux 支持将会话内的 `lark-cli` 绑定到当前 bot 配置中的 App ID 
 `npm i -g @larksuite/cli@latest` 保持更新。旧版只识别 App Secret，无法使用
 Botmux 提供的短期 bot token。
 
+受管 `--as user` 只读查询若在执行前报 `The current requesting user could not be verified`，是 Botmux 未能核验请求人，不是飞书拒绝了该资源。只有已确认这次读取获授权、目标在机器人可读的群或文档内且不要求用户身份时，才可手动用 `--as bot` 重试同一读取。授权不明或遇安全拦截就停止；写操作不得换身份。
+
+![只读查询在本地身份核验时停止，退出码为 77](assets/lark-read-identity-refusal.png)
+
 ## 没有发起人的回合：用 bot 主人的授权（`larkUserOwnerFallback`）
 
 `--as user` 默认用本轮发起人自己的授权。脚本、Webhook、平台派发、没有创建人的定时任务这类回合**没有真人发起**，以前在这里一律被拒（`No current requesting user`）。`larkUserOwnerFallback`（默认开启）让这类回合改用 **bot 主人**对本 bot 应用的授权；主人按现有规则认定（`ownerOpenId` / `ownerUnionId` 显式配置且仍在管理员名单里优先，否则是名单里第一个 `ou_`）。`--as bot` 不受影响。
