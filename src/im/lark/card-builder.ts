@@ -1605,7 +1605,9 @@ function pushStreamBody(
   const notes = usage?.commentary ?? [];
   const supported = supportsTaskSummary(cliId);
   const hasPlan = supported && !!usage?.taskProgress?.todos;
-  const paused = !!waiting && waiting.reason !== 'tool';
+  // A follow-up message waiting for the running turn still projects that turn's
+  // live progress; other waits (activation, workspace, capacity, …) pause it.
+  const paused = !!waiting && waiting.reason !== 'tool' && waiting.reason !== 'previous_turn';
   const livePhase = status === 'working' || status === 'stalled' || status === 'analyzing';
   const liveView: LiveProgressView = supported && !hasPlan && !paused
     ? liveProgressView(usage, { working: status === 'working', showTools: true, en })

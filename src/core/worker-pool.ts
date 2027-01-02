@@ -1661,6 +1661,18 @@ function onlyLoopsCardModels(ds: DaemonSession): readonly string[] | undefined {
   return entry.models;
 }
 
+function commentaryExecutionFor(ds: DaemonSession, turnId: string, attempt: number | undefined) {
+  const execution = displayExecution(ds, turnId, attempt);
+  if (!execution || execution.completed || execution.workerGeneration !== ds.workerGeneration
+    || ds.session.hiddenThinkingTurns?.includes(turnId) || ds.session.headless || ds.session.adoptedFrom
+    || ds.adoptedFrom || ds.initConfig?.adoptMode || ds.docCommentTurns?.has(turnId)
+    || screenshotSourceSuppressed(ds, turnId, attempt) || streamingCardDisabled(ds, turnId)
+    || !cotEnabled(ds) || !isBotTaskProgressEnabled(ds.larkAppId)) return;
+  const history = execution.commentary;
+  if (history && (history.chatId !== ds.chatId || history.anchor !== sessionAnchorId(ds))) return;
+  return { turnId, attempt, execution };
+}
+
 // Use the execution clock as the lifetime boundary. Neither the session nor
 // the reusable streaming card is an owner of a previous turn's narration.
 function commentaryExecution(ds: DaemonSession) {
@@ -1671,15 +1683,28 @@ function commentaryExecution(ds: DaemonSession) {
   const attempt = high?.turnId === turnId ? high.dispatchAttempt : source?.dispatchAttempt;
   if ((source && (source.turnId !== turnId || source.dispatchAttempt !== attempt))
     || ds.lastScreenStatusFromSuppressedFrame || ds.streamCardDisplayTarget?.mode === 'waiting-exact-turn') return;
-  const execution = displayExecution(ds, turnId, attempt);
-  if (!execution || execution.completed || execution.workerGeneration !== ds.workerGeneration
-    || ds.session.hiddenThinkingTurns?.includes(turnId) || ds.session.headless || ds.session.adoptedFrom
-    || ds.adoptedFrom || ds.initConfig?.adoptMode || ds.docCommentTurns?.has(turnId)
-    || screenshotSourceSuppressed(ds, turnId, attempt) || streamingCardDisabled(ds, turnId)
-    || !cotEnabled(ds) || !isBotTaskProgressEnabled(ds.larkAppId)) return;
-  const history = execution.commentary;
-  if (history && (history.chatId !== ds.chatId || history.anchor !== sessionAnchorId(ds))) return;
-  return { turnId, attempt, execution };
+  return commentaryExecutionFor(ds, turnId, attempt);
+}
+
+/**
+ * Live progress source for the streaming card. Normally the displayed turn;
+ * while a follow-up message's card waits for the still-running previous turn
+ * (`waiting-exact-turn`), project that running turn's activity so inserting a
+ * message does not freeze the card's progress until the wait ends. Once the
+ * previous turn stops working, the waiting card returns to wait-only.
+ */
+function liveProgressExecution(ds: DaemonSession) {
+  const current = commentaryExecution(ds);
+  if (current) return current;
+  const target = ds.streamCardDisplayTarget;
+  if (target?.mode !== 'waiting-exact-turn' || !target.turnId) return;
+  if (!ds.worker || ds.worker.killed || ds.lastScreenStatus !== 'working') return;
+  const source = sessionExecutionSource(ds);
+  if (!source?.turnId || source.turnId === target.turnId) return;
+  const high = ds.turnDispatchAttemptHighWater;
+  const attempt = high?.turnId === source.turnId ? high.dispatchAttempt : source.dispatchAttempt;
+  if (source.dispatchAttempt !== attempt) return;
+  return commentaryExecutionFor(ds, source.turnId, attempt);
 }
 
 /** Latest reasoning heading for the displayed turn; the `thinking_update`
@@ -1702,7 +1727,7 @@ function currentLiveActivity(ds: DaemonSession, turnId: string, attempt: number 
 }
 
 export function notePublicCommentary(ds: DaemonSession, turnId: string, attempt: number | undefined, text: string): boolean {
-  const current = commentaryExecution(ds);
+  const current = liveProgressExecution(ds);
   if (!current || current.turnId !== turnId || current.attempt !== attempt || typeof text !== 'string' || !text.trim()) return false;
   // Re-apply the producer-side cap/cleaning at the trust boundary: the worker
   // marker is already bounded, but the absorbed-reply path and any legacy worker
@@ -1769,7 +1794,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     ?? ds.session?.cliLaunchSnapshot?.cliId ?? ds.session?.cliId ?? taskProgressBotCfg?.cliId;
   const codexAppFollowUpMode = codexAppFollowUpModeState(ds, resolvedCli);
   const enabled = supportsTaskSummary(resolvedCli);
-  const commentaryState = commentaryExecution(ds);
+  const commentaryState = liveProgressExecution(ds);
   const current = enabled || (resolvedCli === 'antigravity' && taskProgressBotCfg?.followUpReply)
     ? commentaryState?.execution : undefined;
   const commentary = resolvedCli === 'codex' && !taskProgressBotCfg?.followUpReply ? undefined : current?.commentary?.notes;

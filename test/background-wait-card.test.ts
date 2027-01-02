@@ -612,6 +612,50 @@ describe('activity-triggered refresh boundaries', () => {
     });
   });
 
+  it('keeps projecting the running turn progress on a previous_turn waiting card', async () => {
+    await withActivityClock(async () => {
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'legacy', taskProgressInCard: true });
+      ds.currentTurnId = 'om_next';
+      ds.captureIdentity = { workerGeneration: ds.workerGeneration!, revision: 1, turnId: 'om_turn', dispatchAttempt: 1 };
+      ds.streamCardDisplayTarget = { messageId: 'om_card', publication: 1,
+        mode: 'waiting-exact-turn', turnId: 'om_next' };
+      const receive = worker.listeners('message')[0];
+      await receive({ type: 'turn_execution_started', turnId: 'om_turn', dispatchAttempt: 1, startedAtMs: Date.now() - 5_000 });
+      await receive({ type: 'turn_progress', turnId: 'om_turn', dispatchAttempt: 1, stage: 'tool_started',
+        toolActivity: 'test', tools: [{ id: 't1', state: 'started', activity: 'test', detail: 'a.test.ts' }] });
+      await receive({ type: 'thinking_update', turnId: 'om_turn', dispatchAttempt: 1, entries: [], heading: 'Running tests',
+        liveActivity: {
+          current: { id: 't1', activity: 'test', detail: 'a.test.ts', state: 'running' },
+          recent: [{ id: 't0', activity: 'edit', detail: 'worker-pool.ts', state: 'done' }],
+          counts: { edit: 1, test: 1 }, thoughts: 2,
+        } });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      const patched = () => JSON.parse(mocks.patch.mock.calls.at(-1)![0].data.content);
+      const card = patched();
+      expect(card.header.title.content).toContain(t('card.wait.dispatch.pending', undefined, 'zh'));
+      expect(card.elements.find((e: any) => e.element_id === 'botmux_stream_waiting')?.content)
+        .toContain(t('card.wait.hint.dispatch.pending', { cliName: getCliDisplayName('claude-code') }, 'zh'));
+      expect(card.elements.find((e: any) => e.element_id === 'botmux_stream_plan_activity')?.columns?.[1]?.elements?.[0]?.text?.content)
+        .toBe('运行测试 · a.test.ts');
+      const body = JSON.stringify(card.elements);
+      expect(body).toContain('✓ 修改代码 · worker-pool.ts');
+      expect(body).toContain('已完成 4 步');
+
+      // Model narration from the running turn also keeps flowing to the card.
+      await receive({ type: 'codex_commentary', turnId: 'om_turn', dispatchAttempt: 1, text: '正在核对实现' });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      expect(JSON.stringify(patched().elements)).toContain('正在核对实现');
+
+      // Once the running turn stops working, the card returns to wait-only.
+      ds.lastScreenStatus = 'idle';
+      refreshStreamingCardUsage(ds, { stateChange: true });
+      await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+      const settled = patched();
+      expect(settled.elements.find((e: any) => e.element_id === 'botmux_stream_plan_activity')).toBeUndefined();
+      expect(JSON.stringify(settled.elements)).not.toContain('已完成 4 步');
+    });
+  });
+
   it('advances previous_turn for a CLI without native usage', async () => {
     await withActivityClock(async () => {
       registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'opencode', replyCardMode: 'legacy', usageDisplay: 'off' });
