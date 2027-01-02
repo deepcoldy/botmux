@@ -785,14 +785,13 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     } finally { if (checking === entry) checking = undefined; }
   }
 
-  const wikiCardRefreshInFlight = new Set<string>();
-  async function refreshCard(id: string): Promise<void> {
-    if (wikiCardRefreshInFlight.has(id)) return;
-    wikiCardRefreshInFlight.add(id);
+  type CardRefreshFlight = { promise: Promise<void>; rerun: boolean };
+  const cardRefreshFlights = new Map<string, CardRefreshFlight>();
+  async function refreshCardOnce(id: string): Promise<boolean> {
     try {
-      if (closed || !eligible(deps.bot())) return;
+      if (closed || !eligible(deps.bot())) return true;
       const proposal = store.readProposal(id);
-      if (!proposal || deps.owner() !== proposal.owner) return;
+      if (!proposal || deps.owner() !== proposal.owner) return true;
       const clearWikiRefresh = () => {
         if (!proposal.wikiCardRefreshPending) return;
         store.transaction(state => {
@@ -808,12 +807,33 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       };
       if (proposal.state === 'pending' || !proposal.notification.messageId) {
         clearWikiRefresh();
-        return;
+        return true;
       }
       await deps.refreshCard?.(proposal, () => !closed && eligible(deps.bot()) && deps.owner() === proposal.owner);
       clearWikiRefresh();
-    } catch { /* Decisions and batch outcomes are persisted independently of the DM. */ }
-    finally { wikiCardRefreshInFlight.delete(id); }
+      return true;
+    } catch { /* Decisions and batch outcomes are persisted independently of the DM. */ return false; }
+  }
+
+  async function refreshCard(id: string): Promise<void> {
+    const active = cardRefreshFlights.get(id);
+    if (active) {
+      // Coalesce overlapping refreshes: if the in-flight attempt fails, run one
+      // trailing refresh after it settles; if it succeeds, do not write again.
+      active.rerun = true;
+      await active.promise;
+      return;
+    }
+    const entry: CardRefreshFlight = { promise: Promise.resolve(), rerun: false };
+    cardRefreshFlights.set(id, entry);
+    entry.promise = (async () => {
+      let ok = await refreshCardOnce(id);
+      while (!ok && entry.rerun) {
+        entry.rerun = false;
+        ok = await refreshCardOnce(id);
+      }
+    })().finally(() => { cardRefreshFlights.delete(id); });
+    await entry.promise;
   }
 
   function refreshSettledWikiCards(): void {

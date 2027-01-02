@@ -95,7 +95,7 @@ describe('handleCardAction stale card recovery with a real runtime', () => {
     activeRuntime = runtime;
   });
 
-  it('refreshes the card on a repeated click after the first card update failed', async () => {
+  async function setup(refreshCard: (proposal: ImprovementProposal) => Promise<void>) {
     dataDir = mkdtempSync(join(tmpdir(), 'oncall-card-recovery-'));
     const now = Date.now();
     const bot = {
@@ -107,19 +107,13 @@ describe('handleCardAction stale card recovery with a real runtime', () => {
       },
     } as BotConfig;
     const store = new ImprovementStore(dataDir, appId, () => now);
-    const refreshAttempts: string[] = [];
-    const updated: ImprovementProposal[] = [];
     const real = createOncallImprovementRuntime(appId, dataDir, {
       bot: () => bot, owner: () => owner, groups: () => [], sessions: () => [], now: () => now,
       credential: async () => ({ readiness: { state: 'ready', checkedAt: now }, read: async () => ({ code: 0 }) }),
       collect: async () => ({ coverage: { chatsRead: 0, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false }, evidence: [] }),
       analyzer: () => ({ analyze: async () => '{"edits":[]}' }),
       notify: async () => 'om_card_1',
-      refreshCard: async proposal => {
-        refreshAttempts.push(proposal.state);
-        if (refreshAttempts.length === 1) throw new Error('feishu update failed');
-        updated.push(proposal);
-      },
+      refreshCard,
     });
     stop = () => real.stop();
     activeRuntime = real;
@@ -142,7 +136,17 @@ describe('handleCardAction stale card recovery with a real runtime', () => {
       context: { open_message_id: 'om_card_1' },
       action: { value: { action: ONCALL_IMPROVEMENT_ACTION, proposalId: 'prop-real', version: 'v1', nonce: 'n1', decision: 'reject' } },
     };
-    const processSpy = vi.spyOn(real, 'processApplies');
+    return { store, real, rejectEvent, processSpy: vi.spyOn(real, 'processApplies') };
+  }
+
+  it('refreshes the card on a repeated click after the first card update failed', async () => {
+    const refreshAttempts: string[] = [];
+    const updated: ImprovementProposal[] = [];
+    const { store, rejectEvent, processSpy } = await setup(async proposal => {
+      refreshAttempts.push(proposal.state);
+      if (refreshAttempts.length === 1) throw new Error('feishu update failed');
+      updated.push(proposal);
+    });
 
     const first = await handleCardAction(rejectEvent, deps, appId);
     expect(first.toast.type).toBe('info');
@@ -155,6 +159,39 @@ describe('handleCardAction stale card recovery with a real runtime', () => {
     expect(second.toast.type).toBe('warning');
     expect(second.afterAck).toBeDefined();
     await second.afterAck();
+    expect(store.readProposal('prop-real')?.state).toBe('rejected');
+    expect(refreshAttempts).toEqual(['rejected', 'rejected']);
+    expect(updated.map(proposal => proposal.state)).toEqual(['rejected']);
+    expect(processSpy).not.toHaveBeenCalled();
+  });
+
+  it('runs a trailing refresh when a repeated click overlaps the failing first refresh', async () => {
+    const refreshAttempts: string[] = [];
+    const updated: ImprovementProposal[] = [];
+    let firstStarted!: () => void;
+    const firstStartedPromise = new Promise<void>(resolve => { firstStarted = resolve; });
+    let failFirst!: () => void;
+    const { store, rejectEvent, processSpy } = await setup(async proposal => {
+      refreshAttempts.push(proposal.state);
+      if (refreshAttempts.length === 1) {
+        firstStarted();
+        await new Promise<void>((_, reject) => { failFirst = () => reject(new Error('feishu update failed')); });
+        return;
+      }
+      updated.push(proposal);
+    });
+
+    const first = await handleCardAction(rejectEvent, deps, appId);
+    expect(first.toast.type).toBe('info');
+    const firstAck = first.afterAck();
+    await firstStartedPromise;
+
+    const second = await handleCardAction(rejectEvent, deps, appId);
+    expect(second.toast.type).toBe('warning');
+    const secondAck = second.afterAck();
+    failFirst();
+    await Promise.all([firstAck, secondAck]);
+
     expect(store.readProposal('prop-real')?.state).toBe('rejected');
     expect(refreshAttempts).toEqual(['rejected', 'rejected']);
     expect(updated.map(proposal => proposal.state)).toEqual(['rejected']);
