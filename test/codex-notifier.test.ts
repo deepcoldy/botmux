@@ -2,11 +2,13 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
 import {
   CodexNotifierEventStore,
   CodexNotifierEventValidationError,
   buildCodexCompletionCard,
   buildCodexNotifierResultCard,
+  createCodexNotifierCompletionEvent,
   codexNotifierEventId,
   codexNotifierMessageUuid,
   parseCodexNotifierEvent,
@@ -429,20 +431,192 @@ describe('buildCodexCompletionCard', () => {
     expect(card.header.template).toBe(template);
   });
 
-  it('uses plain text and strips control characters from displayed fields', () => {
+  it('renders Markdown preview with headings, tables and code blocks instead of raw plain_text', () => {
+    const card = JSON.parse(buildCodexCompletionCard({
+      ...validEvent('markdown'),
+      finalPreview: [
+        '## 修复结论',
+        '',
+        '- **状态**：已完成',
+        '',
+        '| 模块 | 结果 |',
+        '| --- | --- |',
+        '| card.ts | 通过 |',
+        '',
+        '```ts',
+        'export const ok = true;',
+        '```',
+      ].join('\n'),
+    }));
+    expect(card.config.width_mode).toBe('fill');
+    const aiHeaderIdx = card.body.elements.findIndex((el: any) => el.tag === 'markdown' && el.content === '📝 **AI 回复**');
+    expect(aiHeaderIdx).toBeGreaterThan(-1);
+    const buttonRowIdx = card.body.elements.findIndex((el: any) => el.tag === 'column_set');
+    const bodyElements = card.body.elements.slice(aiHeaderIdx + 1, buttonRowIdx);
+    expect(bodyElements.length).toBeGreaterThan(0);
+    expect(bodyElements.some((el: any) => el.tag === 'table')).toBe(true);
+    expect(bodyElements.some((el: any) => el.tag === 'markdown' && String(el.content).includes('**状态**' ))).toBe(true);
+    expect(bodyElements.some((el: any) => el.tag === 'markdown' && String(el.content).includes('export const ok = true;'))).toBe(true);
+    expect(bodyElements.some((el: any) => el.tag === 'div' && el.text?.tag === 'plain_text')).toBe(false);
+  });
+
+  it('strips control characters, mention tags and markdown images from displayed fields', () => {
     const card = JSON.parse(buildCodexCompletionCard({
       ...validEvent(),
       title: '<at id=all></at>\n伪造通知',
       cwd: '/tmp\u0000/project',
-      finalPreview: '第一行\u0000\n第二行',
+      finalPreview: '第一行\u0000\n第二行 <at id=all></at> <at id=ou_123> ![img](img_v3_invalid)',
     }));
     const serialized = JSON.stringify(card);
-    const body = card.body.elements.find((element: any) => element.element_id === 'main_content').text;
-    expect(body.tag).toBe('plain_text');
-    expect(body.lines).toBe(30);
-    expect(body.content).toBe('第一行 \n第二行');
+    const body = card.body.elements.find((element: any) => element.element_id === 'main_content');
+    expect(body.tag).toBe('markdown');
+    expect(body.content).toContain('第一行');
+    expect(body.content).toContain('第二行');
     expect(serialized).not.toContain('\u0000');
     expect(serialized).not.toContain('<at id=all>');
+    expect(serialized).not.toContain('<at id=ou_123>');
+    expect(serialized).not.toContain('![img](img_v3_invalid)');
+    expect(body.content).toContain('[Image omitted]');
+    expect(card.body.elements.some((el: any) => el.tag === 'img')).toBe(false);
+  });
+
+  it('shrinks wide tables to the 30KB budget while keeping the notice and actions', () => {
+    // Wide tables expand into one object per row/column and can exceed the
+    // wire budget even after the 6500-char preview cap; keep the source under
+    // the line ceiling so the byte-budget binary search is what shrinks it.
+    const columns = Array.from({ length: 120 }, (_, index) => `column_${index}_name`);
+    const rows = Array.from({ length: 60 }, () => `|${columns.map(() => 'x').join('|')}|`);
+    const tableMarkdown = [
+      `|${columns.join('|')}|`,
+      `|${columns.map(() => '---').join('|')}|`,
+      ...rows,
+    ].join('\n');
+    const event = { ...validEvent('oversized-table'), finalPreview: tableMarkdown };
+    const serialized = buildCodexCompletionCard(event, { platform: 'darwin' });
+    const bytes = turnReplyCardRequestBytes(serialized, 'ou_'.padEnd(35, '0'), codexNotifierMessageUuid(event.eventId));
+    expect(bytes).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    const card = JSON.parse(serialized);
+    expect(card.body.elements.some((el: any) => el.tag === 'table')).toBe(true);
+    expect(card.body.elements.some((el: any) => el.tag === 'column_set')).toBe(true);
+    const markdownContents = card.body.elements
+      .filter((el: any) => el.tag === 'markdown')
+      .map((el: any) => String(el.content));
+    expect(markdownContents.some((content: string) => content.includes('…'))).toBe(true);
+    // The length cap and the byte-budget search must not stack two markers.
+    expect(serialized.split('…').length - 1).toBe(1);
+  });
+
+  it('keeps factory and legacy character-cap markers outside table rows', () => {
+    // Align the cap with a row boundary while staying below the line ceiling.
+    const cell = 'x'.repeat(268);
+    const rows = Array.from({ length: 24 }, (_, index) => `| row_${index} | ${cell} |`);
+    const tableMarkdown = ['| A | B |', '| --- | --- |', ...rows].join('\n');
+    const base = validEvent('char-cap-table');
+    const factoryEvent = createCodexNotifierCompletionEvent({
+      threadId: base.threadId,
+      nativeTurnId: base.nativeTurnId,
+      status: base.status,
+      cwd: base.cwd,
+      clientSurface: base.clientSurface,
+      title: base.title,
+      completedAt: base.completedAt,
+      finalPreview: tableMarkdown,
+    });
+    const legacyEvent = {
+      ...base,
+      finalPreview: `${Array.from(tableMarkdown).slice(0, 6499).join('')}…`,
+    };
+    for (const event of [factoryEvent, legacyEvent]) {
+      const serialized = buildCodexCompletionCard(event, { platform: 'darwin' });
+      const card = JSON.parse(serialized);
+      const table = card.body.elements.find((el: any) => el.tag === 'table');
+      expect(table).toBeTruthy();
+      expect(JSON.stringify(table.rows)).not.toContain('…');
+      expect(card.body.elements.some(
+        (el: any) => el.tag === 'markdown' && el.content === '…',
+      )).toBe(true);
+      expect(serialized.split('…').length - 1).toBe(1);
+      expect(turnReplyCardRequestBytes(
+        serialized,
+        'ou_'.padEnd(35, '0'),
+        codexNotifierMessageUuid(event.eventId),
+      )).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    }
+  });
+
+  it('bounds long plain-text previews to the legacy 30-line height', () => {
+    const preview = Array.from({ length: 1000 }, (_, index) => `line-${index}`).join('\n');
+    const serialized = buildCodexCompletionCard({ ...validEvent('many-lines'), finalPreview: preview });
+    const card = JSON.parse(serialized);
+    const visibleUnits = card.body.elements.reduce((total: number, el: any) => {
+      if (el.tag === 'markdown' && typeof el.content === 'string') {
+        return total + el.content.split('\n').length;
+      }
+      if (el.tag === 'table') return total + el.rows.length;
+      return total;
+    }, 0);
+    expect(visibleUnits).toBeLessThanOrEqual(45);
+    const main = card.body.elements.find((el: any) => el.element_id === 'main_content');
+    expect(main.content.split('\n').length).toBeLessThanOrEqual(30);
+    expect(main.content).toContain('line-0');
+    expect(main.content).not.toContain('line-999');
+    expect(main.content).not.toContain('…');
+    expect(card.body.elements.some((el: any) => el.tag === 'markdown' && el.content === '…')).toBe(true);
+  });
+
+  it('keeps complete Vega-Lite fences intact instead of cutting them at the text line ceiling', () => {
+    const spec = {
+      title: 'completion chart',
+      data: { values: Array.from({ length: 8 }, (_, index) => ({ category: `c${index}`, value: index })) },
+      mark: 'bar',
+      encoding: {
+        x: { field: 'category', type: 'nominal' },
+        y: { field: 'value', type: 'quantitative' },
+      },
+    };
+    const finalPreview = `\`\`\`vega-lite\n${JSON.stringify(spec, null, 2)}\n\`\`\``;
+    expect(finalPreview.split('\n').length).toBeGreaterThan(30);
+    const card = JSON.parse(buildCodexCompletionCard({ ...validEvent('chart'), finalPreview }));
+    const chart = card.body.elements.find((el: any) => el.tag === 'chart');
+    expect(chart?.chart_spec?.data?.values).toHaveLength(8);
+    expect(JSON.stringify(card)).not.toContain('spec_json_invalid');
+    expect(JSON.stringify(card)).not.toContain('…');
+  });
+
+  it('closes an ordinary code fence before adding a standalone truncation marker', () => {
+    const finalPreview = `\`\`\`ts\n${Array.from(
+      { length: 40 },
+      (_, index) => `const value${index} = ${index};`,
+    ).join('\n')}\n\`\`\``;
+    const card = JSON.parse(buildCodexCompletionCard({ ...validEvent('code-fence'), finalPreview }));
+    const code = card.body.elements.find(
+      (el: any) => el.tag === 'markdown' && String(el.content).includes('const value0'),
+    );
+    expect(code.content).not.toContain('const value39');
+    expect(code.content).not.toContain('…');
+    expect(code.content.endsWith('```')).toBe(true);
+    expect(card.body.elements.some((el: any) => el.tag === 'markdown' && el.content === '…')).toBe(true);
+  });
+
+  it('preserves native table rows for pagination instead of applying the text line ceiling', () => {
+    const finalPreview = [
+      '| A | B |',
+      '| --- | --- |',
+      ...Array.from({ length: 100 }, (_, index) => `| a${index} | b${index} |`),
+    ].join('\n');
+    const event = { ...validEvent('paginated-table'), finalPreview };
+    const serialized = buildCodexCompletionCard(event);
+    const card = JSON.parse(serialized);
+    const table = card.body.elements.find((el: any) => el.tag === 'table');
+    expect(table.page_size).toBe(10);
+    expect(table.rows).toHaveLength(100);
+    expect(table.rows.at(-1)).toEqual({ c0: 'a99', c1: 'b99' });
+    expect(serialized).not.toContain('…');
+    expect(turnReplyCardRequestBytes(
+      serialized,
+      'ou_'.padEnd(35, '0'),
+      codexNotifierMessageUuid(event.eventId),
+    )).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
   });
 });
 
