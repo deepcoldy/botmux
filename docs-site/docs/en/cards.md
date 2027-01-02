@@ -166,7 +166,7 @@ Want only one card? Choose dynamic single card and turn off "**Show a separate s
 - **Title**: the current phase plus elapsed time, such as ⏳ Queued, 💭 Working, ✅ Completed, ❌ Failed, ⏹ Stopped; while a question is pending it shows "Waiting for your response".
 - **Process**: thinking text or summaries the CLI emitted, tool calls, progress notes and Q&A records in order, folded into a 📋 section when the turn ends. Internal thinking the CLI never printed cannot be shown.
   - `/cot off` in the chat or bot-level `cotEnabled: false` hides the process; progress and Q&A records stay.
-  - To hide only tool calls: turn off "Show tool calls" in the Dashboard, or `/botconfig set replyCardShowTools off`. Thinking summaries and progress still show, and `/cot show` won't reveal hidden tools. This switch only applies to dynamic single cards.
+  - To hide only tool calls: turn off "Show tool calls" in the Dashboard, or `/botconfig set replyCardShowTools off`. Thinking summaries and progress still show. This applies to the dynamic single card and that turn's independent native CoT bubble. `/cot show` does not reveal hidden tools in the card; the independent native channel keeps its existing explicit-show behavior and can display them. Legacy reply cards and legacy native CoT are unaffected.
 - **⏹ Stop**: also on the reply card while it runs; it only stops the current turn, and an old card cannot stop a new task. Codex RPC input mode has no Stop button.
 - **Width**: adapts to the chat window.
 

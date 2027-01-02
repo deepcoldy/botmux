@@ -232,6 +232,189 @@ describe('unified replies with an independent native CoT channel', () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
+  it('creates no native CoT message and no PUT for a tool-only turn when cotShowThinking and replyCardShowTools are both off', async () => {
+    bot.config.cotEnabled = false;
+    bot.config.replyCardNativeCot = true;
+    bot.config.cotShowThinking = false;
+    bot.config.replyCardShowTools = false;
+    const handle = worker();
+    await updateTurnReplyCard(ds, 'om_turn', { kind: 'start' }, send);
+    handle({
+      ...update(''),
+      entries: [
+        { kind: 'thinking', text: '隐藏思考' },
+        { kind: 'tool_call', id: 'tc1', name: 'Read', args: '{"file_path":"README.md"}' },
+        { kind: 'tool_result', id: 'tc1', result: 'ok' },
+      ],
+    });
+    await settle();
+    await flushTurnReplyTools(ds, 'om_turn');
+    await updateTurnReplyCard(ds, 'om_turn', finalAnswer('完成'), send);
+    await updateTurnReplyCard(ds, 'om_turn', { kind: 'terminal', phase: 'completed' }, send);
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    await settle();
+
+    // Nothing to show → no CoT entity and no Feishu write at all.
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(0);
+    expect(events()).toHaveLength(0);
+    // The answer card still carries the turn.
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps late narration on the answer card after an empty native probe published it', async () => {
+    bot.config.cotEnabled = true;
+    bot.config.replyCardNativeCot = true;
+    bot.config.cotShowThinking = false;
+    bot.config.replyCardShowTools = false;
+    const order: string[] = [];
+    request.mockImplementation(async (req: any) => {
+      if (req.method === 'POST') order.push('native-create');
+      return { code: 0, data: req.method === 'POST' ? { cot_id: 'cot_native', message_id: 'om_cot' } : {} };
+    });
+    send.mockImplementation(async (_body, _type, _uuid, beforeWrite) => {
+      await beforeWrite();
+      order.push('answer-create');
+      return 'om_answer';
+    });
+    const handle = worker();
+    await updateTurnReplyCard(ds, 'om_turn', { kind: 'start' }, send);
+    handle({
+      ...update(''),
+      entries: [
+        { kind: 'thinking', text: '隐藏思考' },
+        { kind: 'tool_call', id: 'tc1', name: 'Read', args: '{"file_path":"README.md"}' },
+        { kind: 'tool_result', id: 'tc1', result: 'ok' },
+        { kind: 'text', text: '已读取文档' },
+      ],
+    });
+    await settle();
+    await flushTurnReplyTools(ds, 'om_turn');
+    await updateTurnReplyCard(ds, 'om_turn', finalAnswer('完成'), send);
+    await updateTurnReplyCard(ds, 'om_turn', { kind: 'terminal', phase: 'completed' }, send);
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    await settle();
+
+    // The answer won the empty barrier; no native entity may appear below it.
+    expect(order).toEqual(['answer-create']);
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(0);
+    expect(events()).toHaveLength(0);
+    const record = new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_turn' })!;
+    expect(record.nativeCotHandedBack).toBe(true);
+    expect(record.activity).toContainEqual({ kind: 'thinking', id: 'thinking:3', text: '已读取文档' });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not create native thinking while the empty-barrier answer POST is pending', async () => {
+    bot.config.cotEnabled = true;
+    bot.config.replyCardNativeCot = true;
+    bot.config.cotShowThinking = false;
+    bot.config.replyCardShowTools = false;
+    let releaseAnswer!: () => void;
+    send.mockImplementation(async (_body, _type, _uuid, beforeWrite) => {
+      await beforeWrite();
+      await new Promise<void>(resolve => { releaseAnswer = resolve; });
+      return 'om_answer';
+    });
+    const posting = updateTurnReplyCard(ds, 'om_turn', { kind: 'start' }, send);
+    await vi.waitFor(() => expect(releaseAnswer).toBeTypeOf('function'));
+    worker()({ ...update(''), entries: [{ kind: 'text', text: 'POST 期间旁白' }] });
+    await settle();
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(0);
+
+    releaseAnswer();
+    await posting;
+    await flushTurnReplyTools(ds, 'om_turn');
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(0);
+    expect(new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_turn' }))
+      .toMatchObject({ messageId: 'om_answer', nativeCotHandedBack: true });
+
+    // A config reopen followed only by terminal must not mint RUN_STARTED/FINISHED
+    // below the handed-back answer either.
+    bot.config.replyCardShowTools = true;
+    worker()({ ...update(''), entries: [
+      { kind: 'text', text: 'POST 期间旁白' },
+      { kind: 'tool_call', id: 'after_reopen', name: 'Read', args: '{}' },
+      { kind: 'thinking', text: '…' },
+    ] });
+    await settle();
+    await flushTurnReplyTools(ds, 'om_turn');
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    await settle();
+    expect(request).not.toHaveBeenCalled();
+    const handedBack = new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_turn' })!;
+    expect(handedBack.activity).toContainEqual({ kind: 'thinking', id: 'thinking:2', text: '…' });
+  });
+
+  it('does not insert native narration between a final answer and its terminal', async () => {
+    bot.config.cotEnabled = true;
+    bot.config.replyCardNativeCot = true;
+    bot.config.cotShowThinking = false;
+    bot.config.replyCardShowTools = false;
+    const order: string[] = [];
+    request.mockImplementation(async (req: any) => {
+      if (req.method === 'POST') order.push('native-create');
+      return { code: 0, data: req.method === 'POST' ? { cot_id: 'cot_native', message_id: 'om_cot' } : {} };
+    });
+    send.mockImplementation(async (_body, _type, _uuid, beforeWrite) => {
+      await beforeWrite();
+      order.push('answer-create');
+      return 'om_answer';
+    });
+    const handle = worker();
+    await updateTurnReplyCard(ds, 'om_turn', finalAnswer('完成'), send);
+    handle({ ...update(''), entries: [{ kind: 'text', text: 'final 后迟到旁白' }] });
+    await settle();
+    await flushTurnReplyTools(ds, 'om_turn');
+    expect(order).toEqual(['answer-create']);
+    expect(request.mock.calls.filter(([req]) => req.method === 'POST')).toHaveLength(0);
+    const record = new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_turn' })!;
+    expect(record.nativeCotHandedBack).toBe(true);
+    expect(record.activity).toContainEqual({ kind: 'thinking', id: 'thinking:0', text: 'final 后迟到旁白' });
+
+    await updateTurnReplyCard(ds, 'om_turn', { kind: 'terminal', phase: 'completed' }, send);
+    finalizeCotMessage(ds, 'om_turn', 'completed');
+    await settle();
+    expect(events()).toHaveLength(0);
+    expect(order).toEqual(['answer-create']);
+  });
+
+  it('waits for an in-flight late native create before publishing the first answer', async () => {
+    bot.config.cotEnabled = true;
+    bot.config.replyCardNativeCot = true;
+    bot.config.cotShowThinking = false;
+    bot.config.replyCardShowTools = false;
+    expect(replyCardModeFor(ds, 'om_turn')).toBe('unified');
+    expect(await prepareReplyCardNativeThinking(ds, 'om_turn')).toBe(false);
+    const order: string[] = [];
+    let releaseCreate!: () => void;
+    request.mockImplementation(async (req: any) => {
+      if (req.method === 'POST') {
+        order.push('native-start');
+        await new Promise<void>(resolve => { releaseCreate = resolve; });
+        order.push('native-created');
+      }
+      return { code: 0, data: req.method === 'POST' ? { cot_id: 'cot_native', message_id: 'om_cot' } : {} };
+    });
+    send.mockImplementation(async (_body, _type, _uuid, beforeWrite) => {
+      await beforeWrite();
+      order.push('answer-create');
+      return 'om_answer';
+    });
+    worker()({ ...update(''), entries: [{ kind: 'text', text: '真实旁白' }] });
+    await vi.waitFor(() => expect(releaseCreate).toBeTypeOf('function'));
+    let secondResult: boolean | undefined;
+    const second = prepareReplyCardNativeThinking(ds, 'om_turn').then(value => { secondResult = value; });
+    const posting = updateTurnReplyCard(ds, 'om_turn', finalAnswer('完成'), send);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(secondResult).toBeUndefined();
+    expect(send).not.toHaveBeenCalled();
+
+    releaseCreate();
+    await Promise.all([second, posting]);
+    expect(secondResult).toBe(true);
+    expect(order).toEqual(['native-start', 'native-created', 'answer-create']);
+  });
+
   it.each(['create', 'prologue'] as const)('waits for a slow native %s before publishing the first answer', async stage => {
     bot.config.replyCardNativeCot = true;
     const order: string[] = [];

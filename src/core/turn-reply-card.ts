@@ -232,10 +232,11 @@ function nativeThinkingOwner(ds: DaemonSession, owns?: () => boolean): () => boo
 export function updateReplyCardNativeThinking(ds: DaemonSession, msg: ToolsUpdate, owns?: () => boolean): void {
   const record = new TurnReplyCardStore(config.session.dataDir).read(replyCardKey(ds, msg.turnId, msg.dispatchAttempt))
     ?? new TurnReplyCardStore(config.session.dataDir).read(replyCardKey(ds, msg.turnId));
-  // After native thinking handed this turn back to the answer card, keep it
-  // there: re-enabling the channel mid-turn must not show the same progress
-  // twice. `/cot show` explicitly asks for both.
-  const handedBack = record?.nativeCotHandedBack === true && !ds.cotForced;
+  const answerOwnsProgress = record?.nativeCotReady === true && !record.nativeCotVisible
+    && !!(record.messageId || record.pendingCreate) && !cotMessageCarriesTurn(ds, msg);
+  // Once an answer is visible (or its create result is uncertain), never insert a
+  // previously empty native bubble below it. `/cot show` remains the explicit exception.
+  const handedBack = (record?.nativeCotHandedBack === true || answerOwnsProgress) && !ds.cotForced;
   if (record?.nativeCot && !handedBack && ((!record.nativeCotReady && !record.messageId) || hasCotMessageForTurn(ds, msg))) {
     handleCotThinkingUpdate(ds, { type: 'thinking_update', ...msg }, record.mode, nativeThinkingOwner(ds, owns));
   }

@@ -1642,6 +1642,13 @@ describe('one reply card per turn', () => {
     expect(buildTurnReplyCard(saved, presentation)).not.toContain(silentReceipt());
   });
 
+  it('keeps the public terminal cap marker when private thinking is hidden', () => {
+    expect(publicReplyCardActivity([
+      { kind: 'thinking', text: 'private reasoning' },
+      { kind: 'thinking', text: '…' },
+    ], false)).toEqual([{ kind: 'thinking', id: 'thinking:1', text: '…' }]);
+  });
+
   it('keeps blank thinking out of the canonical record and shows a repeated paragraph once per stage', async () => {
     const entries: CotEntry[] = [
       { kind: 'thinking', text: 'THINK_X' }, { kind: 'thinking', text: '  \n' }, { kind: 'thinking', text: 'THINK_X' },

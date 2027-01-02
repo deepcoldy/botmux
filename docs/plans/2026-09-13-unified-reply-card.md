@@ -191,13 +191,13 @@ bun run build
 
 动态单卡下新增 `replyCardNativeCot`（默认关闭），页面名称沿用“CoT 思考与工具过程”。已有 `cotEnabled` 继续控制卡内“展示执行过程”，两者独立，允许同时开启。只显示灰色原生过程区时，开启 `replyCardNativeCot`、关闭 `cotEnabled`，并关闭独立状态卡。原生 CoT API 不可用只影响过程展示，不改变答案卡投递，也不额外发送答案。
 
-每轮仍由既有动态单卡发布锁和消息 ID 管理答案及 CLI 公开进度；原生 thinking 确实建成时，普通进度改由它承载，答案卡等最终答复再出现（见 `docs/design/2026-11-11-native-cot-answer-card.md`）。原生 CoT 复用现有去重、终态和重启恢复机制。`thinkingCardToolResult` 控制两处的工具结果正文；`replyCardShowTools` 仅控制卡内工具节点。`/cot off` 暂停两处过程展示，`/cot show` 临时显示卡内过程，并在独立原生开关开启时显示原生过程。开关热更新不影响已创建过程区的终态收尾。静默预设同时关闭两处过程。
+每轮仍由既有动态单卡发布锁和消息 ID 管理答案及 CLI 公开进度；原生 thinking 确实建成时，普通进度改由它承载，答案卡等最终答复再出现（见 `docs/design/2026-11-11-native-cot-answer-card.md`）。原生 CoT 复用现有去重、终态和重启恢复机制。`thinkingCardToolResult` 控制两处的工具结果正文；`replyCardShowTools` 控制统一卡内工具节点及该轮独立原生 CoT 的工具节点，不影响 legacy 回复卡或 legacy 原生 CoT。`/cot off` 暂停两处过程展示；`/cot show` 临时显示卡内过程，但不会召回被 `replyCardShowTools` 隐藏的卡内工具，独立原生通道保持既有显式召唤行为，可显示工具。开关热更新按 toolCallId 固定首次 CALL 决策并写入恢复标记：已发 START 的调用在开关关闭后仍补结算 RESULT（关闭后不展开新的结果正文），已抑制的调用在重开后不发孤立 RESULT；新调用读取当时配置。`started` 在 RESULT 后转为 `completed` 防止重复结算，`suppressed` 保留到本轮结束供 `/cot show` 按完整 CALL/RESULT 对做一次显式重放，不回退普通游标。尚未建泡的可恢复 unified 轮次另存 `decisionPending`（owner、游标与 per-call 决策），真正建泡后由 orphan marker 接管，终态清理；恢复时优先 orphan marker 并清除半写共存的 decision，没有 cotId 才采用 decisionPending。替换 worker 的新 reader 段游标归零，旧快照由 per-call 状态去重，不能沿用旧数组下标而跳过新 CALL。旧 v2 marker 没有 per-call 状态时只保留紧凑 RESULT 兼容，不展开关闭后的结果正文。静默预设同时关闭两处过程。
 
 原生开关只对实际采用动态单卡的轮次生效。沙盒、非支持 CLI 等入口回落默认模式时，继续遵循原有 `cotEnabled` 配置。切换模式保留两个开关值，已接受轮次仍使用冻结的展示模式。这里的单卡指每轮一张答案卡；原生 CoT 是额外的过程消息，附件、独立审批、转人工分类卡仍按原有规则单独显示。
 
 ### 原生 thinking 与答案顺序
 
-启用原生 CoT 的选择在轮次接收时冻结：先成功创建原生 thinking 并发布初始化事件，再发布下方答案卡；答案仍在原卡上更新。首次发布前的顺序等待同时回报 thinking 是否建成并持久化：建成时普通进度只写本轮记录，答案卡在最终答复、错误终态、待答问答或提前展示的转人工入口出现时才发布；未建成（创建失败、超时，或建成前已 `/cot off`）时答案卡照旧承载进度；建成后在本轮结束前退场（被新一轮接管、推送失败、关闭通道、worker 断开或 daemon 重启）时，daemon 在本轮下一次更新时把进度交回答案卡。卡片首次发布的共享文件锁覆盖这一步等待，CLI 主动发送与 daemon 兜底遵循相同顺序。CoT 创建失败或超时后继续正常交付答案，不重试创建一个迟到的 thinking。首次发布前将顺序等待已结束的状态持久化，答案 POST 的丢回执重试不会新建 thinking。中途开启原生通道从下一轮生效，避免在已有答案下方插入 thinking；旧卡片不删除重发。默认模式的状态卡先于原生 CoT 的顺序保留。
+启用原生 CoT 的选择在轮次接收时冻结：先成功创建原生 thinking 并发布初始化事件，再发布下方答案卡；答案仍在原卡上更新。首次发布前的顺序等待同时回报 thinking 是否建成并持久化：建成时普通进度只写本轮记录，答案卡在最终答复、错误终态、待答问答或提前展示的转人工入口出现时才发布；未建成（创建失败、超时，或建成前已 `/cot off`）时答案卡照旧承载进度；建成后在本轮结束前退场（被新一轮接管、推送失败、关闭通道、worker 断开或 daemon 重启）时，daemon 在本轮下一次更新时把进度交回答案卡。思考与工具都关闭时，空探针本身不创建空气泡；从空跳进入真正 create 时重建 publication，后续 prepare 等待当前 POST 与 prologue，不复用已经 resolved 的空跳 Promise。答案尚未发布时第一段可见旁白仍可补建，答案已发布时把本轮持久标记为 handed back；首次 POST 进行中或结果未知时由既有 `pendingCreate` 状态阻止补建，后续旁白只走卡内兜底，不在答案下方补建。卡片首次发布的共享文件锁覆盖这一步等待，CLI 主动发送与 daemon 兜底遵循相同顺序。CoT 创建失败或超时后继续正常交付答案，不重试创建一个迟到的 thinking。首次发布前将顺序等待已结束的状态持久化，答案 POST 的丢回执重试不会新建 thinking。中途开启原生通道从下一轮生效，避免在已有答案下方插入 thinking；旧卡片不删除重发。原生与卡内 fallback 都把精确的 `…` 作为公开封顶通知保留，即使隐藏私有 thinking。默认模式的状态卡先于原生 CoT 的顺序保留。
 
 ### 话题群的异常收尾与记录发现
 
