@@ -164,6 +164,39 @@ describe('mixed proposal terminal states', () => {
     }
   });
 
+  it('filters rolled_back edit previews by selected', () => {
+    const skillEdit = {
+      targetId: 'skill-a', target: { kind: 'skill', path: '/tmp/skill-a/SKILL.md', oldSha256: 'a' },
+      content: 'SKILLCONTENT', rationale: 'SKILLRATIONALE', diff: 'SKILLDIFF', evidenceIds: [],
+    };
+    const proposal = {
+      ...mixed, state: 'rolled_back', selected: ['team-role'], edits: [...mixed.edits, skillEdit],
+    } as unknown as ImprovementProposal;
+    for (const english of [false, true]) {
+      const text = JSON.stringify(parse(proposal, english));
+      expect(text).toContain('ROLERATIONALE');
+      expect(text).not.toContain('SKILLRATIONALE');
+      expect(text).not.toContain('SKILLDIFF');
+    }
+  });
+
+  it('omits the turn number when an evidence reference has no known turn index', () => {
+    const evidence = [
+      { id: 'ev-missing-turn', source: 'session' as const, at: 1, sessionId: 'sess-1' },
+      { id: 'ev-known-turn', source: 'session' as const, at: 1, sessionId: 'sess-2', turnIndex: 1 },
+    ];
+    const proposal = {
+      ...mixed, evidence, wikiNotes: [],
+      edits: [{ ...mixed.edits[0], evidenceIds: ['ev-missing-turn', 'ev-known-turn'] }],
+    } as unknown as ImprovementProposal;
+    const card = parse(proposal, false);
+    const content = card.elements.find(el => typeof el.content === 'string' && el.content.includes('ROLERATIONALE'))?.content ?? '';
+    expect(content).toContain('sess\\-1');
+    expect(content).not.toContain('#1');
+    expect(content).toContain('sess\\-2');
+    expect(content).toContain('#2');
+  });
+
   it('distinguishes partial wiki writes from full success across mixed and pure wiki outcomes', () => {
     const notes = [mixed.wikiNotes![0], { ...mixed.wikiNotes![0], title: 'Second note', body: 'NOTEBODYTWO' }];
     const base = { ...mixed, wikiNotes: notes };

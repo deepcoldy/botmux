@@ -2989,7 +2989,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (!outcome.changed) {
       return {
         toast: { type: 'warning', content: english ? 'This proposal was already handled' : '提案已处理，无需重复操作' },
-        afterAck: async () => { await runtime.refreshCard(parsed.proposalId); },
+        afterAck: async () => {
+          if (result === 'approved') runtime.processApplies();
+          await runtime.refreshCard(parsed.proposalId);
+        },
       };
     }
     return {

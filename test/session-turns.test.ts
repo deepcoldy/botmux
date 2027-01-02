@@ -9,7 +9,6 @@ import {
   projectLarkTurnInbound,
   readSessionTurns,
   readSessionTurn,
-  readRecentSessionTurnReplies,
   readRecentSessionTurnRepliesPage,
   reconcileClosedSessionTurns,
   recordSessionTurnInput,
@@ -504,16 +503,12 @@ describe('structured session turns', () => {
         text: index % 3 === 0 ? '\n\t' : index % 3 === 1 ? '[image:demo]' : '<attachments>attachment</attachments>',
       })),
     ]);
-    const recent = readRecentSessionTurnReplies(dataDir, sessionId, 1500, 10_000);
-    expect(recent).toEqual([
-      { messageId: 'om_main', responseKind: 'final', at: 2000, text: 'Root cause: config mismatch' },
-    ]);
     expect(readRecentSessionTurnRepliesPage(dataDir, sessionId, 1500, 10_000)).toEqual({
       replies: [{ messageId: 'om_main', responseKind: 'final', at: 2000, text: 'Root cause: config mismatch' }],
       truncated: false,
     });
-    expect(readRecentSessionTurnReplies(dataDir, sessionId, 2500, 7500)).toEqual([]);
-    expect(readRecentSessionTurnReplies(dataDir, sessionId, 0, 10_000, 0)).toEqual([]);
+    expect(readRecentSessionTurnRepliesPage(dataDir, sessionId, 2500, 7500)).toEqual({ replies: [], truncated: false });
+    expect(readRecentSessionTurnRepliesPage(dataDir, sessionId, 0, 10_000, 0)).toEqual({ replies: [], truncated: false });
   });
 
   it('cleans whitespace and attachment markup across candidate pages before applying the reply limit', () => {
@@ -528,7 +523,6 @@ describe('structured session turns', () => {
         text: index % 2 === 0 ? '\n' : `<attachments><attachment id="${index}" /></attachments>`,
       })),
     ]);
-    expect(readRecentSessionTurnReplies(dataDir, sessionId, 1500, 7500)).toEqual([substantive]);
     expect(readRecentSessionTurnRepliesPage(dataDir, sessionId, 1500, 7500)).toEqual({ replies: [substantive], truncated: false });
   });
 
@@ -542,8 +536,6 @@ describe('structured session turns', () => {
     const page = readRecentSessionTurnRepliesPage(dataDir, sessionId, 1500, 10_000, 10);
     expect(page.truncated).toBe(true);
     expect(page.replies.map(reply => reply.messageId)).toEqual(Array.from({ length: 10 }, (_, index) => `om_final_${index + 1}`));
-    expect(readRecentSessionTurnReplies(dataDir, sessionId, 1500, 10_000, 10).map(reply => reply.messageId))
-      .toEqual(Array.from({ length: 10 }, (_, index) => `om_final_${index + 1}`));
     expect(readRecentSessionTurnRepliesPage(dataDir, sessionId, 1500, 10_000, 20)).toMatchObject({
       truncated: false,
       replies: expect.arrayContaining([expect.objectContaining({ messageId: 'om_final_0' })]),

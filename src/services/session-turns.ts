@@ -809,15 +809,3 @@ export function readRecentSessionTurnRepliesPage(
     return { replies: valid.reverse(), truncated };
   });
 }
-
-/** Backwards-compatible array wrapper; callers needing overflow metadata use
- *  {@link readRecentSessionTurnRepliesPage}. */
-export function readRecentSessionTurnReplies(
-  dataDir: string,
-  sessionId: string,
-  from: number,
-  to: number,
-  limit = 10,
-): SessionTurnReply[] {
-  return readRecentSessionTurnRepliesPage(dataDir, sessionId, from, to, limit).replies;
-}

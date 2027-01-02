@@ -62,18 +62,23 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
   const noteCount = proposal.wikiNotes?.length ?? 0;
   // Terminal cards only show edits that were actually selected for applying;
   // a Wiki-only approval stores selected: [] and leaves role/skill files untouched.
-  const applied = state === 'applied' || state === 'applying';
+  const selectionScoped = state === 'applied' || state === 'applying' || state === 'rolled_back';
   const selectedIds = proposal.selected;
-  const appliedEdits = applied && selectedIds
+  const appliedEdits = selectionScoped && selectedIds
     ? proposal.edits.filter(edit => selectedIds.includes(edit.targetId))
     : proposal.edits;
   const unappliedEditCount = proposal.edits.length - appliedEdits.length;
+  const evidenceLocator = (ref: EvidenceRef | undefined, fallback: string): string => {
+    if (ref?.messageId) return ref.messageId;
+    if (!ref?.sessionId) return fallback;
+    return ref.turnIndex === undefined ? ref.sessionId : `${ref.sessionId} · #${ref.turnIndex + 1}`;
+  };
   const items = appliedEdits.map(edit => {
     const label = edit.target.kind === 'role' ? (english ? 'Default role' : '默认角色') : basename(dirname(edit.target.path)) + '/SKILL.md';
     const references = edit.evidenceIds.map(id => {
       const ref = refs.get(id);
       const link = ref && improvementEvidenceLink(ref);
-      const locator = ref?.messageId ?? (ref?.sessionId ? `${ref.sessionId} · #${(ref.turnIndex ?? 0) + 1}` : id);
+      const locator = evidenceLocator(ref, id);
       return link ? `[${markdown(locator)}](${link})` : markdown(locator);
     });
     const diff = edit.diff.slice(0, 260);
@@ -84,7 +89,7 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
     const references = note.evidenceIds.map(id => {
       const ref = refs.get(id);
       const link = ref && improvementEvidenceLink(ref);
-      const locator = ref?.messageId ?? (ref?.sessionId ? `${ref.sessionId} · #${(ref.turnIndex ?? 0) + 1}` : id);
+      const locator = evidenceLocator(ref, id);
       return link ? `[${markdown(locator)}](${link})` : markdown(locator);
     });
     const preview = note.body.slice(0, 220);

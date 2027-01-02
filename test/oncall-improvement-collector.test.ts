@@ -714,3 +714,59 @@ it('does not report a coverage gap when the last message exactly fills the evide
   expect(evidence).toHaveLength(texts.length);
   expect(coverage).toMatchObject({ chatsRead: 1, chatsSkipped: [], truncated: false });
 });
+
+it('does not double-count a long final reply that is also present as transcript narration', async () => {
+  const longReply = Array.from({ length: 20 }, (_, index) =>
+    `Line ${index + 1}: ` + 'conclusion detail '.repeat(12)).join('\n');
+  const sessions = [{ sessionId: 'sess-1', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
+  const { evidence } = await collectImprovementEvidence({
+    ...input, sessions, read: async () => page([]),
+    conversation: () => ({
+      status: 'ok', sessionId: 'sess-1', cliId: 'traex', offset: 0, limit: 200, total: 3, hasMore: false,
+      messages: [
+        { id: 'turn-0-prompt', role: 'user', turnAtMs: from + 50, turnIndex: 0, text: 'question' },
+        { id: 'turn-0-say', role: 'agent', turnAtMs: from + 100, turnIndex: 0, text: longReply },
+        { id: 'turn-1-say', role: 'agent', turnAtMs: from + 200, turnIndex: 1, text: 'Distinct earlier narration' },
+      ],
+    }),
+    sessionReplies: () => [{ messageId: 'om_long_final', responseKind: 'final' as const, at: from + 100, text: longReply }],
+  });
+  const replyChunks = evidence.filter(entry => entry.messageId === 'om_long_final');
+  expect(replyChunks).toHaveLength(4);
+  expect(replyChunks.every(entry => entry.turnIndex === 0)).toBe(true);
+  expect(evidence.filter(entry => entry.text.includes('conclusion detail'))).toHaveLength(4);
+  expect(evidence.map(entry => entry.text)).toContain('question');
+  expect(evidence.map(entry => entry.text)).toContain('Distinct earlier narration');
+});
+
+it('dedupes truncated transcript narration against its full persisted final reply', async () => {
+  const longReply = Array.from({ length: 20 }, (_, index) =>
+    `Line ${index + 1}: ` + 'conclusion detail '.repeat(12)).join('\n');
+  const narration = `${longReply.slice(0, 1_499)}…`;
+  const sessions = [{ sessionId: 'sess-1', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
+  const { evidence } = await collectImprovementEvidence({
+    ...input, sessions, read: async () => page([]),
+    conversation: () => ({
+      status: 'ok', sessionId: 'sess-1', cliId: 'traex', offset: 0, limit: 200, total: 1, hasMore: false,
+      messages: [{ id: 'turn-2-say', role: 'agent', turnAtMs: from + 100, turnIndex: 2, text: narration }],
+    }),
+    sessionReplies: () => [{ messageId: 'om_full_final', responseKind: 'final' as const, at: from + 100, text: longReply }],
+  });
+  expect(evidence).toHaveLength(4);
+  expect(evidence.every(entry => entry.messageId === 'om_full_final' && entry.turnIndex === 2)).toBe(true);
+});
+
+it('keeps a non-om persisted final reply addressable by session without inventing a turn number', async () => {
+  const sessions = [{ sessionId: 'sess-1', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
+  const { evidence } = await collectImprovementEvidence({
+    ...input, sessions, read: async () => page([]),
+    conversation: () => ({
+      status: 'ok', sessionId: 'sess-1', cliId: 'traex', offset: 0, limit: 200, total: 0, hasMore: false, messages: [],
+    }),
+    sessionReplies: () => [{ messageId: 'doc:custom', responseKind: 'final' as const, at: from + 100, text: 'Conclusion' }],
+  });
+  expect(evidence).toHaveLength(1);
+  expect(evidence[0]).toMatchObject({ source: 'session', sessionId: 'sess-1', text: 'Conclusion' });
+  expect(evidence[0]!.messageId).toBeUndefined();
+  expect(evidence[0]!.turnIndex).toBeUndefined();
+});

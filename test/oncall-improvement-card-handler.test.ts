@@ -74,6 +74,16 @@ describe('handleCardAction oncall improvement decisions', () => {
     expect(runtime.processApplies).not.toHaveBeenCalled();
   });
 
+  it('restarts apply when a repeated click hits an approved proposal', async () => {
+    runtime.decideWithOutcome.mockReturnValue({ state: 'approved', changed: false });
+    const result = await handleCardAction(event({ includeWikiNotes: true, selected: [] }), deps, 'cli_oncall');
+    expect(result.toast.type).toBe('warning');
+    expect(result.afterAck).toBeDefined();
+    await result.afterAck();
+    expect(runtime.processApplies).toHaveBeenCalledTimes(1);
+    expect(runtime.refreshCard).toHaveBeenCalledWith('prop-1');
+  });
+
   it('rejects a malformed selected value before calling runtime.decide', async () => {
     const result = await handleCardAction(event({ selected: 'all' }), deps, 'cli_oncall');
     expect(runtime.decideWithOutcome).not.toHaveBeenCalled();
