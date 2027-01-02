@@ -2805,15 +2805,19 @@ export function parseOncallImprovementDecision(value: any): {
   version: string;
   decision: 'approve' | 'reject';
   includeWikiNotes?: boolean;
+  selected?: string[];
 } | undefined {
   if (typeof value?.proposalId !== 'string' || typeof value.version !== 'string'
     || (value.decision !== 'approve' && value.decision !== 'reject')) return undefined;
   if (value.includeWikiNotes !== undefined && typeof value.includeWikiNotes !== 'boolean') return undefined;
+  if (value.selected !== undefined
+    && (!Array.isArray(value.selected) || !value.selected.every((id: unknown) => typeof id === 'string'))) return undefined;
   return {
     proposalId: value.proposalId,
     version: value.version,
     decision: value.decision,
     ...(typeof value.includeWikiNotes === 'boolean' ? { includeWikiNotes: value.includeWikiNotes } : {}),
+    ...(Array.isArray(value.selected) ? { selected: value.selected as string[] } : {}),
   };
 }
 
@@ -2965,6 +2969,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const result = runtime.decide({ id: parsed.proposalId, version: parsed.version, owner: operatorOpenId,
       decision: parsed.decision,
       ...(parsed.includeWikiNotes !== undefined ? { includeWikiNotes: parsed.includeWikiNotes } : {}),
+      ...(parsed.selected !== undefined ? { selected: parsed.selected } : {}),
       card: { nonce: value.nonce, messageId: cardMessageId } });
     if (result === 'invalid_proposal' || result === 'superseded') return refused;
     if (result === 'wiki_notes_confirmation_required') {

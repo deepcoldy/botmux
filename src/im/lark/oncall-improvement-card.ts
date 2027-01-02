@@ -100,17 +100,21 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
     ? (english ? 'Approve edits only' : '仅应用改动')
     : (english ? 'Approve all' : '应用全部');
   const decisionButton = (type: 'primary' | 'default', content: string,
-    decision: 'approve' | 'reject', includeWikiNotes?: true) => ({
+    decision: 'approve' | 'reject', includeWikiNotes?: true, selected?: string[]) => ({
     tag: 'button', type,
     text: { tag: 'plain_text', content },
     value: { action: ONCALL_IMPROVEMENT_ACTION, decision, ...(includeWikiNotes ? { includeWikiNotes: true } : {}),
+      ...(selected !== undefined ? { selected } : {}),
       proposalId: proposal.id, version: proposal.version, nonce: proposal.nonce },
   });
   const decisionButtons = state === 'pending' ? [
     ...(wikiOnly
       ? [decisionButton('primary', english ? 'Apply wiki notes' : '应用 Wiki 笔记', 'approve', true)]
       : [decisionButton('primary', approveText, 'approve'),
-        ...(noteCount > 0 ? [decisionButton('default', english ? 'Approve edits + wiki notes' : '应用改动和 Wiki 笔记', 'approve', true)] : [])]),
+        ...(noteCount > 0 ? [
+          decisionButton('default', english ? 'Approve wiki notes only' : '只应用 Wiki 笔记', 'approve', true, []),
+          decisionButton('default', english ? 'Approve edits + wiki notes' : '应用改动和 Wiki 笔记', 'approve', true),
+        ] : [])]),
     decisionButton('default', english ? 'Reject' : '忽略', 'reject'),
   ] : [];
   const buttons = decisionButtons.length ? [{ tag: 'action', actions: decisionButtons }] : [];

@@ -149,6 +149,11 @@ it('parses the wiki-apply card action into an explicit includeWikiNotes decision
   expect(parseOncallImprovementDecision({ proposalId: 'wiki-only', version: 'v1', decision: 'approve' }))
     .toEqual({ proposalId: 'wiki-only', version: 'v1', decision: 'approve' });
   expect(parseOncallImprovementDecision({ ...approve.value, includeWikiNotes: 'yes' })).toBeUndefined();
+  expect(parseOncallImprovementDecision({ ...approve.value, selected: [] })).toEqual({
+    proposalId: 'wiki-only', version: 'v1', decision: 'approve', includeWikiNotes: true, selected: [],
+  });
+  expect(parseOncallImprovementDecision({ ...approve.value, selected: 'all' })).toBeUndefined();
+  expect(parseOncallImprovementDecision({ ...approve.value, selected: [1] })).toBeUndefined();
 });
 
 it.each(['platform-dashboard', 'legacy-dashboard'] as const)('uses %s management access for forwarded traces only', async kind => {

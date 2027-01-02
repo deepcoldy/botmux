@@ -832,6 +832,7 @@ describe('Oncall self-improvement dual-track wiki inbox routing', () => {
       // Mixed proposal with selected: [] and includeWikiNotes: true approves wiki-only!
       expect(rt.decide({ id: 'p-rt-mixed-2', version: 'vm2', owner, decision: 'approve', selected: [], includeWikiNotes: true })).toBe('approved');
       expect(store.readProposal('p-rt-mixed-2')?.includeWikiNotes).toBe(true);
+      expect(store.readProposal('p-rt-mixed-2')?.selected).toEqual([]);
     } finally {
       rt.stop();
     }
@@ -855,11 +856,14 @@ describe('Oncall self-improvement dual-track wiki inbox routing', () => {
     };
     for (const english of [false, true]) {
       const buttons = decisionButtons(buildOncallImprovementCard(mixedSeed, english));
-      expect(buttons).toHaveLength(3);
+      expect(buttons).toHaveLength(4);
       expect(buttons[0]).toMatchObject({ decision: 'approve', proposalId: 'p-card-mixed' });
       expect(buttons[0]!.includeWikiNotes).toBeUndefined();
-      expect(buttons[1]).toMatchObject({ decision: 'approve', includeWikiNotes: true, proposalId: 'p-card-mixed' });
-      expect(buttons[2]).toMatchObject({ decision: 'reject', proposalId: 'p-card-mixed' });
+      expect(buttons[0]!.selected).toBeUndefined();
+      expect(buttons[1]).toMatchObject({ decision: 'approve', includeWikiNotes: true, selected: [], proposalId: 'p-card-mixed' });
+      expect(buttons[2]).toMatchObject({ decision: 'approve', includeWikiNotes: true, proposalId: 'p-card-mixed' });
+      expect(buttons[2]!.selected).toBeUndefined();
+      expect(buttons[3]).toMatchObject({ decision: 'reject', proposalId: 'p-card-mixed' });
     }
     expect(droppedEditsSummary([{ targetId: 'wiki-note', reason: 'duplicate_fact' }], false)).toContain('重复');
     expect(droppedEditsSummary([{ targetId: 'wiki-note', reason: 'duplicate_fact' }], true)).toContain('duplicated');
