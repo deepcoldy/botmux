@@ -16,7 +16,7 @@ import { mkdirSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { CodexBridgeQueue, resolveStructuredBridgeReplyRuntime } from '../src/services/codex-bridge-queue.js';
-import { drainPiTranscript, piAnswerCanPublishWhileBusy, readLatestPiRuntime, resetPiPendingTurnState, PI_TURN_BOUNDARY_TIMEOUT_MS, type PiBridgeEvent } from '../src/services/pi-transcript.js';
+import { drainPiTranscript, piAnswerCanPublishWhileBusy, readLatestPiRuntime, resetPiPendingTurnState, unwrapPiInitialPromptFileExpansion, PI_TURN_BOUNDARY_TIMEOUT_MS, type PiBridgeEvent } from '../src/services/pi-transcript.js';
 import { PI_TURN_BOUNDARY_CUSTOM_TYPE } from '../src/adapters/cli/pi-turn-boundary-extension.js';
 import { shouldEmitEmptyCompletedBridgeFallback } from '../src/services/bridge-fallback-gate.js';
 
@@ -926,5 +926,106 @@ describe('drainPiTranscript & readLatestPiRuntime: per-turn model propagation', 
       .toEqual({ replyModel: 'gpt-6.2-sol', replyReasoningEffort: 'high' });
     expect(resolveStructuredBridgeReplyRuntime({ replyModel: '   ' }, { adoptMode: true, cliId: 'pi' }))
       .toEqual({});
+  });
+
+  it('unwraps Botmux pi-initial-prompts @file expansion so first-turn exactUserInputMatch succeeds', () => {
+    const promptBody = '<role context="team">Botmux</role>\n请帮我排查下 `</file>` 相关问题。';
+    const promptPath = '/home/tester/.botmux/data/pi-initial-prompts/sess-first/initial.prompt.md';
+    const wrapped = `<file name="${promptPath}">\n${promptBody}\n</file>\n`;
+    const transcriptPath = writeTranscript([
+      sessionHeader(),
+      { type: 'model_change', timestamp: '2026-08-03T05:13:01.000Z', provider: 'airouterk2', modelId: 'deepseek-4.1-flash' },
+      {
+        type: 'message',
+        id: 'dd84cdc8',
+        timestamp: '2026-08-03T05:13:02.000Z',
+        message: { role: 'user', content: [{ type: 'text', text: wrapped }] },
+      },
+    ]);
+
+    const drained = drainPiTranscript(transcriptPath, 0);
+    expect(drained.events).toHaveLength(1);
+    expect(drained.events[0]).toMatchObject({
+      kind: 'user',
+      text: promptBody,
+      nativeTurnId: 'dd84cdc8',
+      sourceSessionId: SESSION_ID,
+    });
+
+    const queue = new CodexBridgeQueue();
+    const observed: Array<{ turnId: string; nativeTurnId?: string; exactUserInputMatch: boolean }> = [];
+    queue.setTurnStartObserver((turn, evidence) => {
+      observed.push({
+        turnId: turn.turnId,
+        nativeTurnId: turn.nativeTurnId,
+        exactUserInputMatch: evidence?.exactUserInputMatch === true,
+      });
+    });
+    queue.mark('turn-1', promptBody, Date.parse('2026-08-03T05:13:01.500Z'), 1, undefined, undefined, false, `@${promptPath}`);
+    queue.ingest(drained.events);
+
+    expect(queue.peek()[0]?.exactUserInputMatch).toBe(true);
+    expect(observed).toEqual([{ turnId: 'turn-1', nativeTurnId: 'dd84cdc8', exactUserInputMatch: true }]);
+  });
+
+  it('leaves ordinary <file> user messages, multi-@file expansions, and empty wrappers intact', () => {
+    const literalUserXml = '<file name="/tmp/user-notes.md">\nhello\n</file>';
+    expect(unwrapPiInitialPromptFileExpansion(literalUserXml)).toBe(literalUserXml);
+
+    const multiFile = '<file name="/tmp/a.txt">\nalpha\n</file>\n<file name="/tmp/b.txt">\nbeta\n</file>';
+    expect(unwrapPiInitialPromptFileExpansion(multiFile)).toBe(multiFile);
+
+    const emptyWrapper = '<file name="/data/pi-initial-prompts/sess-empty/initial.prompt.md">\n   \n</file>';
+    expect(unwrapPiInitialPromptFileExpansion(emptyWrapper)).toBe(emptyWrapper);
+
+    const windowsWrapper = '<file name="C:\\data\\pi-initial-prompts\\sess-win\\initial.prompt.md">\r\nhello win\r\n</file>\r\n';
+    expect(unwrapPiInitialPromptFileExpansion(windowsWrapper)).toBe('hello win');
+
+    // A literal <file> message sent in chat must still exact-match when not wrapped by initial.prompt.md.
+    const transcriptPath = writeTranscript([
+      sessionHeader(),
+      {
+        type: 'message',
+        id: 'u-literal',
+        timestamp: '2026-08-03T05:13:02.000Z',
+        message: { role: 'user', content: [{ type: 'text', text: literalUserXml }] },
+      },
+    ]);
+    const queue = new CodexBridgeQueue();
+    queue.mark('turn-literal', literalUserXml, Date.parse('2026-08-03T05:13:01.000Z'));
+    queue.ingest(drainPiTranscript(transcriptPath, 0).events);
+    expect(queue.peek()[0]?.exactUserInputMatch).toBe(true);
+  });
+
+  it('preserves a target initial.prompt.md block followed by another @file block verbatim', () => {
+    const promptPath = '/home/tester/.botmux/data/pi-initial-prompts/sess-multi/initial.prompt.md';
+    const otherPath = '/tmp/extra-context.txt';
+    // Exact Pi processFileArguments concatenation for two @file argv args:
+    // each block is `<file name="...">\n${content}\n</file>\n`.
+    const multiBlock =
+      `<file name="${promptPath}">\nfirst prompt body\n</file>\n`
+      + `<file name="${otherPath}">\nsecond file body\n</file>`;
+    expect(unwrapPiInitialPromptFileExpansion(multiBlock)).toBe(multiBlock);
+
+    const transcriptPath = writeTranscript([
+      sessionHeader(),
+      {
+        type: 'message',
+        id: 'u-multi',
+        timestamp: '2026-08-03T05:13:02.000Z',
+        message: { role: 'user', content: [{ type: 'text', text: multiBlock }] },
+      },
+    ]);
+    const drained = drainPiTranscript(transcriptPath, 0);
+    expect(drained.events).toHaveLength(1);
+    // The greedy capture must not leave a residual `</file>` / second `<file>` tag.
+    expect(drained.events[0]).toMatchObject({ kind: 'user', text: multiBlock });
+
+    // The logical Botmux prompt is only the initial-prompt body; the extra @file
+    // block makes whole-input equality fail, as it did before unwrapping.
+    const queue = new CodexBridgeQueue();
+    queue.mark('turn-multi', 'first prompt body', Date.parse('2026-08-03T05:13:01.500Z'));
+    queue.ingest(drained.events);
+    expect(queue.peek()[0]?.exactUserInputMatch).toBe(false);
   });
 });

@@ -12,6 +12,7 @@ import type { DaemonSession } from '../src/core/types.js';
 import { CodexBridgeQueue, resolveStructuredBridgeReplyRuntime } from '../src/services/codex-bridge-queue.js';
 import { drainPiTranscript, resetPiPendingTurnState } from '../src/services/pi-transcript.js';
 import { buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
+import { publishObservedTurnNativeAnchor, rememberTurnNativeSessionId, rememberTurnNativeTurnId } from '../src/core/turn-native-anchor.js';
 
 const TEST_ROOT = join(tmpdir(), `botmux-pi-footer-model-${process.pid}`);
 const SESSION_UUID = '5d2875b4-41d7-4f08-9fd2-5c4fd8e47b3c';
@@ -358,5 +359,77 @@ describe('Pi reply-card footer model in legacy final-only mode', () => {
     });
     const snapshot = getDaemonReplyCardRenderSnapshot(ds, { turnId: 'om_remote', finalSend: true }, 'pi');
     expect(snapshot.usage.model).toBeUndefined();
+  });
+
+  it('publishes turn_native_anchor for a @initial.prompt.md first turn so final=1 keeps the Pi model in the footer', () => {
+    const promptBody = '<role context="team">Botmux</role>\n请直接回复 ok';
+    const promptFile = '/home/tester/.botmux/data/pi-initial-prompts/sess-pi-legacy-1/initial.prompt.md';
+    const transcriptPath = writePiJsonl([
+      { type: 'session', version: 1, id: SESSION_UUID, timestamp: '2026-10-20T01:00:00.000Z', cwd: '/tmp/pi-work' },
+      { type: 'model_change', timestamp: '2026-10-20T01:00:01.000Z', provider: 'airouterk2', modelId: 'airouterk2/deepseek-4.1-flash' },
+      {
+        type: 'message',
+        id: 'dd84cdc8',
+        timestamp: '2026-10-20T01:00:02.000Z',
+        message: {
+          role: 'user',
+          content: [{ type: 'text', text: `<file name="${promptFile}">\n${promptBody}\n</file>\n` }],
+        },
+      },
+      {
+        type: 'message',
+        id: 'a1',
+        timestamp: '2026-10-20T01:00:05.000Z',
+        message: {
+          role: 'assistant',
+          provider: 'airouterk2',
+          model: 'airouterk2/deepseek-4.1-flash',
+          content: [{ type: 'toolCall', name: 'bash', arguments: { command: 'botmux send --response-kind final ok' } }],
+          stopReason: 'toolUse',
+        },
+      },
+    ]);
+    currentTranscriptPath = transcriptPath;
+
+    const ds = makePiSession();
+    ds.piTranscriptRuntime = { path: transcriptPath, workerGeneration: 1 };
+
+    const queue = new CodexBridgeQueue();
+    const publishedAnchors: Array<{ turnId: string; nativeTurnId: string; nativeSessionId?: string }> = [];
+    queue.setTurnStartObserver((turn, evidence) => {
+      if (evidence?.exactUserInputMatch !== true || !turn.nativeTurnId) return;
+      publishObservedTurnNativeAnchor({
+        turnId: turn.turnId,
+        dispatchAttempt: turn.dispatchAttempt,
+        nativeSessionId: turn.sourceSessionId,
+        nativeTurnId: turn.nativeTurnId,
+        updateAnchor: () => {},
+        sendAnchor: frame => {
+          publishedAnchors.push(frame);
+          rememberTurnNativeTurnId(ds, frame.turnId, frame.dispatchAttempt, frame.nativeTurnId);
+          if (frame.nativeSessionId) {
+            rememberTurnNativeSessionId(ds, frame.turnId, frame.dispatchAttempt, frame.nativeSessionId);
+          }
+        },
+      });
+    });
+
+    queue.mark('om_first_turn', promptBody, Date.parse('2026-10-20T01:00:01.500Z'), 1, undefined, undefined, false, `@${promptFile}`);
+    queue.ingest(drainPiTranscript(transcriptPath, 0).events);
+
+    expect(publishedAnchors).toEqual([
+      expect.objectContaining({
+        turnId: 'om_first_turn',
+        dispatchAttempt: 1,
+        nativeTurnId: 'dd84cdc8',
+        nativeSessionId: SESSION_UUID,
+      }),
+    ]);
+
+    const snapshot = getDaemonReplyCardRenderSnapshot(ds, { turnId: 'om_first_turn', dispatchAttempt: 1, finalSend: true }, 'pi');
+    expect(snapshot.usage.model).toBe('airouterk2/deepseek-4.1-flash');
+
+    const card = renderLegacyFinalCard(ds, { turnId: 'om_first_turn', dispatchAttempt: 1, finalSend: true }, 'ok');
+    expect(card).toContain('**deepseek-4.1-flash**');
   });
 });
