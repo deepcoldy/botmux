@@ -62,14 +62,15 @@ export type IngressGapDecision =
   | 'system'
   | 'not-mentioned'
   | 'substitute-expired'
+  | 'substitute-elsewhere'
   | 'control-command'
   | 'already-replied'
   | 'deduped'
   | 'dedup-expired'
   | 'identity-unresolved';
 
-/** 群里给 AI 分身的提问：可以补答，或太久以前、不再以机主身份回答。 */
-export type IngressGapSubstituteQuestion = 'answerable' | 'expired';
+/** 群里给 AI 分身的提问：可以补答；太久以前、不再以机主身份回答；或由插件回答，不在这里补。 */
+export type IngressGapSubstituteQuestion = 'answerable' | 'expired' | 'elsewhere';
 
 export interface IngressGapVerdict {
   messageId: string;
@@ -369,6 +370,7 @@ export function classifyIngressGapMessages(input: {
     if (message.chat_type !== 'p2p') {
       const question = botSender ? undefined : input.substituteQuestion?.(event);
       if (question === 'expired') return verdict('substitute-expired');
+      if (question === 'elsewhere') return verdict('substitute-elsewhere');
       if (!question && !botCandidate && !messageMentionsBot(message, input.larkAppId, input.botOpenId)
           && !input.mayContinueWithoutMention?.(message)) return verdict('not-mentioned');
     }

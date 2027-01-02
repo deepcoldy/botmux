@@ -1076,6 +1076,26 @@ export function resolvePostBody(parsed: any): { title: string; content: any[] } 
   return { title: '', content: [] };
 }
 
+/** The body of a rich post without the mentions it opens with, or undefined when
+ * it opens with none. Mentions are separate `at` nodes that
+ * {@link extractMessageTextForRouting} drops, so the routing text of
+ * `@Someone /ai question` alone looks like a question that addresses nobody. */
+export function postWithoutOpeningMentions(content: unknown): string | undefined {
+  let parsed: unknown;
+  try { parsed = typeof content === 'string' ? JSON.parse(content) : undefined; } catch { return undefined; }
+  if (!parsed || typeof parsed !== 'object') return undefined;
+  const body = resolvePostBody(parsed);
+  let opening = true;
+  let dropped = false;
+  const rest = body.content.map(paragraph => (Array.isArray(paragraph) ? paragraph : [paragraph]).filter(node => {
+    if (node?.tag === 'text' && typeof node.text === 'string' && node.text.trim()) opening = false;
+    if (!opening || node?.tag !== 'at') return true;
+    dropped = true;
+    return false;
+  }));
+  return dropped ? JSON.stringify({ title: body.title, content: rest }) : undefined;
+}
+
 /** Narrow rich-post projection for keyword listeners. It intentionally keeps
  * only visible title/text/link content so listener matching does not inherit
  * unrelated mention, file, image, or code-rendering semantics. */
@@ -1488,7 +1508,8 @@ function lookupBotDisplayName(id: string, larkAppId?: string): string | undefine
   return resolveLocalBotDisplayName(id, larkAppId);
 }
 
-function isBroadcastMentionEntry(m: any): boolean {
+/** `@所有人`. */
+export function isBroadcastMentionEntry(m: any): boolean {
   if (!m || typeof m !== 'object') return false;
   if (typeof m.key === 'string' && m.key.trim().toLowerCase() === '@_all') return true;
   const openId = m.openId ?? mentionOpenId(m);

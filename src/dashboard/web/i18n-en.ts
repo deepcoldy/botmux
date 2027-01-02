@@ -3203,6 +3203,7 @@ export const en: Record<keyof typeof zh, string> = {
   'settings.saveError.invalid_personalSubstitute_nativeP2pReactionEmoji': 'Invalid processing reaction emoji: use only letters, digits, and underscores, up to 128 characters. Not saved.',
   'settings.saveError.invalid_personalSubstitute_nativeP2pDoneReactionEmoji': 'Invalid done reaction emoji: leave empty to disable, or use only letters, digits, and underscores (up to 128 characters). Not saved.',
   'settings.personalSubstituteRequireMention': 'Require @mention in group chats',
+  'settings.personalSubstituteRequireMentionHelp': 'Applies only to other group members. The owner triggers with just the prefix, without mentioning themselves, unless the message opens with a mention of somebody else.',
   'settings.personalSubstituteGroupPrefix': 'Groups require a trigger prefix',
   'settings.personalSubstituteDmPrefix': 'DMs require a trigger prefix',
   'settings.personalSubstituteGroupPrefixOptionalHelp': 'Groups without the Bot still require a valid prefix; this switch only relaxes groups containing the Bot.',

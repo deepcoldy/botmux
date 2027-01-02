@@ -1072,11 +1072,36 @@ describe('native group owner self-trigger revalidation', () => {
     expect(trigger.sessionLane).toBe('read-only');
   });
 
-  it('rejects native group prefixed owner requests without a verified mention', async () => {
-    const trigger = nativeGroupTrigger(owner, { prefixedRequest: true });
-    trigger.personalEvidence!.targetMentioned = false;
-    const result = await admit(trigger, mode(true, settings), bridgeInbound);
-    expect(result.rejection).toBe('personal_gate_mention_required');
+  it('re-checks a prefixed owner question without a mention, but not one opened with somebody else\'s', async () => {
+    const ask = async (sender: typeof owner, bridge: Record<string, unknown> = {}) => {
+      const trigger = nativeGroupTrigger(sender, { prefixedRequest: true, ...bridge });
+      trigger.personalEvidence!.targetMentioned = false;
+      return (await admit(trigger, mode(true, settings), bridgeInbound)).rejection;
+    };
+    expect(await ask(owner)).toBeUndefined();
+    expect(await ask(owner, { leadingMention: true })).toBe('personal_gate_mention_required');
+    expect(await ask(colleague)).toBe('personal_gate_mention_required');
+  });
+
+  it('re-checks the same rule for a question the Bot received itself', async () => {
+    const wsSettings: Partial<PersonalSubstituteGlobalConfig> = { ...settings, inboundTransport: undefined };
+    const ask = async (sender: typeof owner, patch: Partial<SubstituteTrigger['personalEvidence']> = {}) => {
+      const trigger = personalTrigger(sender);
+      trigger.ownerPolicy = { personal: true, transport: 'platform' };
+      trigger.personalEvidence = {
+        ...trigger.personalEvidence!, targetMentioned: false, gateText: '/bot answer', ...patch,
+      };
+      return (await admit(trigger, mode(true, wsSettings))).rejection;
+    };
+    expect(await ask(owner)).toBeUndefined();
+    expect(await ask(owner, { gateText: 'answer' })).toBe('personal_gate_mention_required');
+    expect(await ask(colleague)).toBe('personal_gate_mention_required');
+    // Nor does it accept this Bot's copy once the plugin is set to read groups,
+    // so history recovery must not take such a question on either.
+    for (const inboundTransport of ['auto', 'plugin'] as const) {
+      wsSettings.inboundTransport = inboundTransport;
+      expect(await ask(owner)).toBe('personal_inbound_changed');
+    }
   });
 
   it('rejects a partially matching owner identity with a conflicting secondary ID', async () => {
@@ -1124,6 +1149,8 @@ describe('requireMention in a group without the Bot, from polling to the final s
     sender: string;
     text: string;
     mentions?: unknown[];
+    /** Rich-post body, sent instead of the plain text. */
+    post?: unknown[][];
     external?: boolean;
     allowExternal?: boolean;
   };
@@ -1156,9 +1183,9 @@ describe('requireMention in a group without the Bot, from polling to the final s
     });
     const settled = new Set<string>();
     const item = {
-      message_id: 'om_question', chat_id: 'oc_chat', msg_type: 'text', create_time: String(NOW + 1),
+      message_id: 'om_question', chat_id: 'oc_chat', msg_type: input.post ? 'post' : 'text', create_time: String(NOW + 1),
       sender: { id: input.sender, id_type: 'open_id', sender_type: 'user' },
-      body: { content: JSON.stringify({ text: input.text }) }, mentions: input.mentions ?? [],
+      body: { content: JSON.stringify(input.post ? { title: '', content: input.post } : { text: input.text }) }, mentions: input.mentions ?? [],
     };
     const scopes = ['im:chat:read', ...GROUP_MSG_GET_AS_USER_OAUTH_SCOPES, 'im:message.reactions:write_only'];
     const poller = new PersonalSubstituteNativeGroupPoller({
@@ -1232,10 +1259,39 @@ describe('requireMention in a group without the Bot, from polling to the final s
       .resolves.toMatchObject({ admitted: true, prompt: 'hello', receipt: { messageId: 'om_answer' } });
   });
 
-  it.each(matrix)('ignores $who without the mention when it is on ($inbound)', async ({ sender, inboundTransport }) => {
-    await expect(ask({ requireMention: true, sender, inboundTransport, text: '/bot hello' }))
+  it.each(transports)('binds only colleagues when it is on ($inbound)', async ({ inboundTransport }) => {
+    await expect(ask({ requireMention: true, sender: owner.openId, inboundTransport, text: '/bot hello' }))
+      .resolves.toMatchObject({ admitted: true, prompt: 'hello', receipt: { messageId: 'om_answer' } });
+    await expect(ask({ requireMention: true, sender: 'ou_colleague', inboundTransport, text: '/bot hello' }))
       .resolves.toEqual({ admitted: false });
   });
+
+  it.each(transports.flatMap(entry => [true, false].map(requireMention => ({ ...entry, requireMention }))))(
+    'never answers the owner speaking to somebody else or without the prefix when requireMention=$requireMention ($inbound)',
+    async ({ inboundTransport, requireMention }) => {
+      const say = { requireMention, sender: owner.openId, inboundTransport };
+      const everyone = { tag: 'at', user_id: 'all', user_name: 'Everyone' };
+      for (const message of [
+        { text: 'hello' },
+        { text: '@_user_1 /bot hello', mentions: colleagueMention },
+        { text: '@_user_1 @_user_2 /bot hello', mentions: [...colleagueMention, { ...ownerMention[0]!, key: '@_user_2' }] },
+        { text: '', mentions: colleagueMention,
+          post: [[{ tag: 'at', user_id: '@_user_1', user_name: 'Other' }, { tag: 'text', text: ' /bot hello' }]] },
+        // Lark may list neither the person nor a display name for a post.
+        { text: '', post: [[{ tag: 'at', user_id: 'ou_other' }, { tag: 'text', text: ' /bot hello' }]] },
+        { text: '', post: [[everyone, { tag: 'text', text: ' /bot hello' }]] },
+        { text: '', mentions: ownerMention, post: [[everyone, { tag: 'at', user_id: 'ou_other', user_name: 'Other' },
+          { tag: 'at', user_id: '@_user_1' }, { tag: 'text', text: ' /bot hello' }]] },
+      ]) await expect(ask({ ...say, ...message })).resolves.toEqual({ admitted: false });
+      await expect(ask({ ...say, text: '', post: [[{ tag: 'text', text: '/bot hello ' },
+        { tag: 'at', user_id: 'ou_other', user_name: 'Other' }]] })).resolves.toMatchObject({ admitted: true });
+      await expect(ask({ ...say, text: '', post: [[{ tag: 'at', user_id: owner.openId }, { tag: 'text', text: ' /bot hello' }]] }))
+        .resolves.toMatchObject({ admitted: true, prompt: 'hello' });
+      await expect(ask({ ...say, text: '', mentions: ownerMention,
+        post: [[everyone, { tag: 'at', user_id: '@_user_1' }, { tag: 'text', text: ' /bot hello' }]] }))
+        .resolves.toMatchObject({ admitted: true, prompt: 'hello' });
+    },
+  );
 
   it.each(matrix.flatMap(entry => [true, false].map(requireMention => ({ ...entry, requireMention }))))(
     'answers $who with the mention when requireMention=$requireMention ($inbound)',
@@ -1258,6 +1314,13 @@ describe('requireMention in a group without the Bot, from polling to the final s
       { pluginCopyFirst: true })).resolves.toMatchObject({ admitted: true, prompt: 'hello' });
     await expect(ask({ requireMention: true, inboundTransport: 'auto', sender: 'ou_colleague', text: '/bot hello' },
       { pluginCopyFirst: true })).resolves.toEqual({ admitted: false });
+  });
+
+  it('answers the owner once when the plugin and the poller both deliver the question', async () => {
+    for (const requireMention of [true, false]) {
+      await expect(ask({ requireMention, inboundTransport: 'auto', sender: owner.openId, text: '/bot hello' },
+        { pluginCopyFirst: true })).resolves.toMatchObject({ admitted: true, prompt: 'hello' });
+    }
   });
 
   it('leaves a question that opens with somebody else\'s mention to that person', async () => {

@@ -7,7 +7,7 @@ import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES } from '../src/core/plugins/im-
 import type { ImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gateway.js';
 import { OutputDeliveryJournal, type OutputProviderEffectHooks } from '../src/services/output-delivery-journal.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
-import { isPersonalSubstituteOwnerMessage } from '../src/services/personal-substitute-state-store.js';
+import { isPersonalSubstituteOwnerMessage, isPersonalSubstituteOwnerOutboundEcho } from '../src/services/personal-substitute-state-store.js';
 
 function gatewayWith(send: ReturnType<typeof vi.fn>, reachesSend = true): ImUserBridgeGateway {
   return {
@@ -330,6 +330,33 @@ describe('substitute owner-identity final delivery', () => {
     expect(send.mock.calls[0][1].text).toBe('answer\n\n本条消息由AI回答');
     await sendSubstituteOwnerFinal({ ...personalBase, ownerPolicy: { personal: true, ownerSendSignature: '' } });
     expect(send.mock.calls[1][1].text).toBe('answer');
+  });
+
+  it('recognizes an unsigned answer that comes back before the plugin returns its ID', async () => {
+    const owner = { openId: 'ou_owner', unionId: 'on_owner' };
+    const isEcho = (text: string, from = 'ou_owner') => isPersonalSubstituteOwnerOutboundEcho('cli_echo', {
+      message_type: 'text', chat_id: 'oc_chat', content: JSON.stringify({ text }), create_time: String(Date.now()),
+    }, { sender_type: 'user', sender_id: { open_id: from } });
+    const answer = (clientRequestId: string, text: string, outcome: Record<string, unknown>) => {
+      const during: boolean[] = [];
+      const send = vi.fn(async () => {
+        during.push(isEcho(text), isEcho(`${text} too`), isEcho(text, 'ou_other'));
+        return outcome;
+      });
+      return sendSubstituteOwnerFinal({
+        ...base, bot: { ...bot, larkAppId: 'cli_echo' }, text, clientRequestId,
+        global: { plugins: [], personalSubstitute: { enabled: true, targetBotAppId: 'cli_echo', transport: 'plugin' as const, targets: [owner] } },
+        ownerPolicy: { personal: true, transport: 'plugin', personalOwner: owner, ownerSendSignature: '' },
+        target: { mode: 'quote', rootMessageId: 'om_question' }, gateway: gatewayWith(send),
+      }).then(() => during, () => during);
+    };
+    await expect(answer('echo-sent', '/ai answers questions', {
+      ok: true, status: 200, pluginId: 'generic_lark_bridge', result: { ok: true, platform: 'lark', messageId: 'om_answer' },
+    })).resolves.toEqual([true, false, false]);
+    // The owner may still type what was never sent.
+    await expect(answer('echo-unsent', '/ai never left', { ok: false, code: 'no_provider', providerAttempted: false }))
+      .resolves.toEqual([true, false, false]);
+    expect(isEcho('/ai never left')).toBe(false);
   });
 
   it('fails a frozen personal turn closed when its global target is removed or switched', async () => {

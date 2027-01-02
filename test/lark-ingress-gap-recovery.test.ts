@@ -206,7 +206,8 @@ function row(input: {
   const mentions = (input.mentions ?? []).map((openId, index) => ({
     key: `@_user_${index + 1}`, id: openId, id_type: 'open_id', name: `bot${index + 1}`,
   }));
-  const prefix = mentions.map(mention => `${mention.key} `).join('');
+  // 正文自己写了 @ 的位置时不再加在开头。
+  const prefix = input.text?.includes('@_user_') ? '' : mentions.map(mention => `${mention.key} `).join('');
   return {
     message_id: input.id,
     chat_id: input.chatId,
@@ -2100,6 +2101,8 @@ describe('断线、重试、关闭与在途补收交叠', () => {
 
   it.each([
     ['插件收件', { inboundTransport: 'auto', requireMention: false }, '/ai 问本 bot 的'],
+    ['机主带前缀', {}, '/ai 问本 bot 的 @_user_1'],
+    ['插件也在收件，机主带前缀', { transport: 'plugin' }, '/ai 问本 bot 的 @_user_1'],
     ['机主口令', { ownerBangChats: ['all-internal'] }, '! 问本 bot 的'],
     ['同事的免 @ 免前缀', { targets: [{ openId: 'ou_gap_twin_owner' }], requireMention: false, triggerPrefixes: [] }, '问本 bot 的'],
   ])('只 @ 本 bot 的提问按普通会话回答，不受 30 分钟限制（%s）', async (_name, patch, text) => {
@@ -2121,31 +2124,57 @@ describe('断线、重试、关闭与在途补收交叠', () => {
     expect(bot.turns[0]!.ctx.substituteTrigger).toBeUndefined();
   });
 
-  it.each(['auto', 'platform'] as const)('Bot 在群时，%s 分身补收不会被原生轮询的让路规则丢掉', async inboundTransport => {
-    const owner = `ou_gap_owner_${inboundTransport}`;
-    const chatId = `oc_gap_twin_${inboundTransport}`;
-    const messageId = `om_gap_twin_${inboundTransport}`;
-    const bot = newBot();
+  it.each([
+    ['由插件收件', { inboundTransport: 'plugin' }, ['/ai 不用 @', '/ai 问 @_user_1']],
+    ['自动选择收件', { inboundTransport: 'auto' }, ['/ai 不用 @', '/ai 问 @_user_1']],
+    ['插件也在收件', { transport: 'plugin' }, ['/ai 不用 @']],
+  ])('插件会回答的分身提问不补收，同一话题里也不当普通消息接着答（%s）', async (_name, patch, texts) => {
+    const owner = 'ou_gap_plugin_owner';
+    const chatId = 'oc_gap_twin_plugin';
+    const bot = newBot({ allowedUsers: [USER, owner] });
     mergeGlobalConfig({ personalSubstitute: {
       enabled: true, targetBotAppId: bot.appId, transport: 'platform', targets: [{ openId: owner }],
-      enableGroup: true, triggerPrefixes: ['/ai'], inboundTransport,
+      enableGroup: true, triggerPrefixes: ['/ai'], ...patch,
+    } as any });
+    cleanups.push(() => mergeGlobalConfig({ personalSubstitute: null }));
+    net.chats.set(bot.appId, [{ chatId }]);
+    await online(bot);
+    disconnect(bot, T0 + 30_000);
+    const topic = { rootId: 'om_gap_plugin_root', threadId: 'omt_gap_plugin' };
+    net.history.set(chatId, [
+      row({ id: 'om_gap_plugin_bot', chatId, at: T0 + 20 * MIN, mentions: [bot.openId], text: '问 Bot 的', topic }),
+      ...texts.flatMap((text, index) => [
+        row({ id: `om_gap_plugin_${index}`, chatId, at: T0 + (21 + index) * MIN, sender: owner, mentions: text.includes('@_user_1') ? [owner] : [], text }),
+        row({ id: `om_gap_plugin_topic_${index}`, chatId, at: T0 + (24 + index) * MIN, sender: owner, mentions: text.includes('@_user_1') ? [owner] : [], text, topic }),
+      ]),
+    ]);
+    await reconnect(bot, T0 + 30 * MIN);
+    await vi.waitFor(() => expect(turnIds(bot)).toEqual(['om_gap_plugin_bot']));
+    expect(checkpoint(bot).lastScan).toMatchObject({ handedToEntry: 1, skipped: { 'substitute-elsewhere': texts.length * 2 } });
+  });
+
+  it('插件也在收件、不要求 @ 时，@ 了本 bot 的提问仍然补收', async () => {
+    const chatId = 'oc_gap_twin_plugin_bot';
+    const bot = newBot();
+    mergeGlobalConfig({ personalSubstitute: {
+      enabled: true, targetBotAppId: bot.appId, transport: 'plugin', targets: [{ openId: USER }],
+      enableGroup: true, triggerPrefixes: ['/ai'], requireMention: false,
     } });
     cleanups.push(() => mergeGlobalConfig({ personalSubstitute: null }));
-    await online(bot);
     net.chats.set(bot.appId, [{ chatId }]);
+    await online(bot);
     disconnect(bot, T0 + 30_000);
     net.history.set(chatId, [
-      row({ id: messageId, chatId, at: T0 + 5 * MIN, mentions: [owner], text: '/ai 断线时问的' }),
+      row({ id: 'om_gap_plugin_to_bot', chatId, at: T0 + 10 * MIN, mentions: [bot.openId], text: '/ai 问本 bot 的' }),
     ]);
-    await reconnect(bot, T0 + 10 * MIN);
-    await vi.waitFor(() => expect(turnIds(bot)).toEqual([messageId]));
-    expect(bot.turns[0]!.ctx.substituteTrigger?.personalSubstitute).toBe(true);
+    await reconnect(bot, T0 + 20 * MIN);
+    await vi.waitFor(() => expect(turnIds(bot)).toEqual(['om_gap_plugin_to_bot']));
   });
 
   it('断线期间 @机主 问 AI 分身的消息也补收，只补 30 分钟内的，断线前答过的不重复', async () => {
     const owner = 'ou_gap_owner';
     const chatId = 'oc_gap_twin_group';
-    const bot = newBot();
+    const bot = newBot({ allowedUsers: [USER, owner] });
     mergeGlobalConfig({ personalSubstitute: {
       enabled: true, targetBotAppId: bot.appId, transport: 'platform', targets: [{ openId: owner }],
       enableGroup: true, triggerPrefixes: ['/ai'],
@@ -2164,10 +2193,12 @@ describe('断线、重试、关闭与在途补收交叠', () => {
       row({ id: 'om_gap_twin_topic', chatId, at: T0 + 6 * MIN, mentions: [owner], text: '/ai 话题里问的', topic }),
       row({ id: 'om_gap_twin_chat', chatId, at: T0 + 7 * MIN, mentions: [owner], text: '只是 @ 机主聊天' }),
       row({ id: 'om_gap_twin_plain', chatId, at: T0 + 8 * MIN, text: '/ai 没有 @ 机主' }),
+      row({ id: 'om_gap_twin_owner', chatId, at: T0 + 9 * MIN, sender: owner, text: '/ai 机主自己问的，不用 @' }),
     ]);
     await reconnect(bot, T0 + 10 * MIN);
-    await vi.waitFor(() => expect(turnIds(bot)).toEqual(['om_gap_twin_live', 'om_gap_twin', 'om_gap_twin_topic']));
-    expect(checkpoint(bot).lastScan).toMatchObject({ handedToEntry: 2, skipped: { 'not-mentioned': 2, deduped: 1 } });
+    await vi.waitFor(() => expect(turnIds(bot))
+      .toEqual(['om_gap_twin_live', 'om_gap_twin', 'om_gap_twin_topic', 'om_gap_twin_owner']));
+    expect(checkpoint(bot).lastScan).toMatchObject({ handedToEntry: 3, skipped: { 'not-mentioned': 2, deduped: 1 } });
 
     disconnect(bot, T0 + 11 * MIN);
     net.history.set(chatId, [
@@ -2175,7 +2206,7 @@ describe('断线、重试、关闭与在途补收交叠', () => {
       row({ id: 'om_gap_twin_recent', chatId, at: T0 + 50 * MIN, mentions: [owner], text: '/ai 刚才问的' }),
     ]);
     await reconnect(bot, T0 + HOUR);
-    await vi.waitFor(() => expect(turnIds(bot).slice(3)).toEqual(['om_gap_twin_recent']));
+    await vi.waitFor(() => expect(turnIds(bot).slice(4)).toEqual(['om_gap_twin_recent']));
     expect(bot.turns.every(turn => turn.ctx.substituteTrigger?.personalSubstitute)).toBe(true);
   });
 

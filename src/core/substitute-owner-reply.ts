@@ -30,7 +30,12 @@ import {
   personalSubstituteTransport,
   personalSubstituteUniqueOwnerTarget,
 } from './personal-substitute-config.js';
-import { notePersonalSubstituteOwnerMessageAliases } from '../services/personal-substitute-state-store.js';
+import {
+  commitPersonalSubstituteOwnerOutbound,
+  notePersonalSubstituteOwnerMessageAliases,
+  notePersonalSubstituteOwnerOutbound,
+  rollbackPersonalSubstituteOwnerOutbound,
+} from '../services/personal-substitute-state-store.js';
 import { isSubstituteEnabledForChat } from '../services/substitute-chat-toggle-store.js';
 import {
   sendSubstituteOwnerPlatform,
@@ -615,14 +620,33 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     logger.info(`[substitute] platform owner send succeeded chat=${input.chatId} session=${input.sessionId} message=${outcome.messageId}`);
   } else {
     const gateway = input.gateway ?? createImUserBridgeGateway();
-    const outcome = await gateway.send('lark', ownerSendPayload(input), {
+    const payload = ownerSendPayload(input);
+    // The message can come back before the plugin returns its ID. With no fixed
+    // signature to recognize, its text is the only proof that it is our answer.
+    let echo: ReturnType<typeof notePersonalSubstituteOwnerOutbound>;
+    if (input.ownerPolicy?.personal === true) {
+      const bridge = input.ownerPolicy.personalBridge;
+      try {
+        echo = notePersonalSubstituteOwnerOutbound(input.bot.larkAppId, input.clientRequestId, 'text',
+          JSON.stringify({ text: payload.text }),
+          [input.chatId, bridge?.providerChatId, bridge?.openChatId].filter((id): id is string => !!id),
+          input.ownerPolicy.personalOwner);
+        commitPersonalSubstituteOwnerOutbound(echo);
+      } catch (error) {
+        logger.warn(`[substitute] failed to record echo text before plugin send chat=${input.chatId}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    const outcome = await gateway.send('lark', payload, {
       enabledPluginIds: resolveEffectivePluginIds(input.bot, input.global),
       ...(input.signal ? { signal: input.signal } : {}),
       // Keep the bridge cancellation signal out of the provider identity slot.
       beforeSend: () => beforeSend(),
     });
     if (!outcome.ok) {
-      if (outcome.providerAttempted !== true) reportNotDelivered();
+      if (outcome.providerAttempted !== true) {
+        rollbackPersonalSubstituteOwnerOutbound(echo);
+        reportNotDelivered();
+      }
       logger.error(`[substitute] owner send failed code=${outcome.code} plugin=${outcome.pluginId ?? '-'} chat=${input.chatId} session=${input.sessionId}`);
       throw new SubstituteOwnerSendError(outcome.code, outcome.pluginId);
     }

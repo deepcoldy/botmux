@@ -52,6 +52,7 @@ import {
   personalSubstituteSessionRoutingAnchor,
 } from './personal-substitute-session-lane.js';
 import { resolveRoutingBotReadOnly } from './bot-read-only-routing.js';
+import { isBroadcastMentionEntry, postWithoutOpeningMentions } from '../im/lark/message-parser.js';
 import {
   createImUserBridgeGateway,
   type ImUserBridgeGateway,
@@ -88,7 +89,7 @@ const RATE_LIMIT_JITTER_FRACTION = 0.25;
 const RATE_LIMIT_HEALTHY_POLLS_TO_DECAY = 3;
 const RATE_LIMIT_HEALTHY_WINDOW_MS = 60_000;
 const LEADING_WS_RE = /\s+/uy;
-const MENTION_BOUNDARY_RE = /[\s/!！]/u;
+const MENTION_BOUNDARY_RE = /[\s/!！@]/u;
 const SCOPE_OR_DISABLED_REASONS: ReadonlySet<PersonalSubstituteGateResult['reason']> = new Set([
   'disabled',
   'scene_disabled',
@@ -468,6 +469,7 @@ export type PersonalSubstituteInboundAdmission =
       gate: PersonalSubstituteGateResult;
       promptText: string;
       customPrompt?: string;
+      targetMentioned: boolean;
       readOnly: boolean;
       chatId: string;
       replyTarget: PersonalReplyPlan['target'];
@@ -501,6 +503,26 @@ function mentionsBridgeTarget(mode: EffectivePersonalSubstituteMode, message: Im
     });
   }
   return message.mentions.some(mention => isVerifiedTargetMention(mode, mention));
+}
+
+/** Whether the message opens by mentioning somebody who is not one of `ours`.
+ * `@everyone` in front is nobody in particular: look at who comes after it.
+ * A mention may have lost its name, or its place in the text. Nobody then knows
+ * whom the message opens with: that counts unless one of `ours` is mentioned. */
+export function addressesSomebodyElse<T extends { name?: string; key?: string }>(
+  message: { text: string; mentions: readonly T[]; postContent?: string },
+  ours: (mention: T) => boolean,
+): boolean {
+  const text = message.text.trimStart();
+  const addressed = stripLeadingMentionNames(text, message.mentions.filter(isBroadcastMentionEntry));
+  const opening = message.mentions.filter(mention => stripLeadingMentionNames(addressed, [{ name: mention.name }]) !== addressed);
+  // `@Ann Lee` also starts with the name of an `Ann` mentioned later on.
+  const longest = Math.max(...opening.map(mention => mention.name!.trim().length));
+  if (opening.length > 0) return !opening.some(mention => mention.name!.trim().length === longest && ours(mention));
+  const unknown = text.startsWith('@') || (message.postContent
+    ? postWithoutOpeningMentions(message.postContent) !== undefined
+    : message.mentions.length > 0 && !text.includes('@'));
+  return unknown && !message.mentions.some(ours);
 }
 
 function bridgeGateEvidence(message: ImUserBridgeInboundMessage, stripped: string) {
@@ -597,9 +619,10 @@ export function admitPersonalSubstituteInboundMessage(input: {
     const directBotMention = message.chatType === 'group' && deps.isDirectBotMention?.(message) === true;
     // A simultaneous verified target remains an explicit hand-off even when the
     // Bot is named first. Without a direct Bot mention, retain the stricter
-    // leading-owner rule for unified internal groups.
+    // leading-owner rule for unified internal groups. The owner's own question is
+    // judged by whom it opens with instead (addressesSomebodyElse below).
     const targetMentioned = mentionsBridgeTarget(
-      mode, message, directBotMention, input.unprefixedRequest,
+      mode, message, directBotMention || ownerSender, input.unprefixedRequest,
     );
     const gate = evaluatePersonalSubstituteGate({
       mode,
@@ -609,6 +632,8 @@ export function admitPersonalSubstituteInboundMessage(input: {
       sender: sanitizedSender,
       text: stripped,
       targetMentioned,
+      addressesSomebodyElse: message.chatType === 'group' && addressesSomebodyElse(message, mention =>
+        isVerifiedTargetMention(mode, mention) || deps.isDirectBotMention?.({ ...message, mentions: [mention] }) === true),
       now,
       bridge: {
         ...bridgeGateEvidence(message, stripped),
@@ -627,15 +652,19 @@ export function admitPersonalSubstituteInboundMessage(input: {
     const withinActiveScope = !SCOPE_OR_DISABLED_REASONS.has(gate.reason);
     if (gate.reason === 'signed_owner_message') return { ok: false, reason: gate.reason, gate };
     if (!withinActiveScope) {
-      claim.complete('ignored');
+      // Bot WS can answer a question with an attachment; the bridge cannot, and
+      // must not take it away. Only the bridge can tell a forwarded message.
+      if (message.chatType === 'group' && message.hasAttachments && !message.forwarded
+          && gate.reason === 'chat_not_allowed') claim.release();
+      else claim.complete('ignored');
       return { ok: false, reason: gate.reason, gate };
     }
     // Leave direct @Bot traffic to WS. A simultaneous @target remains an
     // explicit hand-off. Release the lease so ordinary routing can claim it.
     if (message.chatType === 'group'
         && (mode.personalSubstitute.transport === 'platform'
-          || (mode.personalSubstitute.requireMention === false
-            && effectivePersonalSubstituteSceneTriggerPrefixes(mode.personalSubstitute, 'group').length === 0))
+          || mode.personalSubstitute.requireMention !== false
+          || effectivePersonalSubstituteSceneTriggerPrefixes(mode.personalSubstitute, 'group').length === 0)
         && !targetMentioned
         && directBotMention) {
       claim.release();
@@ -649,13 +678,11 @@ export function admitPersonalSubstituteInboundMessage(input: {
       // under its relaxed group policy. The native poller persists its own
       // settlement immediately, while generic bridge groups hit the same gate
       // and cannot turn this release into execution.
-      // A plugin copy always needs the mention. With requireMention off, native
-      // polling may still admit the same message, so that rejection must not
-      // consume it for whichever copy arrives second.
+      // A missing mention is one reader's view of the message. Another copy may
+      // carry the sender ID that proves the owner, or need no mention at all, so
+      // that rejection must not consume the question for whichever arrives second.
       if ((input.nativeGroup && gate.reason === 'prefix_required')
-          || (message.chatType === 'group' && !input.nativeGroup && gate.reason === 'mention_required'
-          && mode.personalSubstitute.requireMention === false
-          && personalSubstituteNativeGroupActive(mode.personalSubstitute))
+          || (message.chatType === 'group' && gate.reason === 'mention_required')
           || (input.nativeP2p && gate.reason === 'prefix_required'
           && mode.personalSubstitute.transport === 'platform' && !mode.personalSubstitute.allowExternal
           && personalSubstituteInboundRoute(mode.personalSubstitute, message.chatType) === 'plugin'
@@ -705,6 +732,7 @@ export function admitPersonalSubstituteInboundMessage(input: {
       gate,
       promptText: gate.promptText!,
       ...(gate.customPrompt ? { customPrompt: gate.customPrompt } : {}),
+      targetMentioned,
       readOnly: trust.readOnly,
       chatId: resolvedChatId,
       replyPlan, replyTarget: replyPlan.target,
@@ -961,10 +989,6 @@ export function createPersonalSubstituteInboundDelivery(
       const preferredChatId = nonEmptyId(message.chatId) ?? chatId;
       // Keep literal prefix evidence separate from authorized bare requests.
       // Neither sender exemptions nor a format preference confer eligibility.
-      const directBotMention = isDirectBotMention(message);
-      const deliveryTargetMentioned = mentionsBridgeTarget(
-        mode, message, directBotMention, unprefixedRequest,
-      );
       const internalPrefixedRequest = (mode.personalSubstitute.transport === 'platform' || message.chatType === 'group')
         && admission.gate.explicitPrefix && !!prefix?.text
         && message.isExternal === false
@@ -1037,7 +1061,7 @@ export function createPersonalSubstituteInboundDelivery(
         sessionLane,
         personalEvidence: {
           chatType: message.chatType,
-          targetMentioned: deliveryTargetMentioned,
+          targetMentioned: admission.targetMentioned,
           messageId,
           sender: sanitizedSender,
           gateText,
