@@ -148,6 +148,7 @@ import { trackStartingCardPublication } from '../src/core/starting-card-publicat
 import { openCodexAppDetails } from '../src/im/lark/cot-message.js';
 import { sessionExecutionActivity } from '../src/core/session-execution-activity.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
+import { foldToolProgressUpdates } from '../src/services/task-progress-activity.js';
 import type { WorkflowNodeSessionMarker } from '../src/types.js';
 
 describe('cli_install_changed', () => {
@@ -690,6 +691,267 @@ describe('CLI progress timer at actual worker IPC seam', () => {
       setActiveSessionsRegistry(undefined);
       vi.mocked(updateMessage).mockImplementation(async () => {});
     }
+  });
+
+  it('tracks structured tool details and bounded recent actions across tool and thinking phases', () => {
+    const h = setup('p2p', 'claude-code', false, false, { currentTurnId: 'om_turn' });
+    h.start();
+    const snapshot = () => getDaemonStreamingCardUsageSnapshot(h.ds, 'claude-code');
+    const emit = (msg: Record<string, unknown>) => h.worker.emit('message', { turnId: 'om_turn', ...msg });
+
+    emit({ type: 'turn_progress', stage: 'tool_started', toolActivity: 'edit',
+      tools: [{ id: 't1', state: 'started', activity: 'edit', detail: 'session-rewind.ts' }] });
+    expect(snapshot()).toMatchObject({
+      toolActivity: 'edit', toolDetail: 'session-rewind.ts', activityStage: 'tool_started',
+      recentTools: [{ id: 't1', activity: 'edit', detail: 'session-rewind.ts', state: 'running' }],
+    });
+
+    emit({ type: 'turn_progress', stage: 'tool_returned', tools: [{ id: 't1', state: 'returned' }] });
+    expect(snapshot().toolActivity).toBeUndefined();
+    expect(snapshot().toolDetail).toBeUndefined();
+    expect(snapshot()).toMatchObject({
+      activityStage: 'tool_returned',
+      recentTools: [{ id: 't1', activity: 'edit', detail: 'session-rewind.ts', state: 'done' }],
+    });
+
+    emit({ type: 'turn_progress', stage: 'tool_started', toolActivity: 'test',
+      tools: [{ id: 't2', state: 'started', activity: 'test', detail: 'recall-rewind.test.ts' }] });
+    emit({ type: 'turn_progress', stage: 'tool_returned', tools: [{ id: 't2', state: 'returned', failed: true }] });
+    emit({ type: 'turn_progress', stage: 'model_output' });
+    expect(snapshot().toolActivity).toBeUndefined();
+    expect(snapshot()).toMatchObject({
+      activityStage: 'model_output',
+      recentTools: [
+        { activity: 'edit', detail: 'session-rewind.ts', state: 'done' },
+        { activity: 'test', detail: 'recall-rewind.test.ts', state: 'failed' },
+      ],
+    });
+
+    // A returned id with no matching start must not settle a different running tool.
+    emit({ type: 'turn_progress', stage: 'tool_started', toolActivity: 'read',
+      tools: [{ id: 't3', state: 'started', activity: 'read', detail: 'worker-pool.ts' }] });
+    emit({ type: 'turn_progress', stage: 'tool_returned', tools: [{ id: 'unknown', state: 'returned' }] });
+    expect(snapshot().recentTools?.at(-1)).toMatchObject({ id: 't3', state: 'running' });
+
+    for (let i = 0; i < 6; i++) {
+      emit({ type: 'turn_progress', stage: 'tool_started',
+        tools: [{ id: `x${i}`, state: 'started', activity: 'read', detail: `f${i}.ts\n${'x'.repeat(200)}` }] });
+    }
+    expect(snapshot().recentTools).toHaveLength(4);
+    expect(snapshot().recentTools!.at(-1)).toMatchObject({ id: 'x5', activity: 'read', state: 'running' });
+    expect(snapshot().recentTools!.at(-1)!.detail!.length).toBeLessThanOrEqual(60);
+    expect(snapshot().recentTools!.at(-1)!.detail).not.toContain('\n');
+  });
+
+  it('ignores a replayed start for a settled tool fact', () => {
+    const h = setup('p2p', 'claude-code', false, false, { currentTurnId: 'om_turn' });
+    h.start();
+    const snapshot = () => getDaemonStreamingCardUsageSnapshot(h.ds, 'claude-code');
+    const emit = (msg: Record<string, unknown>) => h.worker.emit('message', { turnId: 'om_turn', ...msg });
+
+    emit({ type: 'turn_progress', stage: 'tool_started', toolActivity: 'read',
+      tools: [{ id: 't1', state: 'started', activity: 'read', detail: 'worker-pool.ts' }] });
+    emit({ type: 'turn_progress', stage: 'tool_returned', tools: [{ id: 't1', state: 'returned' }] });
+    emit({ type: 'turn_progress', stage: 'tool_started', toolActivity: 'read',
+      tools: [{ id: 't1', state: 'started', activity: 'read', detail: 'worker-pool.ts' }] });
+    expect(snapshot().toolActivity).toBeUndefined();
+    expect(snapshot().toolActivityId).toBeUndefined();
+    expect(snapshot().toolDetail).toBeUndefined();
+    expect(snapshot().recentTools).toEqual([
+      { id: 't1', activity: 'read', detail: 'worker-pool.ts', state: 'done' },
+    ]);
+  });
+
+  it('does not revive a returned call when the batch ends with an unclassified start', () => {
+    const h = setup('p2p', 'claude-code', false, false, { currentTurnId: 'om_turn' });
+    h.start();
+    const snapshot = () => getDaemonStreamingCardUsageSnapshot(h.ds, 'claude-code');
+    const emit = (msg: Record<string, unknown>) => h.worker.emit('message', { turnId: 'om_turn', ...msg });
+
+    emit({ type: 'turn_progress', stage: 'tool_started',
+      tools: [
+        { id: 't1', state: 'started', activity: 'read', detail: 'worker-pool.ts' },
+        { id: 't1', state: 'returned' },
+      ] });
+    expect(snapshot().toolActivity).toBeUndefined();
+    expect(snapshot().toolActivityId).toBeUndefined();
+    expect(snapshot().toolDetail).toBeUndefined();
+    expect(snapshot().recentTools).toEqual([
+      { id: 't1', activity: 'read', detail: 'worker-pool.ts', state: 'done' },
+    ]);
+  });
+
+  it('keeps a still-running parallel call as current after a sibling returns', () => {
+    const h = setup('p2p', 'claude-code', false, false, { currentTurnId: 'om_turn' });
+    h.start();
+    const snapshot = () => getDaemonStreamingCardUsageSnapshot(h.ds, 'claude-code');
+    const emit = (msg: Record<string, unknown>) => h.worker.emit('message', { turnId: 'om_turn', ...msg });
+
+    emit({ type: 'turn_progress', stage: 'tool_returned',
+      tools: [
+        { id: 'a', state: 'started', activity: 'read', detail: 'a.ts' },
+        { id: 'b', state: 'started', activity: 'test', detail: 'b.test.ts' },
+        { id: 'a', state: 'returned' },
+      ] });
+    expect(snapshot()).toMatchObject({
+      toolActivity: 'test', toolActivityId: 'b', toolDetail: 'b.test.ts', activityStage: 'tool_returned',
+      recentTools: [
+        { id: 'a', activity: 'read', detail: 'a.ts', state: 'done' },
+        { id: 'b', activity: 'test', detail: 'b.test.ts', state: 'running' },
+      ],
+    });
+
+    emit({ type: 'turn_progress', stage: 'tool_returned', tools: [{ id: 'b', state: 'returned' }] });
+    expect(snapshot().toolActivity).toBeUndefined();
+    expect(snapshot().recentTools?.every(fact => fact.state !== 'running')).toBe(true);
+  });
+
+  it('settles a running fact when a trimmed lagged batch keeps its returned update', () => {
+    const h = setup('p2p', 'claude-code', false, false, { currentTurnId: 'om_turn' });
+    h.start();
+    const snapshot = () => getDaemonStreamingCardUsageSnapshot(h.ds, 'claude-code');
+    const emit = (msg: Record<string, unknown>) => h.worker.emit('message', { turnId: 'om_turn', ...msg });
+
+    emit({ type: 'turn_progress', stage: 'tool_started', tools: [
+      { id: 'x', state: 'started', activity: 'read', detail: 'x.ts' },
+      { id: 'y', state: 'started', activity: 'test', detail: 'y.test.ts' },
+    ] });
+    const tools = foldToolProgressUpdates([
+      { id: 'x', state: 'returned' },
+      ...Array.from({ length: 24 }, (_, i) => ({ id: `orphan-${i}`, state: 'returned' as const })),
+    ], new Set(['x', 'y']));
+    emit({ type: 'turn_progress', stage: 'tool_returned', tools });
+    expect(snapshot().recentTools).toContainEqual({ id: 'x', activity: 'read', detail: 'x.ts', state: 'done' });
+    expect(snapshot().toolActivityId).toBe('y');
+    expect(snapshot().recentTools?.find(fact => fact.id === 'y')?.state).toBe('running');
+  });
+
+  it('projects the latest reasoning heading from the CoT channel while thinking', () => {
+    const h = setup('p2p', 'claude-code', false, false, { currentTurnId: 'om_turn' });
+    h.start();
+    const snapshot = () => getDaemonStreamingCardUsageSnapshot(h.ds, 'claude-code');
+    const emit = (msg: Record<string, unknown>) => h.worker.emit('message', { turnId: 'om_turn', ...msg });
+
+    emit({ type: 'turn_progress', stage: 'model_output' });
+    expect(snapshot().thought).toBeUndefined();
+
+    emit({ type: 'thinking_update', entries: [{ kind: 'thinking', text: '先看代码\n**Checking tests**: running suite' }],
+      heading: 'Checking tests: running suite' });
+    expect(snapshot()).toMatchObject({ thought: 'Checking tests: running suite', activityStage: 'model_output' });
+
+    // A follow-up update without a heading keeps the previous reasoning line.
+    emit({ type: 'thinking_update', entries: [{ kind: 'tool_call', id: 't', name: 'Read', args: '{}' }] });
+    expect(snapshot().thought).toBe('Checking tests: running suite');
+
+    // A new heading replaces it; untrusted text is bounded and flattened.
+    emit({ type: 'thinking_update', entries: [], heading: `new thought\n${'x'.repeat(200)}` });
+    expect(snapshot().thought!.length).toBeLessThanOrEqual(80);
+    expect(snapshot().thought).not.toContain('\n');
+
+    // Another turn's update is never attributed to the displayed turn.
+    emit({ type: 'thinking_update', turnId: 'om_other', entries: [], heading: 'other turn' });
+    expect(snapshot().thought).toBeUndefined();
+    emit({ type: 'thinking_update', entries: [], heading: 'new thought again' });
+    expect(snapshot().thought).toBe('new thought again');
+
+    // The bot's thinking-visibility switch hides it from the card snapshot.
+    (progressConfig as Record<string, unknown>).cotShowThinking = false;
+    try {
+      expect(snapshot().thought).toBeUndefined();
+    } finally {
+      delete (progressConfig as Record<string, unknown>).cotShowThinking;
+    }
+    expect(snapshot().thought).toBe('new thought again');
+  });
+
+  it('projects rich live activity from the CoT channel and scopes it to the live attempt', () => {
+    const h = setup('p2p', 'claude-code', false, false, { currentTurnId: 'om_turn' });
+    h.start();
+    const snapshot = () => getDaemonStreamingCardUsageSnapshot(h.ds, 'claude-code');
+    const emit = (msg: Record<string, unknown>) => h.worker.emit('message', { turnId: 'om_turn', ...msg });
+
+    emit({ type: 'thinking_update', entries: [], liveActivity: {
+      current: { id: 't1', activity: 'command', detail: 'gh pr checks 7116', state: 'running', hint: 'ignored' },
+      recent: [{ id: 't0', activity: 'read', detail: 'worker-pool.ts', state: 'done' }],
+      counts: { read: 2, command: 1 }, thoughts: 3,
+    } });
+    expect(snapshot().liveActivity).toEqual({
+      current: { id: 't1', activity: 'command', detail: 'gh pr checks 7116', state: 'running' },
+      recent: [{ id: 't0', activity: 'read', detail: 'worker-pool.ts', state: 'done' }],
+      counts: { read: 2, command: 1 },
+      thoughts: 3,
+    });
+
+    // Another attempt's update replaces the cached slot and is never
+    // attributed to the displayed attempt.
+    emit({ type: 'thinking_update', dispatchAttempt: 9, entries: [], liveActivity: {
+      recent: [], counts: { edit: 5 }, thoughts: 0,
+    } });
+    expect(snapshot().liveActivity).toBeUndefined();
+
+    // Malformed/unknown categories are dropped at the trust boundary; when
+    // nothing valid survives the snapshot disappears instead of going stale.
+    emit({ type: 'thinking_update', entries: [], liveActivity: {
+      current: { activity: 'untrusted', state: 'running' }, recent: [{ activity: 'read', state: 'running' }],
+      counts: { bogus: 1 }, thoughts: 0,
+    } });
+    expect(snapshot().liveActivity).toBeUndefined();
+
+    emit({ type: 'thinking_update', entries: [], liveActivity: {
+      current: { id: 't2', activity: 'test', detail: 'recall-rewind.test.ts', state: 'running' },
+      recent: [], counts: { test: 1 }, thoughts: 0,
+    } });
+    // A later update for a different turn never revives the old snapshot.
+    emit({ type: 'thinking_update', turnId: 'om_other', entries: [], liveActivity: {
+      recent: [], counts: { edit: 9 }, thoughts: 0,
+    } });
+    expect(snapshot().liveActivity).toBeUndefined();
+    emit({ type: 'thinking_update', entries: [], liveActivity: {
+      current: { id: 't2', activity: 'test', detail: 'recall-rewind.test.ts', state: 'running' },
+      recent: [], counts: { test: 1 }, thoughts: 0,
+    } });
+    expect(snapshot().liveActivity?.current?.detail).toBe('recall-rewind.test.ts');
+
+    // The bot's thinking-visibility switch hides reasoning headings only; tool
+    // activity stays visible on the card.
+    (progressConfig as Record<string, unknown>).cotShowThinking = false;
+    try {
+      expect(snapshot().liveActivity?.current?.id).toBe('t2');
+    } finally {
+      delete (progressConfig as Record<string, unknown>).cotShowThinking;
+    }
+  });
+
+  it('repaints the live card only when the CoT channel reports a changed activity snapshot', async () => {
+    const turnId = 'om_live_activity';
+    const h = setup('p2p', 'claude-code', false, false, {
+      currentTurnId: turnId, streamCardNonce: 'nonce', streamCardId: 'om_card', workerReady: true,
+    });
+    h.start(turnId);
+    vi.mocked(buildStreamingCard).mockClear();
+    const emit = (msg: Record<string, unknown>) => h.worker.emit('message', { turnId, ...msg });
+    const entries = [{ kind: 'thinking', text: 'checking ci' }];
+    const liveActivity = {
+      current: { id: 'call-1', activity: 'ci', detail: 'gh pr checks 7116', state: 'running' },
+      recent: [{ id: 'call-0', activity: 'test', detail: 'a.test.ts', state: 'failed', hint: '1 failed | 2 passed (3)' }],
+      counts: { test: 1, ci: 1 }, thoughts: 2,
+    };
+    emit({ type: 'turn_progress', stage: 'tool_started', toolActivity: 'ci', toolDetail: '#7116',
+      tools: [{ id: 'call-1', state: 'started', activity: 'ci', detail: '#7116' }] });
+    await advance(1_000);
+    const before = vi.mocked(buildStreamingCard).mock.calls.length;
+
+    emit({ type: 'thinking_update', entries, liveActivity });
+    await advance(1_000);
+    expect(vi.mocked(buildStreamingCard).mock.calls.length).toBeGreaterThan(before);
+    const usage = vi.mocked(buildStreamingCard).mock.calls.at(-1)![16] as any;
+    expect(usage.liveActivity).toEqual(liveActivity);
+
+    // The same snapshot again is not a state change and must not repaint.
+    const settled = vi.mocked(buildStreamingCard).mock.calls.length;
+    emit({ type: 'thinking_update', entries, liveActivity });
+    await advance(1_000);
+    expect(vi.mocked(buildStreamingCard).mock.calls.length).toBe(settled);
   });
 
   it('never creates a missing execution card on a quiet App screen frame', async () => {

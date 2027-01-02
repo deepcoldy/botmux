@@ -50,7 +50,7 @@ import { forgetGroupJoinStatusReceipt, isGroupJoinStatusTurn, publishGroupJoinSt
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted, observeUnwrittenScheduledReplayRejection } from './recovery-outcome.js';
 import { bridgePostText, finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import { canonicalPathNearest } from './cli-identity.js';
-import { isToolActivity, supportsTaskSummary } from '../services/task-progress-activity.js';
+import { boundLiveActivitySnapshot, boundThoughtHeading, boundToolActivityDetail, isToolActivity, supportsTaskSummary, type LiveActivitySnapshot, type ToolProgressFact } from '../services/task-progress-activity.js';
 import { boundedPublicCommentary } from '../services/codex-app-cot.js';
 import { isAntigravityBackgroundReply, isAntigravityOrdinaryProgress, shouldEmitAntigravityBackgroundReply } from '../services/antigravity-background-reply.js';
 import { ANTIGRAVITY_PROVIDER_DEDUP_MS, antigravityBackgroundDeliveryPath, beginAntigravityBackgroundDelivery, completeAntigravityBackgroundDelivery, handoffAntigravityBackgroundDelivery, readAntigravityBackgroundDelivery, skipAntigravityBackgroundDelivery, type AntigravityBackgroundDeliveryIdentity } from '../services/antigravity-background-delivery.js';
@@ -529,7 +529,7 @@ import { repairReplyMarkdown } from '../services/reply-markdown.js';
 import { renderBrandTemplate } from '../im/lark/brand-template.js';
 import {
   handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn,
-  stageAppCotCompletion, trackAppCotFinalInFlight, cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled, codexAppDetailsButton, deferCodexAppDetails, openCodexAppDetails,
+  stageAppCotCompletion, trackAppCotFinalInFlight, cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled, cotThinkingEnabled, codexAppDetailsButton, deferCodexAppDetails, openCodexAppDetails,
 } from '../im/lark/cot-message.js';
 import { adaptiveBubble, adaptiveRepliesEnabled } from '../im/lark/adaptive-reply.js';
 import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, interruptSupersededTurnReplyCard, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, settlePendingTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard, closeReplyCardForSeparateAnswer } from './turn-reply-card.js';
@@ -1662,6 +1662,22 @@ function onlyLoopsCardModels(ds: DaemonSession): readonly string[] | undefined {
   return entry.models;
 }
 
+function commentaryExecutionFor(ds: DaemonSession, turnId: string, attempt: number | undefined) {
+  const execution = displayExecution(ds, turnId, attempt);
+  if (!execution || execution.completed || execution.workerGeneration !== ds.workerGeneration
+    || ds.session.hiddenThinkingTurns?.includes(turnId) || ds.session.headless || ds.session.adoptedFrom
+    || ds.adoptedFrom || ds.initConfig?.adoptMode || ds.docCommentTurns?.has(turnId)
+    // The waiting fallback uses this helper too: a suppressed latest frame must
+    // not become public live progress, and group-join sources need the stronger
+    // status-card predicate rather than only streamingCardDisabled.
+    || ds.lastScreenStatusFromSuppressedFrame
+    || screenshotSourceSuppressed(ds, turnId, attempt) || streamingStatusCardSuppressed(ds, turnId)
+    || !cotEnabled(ds) || !isBotTaskProgressEnabled(ds.larkAppId)) return;
+  const history = execution.commentary;
+  if (history && (history.chatId !== ds.chatId || history.anchor !== sessionAnchorId(ds))) return;
+  return { turnId, attempt, execution };
+}
+
 // Use the execution clock as the lifetime boundary. Neither the session nor
 // the reusable streaming card is an owner of a previous turn's narration.
 function commentaryExecution(ds: DaemonSession) {
@@ -1672,19 +1688,51 @@ function commentaryExecution(ds: DaemonSession) {
   const attempt = high?.turnId === turnId ? high.dispatchAttempt : source?.dispatchAttempt;
   if ((source && (source.turnId !== turnId || source.dispatchAttempt !== attempt))
     || ds.lastScreenStatusFromSuppressedFrame || ds.streamCardDisplayTarget?.mode === 'waiting-exact-turn') return;
-  const execution = displayExecution(ds, turnId, attempt);
-  if (!execution || execution.completed || execution.workerGeneration !== ds.workerGeneration
-    || ds.session.hiddenThinkingTurns?.includes(turnId) || ds.session.headless || ds.session.adoptedFrom
-    || ds.adoptedFrom || ds.initConfig?.adoptMode || ds.docCommentTurns?.has(turnId)
-    || screenshotSourceSuppressed(ds, turnId, attempt) || streamingCardDisabled(ds, turnId)
-    || !cotEnabled(ds) || !isBotTaskProgressEnabled(ds.larkAppId)) return;
-  const history = execution.commentary;
-  if (history && (history.chatId !== ds.chatId || history.anchor !== sessionAnchorId(ds))) return;
-  return { turnId, attempt, execution };
+  return commentaryExecutionFor(ds, turnId, attempt);
+}
+
+/**
+ * Live progress source for the streaming card. Normally the displayed turn;
+ * while a follow-up message's card waits for the still-running previous turn
+ * (`waiting-exact-turn`), project that running turn's activity so inserting a
+ * message does not freeze the card's progress until the wait ends. Once the
+ * previous turn stops working, the waiting card returns to wait-only.
+ */
+function liveProgressExecution(ds: DaemonSession) {
+  const current = commentaryExecution(ds);
+  if (current) return current;
+  const target = ds.streamCardDisplayTarget;
+  if (target?.mode !== 'waiting-exact-turn' || !target.turnId) return;
+  if (!ds.worker || ds.worker.killed || ds.lastScreenStatus !== 'working') return;
+  const source = sessionExecutionSource(ds);
+  if (!source?.turnId || source.turnId === target.turnId) return;
+  const high = ds.turnDispatchAttemptHighWater;
+  const attempt = high?.turnId === source.turnId ? high.dispatchAttempt : source.dispatchAttempt;
+  if (source.dispatchAttempt !== attempt) return;
+  return commentaryExecutionFor(ds, source.turnId, attempt);
+}
+
+/** Latest reasoning heading for the displayed turn; the `thinking_update`
+ *  stream is the same CoT channel that already carries thinking text, and the
+ *  heading is gated by the thinking-visibility switch before it reaches a card. */
+function currentThinkingHeading(ds: DaemonSession, turnId: string, attempt: number | undefined): string | undefined {
+  const update = ds.lastThinkingUpdate;
+  if (!update || update.turnId !== turnId || update.workerGeneration !== ds.workerGeneration
+    || (update.dispatchAttempt ?? null) !== (attempt ?? null)) return undefined;
+  return boundThoughtHeading(update.heading);
+}
+
+/** Rich per-step activity from the same CoT stream, scoped to the displayed
+ *  turn/attempt/worker generation. Already normalized at the IPC boundary. */
+function currentLiveActivity(ds: DaemonSession, turnId: string, attempt: number | undefined): LiveActivitySnapshot | undefined {
+  const update = ds.lastThinkingUpdate;
+  if (!update || update.turnId !== turnId || update.workerGeneration !== ds.workerGeneration
+    || (update.dispatchAttempt ?? null) !== (attempt ?? null)) return undefined;
+  return update.liveActivity;
 }
 
 export function notePublicCommentary(ds: DaemonSession, turnId: string, attempt: number | undefined, text: string): boolean {
-  const current = commentaryExecution(ds);
+  const current = liveProgressExecution(ds);
   if (!current || current.turnId !== turnId || current.attempt !== attempt || typeof text !== 'string' || !text.trim()) return false;
   // Re-apply the producer-side cap/cleaning at the trust boundary: the worker
   // marker is already bounded, but the absorbed-reply path and any legacy worker
@@ -1751,10 +1799,19 @@ export function getDaemonStreamingCardUsageSnapshot(
     ?? ds.session?.cliLaunchSnapshot?.cliId ?? ds.session?.cliId ?? taskProgressBotCfg?.cliId;
   const codexAppFollowUpMode = codexAppFollowUpModeState(ds, resolvedCli);
   const enabled = supportsTaskSummary(resolvedCli);
+  const commentaryState = liveProgressExecution(ds);
   const current = enabled || (resolvedCli === 'antigravity' && taskProgressBotCfg?.followUpReply)
-    ? commentaryExecution(ds)?.execution : undefined;
+    ? commentaryState?.execution : undefined;
   const commentary = resolvedCli === 'codex' && !taskProgressBotCfg?.followUpReply ? undefined : current?.commentary?.notes;
   const toolActivity = enabled ? current?.toolActivity : undefined;
+  const toolDetail = enabled && toolActivity ? current?.toolActivityDetail : undefined;
+  const toolActivityId = enabled && toolActivity ? current?.toolActivityId : undefined;
+  const activityStage = enabled ? current?.stage : undefined;
+  const recentTools = enabled ? current?.recentTools : undefined;
+  const thought = enabled && commentaryState && cotThinkingEnabled(ds)
+    ? currentThinkingHeading(ds, commentaryState.turnId, commentaryState.attempt) : undefined;
+  const liveActivity = enabled && commentaryState
+    ? currentLiveActivity(ds, commentaryState.turnId, commentaryState.attempt) : undefined;
   const taskProgress = readRenderableSessionTaskProgress({
     larkAppId: ds.larkAppId,
     sessionId: ds.session.sessionId,
@@ -1780,6 +1837,13 @@ export function getDaemonStreamingCardUsageSnapshot(
     ...(kimiCacheExpiryAutoCompact ? { kimiCacheExpiryAutoCompact } : {}),
     ...(commentary?.length ? { commentary: commentary.slice() } : {}),
     ...(toolActivity ? { toolActivity } : {}),
+    ...(toolDetail ? { toolDetail } : {}),
+    ...(toolActivityId ? { toolActivityId } : {}),
+    ...(activityStage ? { activityStage } : {}),
+    ...(thought ? { thought } : {}),
+    ...(liveActivity ? { liveActivity } : {}),
+    ...(taskProgressBotCfg?.thinkingCardToolResult === false ? { toolResultHints: false } : {}),
+    ...(recentTools?.length ? { recentTools: recentTools.map(fact => ({ ...fact })) } : {}),
     ...(taskProgress ? { taskProgress } : {}),
     ...(isCodexAppCliId(resolvedCli) && !cotEnabled(ds) ? { executionDetails: codexAppDetailsButton(ds) } : {}),
     ...(commandButtons ? { commandButtons } : {}),
@@ -5024,6 +5088,9 @@ function scheduleCodexServiceTierPatch(ds: DaemonSession): void {
  *  usage reader's 15s reparse throttle — the transcript grows per tool step, so
  *  each refresh folds only the newly appended bytes. */
 export const USAGE_REFRESH_INTERVAL_MS = 12_000;
+
+/** Bounded structured action history for the live progress fallback. */
+const MAX_RECENT_TOOL_FACTS = 4;
 
 /** Execution-side eligibility for Dashboard usage publication. Deliberately
  *  independent of Feishu card availability: a no-card/private-reply/disabled-card
@@ -39579,11 +39646,93 @@ function setupWorkerHandlers(
         const execution = displayExecution(ds, msg.turnId, msg.dispatchAttempt);
         if (execution?.workerGeneration === workerGeneration) {
           if (!('dispatchId' in execution) && observeDelivery(ds, msg)) publishWaitingStateChange(ds);
-          const activity = msg.stage === 'tool_started' && supportsTaskSummary(effectiveCliId)
-            && isToolActivity(msg.toolActivity) ? msg.toolActivity : undefined;
-          const changed = execution.stage !== msg.stage || execution.toolActivity !== activity;
-          if (activity) execution.toolActivity = activity;
-          else if (execution.toolActivity) delete execution.toolActivity;
+          const summarySupported = supportsTaskSummary(effectiveCliId);
+          const prevStage = execution.stage;
+          const prevActivity = execution.toolActivity;
+          const prevDetail = execution.toolActivityDetail;
+          const prevActivityId = execution.toolActivityId;
+          let factsChanged = false;
+          if (summarySupported) {
+            const facts = execution.recentTools ??= [];
+            const pushFact = (fact: ToolProgressFact) => {
+              facts.push(fact);
+              if (facts.length > MAX_RECENT_TOOL_FACTS) {
+                // Keep running facts visible: evict the oldest finished fact
+                // first so a burst of completed calls cannot hide a live one.
+                let overflow = facts.length - MAX_RECENT_TOOL_FACTS;
+                for (let i = 0; i < facts.length && overflow > 0;) {
+                  if (facts[i]!.state !== 'running') { facts.splice(i, 1); overflow -= 1; }
+                  else i += 1;
+                }
+                if (facts.length > MAX_RECENT_TOOL_FACTS) facts.splice(0, facts.length - MAX_RECENT_TOOL_FACTS);
+              }
+            };
+            const markReturned = (id: string | undefined, failed: boolean) => {
+              let fact = id ? facts.find(item => item.id === id) : undefined;
+              if (!fact && !id) {
+                for (let i = facts.length - 1; i >= 0; i--) {
+                  if (facts[i]!.state === 'running') { fact = facts[i]; break; }
+                }
+              }
+              if (fact && fact.state === 'running') {
+                fact.state = failed ? 'failed' : 'done';
+                factsChanged = true;
+              }
+            };
+            if (Array.isArray(msg.tools)) {
+              for (const raw of msg.tools) {
+                if (!raw || typeof raw !== 'object') continue;
+                const update = raw as unknown as Record<string, unknown>;
+                const id = typeof update.id === 'string' && update.id.length > 0 && update.id.length <= 200 ? update.id : undefined;
+                if (update.state === 'started') {
+                  if (!isToolActivity(update.activity)) continue;
+                  const detail = boundToolActivityDetail(update.detail);
+                  const existing = id ? facts.find(item => item.id === id) : undefined;
+                  if (existing) {
+                    // A replayed start for a settled call must neither reopen it
+                    // nor become the current activity.
+                    if (existing.state !== 'running') continue;
+                    if (existing.activity !== update.activity || existing.detail !== detail) {
+                      existing.activity = update.activity;
+                      if (detail) existing.detail = detail; else delete existing.detail;
+                      factsChanged = true;
+                    }
+                  } else {
+                    pushFact({ ...(id ? { id } : {}), activity: update.activity, ...(detail ? { detail } : {}), state: 'running' });
+                    factsChanged = true;
+                  }
+                } else if (update.state === 'returned') {
+                  markReturned(id, update.failed === true);
+                }
+              }
+            } else if (msg.stage === 'tool_started' && isToolActivity(msg.toolActivity)) {
+              pushFact({ activity: msg.toolActivity, state: 'running' });
+              factsChanged = true;
+            } else if (msg.stage === 'tool_returned') {
+              markReturned(undefined, false);
+            }
+            if (!facts.length) delete execution.recentTools;
+          }
+          // Current activity is whichever call is still running after folding
+          // the whole batch — never the batch's last entry kind (parallel calls
+          // finish out of order) nor a call already returned in this batch.
+          const runningFact = summarySupported
+            ? [...(execution.recentTools ?? [])].reverse().find(fact => fact.state === 'running')
+            : undefined;
+          if (runningFact) {
+            execution.toolActivity = runningFact.activity;
+            if (runningFact.detail) execution.toolActivityDetail = runningFact.detail;
+            else delete execution.toolActivityDetail;
+            if (runningFact.id) execution.toolActivityId = runningFact.id;
+            else delete execution.toolActivityId;
+          } else {
+            if (execution.toolActivity) delete execution.toolActivity;
+            if (execution.toolActivityDetail) delete execution.toolActivityDetail;
+            if (execution.toolActivityId) delete execution.toolActivityId;
+          }
+          const changed = prevStage !== msg.stage || prevActivity !== execution.toolActivity
+            || prevDetail !== execution.toolActivityDetail || prevActivityId !== execution.toolActivityId
+            || factsChanged;
           execution.stage = msg.stage;
           execution.lastProgressAtMs = Date.now();
           const publishedAt = execution.lastDashboardPublishedAtMs ?? 0;
@@ -42702,6 +42851,19 @@ function setupWorkerHandlers(
         const cotWorkerGeneration = typeof ds.initConfig?.cotMaxSegments === 'number' && ds.initConfig.cotMaxSegments > 1
           ? ds.workerGeneration
           : undefined;
+        const previousThinking = ds.lastThinkingUpdate;
+        const previousHeading = previousThinking?.turnId === msg.turnId
+          && (previousThinking.dispatchAttempt ?? null) === (msg.dispatchAttempt ?? null)
+          && previousThinking.workerGeneration === ds.workerGeneration
+          ? previousThinking.heading : undefined;
+        const heading = boundThoughtHeading(msg.heading) ?? previousHeading;
+        const headingChanged = !!heading && heading !== previousHeading;
+        const liveActivity = boundLiveActivitySnapshot(msg.liveActivity);
+        const previousLiveActivity = previousThinking?.turnId === msg.turnId
+          && (previousThinking.dispatchAttempt ?? null) === (msg.dispatchAttempt ?? null)
+          && previousThinking.workerGeneration === ds.workerGeneration
+          ? previousThinking.liveActivity : undefined;
+        const liveActivityChanged = JSON.stringify(liveActivity ?? null) !== JSON.stringify(previousLiveActivity ?? null);
         ds.lastThinkingUpdate = {
           entries: msg.entries,
           turnId: msg.turnId,
@@ -42709,6 +42871,8 @@ function setupWorkerHandlers(
           ...(msg.cotSegment !== undefined ? { cotSegment: msg.cotSegment } : {}),
           ...(cotWorkerGeneration !== undefined ? { cotWorkerGeneration } : {}),
           workerGeneration: ds.workerGeneration,
+          ...(heading ? { heading } : {}),
+          ...(liveActivity ? { liveActivity } : {}),
         };
         const replyMode = replyCardModeFor(ds, msg.turnId);
         if (replyMode !== 'legacy') {
@@ -42731,6 +42895,13 @@ function setupWorkerHandlers(
         // legacy message layout unless the user explicitly requests /cot show.
         if (!deferred && (effectiveCliId !== 'grok' || ds.cotForced)) {
           handleCotThinkingUpdate(ds, cotMsg);
+        }
+        if ((headingChanged || liveActivityChanged) && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) {
+          try {
+            refreshStreamingCardUsage(ds, { stateChange: true });
+          } catch (error) {
+            logger.debug(`[${t}] Reasoning heading card refresh failed: ${String(error)}`);
+          }
         }
         if (isBotTaskProgressEnabled(ds.larkAppId) && usageRefreshShouldRun(ds)) {
           const nextProg = readRenderableSessionTaskProgress({
@@ -49277,7 +49448,7 @@ function setupWorkerHandlers(
           && (effectiveCliId === 'codex' || antigravityProgress || backgroundProgress)
           && ownsLifecycleMutation() && usageRefreshShouldRun(ds)
           && !(backgroundPath && readAntigravityBackgroundDelivery(backgroundPath, backgroundIdentity))) {
-          const current = commentaryExecution(ds);
+          const current = liveProgressExecution(ds);
           if (current && current.turnId === msg.turnId && current.attempt === msg.dispatchAttempt) {
             // Clean/validate the replacement prose BEFORE touching delivery
             // epochs: a sentinel/citation-only event cleans to empty and must

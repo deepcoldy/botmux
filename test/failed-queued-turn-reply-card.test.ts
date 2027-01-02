@@ -103,6 +103,7 @@ vi.mock('../src/services/session-store.js', () => ({
 }));
 vi.mock('../src/im/lark/cot-message.js', () => ({
   cotMessageCarriesTurn: vi.fn(() => false),
+  cotThinkingEnabled: vi.fn(() => true),
   handleCotThinkingUpdate: vi.fn(),
   finalizeCotMessage: vi.fn(),
   hasCotMessageForTurn: vi.fn(() => false),

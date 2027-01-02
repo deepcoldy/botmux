@@ -413,6 +413,22 @@ export interface CardUsageSnapshot {
   modelPin?: ReturnType<typeof import('../../core/model-pin.js').modelPinView>;
   commentary?: readonly string[];
   toolActivity?: import('../../services/task-progress-activity.js').ToolActivity;
+  /** Bounded descriptor for the current tool activity (file, test, PR, …). */
+  toolDetail?: string;
+  /** Call id of the current running tool from the structured signal. */
+  toolActivityId?: string;
+  /** Latest execution stage; drives the live "thinking" row between tools. */
+  activityStage?: 'model_output' | 'tool_started' | 'tool_returned';
+  /** Latest reasoning heading (Codex-style status line) shown while thinking. */
+  thought?: string;
+  /** Recent structured tool actions shown when the model has no narration. */
+  recentTools?: readonly import('../../services/task-progress-activity.js').ToolProgressFact[];
+  /** Rich per-step activity from the CoT channel (readable command/file/result
+   *  descriptors, finished-step counts); preferred over the category fallback. */
+  liveActivity?: import('../../services/task-progress-activity.js').LiveActivitySnapshot;
+  /** False when the bot hides tool results (`thinkingCardToolResult=false`):
+   *  the card keeps the ✓/✕ status and descriptor but omits result hints. */
+  toolResultHints?: boolean;
   /** 旁路提取的话题内任务步骤与关联子话题 / 原生 Subagent 进度（受开关与 >=N 步门控控制）。 */
   taskProgress?: import('../../services/session-task-progress.js').SessionTaskProgressSnapshot;
   context: {

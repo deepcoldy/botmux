@@ -68,7 +68,7 @@ import {
 import { isAntigravityIdleComposerScreen, supportsAntigravityReadyFooterQuota } from '../../src/adapters/cli/antigravity.js';
 import { larkTransportEnabled } from '../../src/core/types.js';
 import { larkToolIdentityEnabled } from '../../src/core/lark-tool-binding.js';
-import { CompactCodexProgress, cotToolExitCode } from '../../src/services/codex-app-progress.js';
+import { CompactCodexProgress, cotToolExitCode, cotToolResultFailed } from '../../src/services/codex-app-progress.js';
 import { isCodexFamilyCliId } from '../../src/adapters/cli/types.js';
 import { isClaudeFamilyCliId } from '../../src/adapters/cli/types.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
@@ -82,7 +82,7 @@ import {
   antigravityStateFromScheduledFrontier,
   reapplyAntigravityScheduledFireRouting,
 } from '../../src/services/antigravity-scheduled-recovery.js';
-import { classifyToolActivity, supportsTaskSummary } from '../../src/services/task-progress-activity.js';
+import { classifyLiveToolActivity, classifyToolActivity, foldToolProgressUpdates, supportsTaskSummary, thoughtActivityHeading, toolActivityDetail, toolDisplayDetail, toolResultHint } from '../../src/services/task-progress-activity.js';
 import { advanceAncestorSessionTurn, parseAbsorbedHostBinding, parseSettledAbsorbedTurns } from '../../src/core/session-marker.js';
 import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../../src/utils/process-identity.js';
 import { GOAL_ENV } from '../../src/workflows/v3/contract.js';
@@ -633,6 +633,19 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'currentUsageLimitSnapshot') return () => '';
   if (key === 'supportsTaskSummary') return supportsTaskSummary;
   if (key === 'classifyToolActivity') return classifyToolActivity;
+  if (key === 'classifyLiveToolActivity') return classifyLiveToolActivity;
+  if (key === 'toolActivityDetail') return toolActivityDetail;
+  if (key === 'thoughtActivityHeading') return thoughtActivityHeading;
+  if (key === 'toolDisplayDetail') return toolDisplayDetail;
+  if (key === 'toolResultHint') return toolResultHint;
+  if (key === 'foldToolProgressUpdates') return foldToolProgressUpdates;
+  if (key === 'liveActivityTools') return (scope.liveActivityTools ??= []);
+  if (key === 'liveActivityCounts') return (scope.liveActivityCounts ??= {});
+  if (key === 'liveActivityThoughts') return (scope.liveActivityThoughts ??= 0);
+  if (key === 'toolProgressRunningIds') return (scope.toolProgressRunningIds ??= new Set<string>());
+  if (key === 'updateLiveActivity' || key === 'currentLiveActivity' || key === 'resetLiveActivity') {
+    return (scope[key] ??= loadWorkerFunction(key, scope));
+  }
   // Real CLI-family predicate for extracted IPC cases; explicit scope stubs win.
   if (key === 'isCodexAppCliId') return (scope.isCodexAppCliId as ((id: string | null | undefined) => boolean) | undefined) ?? isCodexAppCliId;
   if (key === 'isClaudeFamilyCliId') return (scope.isClaudeFamilyCliId as ((id: string | null | undefined) => boolean) | undefined) ?? isClaudeFamilyCliId;
@@ -753,6 +766,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     }
     if (key === 'CompactCodexProgress') return CompactCodexProgress;
     if (key === 'cotToolExitCode') return cotToolExitCode;
+    if (key === 'cotToolResultFailed') return cotToolResultFailed;
     if (key === 'isCodexFamilyCliId') return isCodexFamilyCliId;
     if (key === 'sessionLarkTransportEnabled') return larkTransportEnabled;
     // spawnCliBody now uses the identity-aware predicate (private schedules and

@@ -1806,6 +1806,26 @@ describe('usageRefreshShouldRun (arm/clear predicate)', () => {
     return { config, ds, worker, sessionReply };
   }
 
+  it.each(['codex', 'antigravity'] as const)('keeps %s absorbed progress on the waiting card without a standalone reply', async cliId => {
+    const { ds, worker, sessionReply } = liveCommentary(cliId);
+    const answer = `${cliId}-waiting-absorbed-progress`;
+    try {
+      ds.currentTurnId = 'om_next';
+      ds.captureIdentity = { workerGeneration: 3, revision: 1, turnId: 'om_current' };
+      ds.streamCardDisplayTarget = { messageId: 'om_live', publication: 1, mode: 'waiting-exact-turn', turnId: 'om_next' };
+      worker.emit('message', { type: 'absorbed_reply', turnId: 'om_current', answer,
+        replyUuid: 'waiting-preview', source: 'text', progress: true,
+        antigravityProgress: cliId === 'antigravity' });
+      await vi.waitFor(() => expect(buildStreamingCardMock.mock.calls.at(-1)?.[16]?.commentary).toEqual([answer]));
+      expect(sessionReply).not.toHaveBeenCalled();
+      if (cliId === 'antigravity') expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'absorbed_reply_skipped', replyUuid: 'waiting-preview',
+      }));
+    } finally {
+      worker.removeAllListeners();
+    }
+  });
+
   it.each(['codex-app', 'codex', 'antigravity', 'antigravity-preview'] as const)('patches the current card for %s commentary without sending a reply', async mode => {
     const cliId = mode === 'antigravity-preview' ? 'antigravity' : mode;
     const { ds, worker, sessionReply } = liveCommentary(cliId);

@@ -784,7 +784,7 @@ export interface DaemonSession {
    *  bare force flag could otherwise miss a turn whose thinking already
    *  ended). Cleared on turn_terminal: a bubble created after its turn
    *  settled would never receive RUN_FINISHED and spin forever. */
-  lastThinkingUpdate?: { entries: CotEntry[]; turnId: string; dispatchAttempt?: number; cotSegment?: number; cotWorkerGeneration?: number; workerGeneration?: number };
+  lastThinkingUpdate?: { entries: CotEntry[]; turnId: string; dispatchAttempt?: number; cotSegment?: number; cotWorkerGeneration?: number; workerGeneration?: number; heading?: string; liveActivity?: import('../services/task-progress-activity.js').LiveActivitySnapshot };
   /** Ephemeral native gateway projection; never promotes an old worker/turn snapshot. */
   lastNativeGatewayGoal?: { goal: import('../services/native-goal-state.js').NativeGoalState | null; turnId: string; dispatchAttempt?: number; workerGeneration: number };
   /** Bounded per-turn admission times for reply timing and Codex task progress. */
@@ -807,6 +807,12 @@ export interface DaemonSession {
     lastProgressAtMs?: number;
     /** Display only, scoped to the live worker and exact attempt. */
     toolActivity?: import('../services/task-progress-activity.js').ToolActivity;
+    toolActivityDetail?: string;
+    /** Worker call id of the current running tool; lets the card reject a
+     *  rich snapshot that lags behind the structured category update. */
+    toolActivityId?: string;
+    /** Bounded recent structured actions for the live progress fallback. */
+    recentTools?: import('../services/task-progress-activity.js').ToolProgressFact[];
     commentary?: { chatId: string; anchor: string; notes: string[] };
     /** Ephemeral Dashboard publication throttle, scoped to this exact turn. */
     lastDashboardPublishedAtMs?: number;

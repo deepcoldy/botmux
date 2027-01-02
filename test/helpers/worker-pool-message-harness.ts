@@ -20,6 +20,8 @@ import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-tu
 import { finalDeliveryEvidence, settleSilentRecheck, silentRecheckSourceState, unresolvedFinalDeliveryEvidence } from '../../src/core/silent-recheck-state.js';
 import { recordLateGuidanceFailure, recordLateGuidanceFinal } from '../../src/services/private-guidance.js';
 import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from '../../src/core/task-progress-display.js';
+import { boundLiveActivitySnapshot, boundThoughtHeading } from '../../src/services/task-progress-activity.js';
+import { cotThinkingEnabled } from '../../src/im/lark/cot-message.js';
 import { taskProgressDigest } from '../../src/services/session-task-progress.js';
 import { resolveStaleWindowLaunchModel } from '../../src/core/card-runtime-identity.js';
 import {
@@ -271,6 +273,11 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // real seams. The feature is default-off; fixtures without task-progress
   // config take the short-circuit and never call the aggregation.
   if (!('isBotTaskProgressEnabled' in scope)) scope.isBotTaskProgressEnabled = isBotTaskProgressEnabled;
+  if (!('boundThoughtHeading' in scope)) scope.boundThoughtHeading = boundThoughtHeading;
+  if (!('boundLiveActivitySnapshot' in scope)) scope.boundLiveActivitySnapshot = boundLiveActivitySnapshot;
+  if (!('cotThinkingEnabled' in scope)) scope.cotThinkingEnabled = cotThinkingEnabled;
+  if (!('managedAuxUiSuppressed' in scope)) scope.managedAuxUiSuppressed = () => false;
+  if (!('refreshStreamingCardUsage' in scope)) scope.refreshStreamingCardUsage = () => {};
   if (!('readRenderableSessionTaskProgress' in scope)) scope.readRenderableSessionTaskProgress = readRenderableSessionTaskProgress;
   if (!('taskProgressDigest' in scope)) scope.taskProgressDigest = taskProgressDigest;
   // The turn_terminal clause calls the external-authorization waiting-footer

@@ -893,6 +893,7 @@ vi.mock('../src/im/lark/cot-message.js', () => ({
   prepareCotMessageBeforeReply: vi.fn(async () => {}),
   hasCotMessageForTurn: vi.fn(() => true),
   cotMessageFinishStatus: vi.fn(() => undefined),
+  cotThinkingEnabled: vi.fn(() => true),
 }));
 
 // ─── Imports (after mocks) ──────────────────────────────────────────────────
