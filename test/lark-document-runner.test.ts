@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { prepareLarkToolEnv, larkToolBindingPath, type LarkToolBinding } from '../src/core/lark-tool-binding.js';
+import { isValidLarkToolIdentityRequestBody } from '../src/core/lark-tool-identity-request.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 import { LARK_TOOL_HELP } from './helpers/lark-tool-help.js';
 let dir: string, server: Server, binding: LarkToolBinding, bodies: any[], enabled: boolean, status: string, requiredUnverified: boolean;
@@ -18,17 +19,30 @@ beforeEach(async () => {
     'docs create': 'Usage:\n  lark-cli docs +create [flags]\nFlags:\n      --as string   identity\n      --title string   title\n  -h, --help   help\n',
     'docs +update': 'Usage:\n  lark-cli docs +update [flags]\nFlags:\n      --as string   identity\n      --doc string   document\n      --command string   edit\n      --content string   content\n  -h, --help   help\n' };
   writeFileSync(cli, `#!${process.execPath}\nconst help=${JSON.stringify(metadata)}; if(process.argv.includes('--help')){process.stdout.write(help[process.argv.slice(2).filter(a=>a!=='--help').join(' ')]||help['']);process.exit(0)} process.stdout.write(JSON.stringify({native:true,args:process.argv.slice(2)}));`); chmodSync(cli, 0o700);
-  server = createServer((req, res) => { let data = ''; req.on('data', c => data += c); req.on('end', () => {
-    let body: any;
-    try { body = JSON.parse(data || '{}'); }
-    catch { res.statusCode = 400; res.end(JSON.stringify({ ok: false, error: 'invalid_json' })); return; }
-    bodies.push(body); res.setHeader('content-type', 'application/json');
-    const deliveryActive = requiredUnverified ? false : enabled;
-    const result = body.policyOnly ? { ok: true, policyOnly: true, documentDelivery: deliveryActive, documentDeliveryTurn: 'om_turn', ...(body.documentId ? { documentIdentity: requiredUnverified ? 'user' : body.documentId === 'doc_tracked' ? 'bot' : 'user' } : {}) }
-      : body.documentRequest ? { ok: true, result: { ok: true, identity: 'bot', data: { document: { document_id: 'doc_tracked' } }, document_delivery: { status, document_id: 'doc_tracked' } } }
-      : { ok: true, appId: binding.appId, mode: body.mode, credentialType: body.mode === 'bot' ? 'tenant_access_token' : 'user_access_token', credential: 'test-token', documentDelivery: deliveryActive, ...(requiredUnverified ? { documentDeliveryRequired: true } : {}) };
-    res.end(JSON.stringify(result));
-  }); });
+  server = createServer((req, res) => {
+    // This dev host probes every freshly bound loopback port with GET /; only
+    // the managed runner's POST identity requests belong to this scenario.
+    if (req.method !== 'POST') { res.writeHead(404); res.end(); return; }
+    const chunks: Buffer[] = [];
+    req.on('data', c => chunks.push(Buffer.from(c)));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks);
+      let body: any;
+      try { body = JSON.parse(raw.toString() || '{}'); }
+      catch { res.statusCode = 400; res.end(JSON.stringify({ ok: false, error: 'invalid_json' })); return; }
+      // Enforce the daemon route's exact envelope rules so a runner payload the
+      // real IPC server would 400 fails this fixture too.
+      if (!isValidLarkToolIdentityRequestBody(body, raw)) {
+        res.statusCode = 400; res.end(JSON.stringify({ ok: false, error: 'invalid_lark_tool_request' })); return;
+      }
+      bodies.push(body); res.setHeader('content-type', 'application/json');
+      const deliveryActive = requiredUnverified ? false : enabled;
+      const result = body.policyOnly ? { ok: true, policyOnly: true, documentDelivery: deliveryActive, documentDeliveryTurn: 'om_turn', ...(body.documentId ? { documentIdentity: requiredUnverified ? 'user' : body.documentId === 'doc_tracked' ? 'bot' : 'user' } : {}) }
+        : body.documentRequest ? { ok: true, result: { ok: true, identity: 'bot', data: { document: { document_id: 'doc_tracked' } }, document_delivery: { status, document_id: 'doc_tracked' } } }
+        : { ok: true, appId: binding.appId, mode: body.mode, credentialType: body.mode === 'bot' ? 'tenant_access_token' : 'user_access_token', credential: 'test-token', documentDelivery: deliveryActive, ...(requiredUnverified ? { documentDeliveryRequired: true } : {}) };
+      res.end(JSON.stringify(result));
+    });
+  });
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
   binding = prepareLarkToolEnv({ env: { PATH: `${dir}:/usr/bin:/bin` }, dataDir: dir, sessionId: 'doc-runner', appId: 'cli_bound', ipcPort: (server.address() as any).port });
 });
@@ -79,6 +93,20 @@ describe('managed document runner routing', () => {
     } else {
       expect(result.stderr.trimEnd()).toBe(`botmux: ${error}`);
     }
+  });
+  it('sends an explicit BOTMUX_AS read through the ordinary user-credential envelope', async () => {
+    const result = await run(read, '', { BOTMUX_AS: 'ou_fixture_actor' });
+    expect(result.code, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ native: true });
+    expect(bodies[0]).toEqual({ mode: 'user', as: 'ou_fixture_actor' });
+    expect(bodies.some(b => b.ownerReadOnly === true)).toBe(false);
+  });
+  it('keeps the Owner read-only marker on the default requester path', async () => {
+    const result = await run(read);
+    expect(result.code, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ native: true });
+    expect(bodies[0]).toEqual({ mode: 'user', ownerReadOnly: true });
+    expect(bodies.some(b => b.as !== undefined)).toBe(false);
   });
   it('normalizes stdin and delegates create to host without running a local native write', async () => {
     const result = await run(['docs', '+create', '--content', '-', '--doc-format', 'markdown', '--as', 'user'], '# Content');

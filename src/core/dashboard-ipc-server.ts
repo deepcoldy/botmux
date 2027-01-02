@@ -1048,6 +1048,7 @@ import { noteSenderUnionId, platformEmailFor } from './platform-credential-sourc
 import { resolveSessionPrincipalActor, resolveSessionPrincipalIdentity, resolveSessionPrincipalLarkUser } from './session-principal.js';
 import { larkToolBindingPath, larkToolIdentityEnabled, readLarkToolBinding } from './lark-tool-binding.js';
 import { validateLarkToolProxyRequest, executeHostedLarkToolRequest, executeOwnerReadLarkToolRequest, type LarkToolProxyRequest } from './lark-tool-proxy.js';
+import { isValidLarkToolIdentityRequestBody } from './lark-tool-identity-request.js';
 import { larkBotDocumentDeliveryEnabled } from './lark-document-delivery-policy.js';
 import { LarkDocumentDeliveryStore, documentDigest, nativeDocument, type LarkDocumentRequest } from './lark-document-delivery-store.js';
 import { parseScheduledTurnId, assertScheduledAuthorityCurrent } from './scheduled-turn-provenance.js';
@@ -7596,40 +7597,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     || !boundLarkToolRequest(req, params.sessionId, targetLarkAppId, botConfig)) {
     return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
   }
-  if (!body || Object.keys(body).some(key => !['mode', 'as', 'policyOnly', 'machineCredential', 'documentRequest', 'documentId', 'botRequest', 'ownerReadOnly', 'ownerReadRequest', 'ownerDocumentEditOnly', 'ownerDocumentEditDocumentId', 'ownerDocumentEditRequest'].includes(key)) || !['bot', 'user'].includes(String(body.mode))
-    || body.policyOnly !== undefined && typeof body.policyOnly !== 'boolean'
-    || body.machineCredential !== undefined && (body.machineCredential !== true || body.mode !== 'user' || body.policyOnly === true)
-    || (body.as !== undefined && (body.mode !== 'user' || typeof body.as !== 'string'))
-    || body.documentId !== undefined && (typeof body.documentId !== 'string' || !larkDocumentId(body.documentId))
-    || body.documentRequest !== undefined && (body.policyOnly === true || body.machineCredential === true || body.as !== undefined
-      || body.ownerReadOnly !== undefined || body.ownerReadRequest !== undefined
-      || body.ownerDocumentEditOnly !== undefined || body.ownerDocumentEditDocumentId !== undefined || body.ownerDocumentEditRequest !== undefined)
-    || body.botRequest !== undefined && (body.mode !== 'bot' || body.policyOnly !== undefined || body.documentRequest !== undefined || body.documentId !== undefined || body.machineCredential !== undefined || body.as !== undefined
-      || body.ownerReadOnly !== undefined || body.ownerReadRequest !== undefined
-      || body.ownerDocumentEditOnly !== undefined || body.ownerDocumentEditDocumentId !== undefined || body.ownerDocumentEditRequest !== undefined)
-    || body.ownerReadOnly !== undefined && (typeof body.ownerReadOnly !== 'boolean' || body.mode !== 'user'
-      || body.policyOnly === true || body.machineCredential === true || body.documentRequest !== undefined
-      || body.documentId !== undefined || body.botRequest !== undefined || body.as !== undefined
-      || body.ownerReadRequest !== undefined || body.ownerDocumentEditOnly !== undefined
-      || body.ownerDocumentEditDocumentId !== undefined || body.ownerDocumentEditRequest !== undefined)
-    || body.ownerReadRequest !== undefined && (body.mode !== 'user' || body.policyOnly === true
-      || body.machineCredential === true || body.documentRequest !== undefined || body.documentId !== undefined
-      || body.botRequest !== undefined || body.as !== undefined || body.ownerReadOnly !== undefined
-      || body.ownerDocumentEditOnly !== undefined || body.ownerDocumentEditDocumentId !== undefined || body.ownerDocumentEditRequest !== undefined)
-    || body.ownerReadRequest !== undefined && rawBody.length > 1024 * 1024
-    || body.ownerDocumentEditOnly !== undefined && (typeof body.ownerDocumentEditOnly !== 'boolean' || body.mode !== 'user'
-      || body.policyOnly === true || body.machineCredential === true || body.documentRequest !== undefined
-      || body.documentId !== undefined || body.botRequest !== undefined || body.as !== undefined
-      || body.ownerReadOnly !== undefined || body.ownerReadRequest !== undefined || body.ownerDocumentEditRequest !== undefined)
-    || body.ownerDocumentEditDocumentId !== undefined && (typeof body.ownerDocumentEditDocumentId !== 'string'
-      || !/^[A-Za-z0-9_-]{1,200}$/.test(body.ownerDocumentEditDocumentId) || body.ownerDocumentEditOnly !== true)
-    || body.ownerDocumentEditOnly === true && body.ownerDocumentEditDocumentId === undefined
-    || body.ownerDocumentEditRequest !== undefined && (body.mode !== 'user' || body.policyOnly === true
-      || body.machineCredential === true || body.documentRequest !== undefined || body.documentId !== undefined
-      || body.botRequest !== undefined || body.as !== undefined || body.ownerReadOnly !== undefined
-      || body.ownerReadRequest !== undefined || body.ownerDocumentEditOnly !== undefined || body.ownerDocumentEditDocumentId !== undefined)
-    || body.ownerDocumentEditRequest !== undefined && rawBody.length > 1024 * 1024
-    || body.documentRequest === undefined && body.botRequest === undefined && body.ownerReadRequest === undefined && body.ownerDocumentEditRequest === undefined && rawBody.length > 4096) {
+  if (!isValidLarkToolIdentityRequestBody(body, rawBody)) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_lark_tool_request' });
   }
   res.setHeader('cache-control', 'no-store');
