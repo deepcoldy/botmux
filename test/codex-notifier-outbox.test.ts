@@ -208,6 +208,62 @@ describe('Codex notifier outbox', () => {
 });
 
 describe('Codex notifier outbox worker', () => {
+  it('keeps draining the outbox while the diagnostic heartbeat cannot be written', async () => {
+    const dataDir = newDataDir();
+    const statePath = join(dataDir, 'codex-notifier', 'worker-state.json');
+    mkdirSync(statePath, { recursive: true });
+    enqueueCodexNotifierEvent(dataDir, 'cli_target', completionEvent('1'));
+    const abort = new AbortController();
+    const emit = vi.fn(async () => 'accepted' as const);
+    const logger = { error: vi.fn() };
+    const worker = new CodexNotifierOutboxWorker({
+      dataDir,
+      emit,
+      logger,
+      signal: abort.signal,
+      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_target', notifyWhen: 'locked_only' }),
+      pollIntervalMs: 10,
+    });
+    const stopped = worker.run().then(() => undefined, (error: unknown) => error);
+    try {
+      await vi.waitFor(() => {
+        expect(emit).toHaveBeenCalledTimes(1);
+        expect(listCodexNotifierOutbox(dataDir)).toHaveLength(0);
+        expect(readCodexNotifierWorkerState(dataDir)).toBeNull();
+      });
+      enqueueCodexNotifierEvent(dataDir, 'cli_target', completionEvent('2'));
+      await vi.waitFor(() => {
+        expect(emit).toHaveBeenCalledTimes(2);
+        expect(listCodexNotifierOutbox(dataDir)).toHaveLength(0);
+      });
+      expect(logger.error).toHaveBeenCalledTimes(1);
+
+      rmSync(statePath, { recursive: true });
+      await vi.waitFor(() => {
+        const state = readCodexNotifierWorkerState(dataDir);
+        expect(state?.stats).toEqual({ accepted: 2, duplicate: 0, failed: 0 });
+        expect(state?.pendingCount).toBe(0);
+      });
+      expect(emit).toHaveBeenCalledTimes(2);
+
+      // A later outage is reported again, and its snapshot catches up on the next poll.
+      rmSync(statePath);
+      mkdirSync(statePath);
+      enqueueCodexNotifierEvent(dataDir, 'cli_target', completionEvent('3'));
+      await vi.waitFor(() => {
+        expect(emit).toHaveBeenCalledTimes(3);
+        expect(logger.error).toHaveBeenCalledTimes(2);
+      });
+      rmSync(statePath, { recursive: true });
+      await vi.waitFor(() => {
+        expect(readCodexNotifierWorkerState(dataDir)?.stats.accepted).toBe(3);
+      });
+    } finally {
+      abort.abort();
+      await expect(stopped).resolves.toBeUndefined();
+    }
+  });
+
   it('treats only recent worker heartbeats as online', () => {
     const state = {
       schemaVersion: 1 as const,

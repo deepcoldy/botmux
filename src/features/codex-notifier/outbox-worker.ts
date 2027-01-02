@@ -145,6 +145,7 @@ export class CodexNotifierOutboxWorker {
   private lastDisposition: CodexNotifierDisposition | null;
   private lastError: CodexNotifierWorkerState['lastError'];
   private lastStateWriteAt = Number.NEGATIVE_INFINITY;
+  private stateWriteErrorLogged = false;
 
   constructor(private readonly options: CodexNotifierOutboxWorkerOptions) {
     this.statePath = codexNotifierWorkerStatePath(options.dataDir);
@@ -169,22 +170,33 @@ export class CodexNotifierOutboxWorker {
 
   private writeState(force = false): void {
     if (!force && this.now() - this.lastStateWriteAt < 30_000) return;
-    const state: CodexNotifierWorkerState = {
-      schemaVersion: 1,
-      heartbeatAt: new Date(this.now()).toISOString(),
-      pendingCount: listCodexNotifierOutbox(this.options.dataDir).length,
-      lastDeliveredAt: this.lastDeliveredAt,
-      lastDisposition: this.lastDisposition,
-      lastError: this.lastError,
-      stats: this.stats,
-    };
-    mkdirSync(dirname(this.statePath), { recursive: true, mode: 0o700 });
-    atomicWriteFileSync(this.statePath, `${JSON.stringify(state, null, 2)}\n`, {
-      mode: 0o600,
-      durable: true,
-      followTargetSymlink: false,
-    });
-    this.lastStateWriteAt = this.now();
+    // This snapshot is for diagnostics. The outbox files remain the delivery authority.
+    try {
+      const state: CodexNotifierWorkerState = {
+        schemaVersion: 1,
+        heartbeatAt: new Date(this.now()).toISOString(),
+        pendingCount: listCodexNotifierOutbox(this.options.dataDir).length,
+        lastDeliveredAt: this.lastDeliveredAt,
+        lastDisposition: this.lastDisposition,
+        lastError: this.lastError,
+        stats: this.stats,
+      };
+      mkdirSync(dirname(this.statePath), { recursive: true, mode: 0o700 });
+      atomicWriteFileSync(this.statePath, `${JSON.stringify(state, null, 2)}\n`, {
+        mode: 0o600,
+        durable: true,
+        followTargetSymlink: false,
+      });
+      this.lastStateWriteAt = this.now();
+      this.stateWriteErrorLogged = false;
+    } catch (error) {
+      // Retry on the next poll instead of waiting out the heartbeat throttle.
+      this.lastStateWriteAt = Number.NEGATIVE_INFINITY;
+      if (!this.stateWriteErrorLogged) {
+        this.stateWriteErrorLogged = true;
+        this.logger.error(`[codex-notifier] 运行状态写入失败: ${errorMessage(error)}`);
+      }
+    }
   }
 
   async processOnce(): Promise<{ accepted: number; duplicate: number; failed: number; deferred: number }> {
