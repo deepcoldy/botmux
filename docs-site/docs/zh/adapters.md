@@ -407,6 +407,8 @@ TraeX 机器人可以把 `model` 设成 `auto`，再给一个有序的模型池�
 - `- insert: [...]` 是**新增**插件；
 - 裸的 `- id: X`（没有 `insert`）是覆盖**已存在**插件的配置，id 不存在时会被静默跳过。
 
+**升级或回退 dsh 0.3/0.4**：新启动的 runner 会把 Botmux 生成的默认 profile 的 JSON-RPC、协议和问答插件一起对齐到正在运行的 `dsh --version`，需要 `pnpm` 和可用的包仓库。自定义 profile 和社区插件不会自动升级；例如 `dsh-live-compact` 使用旧版时，升级 dsh 0.4 前请先安装兼容版（例如 `1.3.5`）。
+
 **模型怎么选**：先取 profile 组合后的 `agent-default-model`，旧的 `$DSH_HOME/settings.yaml` 里有显式设置时以它为准，都没有时用 `deepseek-official` / `deepseek-v4-flash`。机器人设了 `model` 时只覆盖模型名，提供方仍来自上面的配置。
 
 **其它要点：**

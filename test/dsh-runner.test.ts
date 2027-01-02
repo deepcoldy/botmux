@@ -346,7 +346,7 @@ describe('dsh-runner', () => {
     mkdirSync(profile, { recursive: true });
     const pkg = JSON.stringify({ dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-sdk-app'] } } });
     writeFileSync(join(profile, 'package.json'), pkg);
-    h = spawnRunner('happy', ['--dsh-profile', 'sdk'], {}, home);
+    h = spawnRunner('happy', ['--dsh-profile', 'sdk'], { FAKE_DSH_VERSION: '0.4.0-rc.1' }, home);
     await waitFor(() => h!.stdout.includes('›'));
     expect(readLog(h).filter(r => r.plugin)).toEqual([]);
     expect(readFileSync(join(profile, 'package.json'), 'utf8')).toBe(pkg);
@@ -583,6 +583,49 @@ describe('dsh-runner', () => {
     await waitFor(() => h.stdout.includes('›'), { label: 'ready marker' });
 
     expect(readFileSync(join(profileDir, 'package.json'), 'utf8')).toBe(pkgText);
+  });
+
+  it('aligns the generated SDK to the running dsh across upgrades and rollbacks', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-sdk-upgrade-'));
+    const profile = join(home, '.dsh', 'profiles', 'botmux');
+    const names = ['dsh-sdk-jsonrpc-server', 'dsh-sdk-protocol', 'dsh-tool-ask-user']
+      .map(name => `@deepseek-ai/${name}`);
+    let patch: string | undefined;
+    for (const [version, shouldInstall] of [
+      ['0.3.0-rc.4', true], ['0.4.0-rc.1', true], ['0.4.0-rc.1', false], ['0.3.0-rc.4', true],
+    ] as const) {
+      rmSync(join(home, 'prompts.jsonl'), { force: true });
+      h = spawnRunner('happy', [], { FAKE_DSH_VERSION: version }, home);
+      await waitFor(() => h!.stdout.includes('›'), { label: version });
+      const installs = readLog(h).filter(r => r.plugin);
+      expect(installs).toEqual(shouldInstall ? [{
+        plugin: ['plugin', '--profile', 'botmux', 'add', '--save-exact', ...names.map(name => `${name}@${version}`)],
+      }] : []);
+      const file = join(profile, 'package.json');
+      const pkg = JSON.parse(readFileSync(file, 'utf8'));
+      for (const name of names) expect(pkg.dependencies[name]).toBe(version);
+      const patchFile = join(profile, 'cordis.patch.yml');
+      if (patch === undefined) {
+        pkg.dependencies['community-plugin'] = '1.2.3';
+        writeFileSync(file, JSON.stringify(pkg));
+        patch = readFileSync(patchFile, 'utf8') + '# user overlay\n';
+        writeFileSync(patchFile, patch);
+      } else {
+        expect(pkg.dependencies['community-plugin']).toBe('1.2.3');
+        expect(readFileSync(patchFile, 'utf8')).toBe(patch);
+      }
+      const exited = new Promise(resolve => h!.child.once('exit', resolve));
+      h.child.stdin.end();
+      await exited;
+    }
+  });
+
+  it('fails before RPC initialization when pnpm did not install matching SDK peers', async () => {
+    h = spawnRunner('happy', [], { FAKE_DSH_VERSION: '0.4.0-rc.1', FAKE_DSH_SKIP_INSTALL: '1' });
+    await waitFor(() => h!.child.exitCode !== null);
+    expect(h.child.exitCode).toBe(1);
+    expect(h.stderr + h.stdout).toContain('could not align profile "botmux" SDK plugins with dsh 0.4.0-rc.1');
+    expect(readLog(h).some(r => r.initialize)).toBe(false);
   });
 
   it('injects the identity preamble only on the first turn (multi-turn)', async () => {

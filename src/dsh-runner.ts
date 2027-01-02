@@ -46,6 +46,7 @@ import { t } from './i18n/index.js';
 import { JsonRpcStdioCore } from './utils/jsonrpc-stdio.js';
 import { errorMessage } from './utils/error-message.js';
 import { atomicWriteFileSync } from './utils/atomic-write.js';
+import { withFileLockSync } from './utils/file-lock.js';
 import { createRunnerTerminal } from './runner-common.js';
 import { parseArgs, MAX_TURN_TIMEOUT_MS, type Args } from './dsh-runner-args.js';
 import { appendPendingNotification } from './dsh-runner-pending.js';
@@ -81,6 +82,7 @@ const DEFAULT_MAX_TOKENS = 49152;
  *  cordis.yml (empty) + cordis.patch.yml (the full plugin composition). */
 const DEFAULT_DSH_PROFILE = 'botmux';
 const DSH_SDK_JSONRPC_SERVER_PACKAGE = '@deepseek-ai/dsh-sdk-jsonrpc-server';
+const DSH_SDK_PROTOCOL_PACKAGE = '@deepseek-ai/dsh-sdk-protocol';
 const DSH_TOOL_ASK_USER_PACKAGE = '@deepseek-ai/dsh-tool-ask-user';
 const DSH_SDK_JSONRPC_SERVER_DEP = '^0.1.1-rc.1';
 const DSH_TOOL_ASK_USER_DEP = '^0.1.1-rc.1';
@@ -211,14 +213,14 @@ function packageJsonPathFor(packageName: string, profileDir: string): string {
   return join(profileDir, 'node_modules', ...packageName.split('/'), 'package.json');
 }
 
-function migrateGeneratedBotmuxProfile(name: string, pkgJson: string, cordisPatchYml: string): boolean {
+function migrateGeneratedBotmuxProfile(name: string, pkgJson: string, cordisPatchYml: string, sdkVersion?: string): boolean {
   if (!isGeneratedBotmuxProfile(name, pkgJson, cordisPatchYml)) return false;
   let changed = false;
   const pkg = readJsonRecord(pkgJson);
   if (pkg) {
     const deps = isRecord(pkg.dependencies) ? { ...pkg.dependencies } : {};
     if (deps[DSH_TOOL_ASK_USER_PACKAGE] === undefined) {
-      deps[DSH_TOOL_ASK_USER_PACKAGE] = DSH_TOOL_ASK_USER_DEP;
+      deps[DSH_TOOL_ASK_USER_PACKAGE] = sdkVersion ?? DSH_TOOL_ASK_USER_DEP;
       pkg.dependencies = deps;
       writeFileSync(pkgJson, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
       changed = true;
@@ -270,6 +272,33 @@ function dshHomeDir(): string {
   return configured ? resolve(configured) : join(homedir(), '.dsh');
 }
 
+/** These DSH releases enforce exact runtime peer versions on SDK plugins. */
+function detectMatchedSdkVersion(dshBin: string): string | undefined {
+  const result = spawnSync(dshBin, ['--version'], { encoding: 'utf8', timeout: 5_000 });
+  if (result.status !== 0) return;
+  const version = result.stdout.trim();
+  if (/^0\.[34]\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(version)) return version;
+}
+
+function ensureMatchedSdk(name: string, dir: string, dshBin: string, version: string): void {
+  const packages = [DSH_SDK_JSONRPC_SERVER_PACKAGE, DSH_SDK_PROTOCOL_PACKAGE, DSH_TOOL_ASK_USER_PACKAGE];
+  const isInstalled = (pkg: string) => readJsonRecord(packageJsonPathFor(pkg, dir))?.version === version;
+  const manifest = readJsonRecord(join(dir, 'package.json'));
+  const deps = manifest && isRecord(manifest.dependencies) ? manifest.dependencies : {};
+  if (packages.every(pkg => deps[pkg] === version && isInstalled(pkg))) return;
+
+  // Update all peers in one pnpm transaction; a bare @next can select a
+  // different runtime's SDK. Never proceed to initialize with a partial install.
+  const result = spawnSync(dshBin, [
+    'plugin', '--profile', name, 'add', '--save-exact',
+    ...packages.map(pkg => `${pkg}@${version}`),
+  ], { encoding: 'utf8', timeout: 120_000 });
+  if (result.status !== 0 || result.error || !packages.every(isInstalled)) {
+    const detail = result.stderr?.trim() || result.error?.message || 'installed SDK versions do not match';
+    throw new Error(`could not align profile "${name}" SDK plugins with dsh ${version}: ${detail}`);
+  }
+}
+
 /** Seed a minimal dsh profile under ~/.dsh/profiles/<name> so `dsh --profile <name>`
  *  can start. dsh judges a profile's existence by its package.json (not the
  *  directory or cordis.yml), and non-shipped profiles (only "web" / "headless"
@@ -287,12 +316,8 @@ function dshHomeDir(): string {
  *
  *  After writing the skeleton we call `dsh plugin --profile <name> add` to
  *  install the dependencies into node_modules — without this, dsh can't load
- *  the profile. dsh packages are prerelease (0.1.1-rc.x), so the version range
- *  must be ^0.1.1-rc.1 (plain ^0.1.1 doesn't match prereleases).
- *
- *  If the profile already exists, this is a no-op except for a narrow migration
- *  of the default botmux-generated profile that predated the ask_user_question
- *  tool row. */
+ *  the profile. Botmux-owned profiles on DSH 0.3/0.4 pin these plugins to the
+ *  selected runtime version; custom profiles manage their own compatibility. */
 function ensureProfileDir(name: string, dshBin: string): string {
   const dir = join(dshHomeDir(), 'profiles', name);
   mkdirSync(dir, { recursive: true });
@@ -305,16 +330,26 @@ function ensureProfileDir(name: string, dshBin: string): string {
   const dshConfig = existing && isRecord(existing.dsh) ? existing.dsh : undefined;
   const profileConfig = dshConfig && isRecord(dshConfig.profile) ? dshConfig.profile : undefined;
   if (Array.isArray(profileConfig?.bundles) && profileConfig.bundles.includes('@deepseek-ai/dsh-sdk-app')) return dir;
+  if (name !== DEFAULT_DSH_PROFILE) return seedProfileDir(name, dir, dshBin);
+  // Multiple runner workers share this profile and its pnpm lockfile.
+  return withFileLockSync(pkgJson, () => seedProfileDir(name, dir, dshBin), { maxWaitMs: 130_000 });
+}
+
+function seedProfileDir(name: string, dir: string, dshBin: string): string {
+  const pkgJson = join(dir, 'package.json');
+  const cordisPatchYml = join(dir, 'cordis.patch.yml');
   const isNewSkeleton = !existsSync(pkgJson);
   const managesAskTool = name === DEFAULT_DSH_PROFILE;
+  const sdkVersion = managesAskTool && (isNewSkeleton || isGeneratedBotmuxProfile(name, pkgJson, cordisPatchYml))
+    ? detectMatchedSdkVersion(dshBin) : undefined;
   if (isNewSkeleton) {
     const dependencies: Record<string, string> = {
-      [DSH_SDK_JSONRPC_SERVER_PACKAGE]: DSH_SDK_JSONRPC_SERVER_DEP,
+      [DSH_SDK_JSONRPC_SERVER_PACKAGE]: sdkVersion ?? DSH_SDK_JSONRPC_SERVER_DEP,
       // dsh-sdk-protocol is a peer dep of sdk-jsonrpc-server; pnpm does not
       // auto-install peer deps, so we declare it explicitly.
-      '@deepseek-ai/dsh-sdk-protocol': DSH_SDK_JSONRPC_SERVER_DEP,
+      [DSH_SDK_PROTOCOL_PACKAGE]: sdkVersion ?? DSH_SDK_JSONRPC_SERVER_DEP,
     };
-    if (managesAskTool) dependencies[DSH_TOOL_ASK_USER_PACKAGE] = DSH_TOOL_ASK_USER_DEP;
+    if (managesAskTool) dependencies[DSH_TOOL_ASK_USER_PACKAGE] = sdkVersion ?? DSH_TOOL_ASK_USER_DEP;
     const pkg = {
       name: `dsh-profile-${name}`,
       private: true,
@@ -329,7 +364,6 @@ function ensureProfileDir(name: string, dshBin: string): string {
     writeFileSync(cordisYml, '# dsh profile root — edit cordis.patch.yml, not this file.\n[]\n', 'utf8');
   }
 
-  const cordisPatchYml = join(dir, 'cordis.patch.yml');
   if (!existsSync(cordisPatchYml)) {
     // Minimal headless SDK profile. dsh-base provides the full plugin tree
     // (agent, llm-deepseek, llm-pi-ai, tool-bash, tool-fs, sessions, sandbox,
@@ -368,7 +402,11 @@ function ensureProfileDir(name: string, dshBin: string): string {
     writeFileSync(cordisPatchYml, patch, 'utf8');
   }
 
-  migrateGeneratedBotmuxProfile(name, pkgJson, cordisPatchYml);
+  migrateGeneratedBotmuxProfile(name, pkgJson, cordisPatchYml, sdkVersion);
+  if (sdkVersion) {
+    ensureMatchedSdk(name, dir, dshBin, sdkVersion);
+    return dir;
+  }
   const managesGeneratedAskTool = isGeneratedBotmuxProfile(name, pkgJson, cordisPatchYml);
 
   // Install profile dependencies. Keyed on installed package presence, not just
