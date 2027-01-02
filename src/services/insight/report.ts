@@ -1239,6 +1239,10 @@ export function buildSafeInsightConversation(
     : all.slice(offset, offset + limit);
   const nextOffset = offset + messages.length;
   const hasMore = !opts.returnAll && (opts.turnAware ? offset + messages.length < all.length : nextOffset < all.length);
+  const turnActivity = opts.evidenceMode
+    ? (resolved.parsed.turnActivityMs ?? []).flatMap((at, turnIndex) =>
+        at !== undefined && Number.isFinite(at) ? [{ turnIndex, at }] : [])
+    : undefined;
   return {
     sessionId: q.sessionId,
     cliId: q.cliId ?? 'unknown',
@@ -1249,6 +1253,7 @@ export function buildSafeInsightConversation(
     ...(hasMore && !opts.turnAware ? { nextOffset } : {}),
     hasMore,
     messages,
+    ...(turnActivity?.length ? { turnActivity } : {}),
     ...(resolved.parsed.partial ? { partial: true as const } : {}),
   };
 }

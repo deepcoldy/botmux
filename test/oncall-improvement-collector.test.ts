@@ -791,6 +791,22 @@ it('pairs repeated identical final replies with distinct transcript turns', asyn
   expect(evidence).toHaveLength(2);
 });
 
+it('leaves a final reply unattributed when turn activity timestamps are ambiguous', async () => {
+  const sessions = [{ sessionId: 'sess-1', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
+  const { evidence } = await collectImprovementEvidence({
+    ...input, sessions, read: async () => page([]),
+    conversation: () => ({
+      status: 'ok', sessionId: 'sess-1', cliId: 'traex', offset: 0, limit: 200, total: 2, hasMore: false,
+      messages: [
+        { id: 'turn-0-say', role: 'agent', turnAtMs: from + 100, turnIndex: 0, text: 'Done' },
+        { id: 'turn-1-say', role: 'agent', turnAtMs: from + 100, turnIndex: 1, text: 'Done' },
+      ],
+    }),
+    sessionReplies: () => [{ messageId: 'om_reply', responseKind: 'final' as const, at: from + 100, text: 'Done' }],
+  });
+  expect(evidence.find(entry => entry.messageId === 'om_reply')?.turnIndex).toBeUndefined();
+});
+
 it('pairs latest-10 identical final replies with the newest transcript turns', async () => {
   const sessions = [{ sessionId: 'sess-1', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
   const { evidence } = await collectImprovementEvidence({

@@ -719,17 +719,53 @@ export async function collectImprovementEvidence(input: {
     });
     const pairedNarrationIds = new Set<string>();
     const replyTurnIndexes = new Map<SessionTurnReply, number>();
-    // Pair newest-to-newest: the latest-10 reply window can start mid-session,
-    // so its newest reply must take the newest matching narration instead of
-    // letting an older reply claim it or shift every turn index by one.
+    // Attribute a persisted reply to its turn by delivery time. The bounded
+    // projection can omit a newer turn entirely (e.g. an event-only turn), so
+    // same-text matching alone would let that reply steal an older narration.
+    const turnActivity = (result.turnActivity?.length
+      ? result.turnActivity
+      : (() => {
+          const latest = new Map<number, number>();
+          for (const message of transcriptMessages) {
+            if (message.turnAtMs === undefined || !Number.isFinite(message.turnAtMs)) continue;
+            latest.set(message.turnIndex, Math.max(latest.get(message.turnIndex) ?? -Infinity, message.turnAtMs));
+          }
+          return [...latest.entries()].map(([turnIndex, at]) => ({ turnIndex, at }));
+        })())
+      .filter(entry => Number.isFinite(entry.at))
+      .slice()
+      .sort((a, b) => a.at - b.at || a.turnIndex - b.turnIndex);
+    const turnIndexForReplyAt = (at: number): number | undefined => {
+      let latestAt = -Infinity;
+      let candidates: number[] = [];
+      for (const entry of turnActivity) {
+        if (entry.at > at) break;
+        if (entry.at > latestAt) {
+          latestAt = entry.at;
+          candidates = [entry.turnIndex];
+        } else if (entry.at === latestAt) {
+          candidates.push(entry.turnIndex);
+        }
+      }
+      // Tied activity timestamps cannot identify a single turn; leave the
+      // reply unattributed rather than guessing.
+      return candidates.length === 1 ? candidates[0] : undefined;
+    };
+    // Pair newest-to-newest within the reply's own turn: the latest-10 reply
+    // window can start mid-session, and a narration from another turn is never
+    // an acceptable substitute.
     for (let replyIndex = finalReplies.length - 1; replyIndex >= 0; replyIndex--) {
       const reply = finalReplies[replyIndex]!;
       const replyText = cleanEvidenceText(reply.text!);
       if (!replyText) continue;
+      const replyTurnIndex = turnIndexForReplyAt(reply.at);
+      if (replyTurnIndex === undefined) continue;
       let match: (typeof narrationCandidates)[number] | undefined;
       for (let index = narrationCandidates.length - 1; index >= 0; index--) {
         const candidate = narrationCandidates[index]!;
-        if (!pairedNarrationIds.has(candidate.id) && narrationMatches(candidate, replyText)) {
+        if (candidate.turnIndex === replyTurnIndex
+          && !pairedNarrationIds.has(candidate.id)
+          && narrationMatches(candidate, replyText)) {
           match = candidate;
           break;
         }
