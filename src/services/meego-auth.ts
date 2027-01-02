@@ -558,9 +558,11 @@ async function begin(ctx: Ctx, now: number): Promise<AttemptOutcome> {
   return { result: { state: 'link', authUrl: stored.authUrl }, challenge: stored };
 }
 
-async function heldNotSavedOutcome(openId: string, ctx: Ctx): Promise<AttemptOutcome> {
+async function heldNotSavedOutcome(openId: string, ctx: Ctx, generation: number): Promise<AttemptOutcome> {
   const status = await loginStatus(ctx);
-  if (status === 'authorized') { forgetNotSaved(ctx); return { result: { state: 'ready' } }; }
+  // Route the authorized readback through the same generation fence as a
+  // freshly observed completion: a retry may have overtaken this status call.
+  if (status === 'authorized') return { result: { state: 'ready' }, readyGeneration: generation };
   if (status === 'unavailable') return { result: { state: 'unavailable', detail: 'Meego status could not be read; retry shortly.' } };
   return { result: { state: 'not_saved' } };
 }
@@ -616,8 +618,11 @@ async function attempt(openId: string, ctx: Ctx, now: number, retryNotSaved: boo
   }
   // A replacement minted before the failed generation became known is held too;
   // only a strictly newer challenge may continue.
-  if (!retryNotSaved && (pending ? notSavedInvalidates(ctx, pending, now) : recentlyNotSaved(ctx, now))) {
-    return await heldNotSavedOutcome(openId, ctx);
+  const heldRecord = !retryNotSaved
+    ? (pending ? notSavedInvalidates(ctx, pending, now) : recentlyNotSaved(ctx, now))
+    : null;
+  if (heldRecord) {
+    return await heldNotSavedOutcome(openId, ctx, heldRecord.generation ?? 0);
   }
   if (pending) {
     const outcome = await completeOnce(ctx, pending.token, pending.generation ?? 0);
@@ -626,7 +631,8 @@ async function attempt(openId: string, ctx: Ctx, now: number, retryNotSaved: boo
       return await freshNotSavedOutcome(openId, ctx, pending.token, pending.generation ?? 0, now, retryNotSaved);
     }
     if (outcome === 'pending') {
-      if (!retryNotSaved && notSavedInvalidates(ctx, pending)) return await heldNotSavedOutcome(openId, ctx);
+      const invalid = !retryNotSaved ? notSavedInvalidates(ctx, pending) : null;
+      if (invalid) return await heldNotSavedOutcome(openId, ctx, invalid.generation ?? 0);
       return { result: { state: 'link', authUrl: pending.authUrl }, challenge: pending };
     }
     if (outcome === 'error') {
@@ -635,7 +641,8 @@ async function attempt(openId: string, ctx: Ctx, now: number, retryNotSaved: boo
       if (notSavedForToken(ctx, pending.token)) {
         return await freshNotSavedOutcome(openId, ctx, pending.token, pending.generation ?? 0, now, retryNotSaved, true);
       }
-      if (!retryNotSaved && notSavedInvalidates(ctx, pending)) return await heldNotSavedOutcome(openId, ctx);
+      const invalid = !retryNotSaved ? notSavedInvalidates(ctx, pending) : null;
+      if (invalid) return await heldNotSavedOutcome(openId, ctx, invalid.generation ?? 0);
       // A network error does not invalidate the link the person may be opening.
       return {
         result: { state: 'unavailable', detail: 'Meego authorization service unavailable; retry shortly.' },
@@ -654,8 +661,9 @@ async function attempt(openId: string, ctx: Ctx, now: number, retryNotSaved: boo
     // a fresh cross-daemon challenge cannot be removed on this stale evidence.
     clearChallengeIfInvalid(ctx, now);
   }
+  const statusGeneration = readRetryGeneration(ctx);
   const status = await loginStatus(ctx);
-  if (status === 'authorized') { forgetNotSaved(ctx); return { result: { state: 'ready' } }; }
+  if (status === 'authorized') return { result: { state: 'ready' }, readyGeneration: statusGeneration };
   if (status === 'unavailable') return { result: { state: 'unavailable', detail: 'Meego status could not be read; retry shortly.' } };
   if (!retryNotSaved && recentlyNotSaved(ctx, Date.now())) return { result: { state: 'not_saved' } };
   const begun = await begin(ctx, now);

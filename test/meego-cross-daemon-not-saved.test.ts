@@ -321,6 +321,67 @@ describe('Meego not-saved evidence across daemons', () => {
     }
   });
 
+  it.each(['held', 'missing_challenge'])('does not let an obsolete status readback clear a newer-generation record (%s)', { timeout: 30_000 }, async mode => {
+    expect((await requestInNewDaemon()).state).toBe('link');
+    const home = meegoHomeFor(OPEN_ID);
+    const challengePath = join(home, '.botmux-meego-challenge');
+    const notSavedPath = join(home, '.botmux-meego-not-saved');
+    const first = JSON.parse(readFileSync(challengePath, 'utf8'));
+    if (mode === 'held') {
+      // The foreground request finds the failed generation's marker and starts
+      // its status readback while the marker is still current.
+      writeFileSync(notSavedPath, JSON.stringify({ token: first.token, generation: 0, at: Date.now() }), { mode: 0o600 });
+    } else {
+      // The challenge was already retired before this request read state.
+      rmSync(challengePath);
+    }
+    writeFileSync(join(dir, 'authorized'), '1');
+    writeFileSync(join(dir, 'consume-authorized'), '1');
+    writeFileSync(join(dir, 'hold-status'), '1');
+    const events: string[] = [];
+    const off = auth.onMeegoLoginCompleted(id => events.push(id));
+    try {
+      const old = auth.requestMeegoLogin(OPEN_ID);
+      await waitForProvider('status');
+      expect((await requestInNewDaemon(true)).authUrl).toContain('code=2');
+      const second = JSON.parse(readFileSync(challengePath, 'utf8'));
+      // The replacement round leaves its own terminal record before the old
+      // status response is released.
+      writeFileSync(notSavedPath, JSON.stringify({ token: second.token, generation: 1, at: Date.now() }), { mode: 0o600 });
+      rmSync(join(dir, 'hold-status'));
+      expect((await old).state).toBe('unavailable');
+      expect(events).toEqual([]);
+      expect(existsSync(notSavedPath)).toBe(true);
+      expect(readFileSync(join(dir, 'begins'), 'utf8')).toHaveLength(2);
+    } finally {
+      off();
+    }
+  });
+
+  it('still completes a current-generation held status readback', { timeout: 30_000 }, async () => {
+    expect((await requestInNewDaemon()).state).toBe('link');
+    const home = meegoHomeFor(OPEN_ID);
+    const challengePath = join(home, '.botmux-meego-challenge');
+    const notSavedPath = join(home, '.botmux-meego-not-saved');
+    const first = JSON.parse(readFileSync(challengePath, 'utf8'));
+    writeFileSync(notSavedPath, JSON.stringify({ token: first.token, generation: 0, at: Date.now() }), { mode: 0o600 });
+    writeFileSync(join(dir, 'authorized'), '1');
+    writeFileSync(join(dir, 'consume-authorized'), '1');
+    writeFileSync(join(dir, 'hold-status'), '1');
+    const events: string[] = [];
+    const off = auth.onMeegoLoginCompleted(id => events.push(id));
+    try {
+      const old = auth.requestMeegoLogin(OPEN_ID);
+      await waitForProvider('status');
+      rmSync(join(dir, 'hold-status'));
+      expect((await old).state).toBe('ready');
+      expect(events).toEqual([OPEN_ID]);
+      expect(existsSync(notSavedPath)).toBe(false);
+    } finally {
+      off();
+    }
+  });
+
   async function waitForProvider(step: 'complete' | 'status' | 'late' | 'begin'): Promise<void> {
     const checking = join(dir, 'checking-' + step);
     const deadline = performance.now() + 15_000;
