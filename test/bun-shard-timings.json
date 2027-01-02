@@ -1859,6 +1859,7 @@
     "test/group-context-progress-text.test.ts": 0.057,
     "test/group-context-progress.test.ts": 3.073,
     "test/group-context-prompt.test.ts": 0.184,
+    "test/group-context-recall-gate.test.ts": 0.009,
     "test/group-context-resource-access.test.ts": 0.338,
     "test/group-context-settings-store.test.ts": 0.372,
     "test/group-context-store-hardening.test.ts": 2.311,
