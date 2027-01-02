@@ -5,6 +5,7 @@ import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.
 import type { TurnSendKind } from './turn-send-ledger.js';
 import type { LarkAttachment, LarkMessage } from '../types.js';
 import { safeScrubAndTruncate } from './insight/scrub.js';
+import { cleanEvidenceText } from './insight/evidence-text.js';
 
 export interface SessionTurnInbound {
   messageId: string;
@@ -739,4 +740,88 @@ export function readSessionTurns(dataDir: string, sessionId: string, since: numb
     next: String(turns.at(-1)?.seq ?? since),
     turns,
   } as const;
+}
+
+export interface RecentSessionTurnRepliesPage {
+  replies: SessionTurnReply[];
+  truncated: boolean;
+}
+
+const RECENT_REPLY_SCAN_PAGE = 50;
+const RECENT_REPLY_SCAN_LIMIT = 1000;
+
+/** Latest persisted final replies for a session inside a time window.
+ *  Bounded to the most recent `limit` eligible replies and reports whether
+ *  older eligible replies exist beyond the returned window. */
+export function readRecentSessionTurnRepliesPage(
+  dataDir: string,
+  sessionId: string,
+  from: number,
+  to: number,
+  limit = 10,
+): RecentSessionTurnRepliesPage {
+  const bound = Math.min(Math.max(Math.floor(limit) || 0, 0), 20);
+  if (bound <= 0 || !existsSync(databasePath(dataDir))) return { replies: [], truncated: false };
+  return accessTurns(dataDir, false, db => {
+    const valid: SessionTurnReply[] = [];
+    const seenMessages = new Set<string>();
+    const candidatesWhere = `
+      session_id = ? AND event_key LIKE 'reply:final:%' AND at >= ? AND at <= ?
+        AND CASE WHEN json_valid(payload) THEN
+          json_type(payload, '$.reply.text') = 'text'
+          AND trim(COALESCE(json_extract(payload, '$.reply.text'), '')) <> ''
+        ELSE 0 END`;
+    const pageSql = (keyset: boolean) => `
+      SELECT seq, at, payload FROM events
+      WHERE ${candidatesWhere}${keyset ? ' AND (at < ? OR (at = ? AND seq < ?))' : ''}
+      ORDER BY at DESC, seq DESC
+      LIMIT ?`;
+    let truncated = false;
+    let exhausted = false;
+    let scanned = 0;
+    let cursorAt: number | undefined;
+    let cursorSeq: number | undefined;
+    while (scanned < RECENT_REPLY_SCAN_LIMIT && !truncated) {
+      const pageSize = Math.min(RECENT_REPLY_SCAN_PAGE, RECENT_REPLY_SCAN_LIMIT - scanned);
+      const rows = (cursorAt === undefined
+        ? db.prepare(pageSql(false)).all(sessionId, from, to, pageSize)
+        : db.prepare(pageSql(true)).all(sessionId, from, to, cursorAt, cursorAt, cursorSeq!, pageSize)) as
+          { seq: number; at: number; payload: string }[];
+      if (!rows.length) { exhausted = true; break; }
+      scanned += rows.length;
+      const last = rows[rows.length - 1]!;
+      cursorAt = last.at;
+      cursorSeq = last.seq;
+      if (rows.length < pageSize) exhausted = true;
+      for (const row of rows) {
+        let event: TurnEvent;
+        try { event = JSON.parse(row.payload) as TurnEvent; } catch { continue; }
+        if (!('reply' in event)) continue;
+        const reply = event.reply;
+        if (!reply || typeof reply.text !== 'string') continue;
+        if (reply.responseKind !== 'final') continue;
+        // SQLite trim only strips spaces; reuse the collector's cleanup so
+        // newline/control/markup-only replies cannot consume the LIMIT window.
+        if (!cleanEvidenceText(reply.text)) continue;
+        if (reply.messageId) {
+          if (seenMessages.has(reply.messageId)) continue;
+          seenMessages.add(reply.messageId);
+        }
+        if (valid.length >= bound) { truncated = true; break; }
+        valid.push(reply);
+      }
+      if (truncated) break;
+      if (exhausted) break;
+    }
+    if (!truncated && !exhausted) {
+      // Scan budget reached: probe only the next older candidate instead of
+      // walking the rest of the table. Any remaining candidate means older
+      // replies may be missing beyond the budget.
+      const next = db.prepare(pageSql(true)).get(
+        sessionId, from, to, cursorAt!, cursorAt!, cursorSeq!, 1,
+      );
+      truncated = next !== undefined;
+    }
+    return { replies: valid.reverse(), truncated };
+  });
 }

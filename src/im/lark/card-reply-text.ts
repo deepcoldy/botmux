@@ -624,16 +624,22 @@ function pushTypedSegment(segments: PreparedSegment[], kind: 'plain' | 'markdown
   if (prepared.text.trim()) segments.push(prepared);
 }
 
+export function isSuppressedCardElement(el: Record<string, unknown>): boolean {
+  const tag = el.tag;
+  if (el.element_id === NEXT_STEP_ELEMENT_ID && (tag === 'column_set' || tag === 'form')) return true;
+  if (el.element_id === TURN_RECAP_ELEMENT_ID && tag === 'collapsible_panel') return true;
+  if (isTaskProgressElementId(el.element_id)) return true;
+  // Skip only a structurally proven feedback control subtree; exact public ids
+  // alone would let third-party markdown or containers lose visible text.
+  if (isBotmuxFeedbackElement(el)) return true;
+  return false;
+}
+
 function collectElementSegments(el: unknown, segments: PreparedSegment[], depth = 0): void {
   if (!isRecord(el) || depth >= MAX_CARD_DEPTH) return;
   const tag = el.tag;
 
-  if (el.element_id === NEXT_STEP_ELEMENT_ID && (tag === 'column_set' || tag === 'form')) return;
-  if (el.element_id === TURN_RECAP_ELEMENT_ID && tag === 'collapsible_panel') return;
-  if (isTaskProgressElementId(el.element_id)) return;
-  // Skip only a structurally proven feedback control subtree; exact public ids
-  // alone would let third-party markdown or containers lose visible text.
-  if (isBotmuxFeedbackElement(el)) return;
+  if (isSuppressedCardElement(el)) return;
 
   if (tag === 'markdown') {
     const rendered = renderLeafElement(stripChildContainers(el));

@@ -7,6 +7,7 @@ import { ControlCsrfTokens } from '../src/dashboard/control-csrf.js';
 import { handleOncallImprovementProxy } from '../src/dashboard/daemon-proxy-routes.js';
 import type { DashboardRequestIdentity } from '../src/dashboard/request-identity.js';
 import { buildOncallImprovementCard, ONCALL_IMPROVEMENT_ACTION } from '../src/im/lark/oncall-improvement-card.js';
+import { parseOncallImprovementDecision } from '../src/im/lark/card-handler.js';
 import type { ImprovementProposal } from '../src/services/oncall-improvement/store.js';
 
 let server: Server;
@@ -129,6 +130,30 @@ it('does not turn model text into markup and freezes a decided card', () => {
   expect(actions[0].value).toMatchObject({ proposalId: proposal.id, nonce: proposal.nonce, version: proposal.version });
   const closed = JSON.parse(buildOncallImprovementCard({ ...proposal, state: 'applied' }, true));
   expect(closed.elements.some((element: any) => element.tag === 'action')).toBe(false);
+});
+
+it('parses the wiki-apply card action into an explicit includeWikiNotes decision', () => {
+  const proposal = {
+    id: 'wiki-only', version: 'v1', nonce: 'n1', state: 'pending',
+    coverage: { chatsRead: 1, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false },
+    evidence: [], edits: [],
+    wikiNotes: [{ entity: 'svc', title: 'Fact', kind: 'fact', body: 'Body', confidence: 'high', evidenceIds: [] }],
+  } as unknown as ImprovementProposal;
+  const card = JSON.parse(buildOncallImprovementCard(proposal, false));
+  const actions = card.elements.flatMap((element: any) => element.actions ?? []);
+  const approve = actions.find((action: any) => action.value?.decision === 'approve');
+  expect(approve).toBeDefined();
+  expect(parseOncallImprovementDecision(approve.value)).toEqual({
+    proposalId: 'wiki-only', version: 'v1', decision: 'approve', includeWikiNotes: true,
+  });
+  expect(parseOncallImprovementDecision({ proposalId: 'wiki-only', version: 'v1', decision: 'approve' }))
+    .toEqual({ proposalId: 'wiki-only', version: 'v1', decision: 'approve' });
+  expect(parseOncallImprovementDecision({ ...approve.value, includeWikiNotes: 'yes' })).toBeUndefined();
+  expect(parseOncallImprovementDecision({ ...approve.value, selected: [] })).toEqual({
+    proposalId: 'wiki-only', version: 'v1', decision: 'approve', includeWikiNotes: true, selected: [],
+  });
+  expect(parseOncallImprovementDecision({ ...approve.value, selected: 'all' })).toBeUndefined();
+  expect(parseOncallImprovementDecision({ ...approve.value, selected: [1] })).toBeUndefined();
 });
 
 it.each(['platform-dashboard', 'legacy-dashboard'] as const)('uses %s management access for forwarded traces only', async kind => {

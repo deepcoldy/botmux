@@ -35,6 +35,7 @@ import { resolveDashboardCompiledWikiHostDenyRoots } from '../compiled-wiki-conf
 import { rmwBotEntry } from '../config-store.js';
 import { recoveryNoticeRetryDelayMs, recoveryNoticeSendNeverLanded } from '../ordinary-recovery-notice.js';
 import { getSessionFresh, listSessionsStrict } from '../session-store.js';
+import { readRecentSessionTurnRepliesPage } from '../session-turns.js';
 import { expireOncallTraces } from '../oncall-trace-view.js';
 import { recordOncallSkillPublication } from '../oncall-trace.js';
 import { ProtectedResultStore } from '../protected-result-store.js';
@@ -784,14 +785,13 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     } finally { if (checking === entry) checking = undefined; }
   }
 
-  const wikiCardRefreshInFlight = new Set<string>();
-  async function refreshCard(id: string): Promise<void> {
-    if (wikiCardRefreshInFlight.has(id)) return;
-    wikiCardRefreshInFlight.add(id);
+  type CardRefreshFlight = { promise: Promise<boolean>; trailing?: Promise<boolean> };
+  const cardRefreshFlights = new Map<string, CardRefreshFlight>();
+  async function refreshCardOnce(id: string): Promise<boolean> {
     try {
-      if (closed || !eligible(deps.bot())) return;
+      if (closed || !eligible(deps.bot())) return true;
       const proposal = store.readProposal(id);
-      if (!proposal || deps.owner() !== proposal.owner) return;
+      if (!proposal || deps.owner() !== proposal.owner) return true;
       const clearWikiRefresh = () => {
         if (!proposal.wikiCardRefreshPending) return;
         store.transaction(state => {
@@ -807,12 +807,49 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       };
       if (proposal.state === 'pending' || !proposal.notification.messageId) {
         clearWikiRefresh();
-        return;
+        return true;
       }
       await deps.refreshCard?.(proposal, () => !closed && eligible(deps.bot()) && deps.owner() === proposal.owner);
       clearWikiRefresh();
-    } catch { /* Decisions and batch outcomes are persisted independently of the DM. */ }
-    finally { wikiCardRefreshInFlight.delete(id); }
+      return true;
+    } catch { /* Decisions and batch outcomes are persisted independently of the DM. */ return false; }
+  }
+
+  function startCardRefresh(id: string): Promise<boolean> {
+    const flight: CardRefreshFlight = { promise: Promise.resolve(false) };
+    const promise = refreshCardOnce(id).then(ok => {
+      if (cardRefreshFlights.get(id) === flight) cardRefreshFlights.delete(id);
+      return ok;
+    });
+    flight.promise = promise;
+    cardRefreshFlights.set(id, flight);
+    return promise;
+  }
+
+  async function refreshCard(id: string): Promise<void> {
+    for (;;) {
+      const active = cardRefreshFlights.get(id);
+      if (!active) {
+        await startCardRefresh(id);
+        return;
+      }
+      // Coalesce overlapping refreshes: wait for the in-flight attempt. If it
+      // succeeds, do not write again; if it fails, run one trailing refresh
+      // shared by every caller that overlapped this failed attempt.
+      const ok = await active.promise;
+      if (ok) return;
+      if (active.trailing) {
+        await active.trailing;
+        return;
+      }
+      // A new flight may have started after this one settled; join it rather
+      // than overwriting it.
+      const current = cardRefreshFlights.get(id);
+      if (current && current !== active) continue;
+      active.trailing = startCardRefresh(id);
+      await active.trailing;
+      return;
+    }
   }
 
   function refreshSettledWikiCards(): void {
@@ -950,6 +987,8 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
             ...(deps.traeHomes ? { traeHomes: deps.traeHomes() } : {}),
             read: check.read, ...(check.readChats ? { readChats: check.readChats } : {}),
             ...(check.readFallback ? { readFallback: check.readFallback } : {}), protection, signal,
+            sessionReplies: (sessionId, from, to) =>
+              readRecentSessionTurnRepliesPage(dataDir, sessionId, from, to),
             traceBot: settings.analyzer.kind === 'bot-cli' ? current.bot : undefined,
             selectExpansionChats: expansion
               ? payload => selectImprovementChats(provider, payload, signal, settings.reviewPrompt)
@@ -1054,43 +1093,48 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
     return started;
   }
 
-  function decide(input: { id: string; version: string; owner: string; decision: 'approve' | 'reject';
-    selected?: string[]; includeWikiNotes?: boolean; card?: { nonce: string; messageId: string } }): string {
+  function decideWithOutcome(input: { id: string; version: string; owner: string; decision: 'approve' | 'reject';
+    selected?: string[]; includeWikiNotes?: boolean; card?: { nonce: string; messageId: string } }): { state: string; changed: boolean } {
     reconcile();
-    return store.transaction(state => {
+    return store.transaction<{ state: string; changed: boolean }>(state => {
       const proposal = state.proposals.find(p => p.id === input.id);
       if (!proposal || proposal.version !== input.version || proposal.owner !== input.owner || deps.owner() !== input.owner
         || (input.card && (input.card.nonce !== proposal.nonce || input.card.messageId !== proposal.notification.messageId))) {
-        return { value: 'invalid_proposal', changed: false };
+        return { value: { state: 'invalid_proposal', changed: false }, changed: false };
       }
-      if (proposal.state !== 'pending') return { value: proposal.state, changed: false };
-      if (!valid(proposal.epoch, proposal.owner)) return { value: 'superseded', changed: false };
+      if (proposal.state !== 'pending') return { value: { state: proposal.state, changed: false }, changed: false };
+      if (!valid(proposal.epoch, proposal.owner)) return { value: { state: 'superseded', changed: false }, changed: false };
       if (input.includeWikiNotes !== undefined && typeof input.includeWikiNotes !== 'boolean') {
-        return { value: 'invalid_targets', changed: false };
+        return { value: { state: 'invalid_targets', changed: false }, changed: false };
       }
       const hasWikiNotes = proposal.hasWikiNotes === true;
       const includeWikiNotes = input.decision === 'approve' && hasWikiNotes && input.includeWikiNotes === true;
       if (input.selected && !input.selected.every(id => proposal.targetIds.includes(id))) {
-        return { value: 'invalid_targets', changed: false };
+        return { value: { state: 'invalid_targets', changed: false }, changed: false };
       }
       const effectiveEditCount = input.selected ? input.selected.length : proposal.targetIds.length;
       if (input.decision === 'approve') {
         if (hasWikiNotes && effectiveEditCount === 0 && !includeWikiNotes) {
-          return { value: 'wiki_notes_confirmation_required', changed: false };
+          return { value: { state: 'wiki_notes_confirmation_required', changed: false }, changed: false };
         }
         if (input.selected && !input.selected.length && !includeWikiNotes) {
-          return { value: 'invalid_targets', changed: false };
+          return { value: { state: 'invalid_targets', changed: false }, changed: false };
         }
       } else if (input.selected && !input.selected.length && !hasWikiNotes) {
-        return { value: 'invalid_targets', changed: false };
+        return { value: { state: 'invalid_targets', changed: false }, changed: false };
       }
       if (input.selected) proposal.selected = [...new Set(input.selected)];
       if (input.decision === 'approve' && hasWikiNotes) {
         proposal.includeWikiNotes = includeWikiNotes;
       }
       proposal.state = input.decision === 'approve' ? 'approved' : 'rejected';
-      return { value: proposal.state };
+      return { value: { state: proposal.state, changed: true } };
     });
+  }
+
+  function decide(input: { id: string; version: string; owner: string; decision: 'approve' | 'reject';
+    selected?: string[]; includeWikiNotes?: boolean; card?: { nonce: string; messageId: string } }): string {
+    return decideWithOutcome(input).state;
   }
 
   let publishingSkills = false;
@@ -1299,6 +1343,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
       return paired?.browser === browser && paired.owner === owner && deps.owner() === owner && paired.until > deps.now();
     },
     decide,
+    decideWithOutcome,
     processApplies,
     retryResultDelivery,
     refreshCard,

@@ -8069,10 +8069,12 @@ function OncallV2Proposals({ view, disabled, working, selected, setSelected, act
           : tr('botDefaults.oncallV2FeishuTotal', { count: proposal.edits.length })}</p>
         {proposal.state === 'pending' && <div className="oncall-v2-preview-actions" aria-hidden="true">
           {wikiOnly ? <>
-            <span>{tr('botDefaults.oncallV2FeishuViewFullMarkdown')}</span>
+            <span>{tr('botDefaults.oncallV2ApplyWikiNotes')}</span>
             <span>{tr('botDefaults.oncallV2Reject')}</span>
           </> : hasWikiNotes ? <>
             <span>{tr('botDefaults.oncallV2ApplyChangesOnly')}</span>
+            <span>{tr('botDefaults.oncallV2ApplyWikiNotesOnly')}</span>
+            <span>{tr('botDefaults.oncallV2ApplyChangesAndWiki')}</span>
             <span>{tr('botDefaults.oncallV2Reject')}</span>
           </> : <>
             <span>{tr('botDefaults.oncallV2ApplyAll')}</span>

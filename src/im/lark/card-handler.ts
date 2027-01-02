@@ -2824,6 +2824,27 @@ export function noteCardStopBeforeAdmission(
   return cancelQuotaFallbackChainSwitch(ds, { worker: ds.worker });
 }
 
+export function parseOncallImprovementDecision(value: any): {
+  proposalId: string;
+  version: string;
+  decision: 'approve' | 'reject';
+  includeWikiNotes?: boolean;
+  selected?: string[];
+} | undefined {
+  if (typeof value?.proposalId !== 'string' || typeof value.version !== 'string'
+    || (value.decision !== 'approve' && value.decision !== 'reject')) return undefined;
+  if (value.includeWikiNotes !== undefined && typeof value.includeWikiNotes !== 'boolean') return undefined;
+  if (value.selected !== undefined
+    && (!Array.isArray(value.selected) || !value.selected.every((id: unknown) => typeof id === 'string'))) return undefined;
+  return {
+    proposalId: value.proposalId,
+    version: value.version,
+    decision: value.decision,
+    ...(typeof value.includeWikiNotes === 'boolean' ? { includeWikiNotes: value.includeWikiNotes } : {}),
+    ...(Array.isArray(value.selected) ? { selected: value.selected as string[] } : {}),
+  };
+}
+
 export async function handleCardAction(input: unknown, deps: CardHandlerDeps, larkAppId?: string): Promise<any> {
   const data = normalizeCardActionData(input);
   logCardActionDiagnostics('handler', input, data);
@@ -2967,11 +2988,18 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (!runtime.confirmDashboardPair(operatorOpenId, cardMessageId, value.nonce)) return refused;
       return { toast: { type: 'success', content: english ? 'Dashboard verified' : 'Dashboard 已验证' } };
     }
-    if (typeof value.proposalId !== 'string' || typeof value.version !== 'string'
-      || (value.decision !== 'approve' && value.decision !== 'reject')) return refused;
-    const result = runtime.decide({ id: value.proposalId, version: value.version, owner: operatorOpenId,
-      decision: value.decision, card: { nonce: value.nonce, messageId: cardMessageId } });
+    const parsed = parseOncallImprovementDecision(value);
+    if (!parsed) return refused;
+    const outcome = runtime.decideWithOutcome({ id: parsed.proposalId, version: parsed.version, owner: operatorOpenId,
+      decision: parsed.decision,
+      ...(parsed.includeWikiNotes !== undefined ? { includeWikiNotes: parsed.includeWikiNotes } : {}),
+      ...(parsed.selected !== undefined ? { selected: parsed.selected } : {}),
+      card: { nonce: value.nonce, messageId: cardMessageId } });
+    const result = outcome.state;
     if (result === 'invalid_proposal' || result === 'superseded') return refused;
+    if (result === 'invalid_targets') {
+      return { toast: { type: 'warning', content: english ? 'Card is out of date; refresh and retry' : '卡片已过期，请刷新后重试' } };
+    }
     if (result === 'wiki_notes_confirmation_required') {
       return {
         toast: {
@@ -2979,6 +3007,15 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           content: english
             ? 'Review the full Wiki Markdown and approve in Dashboard'
             : '请在 Dashboard 查看完整 Wiki 笔记 Markdown 后再批准',
+        },
+      };
+    }
+    if (!outcome.changed) {
+      return {
+        toast: { type: 'warning', content: english ? 'This proposal was already handled' : '提案已处理，无需重复操作' },
+        afterAck: async () => {
+          if (result === 'approved') runtime.processApplies();
+          await runtime.refreshCard(parsed.proposalId);
         },
       };
     }
