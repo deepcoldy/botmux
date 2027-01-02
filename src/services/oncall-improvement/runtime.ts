@@ -987,10 +987,8 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
             ...(deps.traeHomes ? { traeHomes: deps.traeHomes() } : {}),
             read: check.read, ...(check.readChats ? { readChats: check.readChats } : {}),
             ...(check.readFallback ? { readFallback: check.readFallback } : {}), protection, signal,
-            sessionReplies: (sessionId, from, to) => {
-              try { return readRecentSessionTurnRepliesPage(dataDir, sessionId, from, to); }
-              catch { return { replies: [], truncated: false }; }
-            },
+            sessionReplies: (sessionId, from, to) =>
+              readRecentSessionTurnRepliesPage(dataDir, sessionId, from, to),
             traceBot: settings.analyzer.kind === 'bot-cli' ? current.bot : undefined,
             selectExpansionChats: expansion
               ? payload => selectImprovementChats(provider, payload, signal, settings.reviewPrompt)

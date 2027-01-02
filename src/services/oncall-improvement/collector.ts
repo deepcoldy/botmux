@@ -179,7 +179,7 @@ function sessionConversation(session: Session, from: number, to: number, traeHom
     ...(traeHome ? { traeHome } : {}) },
   // Signal-first bounded selection: every turn keeps its prompt, errors and
   // latest tool events, so long turns do not push earlier failures out.
-  { limit: 200, turnAware: true, activityWindow: { from, to, contextTurns: 2 } });
+  { limit: 200, turnAware: true, activityWindow: { from, to, contextTurns: 2 }, evidenceMode: true });
 }
 
 export type ImprovementExpansion = OwnerGroupFollowConfig | { kind: 'all'; excludeChatIds?: string[] };
@@ -686,17 +686,21 @@ export async function collectImprovementEvidence(input: {
     // projection is unavailable or its last event predates the window.
     let replies: SessionTurnReply[] = [];
     let repliesTruncated = false;
+    let repliesReadFailed = false;
     if (input.sessionReplies) {
       try {
         const result = input.sessionReplies(session.sessionId, input.from, input.to);
         if (Array.isArray(result)) replies = result;
         else { replies = result.replies; repliesTruncated = result.truncated === true; }
-      } catch { replies = []; }
+      } catch {
+        replies = [];
+        repliesReadFailed = true;
+      }
     }
     const eligibleReplies = replies.filter(reply => reply.responseKind === 'final'
       && typeof reply.text === 'string' && reply.text.trim()
       && reply.at >= input.from && reply.at <= input.to);
-    if (repliesTruncated || eligibleReplies.length > 10) coverage.truncated = true;
+    if (repliesTruncated || repliesReadFailed || eligibleReplies.length > 10) coverage.truncated = true;
     const finalReplies = eligibleReplies.slice(-10);
     const transcriptMessages = result.status === 'ok' ? result.messages : [];
     // The turn store keeps the full final reply; the transcript projection may
@@ -715,11 +719,21 @@ export async function collectImprovementEvidence(input: {
     });
     const pairedNarrationIds = new Set<string>();
     const replyTurnIndexes = new Map<SessionTurnReply, number>();
-    for (const reply of finalReplies) {
+    // Pair newest-to-newest: the latest-10 reply window can start mid-session,
+    // so its newest reply must take the newest matching narration instead of
+    // letting an older reply claim it or shift every turn index by one.
+    for (let replyIndex = finalReplies.length - 1; replyIndex >= 0; replyIndex--) {
+      const reply = finalReplies[replyIndex]!;
       const replyText = cleanEvidenceText(reply.text!);
       if (!replyText) continue;
-      const match = narrationCandidates.find(candidate => !pairedNarrationIds.has(candidate.id)
-        && narrationMatches(candidate, replyText));
+      let match: (typeof narrationCandidates)[number] | undefined;
+      for (let index = narrationCandidates.length - 1; index >= 0; index--) {
+        const candidate = narrationCandidates[index]!;
+        if (!pairedNarrationIds.has(candidate.id) && narrationMatches(candidate, replyText)) {
+          match = candidate;
+          break;
+        }
+      }
       if (!match) continue;
       pairedNarrationIds.add(match.id);
       replyTurnIndexes.set(reply, match.turnIndex);
@@ -727,7 +741,11 @@ export async function collectImprovementEvidence(input: {
     const hasWindowMessages = result.status === 'ok'
       && transcriptMessages.some(message => (message.turnAtMs ?? 0) >= input.from);
     if (result.status !== 'ok' && !finalReplies.length) { coverage.sessionsSkipped++; continue; }
-    if (!hasWindowMessages && !finalReplies.length) continue;
+    if (!hasWindowMessages && !finalReplies.length) {
+      // A failed reply read must not disappear as a silent empty result.
+      if (repliesReadFailed) coverage.sessionsSkipped++;
+      continue;
+    }
     coverage.sessionsRead++;
     // Final replies go in before the transcript projection: long sessions can
     // otherwise consume the whole non-anchor budget with prompts and tool

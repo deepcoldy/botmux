@@ -979,6 +979,27 @@ it.each([
   } finally { f.dispose(); }
 });
 
+it('surfaces persisted reply read failures as truncated session coverage', async () => {
+  const sessionId = 'session-reply-read-failure';
+  const analyze = vi.fn(async () => '{"edits":[]}');
+  const read: ReadLark = async () => ({ code: 0, data: { items: [], has_more: false } });
+  const sessions = [{
+    sessionId, larkAppId: appId, chatType: 'p2p', ownerOpenId: owner,
+    cliId: 'claude-code', workingDir: '/tmp/project', createdAt: new Date(day).toISOString(),
+  }] as Session[];
+  const f = fixture(() => ({ analyze }), read, undefined, undefined, sessions);
+  try {
+    mkdirSync(join(f.dataDir, 'session-turns'), { recursive: true });
+    writeFileSync(join(f.dataDir, 'session-turns', 'turns.sqlite'), 'not a sqlite database');
+    await claimRun(f.runtime, 'reply-read-failure');
+    await waitForRunToSettle(f.runtime);
+    expect(f.store.read().run).toMatchObject({
+      state: 'done',
+      coverage: { sessionsRead: 0, sessionsSkipped: 1, truncated: true },
+    });
+  } finally { f.dispose(); }
+});
+
 it('uses two analyzer calls and persists only evidence from bound and selected groups', async () => {
   const read: ReadLark = async (resource, params) => {
     const chatId = params.get('container_id')!;

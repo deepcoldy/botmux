@@ -748,7 +748,6 @@ export interface RecentSessionTurnRepliesPage {
 }
 
 const RECENT_REPLY_SCAN_PAGE = 50;
-const RECENT_REPLY_SCAN_LIMIT = 500;
 
 /** Latest persisted final replies for a session inside a time window.
  *  Bounded to the most recent `limit` eligible replies and reports whether
@@ -775,17 +774,13 @@ export function readRecentSessionTurnRepliesPage(
       ORDER BY at DESC, seq DESC`;
     let truncated = false;
     let offset = 0;
-    let scanned = 0;
     let exhausted = false;
-    while (scanned < RECENT_REPLY_SCAN_LIMIT) {
-      const pageSize = Math.min(RECENT_REPLY_SCAN_PAGE, RECENT_REPLY_SCAN_LIMIT - scanned);
+    while (!exhausted) {
       const rows = db.prepare(`${candidatesSql} LIMIT ? OFFSET ?`)
-        .all(sessionId, from, to, pageSize, offset) as { payload: string }[];
+        .all(sessionId, from, to, RECENT_REPLY_SCAN_PAGE, offset) as { payload: string }[];
       if (!rows.length) { exhausted = true; break; }
-      scanned += rows.length;
       offset += rows.length;
-      if (rows.length < pageSize) exhausted = true;
-      let overflow = false;
+      if (rows.length < RECENT_REPLY_SCAN_PAGE) exhausted = true;
       for (const row of rows) {
         let event: TurnEvent;
         try { event = JSON.parse(row.payload) as TurnEvent; } catch { continue; }
@@ -800,16 +795,11 @@ export function readRecentSessionTurnRepliesPage(
           if (seenMessages.has(reply.messageId)) continue;
           seenMessages.add(reply.messageId);
         }
-        if (valid.length >= bound) { overflow = true; break; }
+        if (valid.length >= bound) { truncated = true; break; }
         valid.push(reply);
       }
-      if (overflow) { truncated = true; break; }
+      if (truncated) break;
       if (exhausted) break;
-    }
-    if (!exhausted && scanned >= RECENT_REPLY_SCAN_LIMIT) {
-      // Reaching the scan cap is only truncation when another candidate exists.
-      truncated = db.prepare(`${candidatesSql} LIMIT 1 OFFSET ?`)
-        .get(sessionId, from, to, offset) !== undefined;
     }
     return { replies: valid.reverse(), truncated };
   });

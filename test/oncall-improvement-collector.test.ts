@@ -791,6 +791,54 @@ it('pairs repeated identical final replies with distinct transcript turns', asyn
   expect(evidence).toHaveLength(2);
 });
 
+it('pairs latest-10 identical final replies with the newest transcript turns', async () => {
+  const sessions = [{ sessionId: 'sess-1', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
+  const { evidence } = await collectImprovementEvidence({
+    ...input, sessions, read: async () => page([]),
+    conversation: () => ({
+      status: 'ok', sessionId: 'sess-1', cliId: 'traex', offset: 0, limit: 200, total: 11, hasMore: false,
+      messages: Array.from({ length: 11 }, (_, turn) => ({
+        id: `turn-${turn}-say`, role: 'agent', turnAtMs: from + 100 + turn, turnIndex: turn, text: 'Done',
+      })),
+    }),
+    sessionReplies: () => Array.from({ length: 11 }, (_, index) => ({
+      messageId: `om_reply_${index}`, responseKind: 'final' as const, at: from + 100 + index, text: 'Done',
+    })),
+  });
+  const replies = evidence.filter(entry => entry.messageId?.startsWith('om_reply_'));
+  expect(replies.map(entry => [entry.messageId, entry.turnIndex])).toEqual(
+    Array.from({ length: 10 }, (_, index) => [`om_reply_${index + 1}`, index + 1]),
+  );
+  expect(evidence.filter(entry => !entry.messageId).map(entry => entry.turnIndex)).toEqual([0]);
+});
+
+it('records truncated coverage and a session gap when persisted reply reading fails', async () => {
+  const sessions = [{ sessionId: 'sess-1', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
+  const { evidence, coverage } = await collectImprovementEvidence({
+    ...input, sessions, read: async () => page([]),
+    conversation: () => ({
+      status: 'ok', sessionId: 'sess-1', cliId: 'traex', offset: 0, limit: 200, total: 0, hasMore: false, messages: [],
+    }),
+    sessionReplies: () => { throw new Error('SQLITE_BUSY'); },
+  });
+  expect(evidence).toEqual([]);
+  expect(coverage).toMatchObject({ sessionsRead: 0, sessionsSkipped: 1, truncated: true });
+});
+
+it('keeps readable transcript evidence but marks truncated when persisted reply reading fails', async () => {
+  const sessions = [{ sessionId: 'sess-1', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
+  const { evidence, coverage } = await collectImprovementEvidence({
+    ...input, sessions, read: async () => page([]),
+    conversation: () => ({
+      status: 'ok', sessionId: 'sess-1', cliId: 'traex', offset: 0, limit: 200, total: 1, hasMore: false,
+      messages: [{ id: 'turn-0-prompt', role: 'user', turnAtMs: from + 50, turnIndex: 0, text: 'question' }],
+    }),
+    sessionReplies: () => { throw new Error('SQLITE_BUSY'); },
+  });
+  expect(evidence.map(entry => entry.text)).toContain('question');
+  expect(coverage).toMatchObject({ sessionsRead: 1, truncated: true });
+});
+
 it('keeps a non-om persisted final reply addressable by session without inventing a turn number', async () => {
   const sessions = [{ sessionId: 'sess-1', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
   const { evidence } = await collectImprovementEvidence({

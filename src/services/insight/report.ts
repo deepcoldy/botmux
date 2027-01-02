@@ -69,6 +69,10 @@ export interface BuildInsightTurnPromptOptions {
   activityWindow?: { from: number; to: number; contextTurns: number };
   /** Pick a bounded, signal-first subset: per-turn prompt/errors/tail events. */
   turnAware?: boolean;
+  /** Oncall evidence collection: drop transcript messages the collector cannot
+   *  serialize (system prompts, successful tool events without text) before
+   *  turn-aware selection so they cannot crowd out prompts or narration. */
+  evidenceMode?: boolean;
 }
 
 const DEFAULT_MAX_SPANS = 500;
@@ -1212,6 +1216,13 @@ export function buildSafeInsightConversation(
   if ('error' in resolved) return conversationUnavailable(q, offset, limit, resolved.error);
   const turnTimeline = buildDetailTimelineFromParsed(resolved.parsed, DEFAULT_SLOW_THRESHOLD_MS);
   let all = filterConversationMessages(buildConversationProjection(turnTimeline), opts, search, resolved.parsed.turnPrompts);
+  if (opts.evidenceMode) {
+    all = all.filter(message => {
+      if (message.role === 'system') return false;
+      if (!message.event) return Boolean(message.text?.trim());
+      return message.event.status === 'error' || Boolean(message.text?.trim());
+    });
+  }
   if (opts.activityWindow) {
     const { from, to, contextTurns } = opts.activityWindow;
     const activity = resolved.parsed.turnActivityMs ?? [];
