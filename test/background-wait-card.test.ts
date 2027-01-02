@@ -25,6 +25,7 @@ import {
   initWorkerPool, setActiveSessionsRegistry, getActiveSessionsRegistry, streamCardLabel,
   usageRefreshShouldRun, syncUsageRefreshTimer, USAGE_REFRESH_INTERVAL_MS, sendWorkerInput, retireWorkerProcessOnly,
   refreshStreamingCardUsage, buildStreamingCardJson, refreshElapsedCards,
+  getDaemonStreamingCardUsageSnapshot,
   __testOnly_setupWorkerHandlers as setupWorkerHandlers,
 } from '../src/core/worker-pool.js';
 import { clearMemoryWaiting, recordMemoryWaiting, sessionWaiting } from '../src/core/session-waiting.js';
@@ -655,6 +656,30 @@ describe('activity-triggered refresh boundaries', () => {
       expect(JSON.stringify(settled.elements)).not.toContain('已完成 4 步');
     });
   });
+
+  it.each(['group-join', 'silent', 'managed', 'suppressed-frame-only'] as const)(
+    'does not project a %s predecessor onto a public waiting card', async kind => {
+      await withActivityClock(async () => {
+        registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'legacy', taskProgressInCard: true });
+        ds.currentTurnId = 'om_next';
+        ds.captureIdentity = { workerGeneration: ds.workerGeneration!, revision: 1, turnId: 'om_turn', dispatchAttempt: 1 };
+        ds.streamCardDisplayTarget = { messageId: 'om_card', publication: 1,
+          mode: 'waiting-exact-turn', turnId: 'om_next' };
+        const receive = worker.listeners('message')[0];
+        await receive({ type: 'turn_execution_started', turnId: 'om_turn', dispatchAttempt: 1, startedAtMs: Date.now() - 5_000 });
+        await receive({ type: 'turn_progress', turnId: 'om_turn', dispatchAttempt: 1, stage: 'tool_started',
+          toolActivity: 'test', tools: [{ id: 'suppressed-tool', state: 'started', activity: 'test', detail: 'silent.test.ts' }] });
+        if (kind === 'group-join') ds.groupJoinStatusCard = { turnId: 'om_turn' } as any;
+        else if (kind === 'silent') armSilentScheduledTurn(ds, 'om_turn');
+        else if (kind === 'managed') ds.session.dutyPrivateTranscript = true;
+        ds.lastScreenStatusFromSuppressedFrame = true;
+        const usage = getDaemonStreamingCardUsageSnapshot(ds, 'claude-code');
+        expect(usage.toolActivity).toBeUndefined();
+        expect(usage.toolDetail).toBeUndefined();
+        expect(usage.toolActivityId).toBeUndefined();
+        expect(usage.recentTools).toBeUndefined();
+      });
+    });
 
   it('advances previous_turn for a CLI without native usage', async () => {
     await withActivityClock(async () => {

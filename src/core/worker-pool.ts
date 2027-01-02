@@ -1666,7 +1666,11 @@ function commentaryExecutionFor(ds: DaemonSession, turnId: string, attempt: numb
   if (!execution || execution.completed || execution.workerGeneration !== ds.workerGeneration
     || ds.session.hiddenThinkingTurns?.includes(turnId) || ds.session.headless || ds.session.adoptedFrom
     || ds.adoptedFrom || ds.initConfig?.adoptMode || ds.docCommentTurns?.has(turnId)
-    || screenshotSourceSuppressed(ds, turnId, attempt) || streamingCardDisabled(ds, turnId)
+    // The waiting fallback uses this helper too: a suppressed latest frame must
+    // not become public live progress, and group-join sources need the stronger
+    // status-card predicate rather than only streamingCardDisabled.
+    || ds.lastScreenStatusFromSuppressedFrame
+    || screenshotSourceSuppressed(ds, turnId, attempt) || streamingStatusCardSuppressed(ds, turnId)
     || !cotEnabled(ds) || !isBotTaskProgressEnabled(ds.larkAppId)) return;
   const history = execution.commentary;
   if (history && (history.chatId !== ds.chatId || history.anchor !== sessionAnchorId(ds))) return;
@@ -48974,7 +48978,7 @@ function setupWorkerHandlers(
           && (effectiveCliId === 'codex' || antigravityProgress || backgroundProgress)
           && ownsLifecycleMutation() && usageRefreshShouldRun(ds)
           && !(backgroundPath && readAntigravityBackgroundDelivery(backgroundPath, backgroundIdentity))) {
-          const current = commentaryExecution(ds);
+          const current = liveProgressExecution(ds);
           if (current && current.turnId === msg.turnId && current.attempt === msg.dispatchAttempt) {
             // Clean/validate the replacement prose BEFORE touching delivery
             // epochs: a sentinel/citation-only event cleans to empty and must
