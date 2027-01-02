@@ -129,7 +129,7 @@ describe('Meego not-saved evidence across daemons', () => {
       '    if [ -f "$STUB_DIR/authorized" ] && [ -z "$BYTEDCLI_MEEGO_TENANT" ]; then authenticated=true; fi',
       '    printf \'{"status":"success","data":{"official_meegle_cli_authenticated":%s}}\\n\' "$authenticated" ;;',
       '  "login --begin")',
-      '    if [ "$PROBE_RETRY" = 1 ]; then hold begin; fi',
+      '    if [ "$PROBE_RETRY" = 1 ]; then hold begin; else hold begin-old; fi',
       '    if [ -f "$STUB_DIR/begins" ]; then n=$(($(wc -c < "$STUB_DIR/begins") + 1)); else n=1; fi',
       '    printf x >> "$STUB_DIR/begins"',
       '    printf \'{"status":"success","data":{"verification_uri_complete":"https://meego.example/device?code=%s","complete_token":"token-%s"}}\\n\' "$n" "$n" ;;',
@@ -310,6 +310,57 @@ describe('Meego not-saved evidence across daemons', () => {
     else expect(delayed).toEqual(fresh);
   });
 
+  it.each(['old-first', 'retry-first'])('does not publish a pre-retry begin token under the new generation (%s)', { timeout: 30_000 }, async order => {
+    expect((await requestInNewDaemon()).state).toBe('link');
+    const home = meegoHomeFor(OPEN_ID);
+    const challengePath = join(home, '.botmux-meego-challenge');
+    rmSync(challengePath);
+    // Hold the old request's provider begin, then start an explicit retry whose
+    // own begin is held too. The retry advances the generation while both calls
+    // are in flight.
+    writeFileSync(join(dir, 'hold-begin-old'), '1');
+    const old = requestInNewDaemon();
+    let retry: Promise<{ state: string; authUrl?: string }> | undefined;
+    try {
+      await waitForProvider('begin-old');
+      writeFileSync(join(dir, 'hold-begin'), '1');
+      retry = requestInNewDaemon(true);
+      await waitForProvider('begin');
+
+      let delayed: { state: string; authUrl?: string };
+      let fresh: { state: string; authUrl?: string };
+      if (order === 'old-first') {
+        rmSync(join(dir, 'hold-begin-old'));
+        delayed = await old;
+        // The old token must not be stamped with the retry's generation; no
+        // current challenge exists yet, so it reports superseded.
+        expect(delayed.state).toBe('unavailable');
+        rmSync(join(dir, 'hold-begin'));
+        fresh = await retry;
+      } else {
+        rmSync(join(dir, 'hold-begin'));
+        fresh = await retry;
+        rmSync(join(dir, 'hold-begin-old'));
+        delayed = await old;
+        // The retry published its own token first; the old begin reuses it.
+        expect(delayed).toEqual(fresh);
+      }
+
+      expect(fresh.state).toBe('link');
+      const stored = JSON.parse(readFileSync(challengePath, 'utf8'));
+      expect(stored.generation).toBe(1);
+      expect(stored.authUrl).toBe(fresh.authUrl);
+      // The provider calls cannot be withdrawn, but only the retry's token is
+      // published; the old request never adopts or overwrites it.
+      expect(readFileSync(join(dir, 'begins'), 'utf8')).toHaveLength(3);
+      expect((await requestInNewDaemon()).authUrl).toBe(fresh.authUrl);
+    } finally {
+      rmSync(join(dir, 'hold-begin-old'), { force: true });
+      rmSync(join(dir, 'hold-begin'), { force: true });
+      await Promise.allSettled([old, retry]);
+    }
+  });
+
   it.each(['superseded', 'not_saved', 'late_authorized'])('rejects an obsolete foreground readback (%s)', { timeout: 30_000 }, async mode => {
     expect((await requestInNewDaemon()).state).toBe('link');
     writeFileSync(join(dir, 'first-result'), 'success');
@@ -406,7 +457,7 @@ describe('Meego not-saved evidence across daemons', () => {
     }
   });
 
-  async function waitForProvider(step: 'complete' | 'status' | 'late' | 'begin'): Promise<void> {
+  async function waitForProvider(step: 'complete' | 'status' | 'late' | 'begin' | 'begin-old'): Promise<void> {
     const checking = join(dir, 'checking-' + step);
     const deadline = performance.now() + 15_000;
     while (!existsSync(checking) && performance.now() < deadline) {

@@ -177,17 +177,6 @@ function removeChallengeUnlocked(ctx: Ctx): boolean {
   try { rmSync(challengePath(ctx), { force: true }); return true; } catch { return false; }
 }
 
-/** Publish a newly minted challenge only if no other daemon has already
- * installed a live one while our provider call was in flight. */
-function writeChallengeIfAbsent(ctx: Ctx, challenge: SavedChallenge, now: number): SavedChallenge {
-  return withChallengeLock(ctx, () => {
-    const existing = readChallenge(ctx, now);
-    if (existing) return existing;
-    atomicWriteFileSync(challengePath(ctx), JSON.stringify(challenge), { mode: 0o600 });
-    return challenge;
-  });
-}
-
 /** Confirm a link only after the caller's private provider write succeeded. */
 export function confirmMeegoLoginLinkDelivery(deliveryId: string): void {
   const proof = pendingLinkDeliveries.get(deliveryId);
@@ -535,7 +524,11 @@ interface AttemptOutcome {
   readyGeneration?: number;
 }
 
-async function begin(ctx: Ctx, now: number): Promise<AttemptOutcome> {
+/** Start a provider device flow. The provider call stays outside the lock;
+ *  publication re-checks the generation under the lock. If a retry overtook the
+ *  call, the old token must not be stamped with the new generation, nor may the
+ *  explicit retry adopt it. */
+async function begin(ctx: Ctx, now: number, expectedGeneration: number): Promise<AttemptOutcome> {
   const result = await runMeego(ctx, ['login', '--begin']);
   const envelope = parseEnvelope(result.stdout);
   const data = envelope?.data as Record<string, unknown> | undefined;
@@ -549,13 +542,23 @@ async function begin(ctx: Ctx, now: number): Promise<AttemptOutcome> {
     logger.warn('[meego-auth] could not start a login; provider failed or returned an invalid challenge');
     return { result: { state: 'unavailable', detail: 'Meego login could not be started.' } };
   }
-  const challenge: SavedChallenge = {
-    token, authUrl, createdAt: now, generation: readRetryGeneration(ctx),
-    ...(ctx.ownerKey ? { ownerKey: ctx.ownerKey } : {}),
-    ...(ctx.ownerEpoch !== undefined ? { ownerEpoch: ctx.ownerEpoch } : {}),
-  };
-  const stored = writeChallengeIfAbsent(ctx, challenge, Date.now());
-  return { result: { state: 'link', authUrl: stored.authUrl }, challenge: stored };
+  return withChallengeLock(ctx, (): AttemptOutcome => {
+    const currentGeneration = readRetryGeneration(ctx);
+    if (expectedGeneration !== currentGeneration) {
+      return supersededReadbackOutcomeUnlocked(ctx, currentGeneration);
+    }
+    // Another daemon may have published a live challenge while our provider
+    // call was in flight.
+    const existing = readChallenge(ctx, Date.now());
+    if (existing) return { result: { state: 'link', authUrl: existing.authUrl }, challenge: existing };
+    const challenge: SavedChallenge = {
+      token, authUrl, createdAt: now, generation: currentGeneration,
+      ...(ctx.ownerKey ? { ownerKey: ctx.ownerKey } : {}),
+      ...(ctx.ownerEpoch !== undefined ? { ownerEpoch: ctx.ownerEpoch } : {}),
+    };
+    atomicWriteFileSync(challengePath(ctx), JSON.stringify(challenge), { mode: 0o600 });
+    return { result: { state: 'link', authUrl: challenge.authUrl }, challenge };
+  });
 }
 
 async function heldNotSavedOutcome(openId: string, ctx: Ctx, generation: number): Promise<AttemptOutcome> {
@@ -603,7 +606,7 @@ async function freshNotSavedOutcome(openId: string, ctx: Ctx, token: string, gen
   });
   if (outcome !== 'begin') return outcome;
   logNotSaved(openId, ctx.tenant);
-  return await begin(ctx, now);
+  return await begin(ctx, now, generation);
 }
 
 async function attempt(openId: string, ctx: Ctx, now: number, retryNotSaved: boolean): Promise<AttemptOutcome> {
@@ -681,7 +684,7 @@ async function attempt(openId: string, ctx: Ctx, now: number, retryNotSaved: boo
     return statusGeneration === currentGeneration ? null : supersededReadbackOutcomeUnlocked(ctx, currentGeneration);
   });
   if (superseded) return superseded;
-  const begun = await begin(ctx, now);
+  const begun = await begin(ctx, now, statusGeneration);
   // Another daemon can publish the failed generation while our provider begin
   // is in flight. Do not return a challenge from that same or an older generation.
   if (!retryNotSaved && begun.challenge && notSavedInvalidates(ctx, begun.challenge)) {
