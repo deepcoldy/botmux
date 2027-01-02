@@ -528,7 +528,7 @@ interface AttemptOutcome {
  *  publication re-checks the generation under the lock. If a retry overtook the
  *  call, the old token must not be stamped with the new generation, nor may the
  *  explicit retry adopt it. */
-async function begin(ctx: Ctx, now: number, expectedGeneration: number): Promise<AttemptOutcome> {
+export async function begin(ctx: Ctx, now: number, expectedGeneration: number): Promise<AttemptOutcome> {
   const result = await runMeego(ctx, ['login', '--begin']);
   const envelope = parseEnvelope(result.stdout);
   const data = envelope?.data as Record<string, unknown> | undefined;
@@ -548,9 +548,16 @@ async function begin(ctx: Ctx, now: number, expectedGeneration: number): Promise
       return supersededReadbackOutcomeUnlocked(ctx, currentGeneration);
     }
     // Another daemon may have published a live challenge while our provider
-    // call was in flight.
+    // call was in flight. Reuse it only when it belongs to the current
+    // generation; a stale challenge the retry has not removed yet must not be
+    // handed to a current-generation caller.
     const existing = readChallenge(ctx, Date.now());
-    if (existing) return { result: { state: 'link', authUrl: existing.authUrl }, challenge: existing };
+    if (existing) {
+      if ((existing.generation ?? 0) === currentGeneration) {
+        return { result: { state: 'link', authUrl: existing.authUrl }, challenge: existing };
+      }
+      return supersededReadbackOutcomeUnlocked(ctx, currentGeneration);
+    }
     const challenge: SavedChallenge = {
       token, authUrl, createdAt: now, generation: currentGeneration,
       ...(ctx.ownerKey ? { ownerKey: ctx.ownerKey } : {}),

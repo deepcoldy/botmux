@@ -361,6 +361,34 @@ describe('Meego not-saved evidence across daemons', () => {
     }
   });
 
+  it.each(['counter-advanced', 'same-generation'])('begin only reuses a challenge of the current generation (%s)', { timeout: 30_000 }, async scenario => {
+    const home = meegoHomeFor(OPEN_ID);
+    const challengePath = join(home, '.botmux-meego-challenge');
+    const generationPath = join(home, '.botmux-meego-retry-generation');
+    const generation = scenario === 'counter-advanced' ? 1 : 0;
+    mkdirSync(home, { recursive: true });
+    writeFileSync(generationPath, JSON.stringify({ generation }), { mode: 0o600 });
+    writeFileSync(challengePath, JSON.stringify({
+      token: 'token-1',
+      authUrl: 'https://meego.example/device?code=1',
+      createdAt: Date.now(),
+      generation: 0,
+    }), { mode: 0o600 });
+
+    const outcome = await auth.begin({ home }, Date.now(), generation);
+    const stored = JSON.parse(readFileSync(challengePath, 'utf8'));
+    if (scenario === 'counter-advanced') {
+      // The counter advanced but the old challenge has not been removed yet.
+      // begin must not hand the old-generation link to a current-generation caller.
+      expect(outcome.result.state).toBe('unavailable');
+      expect(stored.token).toBe('token-1');
+      expect(stored.generation).toBe(0);
+    } else {
+      expect(outcome.result).toEqual({ state: 'link', authUrl: 'https://meego.example/device?code=1' });
+      expect(stored.token).toBe('token-1');
+    }
+  });
+
   it.each(['superseded', 'not_saved', 'late_authorized'])('rejects an obsolete foreground readback (%s)', { timeout: 30_000 }, async mode => {
     expect((await requestInNewDaemon()).state).toBe('link');
     writeFileSync(join(dir, 'first-result'), 'success');
