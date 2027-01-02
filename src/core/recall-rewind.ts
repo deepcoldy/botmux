@@ -297,13 +297,19 @@ export async function handleRecalledMessageForRewind(
       // The worker queue is only one owner: a promoted activation journal or
       // durable tail can still hold this turn and replay it on recovery. Run
       // the daemon-side tombstone/cleanup + successor release too.
+      let cleaned = false;
       try {
-        const cleaned = await deps.cancelDaemonQueuedTurn(ds, turnId);
-        if (!cleaned && ds.activationCancellationPending === true) {
-          logger.warn(`[recall-rewind] daemon durable cleanup for turn ${turnId.substring(0, 12)} is pending release retry`);
-        }
+        cleaned = await deps.cancelDaemonQueuedTurn(ds, turnId);
       } catch (err) {
         logger.warn(`[recall-rewind] daemon durable cleanup after worker removal failed for turn ${turnId.substring(0, 12)}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (!cleaned && ds.activationCancellationPending === true) {
+        // The worker copy is gone, but the daemon durable tombstone/cleanup
+        // write failed. Do not report success while restart could replay it.
+        deps.retryQueuedCancel?.(ds, turnId);
+        await notify(deps, ds, 'cmd.recall_rewind.queued_cancel_pending');
+        logger.warn(`[recall-rewind] worker removed queued turn ${turnId.substring(0, 12)} but daemon cancellation is pending durable persistence`);
+        return { action: 'notified_cancel_failed', sessionId: ds.session.sessionId, turnId, reason: 'persistence_pending' };
       }
       logger.info(`[recall-rewind] cancelled queued turn ${turnId.substring(0, 12)} in session ${ds.session.sessionId.substring(0, 8)}`);
       return { action: 'queued_cancelled', sessionId: ds.session.sessionId, turnId };

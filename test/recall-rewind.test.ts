@@ -391,6 +391,35 @@ describe('recall → session rewind', () => {
     expect(deps.executeRewind).not.toHaveBeenCalled();
   });
 
+  it('reports pending daemon persistence after the worker removed a queued turn', async () => {
+    const ds = makeDs();
+    ds.activationCancellationPending = true;
+    stageSessionTurnInbound(dataDir, SESSION_ID, 'om_queued', {
+      via: 'lark', messageId: 'om_queued', text: 'queued', sender: { type: 'user', openId: OWNER },
+      placement: { kind: 'thread', rootMessageId: ROOT_ID },
+    });
+    ds.session.pendingFollowUpTurnIds = ['om_queued'];
+    const retryQueuedCancel = vi.fn();
+    const deps = makeDeps(ds, {
+      cancelQueuedTurn: vi.fn(async () => 'queued_removed' as const),
+      cancelDaemonQueuedTurn: vi.fn(async () => false),
+      retryQueuedCancel,
+    });
+
+    const result = await handleRecalledMessageForRewind(recall('om_queued'), deps);
+
+    expect(result).toEqual({
+      action: 'notified_cancel_failed',
+      sessionId: SESSION_ID,
+      turnId: 'om_queued',
+      reason: 'persistence_pending',
+    });
+    expect(deps.cancelDaemonQueuedTurn).toHaveBeenCalledWith(ds, 'om_queued');
+    expect(retryQueuedCancel).toHaveBeenCalledWith(ds, 'om_queued');
+    expect(deps.sendNotice).toHaveBeenCalledTimes(1);
+    expect(deps.executeRewind).not.toHaveBeenCalled();
+  });
+
   it('falls back to daemon-owned queued cancellation when the worker has no queue', async () => {
     const ds = makeDs();
     ds.session.replyTargets = { om_queued: { senderOpenId: OWNER, updatedAt: new Date().toISOString() } };

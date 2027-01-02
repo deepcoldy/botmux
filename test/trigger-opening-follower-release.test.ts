@@ -908,13 +908,14 @@ describe('messages that arrive before a new session has forked its opening', () 
 
     vi.useFakeTimers();
     mocks.updateSession.mockImplementationOnce(() => { throw new Error('SQLITE_BUSY_TEST'); });
+    const sendNotice = vi.fn(async () => {});
     const result = await handleRecalledMessageForRewind(
       { larkAppId: APP, chatId: CHAT, messageId: 'om_head' },
       {
         activeSessions,
         dataDir: mocks.dataDir,
         canOperate: () => true,
-        sendNotice: vi.fn(async () => {}),
+        sendNotice,
         sendRewindConfirmCard: vi.fn(async () => {}),
         cancelQueuedTurn: vi.fn(async () => 'queued_removed' as const),
         cancelDaemonQueuedTurn: async (target, turnId) => cancelDaemonQueuedTurnForRecallFromDaemon(target, turnId),
@@ -922,7 +923,13 @@ describe('messages that arrive before a new session has forked its opening', () 
         executeRewind: vi.fn(),
       },
     );
-    expect(result).toEqual({ action: 'queued_cancelled', sessionId: session.sessionId, turnId: 'om_head' });
+    expect(result).toEqual({
+      action: 'notified_cancel_failed',
+      sessionId: session.sessionId,
+      turnId: 'om_head',
+      reason: 'persistence_pending',
+    });
+    expect(sendNotice).toHaveBeenCalledTimes(1);
     expect(ds.session.cancelledActivationTurnIds).toContain('om_head');
     expect(ds.activationCancellationPending).toBe(true);
     expect(ds.session.queuedActivationTurnId).toBe('om_head');
