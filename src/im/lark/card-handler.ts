@@ -127,6 +127,8 @@ import { recordObservedBots, listObservedBots } from '../../services/observed-bo
 import type { V3GateCardHandlerDeps } from './v3-gate-card-handler.js';
 import { SESSION_ROTATE_CANCEL_ACTION, SESSION_ROTATE_CONFIRM_ACTION, type createSessionRotation } from '../../core/session-rotate.js';
 import { buildSessionRotateCard } from './session-rotate-card.js';
+import { REWIND_CANCEL_ACTION, REWIND_CONFIRM_ACTION } from '../../core/rewind-confirm.js';
+import { handleRewindConfirmCardAction } from './rewind-confirm-card.js';
 import type { V3BlockedCardHandlerDeps } from './v3-blocked-card-handler.js';
 import type { V3LoopGrantCardHandlerDeps } from './v3-loop-grant-card-handler.js';
 import type { V3RevisitGrantCardHandlerDeps } from './v3-revisit-grant-card-handler.js';
@@ -5057,6 +5059,24 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         return;
       }
     }
+  }
+
+  // 回退确认卡：`/rewind <n>` 预览与「撤回的不是最后一轮」提示共用。
+  if (value?.action === REWIND_CONFIRM_ACTION || value?.action === REWIND_CANCEL_ACTION) {
+    const loc = localeForBot(larkAppId);
+    if (!larkAppId) return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, loc) } };
+    return handleRewindConfirmCardAction({
+      larkAppId,
+      operatorOpenId,
+      cardMessageId,
+      value,
+      activeSessions,
+      canOperate,
+      updateCard: (messageId, card) => updateMessage(larkAppId, messageId, card),
+      reply: (rootId, content, msgType = 'text') => sessionReply(rootId, content, msgType),
+      dataDir: config.session.dataDir,
+      locale: loc,
+    });
   }
 
   // Historical v2 workflow cards remain in chat history after the runtime is

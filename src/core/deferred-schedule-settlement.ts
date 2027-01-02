@@ -125,6 +125,14 @@ function clearCancelledActivationJournal(ds: DaemonSession, turnIds: ReadonlySet
 
 const CANCELLATION_SNAPSHOT_KEYS = [
   'cancelledActivationTurnIds',
+  'cancelledPreparationTurnIds',
+  'queued',
+  'queuedPrompt',
+  'queuedCodexAppText',
+  'queuedCodexAppMessageContext',
+  'queuedAttachmentRefusals',
+  'pendingRepoSetup',
+  'initialUserTurnPending',
   'queuedActivationTail',
   'queuedActivationPending',
   'queuedActivationToken',

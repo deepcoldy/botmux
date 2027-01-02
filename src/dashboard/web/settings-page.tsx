@@ -171,6 +171,7 @@ interface DashboardSettings {
   personalSubstitute: PersonalSubstituteSettingsValue;
   noVisibleOutputHint: boolean;
   crossPrincipalInterruption: boolean;
+  recallSessionAction: boolean;
   /** scheduleDelegation switches / botGrants. */
   scheduleBotGrants: {
     createEnabled: boolean;
@@ -376,6 +377,7 @@ export function parseSettings(s: any): DashboardSettings {
     personalSubstitute: parsePersonalSubstituteSettings(s?.personalSubstitute),
     noVisibleOutputHint: s?.noVisibleOutputHint === true,
     crossPrincipalInterruption: s?.crossPrincipalInterruption === true,
+    recallSessionAction: s?.recallSessionAction === true,
     scheduleBotGrants: {
       createEnabled: s?.scheduleBotGrants?.createEnabled === true,
       selfManageEnabled: s?.scheduleBotGrants?.selfManageEnabled === true,
@@ -1235,7 +1237,7 @@ export function SettingsBody(props: {
   const autoUpdateDisabled = !canWrite || settings.localDevInstall || !settings.autoUpdateSupported;
   const autoRestartDisabled = !canWrite || settings.maintenance.autoUpdate?.enabled !== true;
 
-  const saveBoolean = (key: 'groupOwnerNotice' | 'botToBotSerialInput' | 'publicReadOnly' | 'trustLocalPeer' | 'openTerminalInFeishu' | 'taskProgressInCard' | 'enableLocalCliOpen' | 'chatBotDiscovery' | 'codexRpcInput' | 'autoUpgradeCodexSessions' | 'terminalEffortWriteback' | 'reapOrphanTmuxServers' | 'tmuxOrphanSessionSweep' | 'tmuxOrphanSessionBareWrapperKill' | 'bypassCodexHookTrust' | 'hideCodexRateLimitModelNudge' | 'cardBrandLabel' | 'modelQueueNotify' | 'stuckCardInitiatorKeys' | 'noVisibleOutputHint' | 'crossPrincipalInterruption' | 'remoteAccess', value: boolean) => {
+  const saveBoolean = (key: 'groupOwnerNotice' | 'botToBotSerialInput' | 'publicReadOnly' | 'trustLocalPeer' | 'openTerminalInFeishu' | 'taskProgressInCard' | 'enableLocalCliOpen' | 'chatBotDiscovery' | 'codexRpcInput' | 'autoUpgradeCodexSessions' | 'terminalEffortWriteback' | 'reapOrphanTmuxServers' | 'tmuxOrphanSessionSweep' | 'tmuxOrphanSessionBareWrapperKill' | 'bypassCodexHookTrust' | 'hideCodexRateLimitModelNudge' | 'cardBrandLabel' | 'modelQueueNotify' | 'stuckCardInitiatorKeys' | 'noVisibleOutputHint' | 'crossPrincipalInterruption' | 'recallSessionAction' | 'remoteAccess', value: boolean) => {
     void props.onSave(key, { [key]: value }, s => ({ ...s, [key]: value }));
   };
   const saveCodexNotifier = (patch: Partial<Pick<DashboardSettings['codexNotifier'], 'enabled' | 'targetBotAppId' | 'notifyWhen'>>) => {
@@ -1590,6 +1592,13 @@ export function SettingsBody(props: {
             checked={settings.crossPrincipalInterruption}
             disabled={dis || savingKey === 'crossPrincipalInterruption'}
             onChange={value => saveBoolean('crossPrincipalInterruption', value)}
+          />
+          <ToggleRow
+            title={tr('settings.recallSessionAction')}
+            help={tr('settings.recallSessionActionHelp')}
+            checked={settings.recallSessionAction}
+            disabled={dis || savingKey === 'recallSessionAction'}
+            onChange={value => saveBoolean('recallSessionAction', value)}
           />
           <ToggleRow
             title={tr('settings.scheduleChildOneShot')}

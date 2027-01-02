@@ -795,6 +795,12 @@ export interface DashboardGlobalConfig {
    *  is delivered exactly as it was before the feature existed. Read live — see
    *  config.ts `crossPrincipalInterruption`. */
   crossPrincipalInterruption?: boolean;
+  /** Experimental: recalling a Feishu message triggers session actions —
+   *  cancel a queued turn not yet delivered to the CLI, or (Claude Code only)
+   *  rewind the last turn / send a confirm card for an earlier turn. Default
+   *  OFF; read live by config.ts `recallSessionAction`. Manual /rewind and
+   *  group-context recall tombstones are unaffected. */
+  recallSessionAction?: boolean;
   /** 流式卡片上下文占用百分比变色/高亮阈值（1-100 整数）。缺省 80。由 card-builder
    *  在构建时读取（readGlobalConfig 2s TTL 缓存），低于阈值灰色、≥阈值红色并提示压缩。 */
   contextCompactThreshold?: number;
@@ -1014,6 +1020,7 @@ function readDashboard(raw: unknown): DashboardGlobalConfig | undefined {
   if (typeof d.hideCodexRateLimitModelNudge === 'boolean') out.hideCodexRateLimitModelNudge = d.hideCodexRateLimitModelNudge;
   if (typeof d.noVisibleOutputHint === 'boolean') out.noVisibleOutputHint = d.noVisibleOutputHint;
   if (typeof d.crossPrincipalInterruption === 'boolean') out.crossPrincipalInterruption = d.crossPrincipalInterruption;
+  if (typeof d.recallSessionAction === 'boolean') out.recallSessionAction = d.recallSessionAction;
   // 非法值（非数字 / NaN / 越界）静默丢弃，走 card-builder 的默认 80。
   if (typeof d.contextCompactThreshold === 'number'
     && Number.isFinite(d.contextCompactThreshold)

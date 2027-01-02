@@ -4608,7 +4608,7 @@ export type WorkerToDaemonBase =
   | { type: 'stop_active_turn_result'; requestId: string; turnId?: string; outcome: 'sent' | 'not_ready' | 'no_active_turn' | 'unknown' }
   /** In-turn controls negotiated by the live Remote Runner provider. */
   | { type: 'active_turn_controls'; steer: boolean; interrupt: boolean }
-  | { type: 'queued_turn_cancel_result'; requestId: string; turnId: string; status: 'queued_removed' | 'restart_required' | 'not_found' }
+  | { type: 'queued_turn_cancel_result'; requestId: string; turnId: string; status: 'queued_removed' | 'restart_required' | 'not_found' | 'merged_turn' }
   /** A normal success acknowledgement for one app-server accepted steer.
    * `appTurnId` is diagnostic/protocol identity; `turnId` is the immutable
    * botmux/Lark reply route. This must never enter the attention path. */

@@ -1994,6 +1994,8 @@ interface ResolvedDashboardSettings {
   noVisibleOutputHint: boolean;
   /** Experimental cross-principal turn isolation (XPI). Default OFF. */
   crossPrincipalInterruption: boolean;
+  /** Experimental recall-triggered session actions (queued cancel / rewind). Default OFF. */
+  recallSessionAction: boolean;
   /** Schedule delegation switches and host bot grants. Private for anonymous
    *  read-only viewers. */
   scheduleBotGrants: {
@@ -2846,6 +2848,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     },
     noVisibleOutputHint: dashboard.noVisibleOutputHint === true, // default OFF; opt-in anti-resend guidance
     crossPrincipalInterruption: dashboard.crossPrincipalInterruption === true, // default OFF; opt-in cross-principal isolation
+    recallSessionAction: dashboard.recallSessionAction === true, // default OFF; opt-in recall-triggered session actions
     scheduleBotGrants: {
       createEnabled: global.scheduleDelegation?.createEnabled === true, // default OFF
       selfManageEnabled: global.scheduleDelegation?.selfManageEnabled === true, // default OFF

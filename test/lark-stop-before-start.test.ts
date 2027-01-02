@@ -1351,7 +1351,7 @@ describe('Feishu stop-before-start during pre-worker preparation', () => {
     expect(deps3.activeSessions.has(sessionKey(ROOT_ID, APP_ID))).toBe(false);
   });
 
-  it('rolls back cleanly if sessionStore.updateSession throws during cancellation (half-write adversarial probe)', async () => {
+  it('stays fail-closed if sessionStore.updateSession throws during cancellation (half-write adversarial probe)', async () => {
     const ds = makePendingDs({
       pendingTurnId: 'om_turn_rollback',
       repoCardMessageId: 'om_repo_card_rb',
@@ -1400,14 +1400,16 @@ describe('Feishu stop-before-start during pre-worker preparation', () => {
       { suppressConfirmReply: true },
     );
 
-    // Commit aborted fail-closed: did NOT withdraw repo card, did NOT mark card cancelled,
-    // and rolled back BOTH session fields and uncommitted pendingOpeningStop!
+    // Commit aborted fail-closed: did NOT withdraw repo card or mark the card
+    // cancelled, while keeping the tombstone and stop marker so the opening
+    // cannot fork and the durable write can be retried.
     expect(commitRes).toBe(false);
-    expect(ds.pendingPrompt).toBe('fix failing build');
+    expect(ds.pendingPrompt).toBeUndefined();
     expect(ds.pendingRepo).toBe(true);
-    expect(ds.pendingOpeningStop).toBeUndefined();
+    expect(ds.pendingOpeningStop).toMatchObject({ turnId: 'om_turn_rollback', committed: false });
     expect(ds.repoCardMessageId).toBe('om_repo_card_rb');
-    expect(ds.session.cancelledActivationTurnIds).toBeUndefined();
+    expect(ds.session.cancelledActivationTurnIds).toContain('om_turn_rollback');
+    expect(ds.activationCancellationPending).toBe(true);
     expect(client.deleteMessage).not.toHaveBeenCalled();
     expect(store.read({
       larkAppId: APP_ID,

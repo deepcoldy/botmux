@@ -56,7 +56,7 @@ import { groupTaskForwardIds, groupTaskPlaceholder, groupTaskPrompt, groupTaskPr
 import { sessionPromptInjection, supportsZeroPromptInjectionForBot, assertCodexAppAdoptPromptInjection, CodexAppAdoptZeroInjectionError, type PromptInjection } from './prompt-injection.js';
 import { plannedOpeningBackendType } from './opening-backend.js';
 import { prepareHookEnvelopeForReplay } from './prompt-hook-replay.js';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { join, resolve, basename } from 'node:path';
@@ -93,11 +93,12 @@ import { scanMultipleProjects } from '../services/project-scanner.js';
 import { createRepoWorktree, isValidBranchName, pushWorktreeBranch, isLinkedWorktree, mainWorktreeFor, removeRepoWorktree, withWorktreeTargetLock, worktreeRootFor, worktreeSafetyStatus } from '../services/git-worktree.js';
 import { worktreeSlugFromContextAI } from '../services/worktree-slug-ai.js';
 import { attachedHostDiagnosticPaths, attachedWorktreePaths, scrubWorktreeCardForAudience, scrubWorktreeNoticeText, worktreeNoticeRedacted } from '../services/worktree-notice-privacy.js';
-import { getSessionPersistentBackendType, isRemoteBackendSession, killOwnedPersistentBackendTarget, killPersistentBackendTarget, persistentBackendTargetForSession, probePersistentBackendTargetAfterKill, resolvePairedSpawnBackendType } from './persistent-backend.js';
+import { isRemoteBackendSession, resolvePairedSpawnBackendType } from './persistent-backend.js';
 import { isRemoteCliId } from './remote-cli-ids.js';
 import { buildRepoSelectCard, buildAdoptSelectCard, buildCodexAppThreadSelectCard, buildAntigravitySharedConvSelectCard, buildSlashListCard, getCliDisplayName, buildConfigCard, buildForkPanelCard, buildAdoptBlockedCard } from '../im/lark/card-builder.js';
 import { TABLE_AUTO_ROW_STYLE } from '../im/lark/table-style.js';
 import { buildDismissConfirmCard, buildDismissReceiptCard } from '../im/lark/dismiss-card.js';
+import { buildRewindConfirmCard } from '../im/lark/rewind-confirm-card.js';
 import { handleDashboardCommand } from './dashboard-command/index.js';
 import { handleProjectGroupRoles } from './dashboard-command/groups.js';
 import { handleGroupSessionsCommand } from './group-sessions-command.js';
@@ -259,11 +260,15 @@ import { markProjectImportPending, noteProjectAssociationChanged } from './proje
 import { requestAgentSessionRename, resolveAgentSessionAutoRename } from './session-rename.js';
 import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership, restartBlockedMessage, sessionMutationBlockedMessage } from './session-mutation-guard.js';
 import { SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation, runDetachedBotTurnAdmission, withBotTurnAdmission } from './bot-turn-mutation-gate.js';
-import { REWIND_CHECKPOINT_LIMIT, findCheckpoint, scanClaudeTranscriptCheckpoints, waitForTranscriptQuiet, withOpenTranscript, type RewindCheckpoint, type RewindResult } from './context-rewind.js';
-import { REWIND_BACKUP_RETENTION, pruneRewindBackupsBeside, registerRewindBackup, rewindBackupDirForSession } from './rewind-backup-retention.js';
-import { trackProcessExited, waitAllWithin } from './producer-quiescence.js';
-import { clearBridgeTurnJournal } from '../services/bridge-turn-journal.js';
-import { resolveSessionTranscriptPath } from '../services/transcript-resolver.js';
+import { REWIND_CHECKPOINT_LIMIT, findCheckpoint, scanClaudeTranscriptCheckpoints } from './context-rewind.js';
+import { REWIND_BACKUP_RETENTION, pruneRewindBackupsBeside } from './rewind-backup-retention.js';
+import { executeClaudeRewind, resolveClaudeRewindTranscript } from './session-rewind.js';
+import {
+  clearPendingRewindPreview,
+  getPendingRewindPreview,
+  setPendingRewindPreview,
+} from './rewind-confirm.js';
+export { resetPendingRewindPreviewsForTest } from './rewind-confirm.js';
 import { coordinationModeIsPrimary } from '../services/durable-coordination-runtime.js';
 import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
 export { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
@@ -2873,15 +2878,7 @@ function latestClosedSessionAt(anchor: string): import('../types.js').Session | 
     .sort((a, b) => Date.parse(b.closedAt ?? b.createdAt) - Date.parse(a.closedAt ?? a.createdAt))[0];
 }
 
-/** `/rewind <n>` 预览过的目标（按 botmux sessionId）。确认是另一条命令：没有这份
- *  记录时，`/rewind <n> confirm` 会按「此刻」的第 n 轮执行——预览后新来一轮就会多删
- *  一轮。确认时要求序号与目标身份（uuid）都与预览一致，否则重新预览。 */
-const pendingRewindPreviews = new Map<string, { index: number; target: RewindCheckpoint }>();
-
-/** Test isolation hook. */
-export function resetPendingRewindPreviewsForTest(): void {
-  pendingRewindPreviews.clear();
-}
+// pending preview 状态在 rewind-confirm.ts，与确认卡共享（见该模块的说明）。
 
 // A topic reset replaces a Botmux session, not just the ACP process. Check again
 // inside the anchor lock after building the old session's recovery card.
@@ -6894,28 +6891,9 @@ export async function handleCommand(
           await sessionReply(rootId, t('cmd.rewind.busy', undefined, loc));
           break;
         }
-        // The canonical resolver follows the frozen config profile and the sandbox
-        // BOT_HOME redirect — the paths the CLI actually wrote.
-        const rewindTranscript = ds.session.cliSessionId
-          ? resolveSessionTranscriptPath({
-              cliId: 'claude-code',
-              sessionId: ds.session.sessionId,
-              cliSessionId: ds.session.cliSessionId,
-              cwd: getSessionWorkingDir(ds),
-              larkAppId: ds.larkAppId,
-              fresh: true,
-            })
-          : null;
-        const rewindJsonl = rewindTranscript?.path ?? null;
-        // Every read and the cut re-check the file they open against the tree
-        // the CLI can write to; the resolver's own check is from before. The
-        // backup of such a transcript goes to a daemon-owned directory.
-        const rewindScope = rewindTranscript?.writableTreeRoot
-          ? {
-              writableTreeRoot: rewindTranscript.writableTreeRoot,
-              backupDir: rewindBackupDirForSession(config.session.dataDir, ds.session.sessionId),
-            }
-          : {};
+        const rewindTranscript = resolveClaudeRewindTranscript(ds, config.session.dataDir);
+        const rewindJsonl = rewindTranscript?.jsonl ?? null;
+        const rewindScope = rewindTranscript?.scope ?? {};
         if (!rewindJsonl) {
           await sessionReply(rootId, t('cmd.rewind.no_transcript', undefined, loc));
           break;
@@ -6974,176 +6952,55 @@ export async function handleCommand(
             break;
           }
           const rewindSessionKey = ds.session.sessionId;
-          const pendingPreview = pendingRewindPreviews.get(rewindSessionKey);
+          const pendingPreview = getPendingRewindPreview(rewindSessionKey);
           if (rewindMatch[2] && pendingPreview && (
             pendingPreview.index !== rewindIndex
             || !findCheckpoint([rewindTarget], pendingPreview.target)
           )) {
-            pendingRewindPreviews.delete(rewindSessionKey);
+            clearPendingRewindPreview(rewindSessionKey);
             await sessionReply(rootId, t('cmd.rewind.moved', undefined, loc));
             break;
           }
           if (!rewindMatch[2] || !pendingPreview) {
             // Confirm without a matching preview falls back to a preview: the user
             // must see exactly what will be removed before anything is cut.
-            pendingRewindPreviews.set(rewindSessionKey, { index: rewindIndex, target: rewindTarget });
-            await sessionReply(rootId, t('cmd.rewind.confirm_prompt', {
+            setPendingRewindPreview(rewindSessionKey, { index: rewindIndex, target: rewindTarget });
+            const confirmPreview = rewindTarget.preview || t('cmd.rewind.no_text', undefined, loc);
+            const confirmCard = buildRewindConfirmCard({
+              rootId,
+              sessionId: rewindSessionKey,
+              kind: 'manual',
               index: rewindIndex,
               turns: rewindIndex,
               // From the scan's own descriptor: never a second read by path.
               bytes: rewindTarget.removedBytes,
-              preview: rewindTarget.preview || t('cmd.rewind.no_text', undefined, loc),
-            }, loc));
+              preview: confirmPreview,
+              invokerOpenId: message.senderId,
+              targetUuid: rewindTarget.uuid,
+              targetOffset: rewindTarget.offset,
+              phase: 'pending',
+            }, loc);
+            try {
+              await sessionReply(rootId, confirmCard, 'interactive');
+            } catch (cardErr) {
+              logger.warn(`[${logTag}] /rewind confirm card failed, falling back to text: ${cardErr instanceof Error ? cardErr.message : String(cardErr)}`);
+              await sessionReply(rootId, t('cmd.rewind.confirm_prompt', {
+                index: rewindIndex,
+                turns: rewindIndex,
+                bytes: rewindTarget.removedBytes,
+                preview: confirmPreview,
+              }, loc));
+            }
             break;
           }
-          pendingRewindPreviews.delete(rewindSessionKey);
-          const rewindOutcome = await withBotTurnMutation(ds.larkAppId, async () => {
-            const asError = (err: unknown, prefix?: string) => ({
-              ok: false as const,
-              code: 'error' as const,
-              error: `${prefix ? `${prefix}: ` : ''}${err instanceof Error ? err.message : String(err)}`,
-            });
-            const current = [...activeSessions.values()].find(
-              candidate => candidate.session.sessionId === rewindSessionKey
-                && candidate.session.status === 'active',
-            );
-            if (!current) return { ok: false as const, code: 'gone' as const };
-            if (hasProtectedSessionMutationOwnership(current) || isSessionTransferring(current)) {
-              return { ok: false as const, code: 'busy' as const };
-            }
-            const st = current.lastScreenStatus;
-            if (current.worker && !current.worker.killed && st !== 'idle' && st !== 'limited') {
-              return { ok: false as const, code: 'busy' as const };
-            }
-            try {
-              // Stop the CLI first so it cannot append to the transcript we are about to cut.
-              const stoppingWorker = current.worker;
-              const suspended = suspendWorker(current, 'context_rewind');
-              // suspendWorker only covers tmux-family backends; on pty (or when it
-              // refuses) killWorker is the ONLY path that stops the CLI. It must
-              // not be skipped — a live CLI keeps appending to the file we cut.
-              if (!suspended) killWorker(current);
-              // suspend/kill only send IPC. The worker tears the CLI down (tmux
-              // destroySession / pty kill) before it exits, so wait for the worker
-              // process itself (SIGKILL backstop is 7s), then for the file to settle.
-              const exited = stoppingWorker ? trackProcessExited(stoppingWorker) : { alreadyExited: true };
-              if (!exited.alreadyExited && exited.done
-                && !await waitAllWithin([exited.done], Date.now() + 15_000)) {
-                return { ok: false as const, code: 'error' as const, error: 'worker did not exit' };
-              }
-              // Process exit is not proof the persistent backing (tmux/herdr/
-              // zellij/zmx pane) is gone: a workerless session's orphan kill is
-              // best-effort and a SIGKILL-backstopped worker can leave the pane
-              // alive. An idle surviving CLI never grows the file, so the quiet
-              // wait cannot detect it; truncating anyway would let the next cold
-              // spawn RE-ATTACH that CLI (still holding the full old context) and
-              // keep appending to the cut file. Kill once more idempotently and
-              // require a confirmed-missing backing — fail CLOSED here, unlike
-              // /restart which deliberately fails open on an indeterminate pane.
-              const backingType = getSessionPersistentBackendType(current);
-              if (backingType) {
-                const backingTarget = persistentBackendTargetForSession(current);
-                if (backingTarget) {
-                  try {
-                    if (backingTarget.backendType === 'tmux' && current.session.nativeStatusRelayWitness) {
-                      killOwnedPersistentBackendTarget(backingTarget, current.session);
-                    } else {
-                      killPersistentBackendTarget(backingTarget, current.session.sessionId);
-                      const probe = probePersistentBackendTargetAfterKill(backingTarget);
-                      if (probe !== 'missing') {
-                        return { ok: false as const, code: 'error' as const, error: `backing ${backingType} session still present after stop (${probe}); refusing to rewind` };
-                      }
-                    }
-                  } catch (err) {
-                    return asError(err, 'could not verify backing session is stopped');
-                  }
-                }
-              }
-              // Inside the try: if the file vanished after the CLI was stopped,
-              // this must surface as a failure reply, not escape to the
-              // log-only top-level catch while the session is already cold.
-              if (!await waitForTranscriptQuiet(rewindJsonl)) {
-                return { ok: false as const, code: 'error' as const, error: 'transcript is still being written' };
-              }
-              // The re-scan and the cut go through ONE open descriptor: the
-              // offset is cut on exactly the file it was read from, never on
-              // whatever the path names by the time of the cut.
-              const cut = withOpenTranscript(rewindJsonl, {
-                ...rewindScope,
-                onBackupWritten: path => registerRewindBackup(path, config.session.dataDir, note => logger.warn(`[${logTag}] ${note}`)),
-              }, transcript => {
-                // Re-resolve the target by identity: the file may have gained a turn
-                // between preview and confirm, which shifts every index.
-                const target = findCheckpoint(transcript.scan(50), pendingPreview.target);
-                // index must still match: a turn that landed after the preview would
-                // otherwise be removed silently along with the previewed ones.
-                if (!target || target.index !== pendingPreview.index || target.beforeCompaction || !target.resumable) {
-                  return { ok: false as const, code: 'moved' as const };
-                }
-                // Persist replay-state clearing BEFORE the cut: if this throws
-                // (sqlite busy, disk full), nothing has been truncated and the
-                // live session keeps its previous /retry state.
-                const savedReplay = {
-                  lastUserPrompt: current.session.lastUserPrompt,
-                  lastCliInput: current.session.lastCliInput,
-                  lastCliInputTurnId: current.session.lastCliInputTurnId,
-                  lastFailedTurn: current.session.lastFailedTurn,
-                };
-                const restoreReplay = () => {
-                  current.session.lastUserPrompt = savedReplay.lastUserPrompt;
-                  current.session.lastCliInput = savedReplay.lastCliInput;
-                  current.session.lastCliInputTurnId = savedReplay.lastCliInputTurnId;
-                  current.session.lastFailedTurn = savedReplay.lastFailedTurn;
-                };
-                current.session.lastUserPrompt = undefined;
-                current.session.lastCliInput = undefined;
-                current.session.lastCliInputTurnId = undefined;
-                current.session.lastFailedTurn = undefined;
-                try {
-                  sessionStore.updateSession(current.session);
-                } catch (err) {
-                  restoreReplay();
-                  return asError(err, 'could not persist rewind state');
-                }
-                try {
-                  if (rewindScope.backupDir) mkdirSync(rewindScope.backupDir, { recursive: true, mode: 0o700 });
-                  return { ok: true as const, result: transcript.cut(target.offset) };
-                } catch (err) {
-                  // Cut never happened — restore the replay fields so the failed
-                  // attempt leaves the session as it was.
-                  restoreReplay();
-                  try { sessionStore.updateSession(current.session); } catch { /* best effort */ }
-                  return asError(err);
-                }
-              });
-              if (!cut.ok) return cut;
-              const result: RewindResult = cut.result;
-              // The CLI will cold-resume from the truncated transcript under the SAME
-              // native session id, so group-context coverage still marks the dropped
-              // turn's background as delivered and it is not re-injected.
-              //
-              // Post-cut cleanup is best-effort. The rewind itself is durable
-              // (backup + truncate already landed): reporting "failed" here would
-              // invite a retry against the already-truncated file and hide the
-              // backup path. Interrupted-turn journal offsets point into the
-              // removed tail; if removal fails, surface it as a warning, not an
-              // error. The next worker's restore treats a stale/missing journal
-              // conservatively (skip + notice).
-              let cleanupError: string | undefined;
-              try {
-                clearBridgeTurnJournal(join(config.session.dataDir, 'turn-marks', `${current.session.sessionId}.json`));
-              } catch (err) {
-                cleanupError = err instanceof Error ? err.message : String(err);
-                logger.warn(`[${logTag}] /rewind truncation succeeded but interrupted-turn journal cleanup failed: ${cleanupError}`);
-              }
-              return {
-                ok: true as const,
-                ...result,
-                ...(cleanupError ? { cleanupError } : {}),
-              };
-            } catch (err) {
-              return asError(err);
-            }
+          clearPendingRewindPreview(rewindSessionKey);
+          const rewindOutcome = await executeClaudeRewind({
+            activeSessions,
+            sessionId: rewindSessionKey,
+            expected: { index: pendingPreview.index, target: pendingPreview.target },
+            transcript: { jsonl: rewindJsonl, scope: rewindScope },
+            dataDir: config.session.dataDir,
+            logTag,
           });
           if (!rewindOutcome.ok) {
             if (rewindOutcome.code === 'gone') await replyNoSession(replyHere, loc);
@@ -7152,8 +7009,9 @@ export async function handleCommand(
             else await sessionReply(rootId, t('cmd.rewind.failed', { error: rewindOutcome.error ?? 'unknown' }, loc));
             break;
           }
+          const rewindResult = rewindOutcome.result;
           logger.info(
-            `[${logTag}] /rewind rolled back to checkpoint ${rewindIndex}, removed ${rewindOutcome.removedBytes} bytes, backup ${rewindOutcome.backupPath}`,
+            `[${logTag}] /rewind rolled back to checkpoint ${rewindIndex}, removed ${rewindResult.removedBytes} bytes, backup ${rewindResult.backupPath}`,
           );
           // How long the backup stays (rewind-backup-retention.ts).
           const backupRetention = {
@@ -7163,15 +7021,15 @@ export async function handleCommand(
           const rewindDoneMessage = rewindOutcome.cleanupError
             ? t('cmd.rewind.done_cleanup_warn', {
               turns: rewindIndex,
-              bytes: rewindOutcome.removedBytes,
-              backup: rewindOutcome.backupPath,
+              bytes: rewindResult.removedBytes,
+              backup: rewindResult.backupPath,
               ...backupRetention,
               error: rewindOutcome.cleanupError,
             }, loc)
             : t('cmd.rewind.done', {
               turns: rewindIndex,
-              bytes: rewindOutcome.removedBytes,
-              backup: rewindOutcome.backupPath,
+              bytes: rewindResult.removedBytes,
+              backup: rewindResult.backupPath,
               ...backupRetention,
             }, loc);
           // The truncation + backup are already durable here, and this notice
@@ -7184,17 +7042,17 @@ export async function handleCommand(
           try {
             await sessionReply(rootId, rewindDoneMessage);
           } catch (sendErr) {
-            logger.warn(`[${logTag}] /rewind succeeded but the done reply failed: ${sendErr instanceof Error ? sendErr.message : String(sendErr)}; backup ${rewindOutcome.backupPath}`);
+            logger.warn(`[${logTag}] /rewind succeeded but the done reply failed: ${sendErr instanceof Error ? sendErr.message : String(sendErr)}; backup ${rewindResult.backupPath}`);
             try {
-              await sessionReply(rootId, t('cmd.rewind.done_plain', { backup: rewindOutcome.backupPath, ...backupRetention }, loc));
+              await sessionReply(rootId, t('cmd.rewind.done_plain', { backup: rewindResult.backupPath, ...backupRetention }, loc));
             } catch (fallbackErr) {
-              logger.warn(`[${logTag}] /rewind plain-text fallback reply also failed: ${fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)}; backup ${rewindOutcome.backupPath}`);
+              logger.warn(`[${logTag}] /rewind plain-text fallback reply also failed: ${fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)}; backup ${rewindResult.backupPath}`);
             }
           }
           // The rewind is settled and reported: prune the directory its backup
           // went to, this backup left alone (rewind-backup-retention.ts). Not
           // awaited — nothing waits on it.
-          void pruneRewindBackupsBeside(rewindOutcome.backupPath, {
+          void pruneRewindBackupsBeside(rewindResult.backupPath, {
             dataDir: config.session.dataDir,
             log: note => logger.info(`[${logTag}] ${note}`),
           });

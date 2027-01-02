@@ -312,6 +312,60 @@ describe('daemon restore for cancelled pre-worker pending-repo openings', () => 
     expect(dsBare.session.initialUserTurnPending).not.toBe(true);
   });
 
+  it('settles a tombstoned picker opening on restore before re-posting the picker card', async () => {
+    const projectsRoot = join(dir, 'projects-recalled');
+    const repoAlpha = join(projectsRoot, 'repo-alpha');
+    mkdirSync(repoAlpha, { recursive: true });
+    execFileSync('git', ['init', '-q', repoAlpha], { stdio: 'ignore' });
+    config.daemon.projectsDir = projectsRoot;
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'codex',
+      allowedUsers: [OWNER],
+      defaultWorkingDir: dir,
+      defaultWorkingDirAutoWorktree: false,
+      workingDirs: [projectsRoot],
+      replyCardMode: 'unified',
+    } as any);
+
+    const rootId = 'om_root_restore_tombstoned_picker';
+    const turnId = 'om_recalled_picker_m1';
+    const session = sessionStore.createSession(
+      CHAT_ID, rootId, 'recalled picker opening', dir, 'thread', APP_ID, 'group', OWNER, 'codex',
+    );
+    session.queued = true;
+    session.queuedPrompt = 'RECALLED OPENING';
+    session.pendingRepoSetup = {
+      mode: 'picker',
+      linkRefMode: 'disabled',
+      prompt: 'RECALLED OPENING',
+      turnId,
+      repoCardMessageId: 'om_old_recalled_picker_card',
+    };
+    session.cancelledActivationTurnIds = [turnId];
+    sessionStore.updateSession(session);
+
+    let spawnCount = 0;
+    workerPool.__testOnly_setWorkerSpawner(() => {
+      spawnCount += 1;
+      return makeFakeWorker();
+    });
+    const restoredMap = new Map<string, DaemonSession>();
+    await restoreActiveSessions(restoredMap);
+
+    const ds = restoredMap.get(sessionKey(rootId, APP_ID))!;
+    expect(ds.pendingRepo).toBe(false);
+    expect(ds.pendingPrompt).toBeUndefined();
+    expect(ds.session.pendingRepoSetup).toBeUndefined();
+    expect(ds.session.queued).toBe(false);
+    expect(ds.session.initialUserTurnPending).toBe(true);
+    expect(sessionStore.getSession(session.sessionId)?.cancelledActivationTurnIds).toContain(turnId);
+    expect(clientMocks.replyMessage).not.toHaveBeenCalled();
+    expect(clientMocks.sendMessage).not.toHaveBeenCalled();
+    expect(spawnCount).toBe(0);
+  });
+
   it('settles stale cancelled preparation cards when restoring a picker session with selectable projects', async () => {
     const projectsRoot = join(dir, 'projects-with-git');
     const repoAlpha = join(projectsRoot, 'repo-alpha');

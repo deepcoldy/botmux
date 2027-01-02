@@ -6,6 +6,7 @@ import {
   handoffQueuedDurableInputsOnBackendExit,
   inputForcesSerialTurn,
   mergeQueuedCliInput,
+  queuedInputContainsMergedSources,
   pendingInputMayFlush,
   pendingInputAllowsTypeAhead,
   resetPreservingPendingCliInputs,
@@ -45,6 +46,20 @@ describe('mergeQueuedCliInput', () => {
       content: 'first\n\nsecond', turnId: 't2', trustedCaller,
       structuredSourceTurnIds: ['t1', 't2'],
     }]);
+  });
+
+  it('detects a merged queued item by either its final or a coalesced source turn id', () => {
+    const trustedCaller = {
+      requestUserOpenId: 'ou_same', requestUserUnionId: 'on_same',
+      requestLarkAppId: 'app', senderType: 'user' as const,
+    };
+    const pending = [{ content: 'first', turnId: 't1', trustedCaller }];
+    mergeQueuedCliInput(pending, { content: 'second', turnId: 't2', trustedCaller });
+
+    expect(queuedInputContainsMergedSources(pending, 't1')).toBe(true);
+    expect(queuedInputContainsMergedSources(pending, 't2')).toBe(true);
+    expect(queuedInputContainsMergedSources([{ content: 'solo', turnId: 't3' }], 't3')).toBe(false);
+    expect(queuedInputContainsMergedSources([{ content: 'other', turnId: 't4' }], 't3')).toBe(false);
   });
 
   it('never merges queue items across trusted caller boundaries', () => {

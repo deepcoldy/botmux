@@ -321,6 +321,23 @@ export function antigravityPtyBoardTurnBlocksTypeAhead(
   return isDecisionBoardTurnId(candidateTurnId) || isDecisionBoardTurnId(context.activeTurnId);
 }
 
+/** True when a queued input containing `turnId` (as its final turn or one of
+ *  its coalesced source ids) also carries other unrecalled source turns. Such
+ *  an item cannot be removed for one message without dropping the others. */
+export function queuedInputContainsMergedSources(
+  pending: readonly PendingCliInput[],
+  turnId: string,
+): boolean {
+  return pending.some(item => {
+    if (item.turnId !== turnId && !item.structuredSourceTurnIds?.includes(turnId)) return false;
+    const ids = new Set([
+      ...(item.structuredSourceTurnIds ?? []),
+      ...(item.turnId ? [item.turnId] : []),
+    ]);
+    return ids.size > 1;
+  });
+}
+
 export function mergeQueuedCliInput(
   pending: PendingCliInput[],
   next: PendingCliInput,

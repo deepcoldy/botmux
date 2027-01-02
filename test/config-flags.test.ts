@@ -192,6 +192,23 @@ describe('persisted global dashboard config toggles', () => {
     });
   });
 
+  describe('recallSessionAction (default OFF)', () => {
+    it('is disabled by default and tracks live enable/disable changes', () => {
+      expect(config.recallSessionAction).toBe(false);
+      mergeDashboardConfig({ recallSessionAction: true });
+      expect(config.recallSessionAction).toBe(true);
+      expect(readGlobalConfig().dashboard?.recallSessionAction).toBe(true);
+      mergeDashboardConfig({ recallSessionAction: false });
+      expect(config.recallSessionAction).toBe(false);
+    });
+
+    it.each([{}, { recallSessionAction: 'true' }])('defaults OFF for an absent or invalid saved value: %j', (dashboard) => {
+      writeFileSync(globalConfigPath(), JSON.stringify({ dashboard }));
+      expect(config.recallSessionAction).toBe(false);
+      expect(readGlobalConfig().dashboard?.recallSessionAction).toBeUndefined();
+    });
+  });
+
   describe('reapOrphanTmuxServers (default OFF)', () => {
     it('is disabled by default and tracks live enable/disable changes', () => {
       expect(config.reapOrphanTmuxServers).toBe(false);

@@ -58,6 +58,7 @@ function makeDeps(overrides: Partial<SettingsWriteApplierDeps> = {}): SettingsWr
     cardBrandLabel: true,
     codexRpcInput: false,
     autoUpgradeCodexSessions: true,
+    recallSessionAction: false,
     reapOrphanTmuxServers: false,
     codexNotifier: {
       enabled: false,
@@ -405,6 +406,13 @@ describe('applySettingsWrite happy paths', () => {
     const r = await applySettingsWrite({ autoUpgradeCodexSessions: enabled }, deps);
     expect(r.ok).toBe(true);
     expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ autoUpgradeCodexSessions: enabled });
+  });
+
+  it.each([false, true])('writes recallSessionAction=%s through the dashboard segment', async (enabled) => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ recallSessionAction: enabled }, deps);
+    expect(r.ok).toBe(true);
+    expect(deps.mergeDashboardConfig).toHaveBeenCalledWith({ recallSessionAction: enabled });
   });
 
   it.each([false, true])('writes reapOrphanTmuxServers=%s through the dashboard segment', async (enabled) => {
@@ -954,6 +962,13 @@ describe('applySettingsWrite — validation errors', () => {
     const deps = makeDeps();
     const r = await applySettingsWrite({ reapOrphanTmuxServers: value }, deps);
     expect(r).toEqual({ ok: false, error: 'invalid_reapOrphanTmuxServers' });
+    expect(deps.mergeDashboardConfig).not.toHaveBeenCalled();
+  });
+
+  it.each(['true', 1, null])('rejects invalid recallSessionAction=%s without writing settings', async (value) => {
+    const deps = makeDeps();
+    const r = await applySettingsWrite({ recallSessionAction: value }, deps);
+    expect(r).toEqual({ ok: false, error: 'invalid_recallSessionAction' });
     expect(deps.mergeDashboardConfig).not.toHaveBeenCalled();
   });
 

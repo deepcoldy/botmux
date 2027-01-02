@@ -42,7 +42,7 @@ import { paneReplyDeliveryFromProcessTree } from '../../src/services/pane-reply-
 import { codexAppResumeAppliesPinnedEffort } from '../../src/services/codex-reasoning-effort.js';
 import { createUsageLimitTracker } from '../../src/utils/usage-limit-tracker.js';
 import { REPLY_DELIVERY_ENV } from '../../src/services/send-completion-hint.js';
-import { antigravityPtyBoardTurnBlocksTypeAhead, automaticScheduledInputTask, coalesceAutomaticScheduledInputs, isHeldBotInput, isQueuedScheduleRun, visibleTurnInputAllowsTypeAhead, waitsForVisibleTurnOnly, promoteInteractiveInputPastQuotaSchedules, scheduledRecoveryInputTask } from '../../src/utils/pending-input-queue.js';
+import { antigravityPtyBoardTurnBlocksTypeAhead, automaticScheduledInputTask, coalesceAutomaticScheduledInputs, isHeldBotInput, isQueuedScheduleRun, visibleTurnInputAllowsTypeAhead, waitsForVisibleTurnOnly, promoteInteractiveInputPastQuotaSchedules, queuedInputContainsMergedSources, scheduledRecoveryInputTask } from '../../src/utils/pending-input-queue.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { isCriticalInterruptKey } from '../../src/adapters/backend/critical-control-key.js';
 import { revalidateRestoredTaskContinuation } from '../../src/core/task-continuation-caller.js';
@@ -928,6 +928,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // loadBotConfigs/readGlobalConfig from the fixture scope.
     if (key === 'createLiveOwnerSendSignatureProvider') return createLiveOwnerSendSignatureProvider;
   if (key === 'inputForcesSerialTurn') return inputForcesSerialTurn;
+    if (key === 'queuedInputContainsMergedSources') return queuedInputContainsMergedSources;
     if (key === 'antigravityPtyBoardTurnBlocksTypeAhead') return antigravityPtyBoardTurnBlocksTypeAhead;
     if (key === 'promptReadinessRevision') return scope.promptReadinessRevision ??= 0;
     if (key === 'traexCatalogEmptyNoticeTurns') return scope.traexCatalogEmptyNoticeTurns ??= new WeakMap();

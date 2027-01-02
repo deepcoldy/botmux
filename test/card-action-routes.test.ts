@@ -222,7 +222,7 @@ describe('敏感动作清单', () => {
     'cleanup_session_worktree', 'close', 'compact_session', 'disconnect', 'edit_failed_prompt', 'export_text', 'get_write_link', 'open_execution_details', 'open_local_cli', 'open_local_terminal',
     'pin_more_actions', 'purge_images_continue', 'quote_confirm', 'refresh_screenshot', 'reply_card_menu', 'reply_model_pick',
     'repo_manual_submit', 'repo_rebuild_worktree', 'repo_worktree_submit', 'restart', 'resume',
-    'retry_edited_prompt', 'retry_last_task', 'retry_turn', 'run_card_command', 'session_effort_apply', 'session_effort_pick', 'session_model_pick', 'session_model_unpin', 'session_rotate_cancel', 'session_rotate_confirm', 'set_claude_advisor', 'set_codex_app_follow_up_mode', 'set_reasoning_effort', 'skip_repo', 'stop_turn', 'takeover', 'term_action',
+    'retry_edited_prompt', 'retry_last_task', 'retry_turn', 'rewind_cancel', 'rewind_confirm', 'run_card_command', 'session_effort_apply', 'session_effort_pick', 'session_model_pick', 'session_model_unpin', 'session_rotate_cancel', 'session_rotate_confirm', 'set_claude_advisor', 'set_codex_app_follow_up_mode', 'set_reasoning_effort', 'skip_repo', 'stop_turn', 'takeover', 'term_action',
     'toggle_display', 'toggle_idle_compact', 'toggle_keys_panel', 'toggle_kimi_expiry_compact', 'toggle_stream', 'toggle_substitute', 'topic_start_submit', 'tui_keys', 'tui_text_input', 'wf_approve', 'wf_cancel', 'wf_reject',
     'worktree_toggle_mode',
   ];
@@ -250,6 +250,8 @@ describe('敏感动作清单', () => {
       ['open_local_cli', 'card.action.local_cli_no_permission'],
       ['open_local_terminal', 'card.action.local_terminal_no_permission'],
       ['pin_more_actions', 'card.action.more_panel_denied'],
+      ['rewind_cancel', 'card.rewind.no_permission'],
+      ['rewind_confirm', 'card.rewind.no_permission'],
       ['session_rotate_cancel', 'card.session_rotate.no_permission'],
       ['session_rotate_confirm', 'card.session_rotate.no_permission'],
       ['set_codex_app_follow_up_mode', 'card.follow_up.no_permission'],

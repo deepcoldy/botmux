@@ -302,28 +302,6 @@ export function combinedGroupContextReadState(
   return { policy, generation: JSON.stringify(states.map(state => [state.policy, state.generation ?? null])) };
 }
 
-/**
- * Chat IDs whose group-context setting is enabled for this app.
- * The `/context-sharing` command is sessionless, so enablement can exist with
- * zero model sessions; startup reconciliation must use this record rather than
- * the session list. Legacy group-wide entries count for every app that has no
- * setting of its own, so callers still have to check group membership.
- */
-export function listEnabledGroupContextChatIds(appId: string, dataDir: string = config.session.dataDir): string[] {
-  try {
-    const path = groupContextSettingsStorePath(dataDir);
-    const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
-    const own = registry.botConfigs && Object.hasOwn(registry.botConfigs, appId) ? registry.botConfigs[appId]! : {};
-    return [...new Set([...Object.keys(registry.configs), ...Object.keys(own)])]
-      .filter(chatId => resolveStoredSettings(registry, appId, chatId).enabled);
-  } catch (error) {
-    logger.warn(
-      `[group-context-settings] failed to list enabled chats; skipping recall reconcile: ${error instanceof Error ? error.message : String(error)}`,
-    );
-    return [];
-  }
-}
-
 function validatePatch(patch: Partial<GroupContextSettings>): void {
   if (!isRecord(patch)) throw new Error('group context settings patch must be an object');
   const supported = new Set(['enabled', 'mode', 'allowHistoryLookup', 'maxContextChars', 'retentionDays', 'maxMessages']);
