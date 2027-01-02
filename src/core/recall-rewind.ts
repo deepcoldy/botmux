@@ -40,6 +40,8 @@ export interface RecallRewindDeps {
   sendRewindConfirmCard: (ds: DaemonSession, card: string) => Promise<unknown> | unknown;
   cancelQueuedTurn: (ds: DaemonSession, turnId: string) => Promise<QueuedWorkerTurnCancelStatus>;
   cancelDaemonQueuedTurn: (ds: DaemonSession, turnId: string) => Promise<boolean>;
+  /** Schedule a bounded background retry when worker cancellation outcome is unknown. */
+  retryQueuedCancel?: (ds: DaemonSession, turnId: string) => void;
   /** Global experimental switch gating all recall-triggered session actions:
    *  queued-turn cancellation, completed-turn rewind and confirm cards. */
   isRecallActionEnabled: () => boolean;
@@ -54,6 +56,7 @@ export type RecallRewindResult =
   | { action: 'notified_merged'; sessionId: string; turnId: string; index: number; mergedOthers: number }
   | { action: 'notified_merged_queued'; sessionId: string; turnId: string; mergedOthers?: number }
   | { action: 'notified_busy'; sessionId: string; turnId: string }
+  | { action: 'notified_cancel_failed'; sessionId: string; turnId: string; reason: 'timeout' | 'delivery_failed' | 'persistence_pending' }
   | { action: 'notified_blocked'; sessionId: string; turnId: string; reason: 'compaction' | 'first_turn' | 'too_old' | 'moved' | 'failed' }
   | { action: 'rewound'; sessionId: string; turnId: string; removedBytes: number; backupPath: string };
 
@@ -226,6 +229,13 @@ async function notifyRecallConfirmation(
         others: mergedOtherCount,
         index: target.index,
       });
+    } else if (mergedOtherCount > 0) {
+      await notify(deps, ds, 'cmd.recall_rewind.merged_earlier_confirm', {
+        others: mergedOtherCount,
+        later: target.index - 1,
+        turns: target.index,
+        index: target.index,
+      });
     } else {
       await notify(deps, ds, 'cmd.recall_rewind.earlier_turns', {
         later: target.index - 1,
@@ -298,6 +308,21 @@ export async function handleRecalledMessageForRewind(
       logger.info(`[recall-rewind] cancelled queued turn ${turnId.substring(0, 12)} in session ${ds.session.sessionId.substring(0, 8)}`);
       return { action: 'queued_cancelled', sessionId: ds.session.sessionId, turnId };
     }
+    if (status === 'timeout' || status === 'delivery_failed') {
+      // Cancellation outcome is unknown: the worker may still hold the turn.
+      // Do not fall through to the no-anchor "ignored" path — clean up any
+      // daemon-owned copy, tell the user, and schedule a bounded retry.
+      let daemonCleaned = false;
+      try {
+        daemonCleaned = await deps.cancelDaemonQueuedTurn(ds, turnId);
+      } catch (err) {
+        logger.warn(`[recall-rewind] daemon cleanup after ${status} for turn ${turnId.substring(0, 12)} failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      deps.retryQueuedCancel?.(ds, turnId);
+      await notify(deps, ds, 'cmd.recall_rewind.queued_cancel_failed');
+      logger.warn(`[recall-rewind] queued cancel for turn ${turnId.substring(0, 12)} returned ${status}${daemonCleaned ? '; daemon cleanup applied' : ''}; retry scheduled`);
+      return { action: 'notified_cancel_failed', sessionId: ds.session.sessionId, turnId, reason: status };
+    }
     if (status === 'restart_required') submittedButUnanchored = true;
     if (status === 'no_worker' || status === 'not_found') {
       let cancelled = false;
@@ -309,6 +334,15 @@ export async function handleRecalledMessageForRewind(
       if (cancelled) {
         logger.info(`[recall-rewind] cancelled daemon-queued turn ${turnId.substring(0, 12)} in session ${ds.session.sessionId.substring(0, 8)}`);
         return { action: 'queued_cancelled', sessionId: ds.session.sessionId, turnId };
+      }
+      if (ds.activationCancellationPending === true) {
+        // The daemon-side cancellation is fail-closed in memory but its
+        // durable write failed; surface the failure instead of falling
+        // through to an "ignored" result and retry persistence.
+        deps.retryQueuedCancel?.(ds, turnId);
+        await notify(deps, ds, 'cmd.recall_rewind.queued_cancel_pending');
+        logger.warn(`[recall-rewind] daemon cancellation for turn ${turnId.substring(0, 12)} is pending durable persistence`);
+        return { action: 'notified_cancel_failed', sessionId: ds.session.sessionId, turnId, reason: 'persistence_pending' };
       }
     }
   }

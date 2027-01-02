@@ -129,9 +129,64 @@ describe('cancelDaemonQueuedTurnForRecall', () => {
 
     expect(cancelDaemonQueuedTurnForRecall(ds, 'om_head', runtime)).toBe(true);
     expect(ds.session.cancelledActivationTurnIds).toEqual(['om_head']);
+    expect(runtime.updateSession).toHaveBeenCalledTimes(1);
     expect(runtime.clearTombstonedActivationHeadForRelease).toHaveBeenCalledWith(ds);
-    expect(runtime.updateSession).not.toHaveBeenCalled();
     expect(runtime.promoteQueuedActivationTail).toHaveBeenCalledWith(ds);
+  });
+
+  it('persists the tombstone before pruning the tail or clearing the journal head', () => {
+    const tailDs = makeDs();
+    tailDs.session.queuedActivationTail = [
+      { id: 'a', order: 1, turnId: 'om_a', userPrompt: 'a', cliInput: {} as any },
+      { id: 'b', order: 2, turnId: 'om_b', userPrompt: 'b', cliInput: {} as any },
+    ];
+    const tailSnapshots: Array<{ tombstoned?: string[]; tail?: string[] }> = [];
+    const tailRuntime = makeRuntime({
+      updateSession: vi.fn((session: any) => {
+        tailSnapshots.push({
+          tombstoned: session.cancelledActivationTurnIds ? [...session.cancelledActivationTurnIds] : undefined,
+          tail: session.queuedActivationTail?.map((entry: any) => entry.turnId),
+        });
+      }),
+    });
+
+    expect(cancelDaemonQueuedTurnForRecall(tailDs, 'om_a', tailRuntime)).toBe(true);
+    expect(tailSnapshots).toEqual([
+      { tombstoned: ['om_a'], tail: ['om_a', 'om_b'] },
+      { tombstoned: ['om_a'], tail: ['om_b'] },
+    ]);
+
+    const journalDs = makeDs();
+    journalDs.session.queuedActivationPending = true;
+    journalDs.session.queuedActivationTurnId = 'om_head';
+    journalDs.session.queuedActivationInput = {} as any;
+    const events: string[] = [];
+    const journalRuntime = makeRuntime({
+      updateSession: vi.fn(() => { events.push('write-ahead'); }),
+      clearTombstonedActivationHeadForRelease: vi.fn(() => { events.push('cleanup'); return true; }),
+    });
+
+    expect(cancelDaemonQueuedTurnForRecall(journalDs, 'om_head', journalRuntime)).toBe(true);
+    expect(events).toEqual(['write-ahead', 'cleanup']);
+  });
+
+  it('keeps a failed cleanup write fail-closed after the write-ahead tombstone persisted', () => {
+    const ds = makeDs();
+    ds.session.queuedActivationPending = true;
+    ds.session.queuedActivationTurnId = 'om_head';
+    ds.session.queuedActivationInput = {} as any;
+    ds.session.queuedActivationTail = [
+      { id: 'n', order: 2, turnId: 'om_next', userPrompt: 'n', cliInput: {} as any },
+    ];
+    const runtime = makeRuntime({
+      clearTombstonedActivationHeadForRelease: vi.fn(() => false),
+    });
+
+    expect(cancelDaemonQueuedTurnForRecall(ds, 'om_head', runtime)).toBe(false);
+    expect(runtime.updateSession).toHaveBeenCalledTimes(1);
+    expect(ds.session.cancelledActivationTurnIds).toEqual(['om_head']);
+    expect(ds.session.queuedActivationTail?.map(entry => entry.turnId)).toEqual(['om_next']);
+    expect(ds.activationCancellationPending).toBe(true);
   });
 
   it('keeps the tombstone and pruned tail fail-closed when persisting cancellation fails', () => {

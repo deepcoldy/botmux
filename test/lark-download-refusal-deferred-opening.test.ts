@@ -594,7 +594,7 @@ describe('Scenario 2: pendingRepo / auto_worktree / queuedActivation restart, re
     expect(legacyDs.pendingAttachmentRefusals).toBeUndefined();
   });
 
-  it('cancellation commits and rolls back queuedAttachmentRefusals & clears buffered pendingAttachmentRefusals', () => {
+  it('cancellation fails closed on queuedAttachmentRefusals and clears them on retry', () => {
     const refusals: ResourceDownloadRefusal[] = [{ type: 'image', index: 1, reason: 'restricted', code: 234038 }];
     const ds = makePendingDs({ sessionId: 'sess-cancel', rootId: 'om_cancel', refusals });
     stagePendingRepoSetup(ds, { mode: 'picker', turnId: 'om_cancel' });
@@ -606,15 +606,21 @@ describe('Scenario 2: pendingRepo / auto_worktree / queuedActivation restart, re
       pendingAttachmentRefusals: refusals,
     } as DaemonSession)).toBe(true);
 
-    // Rollback on persistence failure
+    // Persistence failure keeps a fail-closed tombstone and clears the volatile
+    // buffers while retaining the stop marker for a retry.
     mocks.updateSession.mockImplementationOnce(() => {
       throw new Error('cancel write failed');
     });
-    expect(commitPendingOpeningCancellation(ds, { expectedTurnId: 'om_cancel' })).toEqual({ cancelled: false });
-    expect(ds.session.queuedAttachmentRefusals).toEqual(refusals);
-    expect(ds.session.pendingRepoSetup?.attachmentRefusals).toEqual(refusals);
+    expect(commitPendingOpeningCancellation(ds, { expectedTurnId: 'om_cancel' })).toEqual({
+      cancelled: false,
+    });
+    expect(ds.session.cancelledActivationTurnIds).toContain('om_cancel');
+    expect(ds.pendingOpeningStop).toMatchObject({ turnId: 'om_cancel', committed: false });
+    expect(ds.session.queuedAttachmentRefusals).toBeUndefined();
+    expect(ds.session.pendingRepoSetup).toBeUndefined();
+    expect(ds.pendingAttachmentRefusals).toBeUndefined();
 
-    // Successful cancellation clears both durable and volatile refusal fields
+    // Retrying completes the cancellation and leaves no refusal fields behind.
     const committed = commitPendingOpeningCancellation(ds, { expectedTurnId: 'om_cancel' });
     expect(committed).toEqual({ cancelled: true, turnId: 'om_cancel' });
     expect(ds.session.queuedAttachmentRefusals).toBeUndefined();

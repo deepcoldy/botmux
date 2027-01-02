@@ -117,11 +117,12 @@ import { executeScheduledTask } from '../src/core/session-manager.js';
 import { __testOnly_resetSessionTurnQueues } from '../src/core/session-turn-queue.js';
 import { triggerSessionTurn } from '../src/core/trigger-session.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
-import { commitInitialStartOpeningCancellation } from '../src/core/pending-opening-stop.js';
+import { commitInitialStartOpeningCancellation, settleCancelledPendingOpeningInCommit } from '../src/core/pending-opening-stop.js';
 import { handleRecalledMessageForRewind } from '../src/core/recall-rewind.js';
 import {
   handleQueuedActivationSubmittedAck,
   initWorkerPool,
+  promoteQueuedActivationTail,
   reserveQueuedActivationTailAdmission,
   setActiveSessionsRegistry,
 } from '../src/core/worker-pool.js';
@@ -586,6 +587,195 @@ describe('messages that arrive before a new session has forked its opening', () 
       expect(init?.turnId).toBe('om_m2');
       expect(init?.prompt).toContain('M2 late survivor');
       expect(ds.session.queuedActivationTail).toBeUndefined();
+    });
+
+    it('reports a pending opening cancellation from the recall path instead of ignoring it', async () => {
+      const ds = makeOpeningDs(false);
+      ds.session.replyTargets = { om_m1: { senderOpenId: OWNER, updatedAt: new Date().toISOString() } };
+      activeSessions.set(sessionKey(CHAT, APP), ds);
+      let durable: any;
+      mocks.updateSession.mockImplementation((session: any) => {
+        durable = structuredClone(session);
+        mocks.sessions.set(session.sessionId, session);
+      });
+      mocks.updateSession.mockImplementationOnce(() => { throw new Error('disk full'); });
+      const sendNotice = vi.fn(async () => {});
+
+      vi.useFakeTimers();
+      const result = await handleRecalledMessageForRewind(
+        { larkAppId: APP, chatId: CHAT, messageId: 'om_m1' },
+        {
+          activeSessions,
+          dataDir: mocks.dataDir,
+          canOperate: () => true,
+          sendNotice,
+          sendRewindConfirmCard: vi.fn(async () => {}),
+          cancelQueuedTurn: vi.fn(async () => 'no_worker' as const),
+          cancelDaemonQueuedTurn: async (target, turnId) =>
+            cancelDaemonQueuedTurnForRecallFromDaemon(target, turnId),
+          isRecallActionEnabled: () => true,
+          executeRewind: vi.fn(),
+        },
+      );
+      expect(result).toEqual({
+        action: 'notified_cancel_failed',
+        sessionId: ds.session.sessionId,
+        turnId: 'om_m1',
+        reason: 'persistence_pending',
+      });
+      expect(sendNotice).toHaveBeenCalledTimes(1);
+      expect(forkReservedInitialSession(ds, [])).toBe(false);
+      expect(mocks.spawnWorker).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(200);
+      vi.useRealTimers();
+      await vi.waitFor(() => {
+        expect(durable?.cancelledActivationTurnIds).toContain('om_m1');
+        expect(ds.activationCancellationPending).toBeUndefined();
+      });
+      expect(mocks.spawnWorker).not.toHaveBeenCalled();
+    });
+
+    it('upgrades and cold-forks a fresh-session survivor after a failed pinned opening cancellation retry', async () => {
+      const ds = makeOpeningDs(false);
+      activeSessions.set(sessionKey(CHAT, APP), ds);
+      await admitSurvivor(ds);
+      let durable: any;
+      mocks.updateSession.mockImplementation((session: any) => {
+        durable = structuredClone(session);
+        mocks.sessions.set(session.sessionId, session);
+      });
+      mocks.updateSession.mockImplementationOnce(() => { throw new Error('disk full'); });
+
+      vi.useFakeTimers();
+      expect(cancelDaemonQueuedTurnForRecallFromDaemon(ds, 'om_m1')).toBe(false);
+      expect(ds.cancelledInitialOpeningTurnId).toBe('om_m1');
+      await vi.advanceTimersByTimeAsync(1_000);
+      vi.useRealTimers();
+
+      await vi.waitFor(() => expect(mocks.spawnWorker).toHaveBeenCalledTimes(1));
+      const init = received.find(message => message.type === 'init');
+      expect(init?.turnId).toBe('om_m2');
+      expect(init?.prompt).toContain('M2 survivor');
+      expect(durable?.cancelledActivationTurnIds).toContain('om_m1');
+      expect(ds.activationCancellationPending).toBeUndefined();
+    });
+
+    it('preserves the pendingRepo gate and upgrades a fresh-session survivor on cancellation retry', async () => {
+      const session = {
+        sessionId: `sess-pending-retry-${++cancelledOpeningSeq}`,
+        chatId: CHAT,
+        rootMessageId: 'om_root',
+        title: 't',
+        status: 'active',
+        createdAt: new Date().toISOString(),
+        cliId: 'claude-code',
+        chatType: 'group',
+        scope: 'chat',
+        queued: true,
+        queuedPrompt: 'OPENING',
+        pendingRepoSetup: { mode: 'picker', prompt: 'OPENING', turnId: 'om_m1' },
+        queuedActivationTail: [{
+          id: 'tail-survivor',
+          order: 1,
+          turnId: 'om_m2',
+          userPrompt: 'SURVIVOR',
+          cliInput: { content: 'SURVIVOR', isFollowUp: true },
+        }],
+      };
+      mocks.sessions.set(session.sessionId, session);
+      const ds = {
+        session,
+        worker: null,
+        workerPort: null,
+        workerToken: null,
+        larkAppId: APP,
+        chatId: CHAT,
+        chatType: 'group',
+        scope: 'chat',
+        spawnedAt: Date.now(),
+        lastMessageAt: Date.now(),
+        hasHistory: false,
+        initialStartPending: false,
+        pendingRepo: true,
+        pendingPrompt: 'OPENING',
+        pendingTurnId: 'om_m1',
+      } as DaemonSession;
+      activeSessions.set(sessionKey(CHAT, APP), ds);
+      let durable: any;
+      mocks.updateSession.mockImplementation((row: any) => {
+        durable = structuredClone(row);
+        mocks.sessions.set(row.sessionId, row);
+      });
+      mocks.updateSession.mockImplementationOnce(() => { throw new Error('disk full'); });
+
+      vi.useFakeTimers();
+      expect(cancelDaemonQueuedTurnForRecallFromDaemon(ds, 'om_m1')).toBe(false);
+      expect(ds.activationCancellationPending).toBe(true);
+      await vi.advanceTimersByTimeAsync(200);
+      vi.useRealTimers();
+      await vi.waitFor(() => {
+        expect(ds.activationCancellationPending).toBeUndefined();
+        expect(durable?.cancelledActivationTurnIds).toContain('om_m1');
+      });
+      expect(ds.pendingRepo).toBe(true);
+      expect(ds.session.pendingRepoSetup).toMatchObject({
+        mode: 'picker',
+        prompt: '',
+        cancelledCardTurnId: 'om_m1',
+      });
+      expect(ds.session.queuedActivationTail?.map(entry => entry.turnId)).toEqual(['om_m2']);
+      expect(mocks.spawnWorker).not.toHaveBeenCalled();
+
+      const forkWorker = vi.fn(() => true);
+      const outcome = await settleCancelledPendingOpeningInCommit(ds, {
+        expectedTurnId: 'om_m1',
+        pinWorkingDir: vi.fn(),
+        ensureSessionWhiteboard: vi.fn(),
+        canPrepareTurn: () => true,
+        isStillCurrent: () => true,
+        isCodexApp: false,
+        promoteQueuedActivationTail: (target, opts) => promoteQueuedActivationTail(target, opts),
+        forkWorker,
+        markInitialUserTurnPending: vi.fn(),
+        publishAttentionPatch: vi.fn(),
+      });
+
+      expect(outcome).toEqual({ kind: 'promoted_tail', cancelledTurnId: 'om_m1', forkAccepted: true });
+      expect(forkWorker).toHaveBeenCalledTimes(1);
+      const input = forkWorker.mock.calls[0]?.[1] as any;
+      expect(input.isFollowUp).not.toBe(true);
+      expect(String(input.content)).toContain('SURVIVOR');
+      expect(ds.pendingRepo).toBe(false);
+      expect(ds.session.pendingRepoSetup).toBeUndefined();
+      expect(mocks.listChatBotMembers).toHaveBeenCalled();
+    });
+
+    it('blocks the fork when cancellation persistence fails and retries the durable tombstone', async () => {
+      const ds = makeOpeningDs(false);
+      activeSessions.set(sessionKey(CHAT, APP), ds);
+      let durable: any;
+      mocks.updateSession.mockImplementation((session: any) => {
+        durable = structuredClone(session);
+        mocks.sessions.set(session.sessionId, session);
+      });
+      mocks.updateSession.mockImplementationOnce(() => { throw new Error('disk full'); });
+
+      vi.useFakeTimers();
+      expect(cancelDaemonQueuedTurnForRecallFromDaemon(ds, 'om_m1')).toBe(false);
+      expect(ds.cancelledInitialOpeningTurnId).toBe('om_m1');
+      expect(ds.activationCancellationPending).toBe(true);
+      expect(ds.session.cancelledActivationTurnIds).toContain('om_m1');
+      expect(forkReservedInitialSession(ds, [])).toBe(false);
+      expect(mocks.spawnWorker).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(200);
+      vi.useRealTimers();
+      await vi.waitFor(() => {
+        expect(durable?.cancelledActivationTurnIds).toContain('om_m1');
+        expect(ds.activationCancellationPending).toBeUndefined();
+      });
+      expect(mocks.spawnWorker).not.toHaveBeenCalled();
     });
 
     it.each([false, true])('retries promotion after a transient store failure (raw=%s)', async raw => {

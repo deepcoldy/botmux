@@ -30257,7 +30257,8 @@ function recoverCancelledInitialOpeningSurvivor(ds: DaemonSession): void {
   if (ds.worker && !ds.worker.killed) return;
   const cancelled = new Set(ds.session.cancelledActivationTurnIds ?? []);
   const hasSurvivor = (ds.session.queuedActivationTail ?? []).some(entry => !cancelled.has(entry.turnId));
-  if (!hasSurvivor && !hasRecoverableActivationHead(ds.session)) return;
+  if (!hasSurvivor && !hasRecoverableActivationHead(ds.session)
+    && ds.activationCancellationPending !== true) return;
   const sessionId = ds.session.sessionId;
   if (cancelledOpeningSurvivorRecoveryInFlight.has(sessionId)) return;
   cancelledOpeningSurvivorRecoveryInFlight.add(sessionId);
@@ -30278,6 +30279,10 @@ function recoverCancelledInitialOpeningSurvivor(ds: DaemonSession): void {
         retry();
         return;
       }
+      const cancelledNow = new Set(ds.session.cancelledActivationTurnIds ?? []);
+      const hasSurvivorNow = (ds.session.queuedActivationTail ?? [])
+        .some(entry => !cancelledNow.has(entry.turnId));
+      if (!hasSurvivorNow && !hasRecoverableActivationHead(ds.session)) return;
       const head = nextPendingQueuedActivationHead(ds.session);
       if (head && shouldUpgradeTailHeadToOpening(ds, head)) {
         const upgraded = await upgradeRestoredQueuedActivationHeadToOpening(ds, head);
@@ -45469,6 +45474,46 @@ async function waitForManagedActivationCommit(index: number, appId: string): Pro
   }
 }
 
+const pendingOpeningCancellationRetryTimers = new Map<string, NodeJS.Timeout>();
+
+/** Retry a pendingRepo opening cancellation whose durable write failed. Must
+ *  not go through the generic activation-tail release retry: that promotes a
+ *  fresh-session survivor as a raw follow-up and drops the repo/confirmation
+ *  gate. Re-running the commit keeps `pendingRepoSetup`/`pendingRepo` intact
+ *  when a survivor tail remains, so the normal commit path upgrades and forks it. */
+function schedulePendingOpeningCancellationRetry(ds: DaemonSession): void {
+  const sessionId = ds.session.sessionId;
+  if (pendingOpeningCancellationRetryTimers.has(sessionId)) return;
+  const timer = setTimeout(() => {
+    pendingOpeningCancellationRetryTimers.delete(sessionId);
+    if (ds.session.status !== 'active') return;
+    void runSessionTurn(sessionId, async () => {
+      if (ds.session.status !== 'active') return;
+      if (ds.pendingOpeningStop && !ds.pendingOpeningStop.committed) {
+        const res = commitPendingOpeningCancellation(
+          ds,
+          ds.pendingOpeningStop.turnId ? { expectedTurnId: ds.pendingOpeningStop.turnId } : undefined,
+        );
+        if (!res.cancelled && ds.activationCancellationPending === true) {
+          schedulePendingOpeningCancellationRetry(ds);
+        }
+        return;
+      }
+      if (ds.activationCancellationPending && !retryCancelledActivationPersistence(ds)) {
+        schedulePendingOpeningCancellationRetry(ds);
+      }
+    }).catch(err => {
+      logger.warn(
+        `[${tag(ds)}] Pending opening cancellation retry failed: `
+        + `${err instanceof Error ? err.message : String(err)}`,
+      );
+      schedulePendingOpeningCancellationRetry(ds);
+    });
+  }, 100);
+  timer.unref?.();
+  pendingOpeningCancellationRetryTimers.set(sessionId, timer);
+}
+
 function cancelDaemonQueuedTurnForRecallFromDaemon(ds: DaemonSession, turnId: string): boolean {
   const cancelled = cancelDaemonQueuedTurnForRecall(ds, turnId, {
     updateSession: session => sessionStore.updateSession(session),
@@ -45479,12 +45524,64 @@ function cancelDaemonQueuedTurnForRecallFromDaemon(ds: DaemonSession, turnId: st
     pendingOpeningTurnId: target => pendingOpeningTurnId(target),
   });
   if (!cancelled && ds.activationCancellationPending === true) {
-    scheduleQueuedActivationTailReleaseRetry(ds);
+    if (ds.pendingOpeningStop && !ds.pendingOpeningStop.committed) {
+      schedulePendingOpeningCancellationRetry(ds);
+    } else if (ds.cancelledInitialOpeningTurnId) {
+      // Pinned initial opening: recover through the same survivor path as the
+      // fork helper so a fresh-session tail head is upgraded to a full opening
+      // before promotion/fork, and no survivor still retries the tombstone.
+      scheduleCancelledOpeningSurvivorRecovery(ds, 100);
+    } else {
+      scheduleQueuedActivationTailReleaseRetry(ds);
+    }
   }
   return cancelled;
 }
 
 export const __testOnly_cancelDaemonQueuedTurnForRecall = cancelDaemonQueuedTurnForRecallFromDaemon;
+
+const recallQueuedCancelRetryTimers = new Map<string, NodeJS.Timeout>();
+const RECALL_QUEUED_CANCEL_RETRY_MAX = 3;
+
+/** Bounded background retry for a worker queued-turn cancel whose outcome was
+ *  unknown (IPC timeout / delivery failure). Never treats "unknown" as done. */
+function scheduleRecallQueuedCancelRetry(ds: DaemonSession, turnId: string, attempt = 1): void {
+  const key = `${ds.session.sessionId}:${turnId}`;
+  if (recallQueuedCancelRetryTimers.has(key)) return;
+  const timer = setTimeout(() => {
+    recallQueuedCancelRetryTimers.delete(key);
+    if (ds.session.status !== 'active') return;
+    void (async () => {
+      let status: Awaited<ReturnType<typeof cancelQueuedWorkerTurn>>;
+      try {
+        status = await cancelQueuedWorkerTurn(ds, turnId);
+      } catch {
+        status = 'delivery_failed';
+      }
+      if (status === 'queued_removed') {
+        cancelDaemonQueuedTurnForRecallFromDaemon(ds, turnId);
+        logger.info(`[recall-rewind] background retry cancelled queued turn ${turnId.substring(0, 12)} in session ${ds.session.sessionId.substring(0, 8)}`);
+        return;
+      }
+      if (status === 'timeout' || status === 'delivery_failed') {
+        if (attempt < RECALL_QUEUED_CANCEL_RETRY_MAX) {
+          scheduleRecallQueuedCancelRetry(ds, turnId, attempt + 1);
+        } else {
+          logger.warn(`[recall-rewind] background queued cancel retry for turn ${turnId.substring(0, 12)} gave up after ${attempt} attempts (${status})`);
+        }
+        return;
+      }
+      if (status === 'no_worker' || status === 'not_found') {
+        cancelDaemonQueuedTurnForRecallFromDaemon(ds, turnId);
+      }
+      logger.info(`[recall-rewind] background queued cancel retry for turn ${turnId.substring(0, 12)} settled as ${status}`);
+    })().catch(err => {
+      logger.warn(`[recall-rewind] background queued cancel retry failed for turn ${turnId.substring(0, 12)}: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  }, Math.min(5_000, 500 * 2 ** (attempt - 1)));
+  timer.unref?.();
+  recallQueuedCancelRetryTimers.set(key, timer);
+}
 
 async function onMessageRecalledForSessionRewind(input: RecallRewindInput): Promise<void> {
   await handleRecalledMessageForRewind(input, {
@@ -45494,6 +45591,7 @@ async function onMessageRecalledForSessionRewind(input: RecallRewindInput): Prom
     sendNotice: (ds, text) => sessionReply(sessionAnchorId(ds), text, 'text', ds.larkAppId),
     sendRewindConfirmCard: (ds, card) => sessionReply(sessionAnchorId(ds), card, 'interactive', ds.larkAppId),
     cancelQueuedTurn: (ds, turnId) => cancelQueuedWorkerTurn(ds, turnId),
+    retryQueuedCancel: (ds, turnId) => scheduleRecallQueuedCancelRetry(ds, turnId),
     isRecallActionEnabled: () => config.recallSessionAction,
     cancelDaemonQueuedTurn: async (ds, turnId) => cancelDaemonQueuedTurnForRecallFromDaemon(ds, turnId),
   });

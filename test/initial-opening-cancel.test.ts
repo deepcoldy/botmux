@@ -43,8 +43,13 @@ vi.mock('../src/core/pending-repo-journal.js', () => ({
 
 import {
   commitInitialStartOpeningCancellation,
+  commitPendingOpeningCancellation,
   consumeCancelledInitialOpening,
+  isPendingOpeningCancelled,
+  settleCancelledPendingOpeningInCommit,
+  shouldSettleCancelledOpeningInCommit,
 } from '../src/core/pending-opening-stop.js';
+import { retryCancelledActivationPersistence } from '../src/core/deferred-schedule-settlement.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 function makeDs(overrides: Partial<DaemonSession> = {}): DaemonSession {
@@ -119,17 +124,124 @@ describe('pinned initial opening cancellation', () => {
     expect(mocks.updateSession).not.toHaveBeenCalled();
   });
 
-  it('restores state and leaves buffers intact when persisting the tombstone fails', () => {
+  it('fails closed with a fork-skip marker and retries the durable tombstone write', () => {
     mocks.updateSession.mockImplementationOnce(() => { throw new Error('disk full'); });
     const ds = makeDs();
 
-    expect(commitInitialStartOpeningCancellation(ds, { expectedTurnId: 'om_open' }).cancelled).toBe(false);
-    expect(ds.session.cancelledActivationTurnIds).toBeUndefined();
-    expect(ds.session.cancelledPreparationTurnIds).toBeUndefined();
-    expect(ds.pendingPrompt).toBe('hello');
-    expect(ds.pendingTurnId).toBe('om_open');
-    expect(ds.initialStartPending).toBe(true);
-    expect(ds.cancelledInitialOpeningTurnId).toBeUndefined();
+    expect(commitInitialStartOpeningCancellation(ds, { expectedTurnId: 'om_open' })).toEqual({
+      cancelled: false,
+    });
+    expect(ds.session.cancelledActivationTurnIds).toEqual(['om_open']);
+    expect(ds.session.cancelledPreparationTurnIds).toEqual(['om_open']);
+    expect(ds.cancelledInitialOpeningTurnId).toBe('om_open');
+    expect(ds.activationCancellationPending).toBe(true);
+    expect(isPendingOpeningCancelled(ds, 'om_open')).toBe(true);
+    // The fork helper still observes the marker and skips this opening.
+    expect(consumeCancelledInitialOpening(ds)).toBe('om_open');
+    expect(ds.pendingTurnId).toBeUndefined();
+
+    expect(retryCancelledActivationPersistence(ds)).toBe(true);
+    expect(ds.activationCancellationPending).toBeUndefined();
+    expect(mocks.updateSession).toHaveBeenCalledTimes(2);
+    expect(ds.session.cancelledActivationTurnIds).toEqual(['om_open']);
+  });
+
+  it('keeps the fork-skip marker when the cleanup write fails after the write-ahead tombstone', () => {
+    mocks.updateSession
+      .mockImplementationOnce(() => {})
+      .mockImplementationOnce(() => { throw new Error('disk full'); });
+    const ds = makeDs();
+
+    expect(commitInitialStartOpeningCancellation(ds, { expectedTurnId: 'om_open' })).toEqual({
+      cancelled: false,
+    });
+    expect(ds.session.cancelledActivationTurnIds).toEqual(['om_open']);
+    expect(ds.cancelledInitialOpeningTurnId).toBe('om_open');
+    expect(ds.pendingPrompt).toBeUndefined();
+    expect(ds.activationCancellationPending).toBe(true);
+    expect(consumeCancelledInitialOpening(ds)).toBe('om_open');
+  });
+
+  it('commits pendingRepo opening cancellation fail-closed and blocks the fork', () => {
+    mocks.updateSession.mockImplementationOnce(() => { throw new Error('disk full'); });
+    const ds = makeDs({
+      pendingRepo: true,
+      pendingPrompt: 'RECALLED OPENING',
+      pendingTurnId: 'om_open',
+      initialStartPending: false,
+    } as any);
+
+    expect(commitPendingOpeningCancellation(ds, { expectedTurnId: 'om_open' })).toEqual({
+      cancelled: false,
+    });
+    expect(ds.session.cancelledActivationTurnIds).toEqual(['om_open']);
+    expect(ds.activationCancellationPending).toBe(true);
+    expect(ds.pendingOpeningStop).toMatchObject({ turnId: 'om_open', committed: false });
+    expect(shouldSettleCancelledOpeningInCommit(ds, true, 'om_open')).toBe(true);
+    expect(isPendingOpeningCancelled(ds, 'om_open')).toBe(true);
+    expect(ds.pendingPrompt).toBeUndefined();
+    expect(ds.session.queuedPrompt).toBeUndefined();
+
+    expect(retryCancelledActivationPersistence(ds)).toBe(true);
+    expect(commitPendingOpeningCancellation(ds, { expectedTurnId: 'om_open' })).toEqual({
+      cancelled: true,
+      turnId: 'om_open',
+    });
+    expect(ds.pendingRepo).toBe(false);
+    expect(ds.session.cancelledActivationTurnIds).toEqual(['om_open']);
+    expect(isPendingOpeningCancelled(ds, 'om_open')).toBe(true);
+  });
+
+  it('aborts the pendingRepo commit without forking while cancellation persistence fails', async () => {
+    const ds = makeDs({
+      pendingRepo: true,
+      pendingPrompt: 'RECALLED OPENING',
+      pendingTurnId: 'om_open',
+      initialStartPending: false,
+    } as any);
+    mocks.updateSession.mockImplementation(() => { throw new Error('disk full'); });
+    try {
+      expect(commitPendingOpeningCancellation(ds, { expectedTurnId: 'om_open' }).cancelled).toBe(false);
+
+      const forkWorker = vi.fn(() => true);
+      const outcome = await settleCancelledPendingOpeningInCommit(ds, {
+        expectedTurnId: 'om_open',
+        pinWorkingDir: vi.fn(),
+        ensureSessionWhiteboard: vi.fn(),
+        canPrepareTurn: () => true,
+        isStillCurrent: () => true,
+        isCodexApp: false,
+        promoteQueuedActivationTail: vi.fn(() => true),
+        forkWorker,
+        markInitialUserTurnPending: vi.fn(),
+        publishAttentionPatch: vi.fn(),
+      });
+
+      expect(outcome).toEqual({ kind: 'aborted' });
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(ds.pendingPrompt).toBeUndefined();
+      expect(ds.pendingOpeningStop).toMatchObject({ turnId: 'om_open', committed: false });
+    } finally {
+      mocks.updateSession.mockImplementation(() => {});
+    }
+  });
+
+  it('keeps the fork blocked when pendingRepo opening cleanup write fails after write-ahead', () => {
+    mocks.updateSession
+      .mockImplementationOnce(() => {})
+      .mockImplementationOnce(() => { throw new Error('disk full'); });
+    const ds = makeDs({
+      pendingRepo: true,
+      pendingPrompt: 'RECALLED OPENING',
+      pendingTurnId: 'om_open',
+      initialStartPending: false,
+    } as any);
+
+    expect(commitPendingOpeningCancellation(ds, { expectedTurnId: 'om_open' }).cancelled).toBe(false);
+    expect(ds.session.cancelledActivationTurnIds).toEqual(['om_open']);
+    expect(ds.pendingOpeningStop).toMatchObject({ turnId: 'om_open', committed: false });
+    expect(ds.activationCancellationPending).toBe(true);
+    expect(shouldSettleCancelledOpeningInCommit(ds, true, 'om_open')).toBe(true);
   });
 
   it('keeps the initial-start gate held while a surviving follower remains queued', () => {

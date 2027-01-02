@@ -292,6 +292,29 @@ describe('recall → session rewind', () => {
     expect(String(deps.sendNotice.mock.calls[0]![1])).toContain('/rewind 2');
   });
 
+  it('keeps the merged warning when the earlier merged confirm card cannot be delivered', async () => {
+    const ds = makeDs();
+    transcriptPath = writeTranscript([
+      { text: 'first-turn', uuid: 'u-first' },
+      { text: 'merged-turn', uuid: 'u-merged' },
+      { text: 'latest-turn', uuid: 'u-last' },
+    ]);
+    addMergedRecordedTurn(ds, ['om_merged_a', 'om_merged_b'], 'om_merged_b', 'u-merged');
+    const deps = makeDeps(ds, {
+      sendRewindConfirmCard: vi.fn(async () => { throw new Error('card send failed'); }),
+    });
+
+    const result = await handleRecalledMessageForRewind(recall('om_merged_a'), deps);
+
+    expect(result).toMatchObject({ action: 'notified_earlier', index: 2 });
+    expect(deps.sendNotice).toHaveBeenCalledTimes(1);
+    const notice = String(deps.sendNotice.mock.calls[0]![1]);
+    expect(notice).toContain('/rewind 2');
+    expect(notice).toContain('合并');
+    expect(notice).toContain('未撤回');
+    expect(notice).toContain('之后还有 1 轮');
+  });
+
   it('cancels a queued turn instead of rewinding', async () => {
     const ds = makeDs();
     stageSessionTurnInbound(dataDir, SESSION_ID, 'om_queued', {
@@ -307,6 +330,65 @@ describe('recall → session rewind', () => {
     expect(deps.cancelDaemonQueuedTurn).toHaveBeenCalledWith(ds, 'om_queued');
     expect(deps.executeRewind).not.toHaveBeenCalled();
     expect(deps.sendNotice).not.toHaveBeenCalled();
+  });
+
+  it.each(['timeout', 'delivery_failed'] as const)(
+    'treats a worker queued-cancel %s as an explicit failure with cleanup and retry',
+    async status => {
+      const ds = makeDs();
+      stageSessionTurnInbound(dataDir, SESSION_ID, 'om_queued', {
+        via: 'lark', messageId: 'om_queued', text: 'queued', sender: { type: 'user', openId: OWNER },
+        placement: { kind: 'thread', rootMessageId: ROOT_ID },
+      });
+      ds.session.pendingFollowUpTurnIds = ['om_queued'];
+      const retryQueuedCancel = vi.fn();
+      const deps = makeDeps(ds, {
+        cancelQueuedTurn: vi.fn(async () => status),
+        cancelDaemonQueuedTurn: vi.fn(async () => true),
+        retryQueuedCancel,
+      });
+
+      const result = await handleRecalledMessageForRewind(recall('om_queued'), deps);
+
+      expect(result).toEqual({
+        action: 'notified_cancel_failed',
+        sessionId: SESSION_ID,
+        turnId: 'om_queued',
+        reason: status,
+      });
+      expect(deps.cancelDaemonQueuedTurn).toHaveBeenCalledWith(ds, 'om_queued');
+      expect(retryQueuedCancel).toHaveBeenCalledWith(ds, 'om_queued');
+      expect(deps.sendNotice).toHaveBeenCalledTimes(1);
+      expect(deps.executeRewind).not.toHaveBeenCalled();
+    },
+  );
+
+  it('reports a pending durable opening cancellation instead of ignoring it', async () => {
+    const ds = makeDs();
+    ds.activationCancellationPending = true;
+    stageSessionTurnInbound(dataDir, SESSION_ID, 'om_open', {
+      via: 'lark', messageId: 'om_open', text: 'opening', sender: { type: 'user', openId: OWNER },
+      placement: { kind: 'thread', rootMessageId: ROOT_ID },
+    });
+    ds.session.pendingFollowUpTurnIds = ['om_open'];
+    const retryQueuedCancel = vi.fn();
+    const deps = makeDeps(ds, {
+      cancelQueuedTurn: vi.fn(async () => 'no_worker' as const),
+      cancelDaemonQueuedTurn: vi.fn(async () => false),
+      retryQueuedCancel,
+    });
+
+    const result = await handleRecalledMessageForRewind(recall('om_open'), deps);
+
+    expect(result).toEqual({
+      action: 'notified_cancel_failed',
+      sessionId: SESSION_ID,
+      turnId: 'om_open',
+      reason: 'persistence_pending',
+    });
+    expect(retryQueuedCancel).toHaveBeenCalledWith(ds, 'om_open');
+    expect(deps.sendNotice).toHaveBeenCalledTimes(1);
+    expect(deps.executeRewind).not.toHaveBeenCalled();
   });
 
   it('falls back to daemon-owned queued cancellation when the worker has no queue', async () => {

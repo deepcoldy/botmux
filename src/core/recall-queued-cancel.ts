@@ -72,21 +72,8 @@ export function cancelDaemonQueuedTurnForRecall(
     ...new Set([...(ds.session.cancelledActivationTurnIds ?? []), turnId]),
   ];
   const retained = ds.session.queuedActivationTail?.filter(entry => entry.turnId !== turnId);
-  ds.session.cancelledActivationTurnIds = tombstoned;
-  ds.session.queuedActivationTail = retained && retained.length > 0 ? retained : undefined;
-  let persisted = false;
-  if (isJournalHead && ds.session.queuedActivationPending) {
-    persisted = runtime.clearTombstonedActivationHeadForRelease(ds);
-  } else {
-    try {
-      runtime.updateSession(ds.session);
-      persisted = true;
-    } catch {
-      persisted = false;
-    }
-  }
-  if (!persisted) {
-    // Fail closed: keep the tombstone and pruned tail in memory even when the
+  const applyFailClosedState = (): void => {
+    // Fail closed: keep the tombstone and pruned tail in memory even when a
     // store write failed (updateSession may have restored the durable row).
     // The release retry persists this state instead of restoring an executable turn.
     ds.session.cancelledActivationTurnIds = [...new Set([
@@ -96,15 +83,50 @@ export function cancelDaemonQueuedTurnForRecall(
     const retainedNow = ds.session.queuedActivationTail?.filter(entry => entry.turnId !== turnId);
     ds.session.queuedActivationTail = retainedNow && retainedNow.length > 0 ? retainedNow : undefined;
     ds.activationCancellationPending = true;
+  };
+
+  // Write-ahead: persist only the tombstone first. If the later tail/journal
+  // cleanup write fails or the daemon exits before retrying, recovery still
+  // sees this exact turn as cancelled and must not replay it.
+  ds.session.cancelledActivationTurnIds = tombstoned;
+  try {
+    runtime.updateSession(ds.session);
+  } catch {
+    applyFailClosedState();
     return false;
   }
-  if (isJournalHead && retained && retained.length > 0 && ds.worker && !ds.worker.killed) {
+
+  if (isJournalHead && ds.session.queuedActivationPending) {
+    ds.session.queuedActivationTail = retained && retained.length > 0 ? retained : undefined;
+    let persisted = false;
     try {
-      runtime.promoteQueuedActivationTail(ds);
+      persisted = runtime.clearTombstonedActivationHeadForRelease(ds);
     } catch {
-      // The next ready edge retries promotion; the cancelled turn is already
-      // tombstoned and cannot execute.
+      persisted = false;
     }
+    if (!persisted) {
+      applyFailClosedState();
+      return false;
+    }
+    ds.activationCancellationPending = undefined;
+    if (retained && retained.length > 0 && ds.worker && !ds.worker.killed) {
+      try {
+        runtime.promoteQueuedActivationTail(ds);
+      } catch {
+        // The next ready edge retries promotion; the cancelled turn is already
+        // tombstoned and cannot execute.
+      }
+    }
+    return true;
   }
+
+  ds.session.queuedActivationTail = retained && retained.length > 0 ? retained : undefined;
+  try {
+    runtime.updateSession(ds.session);
+  } catch {
+    applyFailClosedState();
+    return false;
+  }
+  ds.activationCancellationPending = undefined;
   return true;
 }

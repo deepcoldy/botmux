@@ -1167,12 +1167,15 @@ describe('daemon inbound routing for Feishu stop-before-start', () => {
     updateSpyA.mockRestore();
 
     expect(commitResA).toBe(false);
-    expect(dsA.pendingRepo).toBe(true);
-    expect(dsA.pendingPrompt).toBe('initial request');
-    expect(dsA.repoCardMessageId).toBe('om_repo_card_notail_a');
-    expect(dsA.session.pendingRepoSetup?.turnId).toBe('om_open_notail_a');
+    // The aborted commit leaves a fail-closed tombstone and stop marker; the
+    // waiting /stop then retries the durable cancellation and settles idle.
+    expect(dsA.pendingRepo).toBe(false);
+    expect(dsA.pendingPrompt).toBeUndefined();
+    expect(dsA.session.cancelledActivationTurnIds).toContain('om_open_notail_a');
+    expect(dsA.session.pendingRepoSetup).toBeUndefined();
+    expect(workerPoolMocks.forkWorker).not.toHaveBeenCalled();
     const repliesA = clientMocks.replyMessage.mock.calls.map(c => String(c[2] ?? ''));
-    expect(repliesA.some(text => text.includes(stoppedCopy))).toBe(false);
+    expect(repliesA.some(text => text.includes(stoppedCopy))).toBe(true);
 
     // Case B: Already-committed stop (during worktreeCreating) with no tail hits SQLITE_BUSY on final pin;
     // in-memory state rolls back to match disk and a subsequent retry cleanly settles idle.
@@ -1368,14 +1371,20 @@ describe('daemon inbound routing for Feishu stop-before-start', () => {
     }];
     sessionStore.updateSession(ds.session);
 
-    // Negative control: persistence failure rolls back without clearing pendingFollowUpInput.
+    // Persistence failure stays fail-closed: tombstone + stop marker survive
+    // and buffers are cleared while the retry remains possible.
     const updateSpy = vi.spyOn(sessionStore, 'updateSession').mockImplementationOnce(() => {
       throw new Error('SQLITE_BUSY');
     });
     expect(commitPendingOpeningCancellation(ds).cancelled).toBe(false);
     updateSpy.mockRestore();
-    expect(ds.pendingFollowUpInput?.userPrompt).toBe('stale raw follow-up');
-    expect(ds.session.cancelledPreparationTurnIds).toBeUndefined();
+    expect(ds.pendingRawInput).toBeUndefined();
+    expect(ds.pendingFollowUpInput).toBeUndefined();
+    expect(ds.session.cancelledActivationTurnIds).toContain('om_raw_open_m1');
+    expect(ds.session.cancelledPreparationTurnIds).toContain('om_raw_open_m1');
+    expect(ds.pendingOpeningStop).toMatchObject({ turnId: 'om_raw_open_m1', committed: false });
+    expect(ds.activationCancellationPending).toBe(true);
+    expect(ds.session.queuedActivationTail?.map(e => e.turnId)).toEqual(['om_after_raw_m2']);
     expect(sessionCloseBusyState(ds)?.queuedInput).toBe(true);
 
     // Successful cancellation atomically clears pendingRawInput AND pendingFollowUpInput

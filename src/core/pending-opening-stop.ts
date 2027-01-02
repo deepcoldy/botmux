@@ -403,9 +403,31 @@ function clearBufferedPendingOpeningFields(
 /**
  * Cancel a pre-worker pinned-working-dir opening (pendingRepo=false) before its
  * fork helper runs. Mirrors {@link commitPendingOpeningCancellation} for the
- * initialStartPending path: persist the turn tombstone, clear the buffered
- * opening, and leave a marker the fork helper consumes to skip spawning.
+ * initialStartPending path: persist the turn tombstone ahead of cleanup, clear
+ * the buffered opening, and leave a marker the fork helper consumes to skip
+ * spawning.
  */
+function applyInitialOpeningCancellationFailClosed(
+  ds: DaemonSession,
+  activeTurnId: string,
+  tombstoned: string[],
+): void {
+  ds.session.cancelledActivationTurnIds = [...new Set([
+    ...(ds.session.cancelledActivationTurnIds ?? []),
+    ...tombstoned,
+  ])];
+  recordCancelledPreparationTurn(ds.session, activeTurnId);
+  if (ds.session.pendingRepoSetup?.turnId === activeTurnId) ds.session.pendingRepoSetup = undefined;
+  clearBufferedPendingOpeningFields(ds, activeTurnId);
+  retireCancelledOpeningTurnArtifacts(ds, [activeTurnId]);
+  ds.initialStartPending = hasPendingQueuedActivationTail(ds.session)
+    || hasRecoverablePromotedActivation(ds.session);
+  // The fork-skip marker stays even when persistence fails: the fork helper
+  // must never deliver this recalled opening while the durable retry runs.
+  ds.cancelledInitialOpeningTurnId = activeTurnId;
+  ds.activationCancellationPending = true;
+}
+
 export function commitInitialStartOpeningCancellation(
   ds: DaemonSession,
   opts?: { expectedTurnId?: string },
@@ -425,28 +447,30 @@ export function commitInitialStartOpeningCancellation(
     || (ds.pendingFollowUps?.length ?? 0) > 0;
   if (!hasOpening) return { cancelled: false };
 
-  const priorCancelled = ds.session.cancelledActivationTurnIds
-    ? [...ds.session.cancelledActivationTurnIds]
-    : undefined;
-  const priorPreparation = ds.session.cancelledPreparationTurnIds
-    ? [...ds.session.cancelledPreparationTurnIds]
-    : undefined;
-  const priorSetup = ds.session.pendingRepoSetup;
-  ds.session.cancelledActivationTurnIds = [
+  const tombstoned = [
     ...new Set([...(ds.session.cancelledActivationTurnIds ?? []), activeTurnId]),
   ];
+  // Write-ahead: persist the tombstone while the opening buffers still
+  // describe this turn. A cleanup write failure can then retry without ever
+  // making the recalled opening executable again on restart.
+  ds.session.cancelledActivationTurnIds = tombstoned;
   recordCancelledPreparationTurn(ds.session, activeTurnId);
-  if (priorSetup?.turnId === activeTurnId) ds.session.pendingRepoSetup = undefined;
   try {
     sessionStore.updateSession(ds.session);
   } catch {
-    ds.session.cancelledActivationTurnIds = priorCancelled;
-    ds.session.cancelledPreparationTurnIds = priorPreparation;
-    ds.session.pendingRepoSetup = priorSetup;
+    applyInitialOpeningCancellationFailClosed(ds, activeTurnId, tombstoned);
     return { cancelled: false };
   }
 
+  if (ds.session.pendingRepoSetup?.turnId === activeTurnId) ds.session.pendingRepoSetup = undefined;
   clearBufferedPendingOpeningFields(ds, activeTurnId);
+  try {
+    sessionStore.updateSession(ds.session);
+  } catch {
+    applyInitialOpeningCancellationFailClosed(ds, activeTurnId, tombstoned);
+    return { cancelled: false };
+  }
+
   retireCancelledOpeningTurnArtifacts(ds, [activeTurnId]);
   // Keep the admission gate held while followers already admitted into the
   // durable tail or a promoted activation journal await survivor recovery;
@@ -454,6 +478,7 @@ export function commitInitialStartOpeningCancellation(
   ds.initialStartPending = hasPendingQueuedActivationTail(ds.session)
     || hasRecoverablePromotedActivation(ds.session);
   ds.cancelledInitialOpeningTurnId = activeTurnId;
+  ds.activationCancellationPending = undefined;
   return { cancelled: true, turnId: activeTurnId };
 }
 
@@ -471,6 +496,58 @@ export function consumeCancelledInitialOpening(ds: DaemonSession): string | unde
     || hasPendingQueuedActivationTail(ds.session)
     || hasRecoverablePromotedActivation(ds.session);
   return cancelled;
+}
+
+function applyPendingOpeningCancellationFailClosed(
+  ds: DaemonSession,
+  input: {
+    legacyCardTurnId?: string;
+    targetTurnId?: string;
+    setupMeta?: PendingRepoSetupMeta;
+    hasTail: boolean;
+    openingTurnIds: string[];
+  },
+): void {
+  recordCancelledPreparationTurn(ds.session, input.legacyCardTurnId);
+  if (input.targetTurnId) {
+    ds.session.cancelledActivationTurnIds = [
+      ...new Set([...(ds.session.cancelledActivationTurnIds ?? []), input.targetTurnId]),
+    ];
+    recordCancelledPreparationTurn(ds.session, input.targetTurnId);
+  }
+  const keepSetupForRecovery = input.hasTail
+    || (ds.worktreeCreating === true && (input.setupMeta?.mode === 'auto_worktree' || input.setupMeta?.requiresConfirmation === true))
+    || (ds.pendingRepoCommitInFlight === true && input.setupMeta?.requiresConfirmation === true);
+  ds.session.queuedPrompt = undefined;
+  ds.session.queuedCodexAppText = undefined;
+  ds.session.queuedCodexAppMessageContext = undefined;
+  ds.session.queuedAttachmentRefusals = undefined;
+  if (keepSetupForRecovery) {
+    ds.session.queued = true;
+    ds.session.pendingRepoSetup = input.setupMeta
+      ? {
+          ...input.setupMeta,
+          prompt: '',
+          ...(input.targetTurnId ? { cancelledCardTurnId: input.targetTurnId } : {}),
+        }
+      : undefined;
+    if (!input.hasTail) ds.session.initialUserTurnPending = true;
+  } else {
+    ds.session.queued = false;
+    ds.session.pendingRepoSetup = undefined;
+    ds.session.initialUserTurnPending = true;
+  }
+  clearBufferedPendingOpeningFields(ds, input.targetTurnId);
+  retireCancelledOpeningTurnArtifacts(ds, input.openingTurnIds);
+  // Keep the stop intent uncommitted so a retry re-runs the durable commit
+  // instead of clearing the fork guard after a failed write.
+  ds.pendingOpeningStop = {
+    ...(ds.pendingOpeningStop ?? {}),
+    turnId: input.targetTurnId,
+    committed: false,
+    ...(input.setupMeta ? { setupMeta: input.setupMeta } : {}),
+  };
+  ds.activationCancellationPending = true;
 }
 
 export function commitPendingOpeningCancellation(
@@ -496,40 +573,44 @@ export function commitPendingOpeningCancellation(
   const setupMeta = extractPendingRepoSetupMeta(ds.session.pendingRepoSetup)
     ?? ds.pendingOpeningStop?.setupMeta;
   const hasTail = hasPendingQueuedActivationTail(ds.session);
-
-  const priorSession = {
-    queued: ds.session.queued,
-    queuedPrompt: ds.session.queuedPrompt,
-    queuedCodexAppText: ds.session.queuedCodexAppText,
-    queuedCodexAppMessageContext: ds.session.queuedCodexAppMessageContext,
-    queuedAttachmentRefusals: ds.session.queuedAttachmentRefusals,
-    pendingRepoSetup: ds.session.pendingRepoSetup,
-    cancelledActivationTurnIds: ds.session.cancelledActivationTurnIds
-      ? [...ds.session.cancelledActivationTurnIds]
-      : undefined,
-    cancelledPreparationTurnIds: ds.session.cancelledPreparationTurnIds
-      ? [...ds.session.cancelledPreparationTurnIds]
-      : undefined,
-    initialUserTurnPending: ds.session.initialUserTurnPending,
+  const openingTurnIds = collectPendingOpeningTurnIds(ds, targetTurnId);
+  const applyTombstones = (): void => {
+    recordCancelledPreparationTurn(ds.session, legacyCardTurnId);
+    if (targetTurnId) {
+      ds.session.cancelledActivationTurnIds = [
+        ...new Set([...(ds.session.cancelledActivationTurnIds ?? []), targetTurnId]),
+      ];
+      recordCancelledPreparationTurn(ds.session, targetTurnId);
+    }
   };
 
-  recordCancelledPreparationTurn(ds.session, legacyCardTurnId);
-  if (targetTurnId) {
-    ds.session.cancelledActivationTurnIds = [
-      ...new Set([...(ds.session.cancelledActivationTurnIds ?? []), targetTurnId]),
-    ];
-    recordCancelledPreparationTurn(ds.session, targetTurnId);
+  // Write-ahead: make the tombstone durable before clearing the queued prompt
+  // or setup fields. If the cleanup write fails (or the daemon exits before
+  // retrying), recovery still filters this exact opening as cancelled.
+  applyTombstones();
+  try {
+    sessionStore.updateSession(ds.session);
+  } catch {
+    applyPendingOpeningCancellationFailClosed(ds, {
+      legacyCardTurnId,
+      targetTurnId,
+      setupMeta,
+      hasTail,
+      openingTurnIds,
+    });
+    return { cancelled: false };
   }
-  ds.session.queuedPrompt = undefined;
-  ds.session.queuedCodexAppText = undefined;
-  ds.session.queuedCodexAppMessageContext = undefined;
-  ds.session.queuedAttachmentRefusals = undefined;
+
   // Keep stripped auto_worktree metadata on disk while worktreeCreating is still
   // running (or whenever a legitimate tail remains) so a crash before worktree
   // completion cannot lose worktree/sandbox isolation or strand queued tail turns.
   const keepSetupForRecovery = hasTail
     || (ds.worktreeCreating === true && (setupMeta?.mode === 'auto_worktree' || setupMeta?.requiresConfirmation === true))
     || (ds.pendingRepoCommitInFlight === true && setupMeta?.requiresConfirmation === true);
+  ds.session.queuedPrompt = undefined;
+  ds.session.queuedCodexAppText = undefined;
+  ds.session.queuedCodexAppMessageContext = undefined;
+  ds.session.queuedAttachmentRefusals = undefined;
   if (keepSetupForRecovery) {
     ds.session.queued = true;
     ds.session.pendingRepoSetup = setupMeta
@@ -548,22 +629,16 @@ export function commitPendingOpeningCancellation(
     ds.session.initialUserTurnPending = true;
   }
 
-  const openingTurnIds = collectPendingOpeningTurnIds(ds, targetTurnId);
   try {
     sessionStore.updateSession(ds.session);
   } catch {
-    ds.session.queued = priorSession.queued;
-    ds.session.queuedPrompt = priorSession.queuedPrompt;
-    ds.session.queuedCodexAppText = priorSession.queuedCodexAppText;
-    ds.session.queuedCodexAppMessageContext = priorSession.queuedCodexAppMessageContext;
-    ds.session.queuedAttachmentRefusals = priorSession.queuedAttachmentRefusals;
-    ds.session.pendingRepoSetup = priorSession.pendingRepoSetup;
-    ds.session.cancelledActivationTurnIds = priorSession.cancelledActivationTurnIds;
-    ds.session.cancelledPreparationTurnIds = priorSession.cancelledPreparationTurnIds;
-    ds.session.initialUserTurnPending = priorSession.initialUserTurnPending;
-    if (ds.pendingOpeningStop && !ds.pendingOpeningStop.committed) {
-      ds.pendingOpeningStop = undefined;
-    }
+    applyPendingOpeningCancellationFailClosed(ds, {
+      legacyCardTurnId,
+      targetTurnId,
+      setupMeta,
+      hasTail,
+      openingTurnIds,
+    });
     return { cancelled: false };
   }
 
@@ -581,6 +656,7 @@ export function commitPendingOpeningCancellation(
     ds.initialStartPending = false;
     transferPendingOpeningStopReceipt(ds);
   }
+  ds.activationCancellationPending = undefined;
   return { cancelled: true, turnId: targetTurnId };
 }
 
@@ -1012,10 +1088,10 @@ export async function settleCancelledPendingOpeningInCommit(
 
   const hasTail = hasPendingQueuedActivationTail(ds.session);
 
-  // Path 2: No queued tail — atomically persist cancellation (if pending),
-  // workingDir pin, setup cleanup, and initialUserTurnPending in ONE store
-  // write. Any persistence error rolls back all in-memory fields without
-  // transferring a false committed stop receipt or wedging pendingRepo.
+  // Path 2: No queued tail — persist cancellation (if pending) with a
+  // write-ahead tombstone first, then commit workingDir pin, setup cleanup,
+  // and initialUserTurnPending. A failed cleanup write stays fail-closed with
+  // the tombstone, stop marker, and fork guard intact for a durable retry.
   if (!hasTail) {
     let targetTurnId = cancelledTurnId;
     if (needsCancel) {
@@ -1055,6 +1131,8 @@ export async function settleCancelledPendingOpeningInCommit(
       initialUserTurnPending: ds.session.initialUserTurnPending,
     };
 
+    const setupMeta = extractPendingRepoSetupMeta(ds.session.pendingRepoSetup)
+      ?? ds.pendingOpeningStop?.setupMeta;
     // Upgrade the pre-independent-journal nested key in the SAME write that
     // removes its setup owner, so two consecutive crashes cannot strand it.
     recordCancelledPreparationTurn(ds.session, restoredCardTurnId);
@@ -1063,6 +1141,22 @@ export async function settleCancelledPendingOpeningInCommit(
         ...new Set([...(ds.session.cancelledActivationTurnIds ?? []), targetTurnId]),
       ];
       recordCancelledPreparationTurn(ds.session, targetTurnId);
+    }
+    if (needsCancel) {
+      // Write-ahead: the tombstone must be durable before setup/buffers are
+      // cleared, or a restart between the two writes would revive the opening.
+      try {
+        sessionStore.updateSession(ds.session);
+      } catch {
+        applyPendingOpeningCancellationFailClosed(ds, {
+          legacyCardTurnId: restoredCardTurnId,
+          targetTurnId,
+          setupMeta,
+          hasTail,
+          openingTurnIds,
+        });
+        return { kind: 'aborted' };
+      }
     }
     opts.pinWorkingDir();
     ds.session.pendingRepoSetup = undefined;
@@ -1079,6 +1173,16 @@ export async function settleCancelledPendingOpeningInCommit(
       ds.workingDir = priorWorkingDir;
       ds.session.workingDir = priorSession.workingDir;
       ds.session.riffRepoDirs = priorSession.riffRepoDirs;
+      if (needsCancel) {
+        applyPendingOpeningCancellationFailClosed(ds, {
+          legacyCardTurnId: restoredCardTurnId,
+          targetTurnId,
+          setupMeta,
+          hasTail,
+          openingTurnIds,
+        });
+        return { kind: 'aborted' };
+      }
       ds.session.queued = priorSession.queued;
       ds.session.queuedPrompt = priorSession.queuedPrompt;
       ds.session.queuedCodexAppText = priorSession.queuedCodexAppText;
@@ -1088,12 +1192,6 @@ export async function settleCancelledPendingOpeningInCommit(
       ds.session.cancelledActivationTurnIds = priorSession.cancelledActivationTurnIds;
       ds.session.cancelledPreparationTurnIds = priorSession.cancelledPreparationTurnIds;
       ds.session.initialUserTurnPending = priorSession.initialUserTurnPending;
-      if (needsCancel) {
-        if (ds.pendingOpeningStop && !ds.pendingOpeningStop.committed) {
-          ds.pendingOpeningStop = undefined;
-        }
-        return { kind: 'aborted' };
-      }
       throw err;
     }
 
