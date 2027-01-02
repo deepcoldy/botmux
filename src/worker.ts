@@ -21570,14 +21570,21 @@ function takeUnsentInputsFromPredecessor(cfg: Extract<DaemonToWorker, { type: 'i
   if (!path || cfg.adoptMode || isCodexAppCliId(cfg.cliId)) return [];
   try {
     const taken = takeUnsentInputs(path);
-    const inputs = taken.inputs.map(input => revalidateRestoredTaskContinuation(input, {
+    const told = new Set(cfg.substituteToldTurnIds ?? []);
+    const notAbandoned = (input: PendingCliInput): boolean => !input.turnId || !told.has(input.turnId);
+    const restoredInputs = taken.inputs.filter(notAbandoned);
+    const inputs = restoredInputs.map(input => revalidateRestoredTaskContinuation(input, {
       sessionId: cfg.sessionId,
       larkAppId: cfg.larkAppId,
       sourceRegistry: cfg.taskContinuationSourceRegistry,
     }));
-    const downgradedContinuations = taken.inputs.filter((input, index) =>
+    const downgradedContinuations = restoredInputs.filter((input, index) =>
       input.trustedCaller?.taskContinuation && !inputs[index]?.trustedCaller?.taskContinuation).length;
-    const { expired, unconfirmed } = taken;
+    const { expired: savedExpired, unconfirmed: savedUnconfirmed } = taken;
+    const expired = savedExpired.filter(notAbandoned);
+    const unconfirmed = savedUnconfirmed.filter(notAbandoned);
+    const abandoned = taken.inputs.length + savedExpired.length + savedUnconfirmed.length - inputs.length - expired.length - unconfirmed.length;
+    if (abandoned > 0) log(`Not replaying ${abandoned} predecessor input(s) whose owner was already told they were abandoned`);
     predecessorUnsentInputsTaken = true;
     if (downgradedContinuations > 0) {
       log(`Re-queued ${downgradedContinuations} cross-chat input(s) as ordinary serial input because their source continuation is no longer valid`);

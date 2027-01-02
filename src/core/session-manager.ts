@@ -59,7 +59,7 @@ import {
 } from '../im/lark/lark-errors.js';
 import { logger } from '../utils/logger.js';
 import { isNonHumanLarkSender } from '../utils/lark-sender.js';
-import { personalSubstituteStillAnswers } from './personal-substitute-runtime.js';
+import { personalSubstituteStillAnswers } from './personal-substitute-current-admission.js';
 import { giveUpUnstartedQuestions, reportQuestionsLostOnRestart } from './personal-substitute-start-failure.js';
 import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
 import { preparedOwner } from './codex-app-reboot-recovery.js';
@@ -4987,9 +4987,9 @@ function retrySessionWorkerSpawn<T>(
 }
 
 /** See worker-pool's own check for queued starts. */
-function askerMayTalk(ds: DaemonSession, asker: Pick<TrustedCaller, 'requestUserOpenId' | 'requestUserUnionId'>): boolean {
+function askerMayTalk(ds: DaemonSession, turnId: string, asker: Pick<TrustedCaller, 'requestUserOpenId' | 'requestUserUnionId'>): boolean {
   return ds.session.substitutePersonalBridge
-    ? personalSubstituteStillAnswers(ds.larkAppId, { openId: asker.requestUserOpenId, unionId: asker.requestUserUnionId }, ds.chatType)
+    ? personalSubstituteStillAnswers(ds.larkAppId, ds.session, turnId, { openId: asker.requestUserOpenId, unionId: asker.requestUserUnionId })
     : canTalk(ds.larkAppId, ds.chatId, asker.requestUserOpenId, undefined, asker.requestUserUnionId, ds.chatType);
 }
 
@@ -6562,7 +6562,8 @@ async function restoreActiveSessionsBeforeCapacityReady(
       if (owner && (missingBackend.has(ds) || liveBackendReattach.has(ds))) {
         if (!stillOwnsRestoreRegistration(ds) || ds.worker) return;
         try {
-          const caller = restorePreparedCodexAppWorker(ds, owner, liveBackendReattach.has(ds), caller => askerMayTalk(ds, caller));
+          const caller = restorePreparedCodexAppWorker(ds, owner, liveBackendReattach.has(ds), caller =>
+            askerMayTalk(ds, ds.session.lastCliInputTurnId!, caller));
           if (caller) {
             await retrySessionWorkerSpawn(ds, () => forkWorker(ds, '', { resume: true, trustedCaller: caller }, { memoryNoticeAudience: 'owner-only' }), () => stillOwnsRestoreRegistration(ds));
             return;
@@ -6591,7 +6592,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
         const candidate = deploymentContinuationCandidate(ds.session);
         if (candidate && !recoverExactNonCodex) {
           const caller = candidate.caller;
-          if (!askerMayTalk(ds, caller)) return;
+          if (!askerMayTalk(ds, candidate.turnId, caller)) return;
           const claimed = claimDeploymentContinuation(ds.session, candidate,
             previous => sessionStore.updateDeploymentContinuation(ds.session, previous));
           if (!claimed) return;

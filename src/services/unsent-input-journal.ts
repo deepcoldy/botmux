@@ -47,6 +47,9 @@ interface UnsentInputFile {
   /** Stable lineage ids aligned with `inputs`. Multiple ids represent inputs
    *  coalesced after separate journal reads. Absent on pre-lineage files. */
   inputIds?: string[][];
+  /** Actual journal turn IDs abandoned by the daemon. Unlike the bounded owner
+   * notification dedup list, these tombstones live until their file is gone. */
+  abandonedTurnIds?: string[];
 }
 
 interface SavedUnsentInput {
@@ -85,7 +88,8 @@ export function unsentInputJournalFile(dataDir: string, sessionId: string): stri
 
 /** Saved inputs no worker has taken back yet. */
 export function hasUnsentInputs(path: string): boolean {
-  return (readUnsentInputFile(path)?.length ?? 0) > 0;
+  const abandoned = new Set(readUnsentInputAbandonments(path));
+  return (readUnsentInputFile(path) ?? []).some(entry => notAbandoned(entry, abandoned));
 }
 
 function validRecovery(value: PendingCliInput['unsentInputRecovery']): value is NonNullable<PendingCliInput['unsentInputRecovery']> {
@@ -129,7 +133,7 @@ export function appendUnsentInputs(path: string, items: readonly PendingCliInput
   return inputs.length;
 }
 
-function writeUnsentInputFile(path: string, entries: readonly SavedUnsentInput[]): void {
+function writeUnsentInputFile(path: string, entries: readonly SavedUnsentInput[], abandonedTurnIds?: readonly string[]): void {
   const savedAtMs = Math.min(...entries.map(entry => entry.savedAtMs));
   const inputs = entries.map(entry => {
     // Recovery lineage is aligned file metadata, not user input content. Keep it
@@ -145,6 +149,9 @@ function writeUnsentInputFile(path: string, entries: readonly SavedUnsentInput[]
     inputIds: entries.map(entry => [...entry.ids]),
   };
   if (entries.some(entry => entry.savedAtMs !== savedAtMs)) payload.inputSavedAtMs = entries.map(entry => entry.savedAtMs);
+  const abandoned = [...new Set(abandonedTurnIds ?? readUnsentInputAbandonments(path)
+    .filter(turnId => inputs.some(input => input.turnId === turnId)))];
+  if (abandoned.length > 0) payload.abandonedTurnIds = abandoned;
   mkdirSync(dirname(path), { recursive: true });
   atomicWriteFileSync(path, `${JSON.stringify(payload)}\n`, { mode: 0o600, followTargetSymlink: false });
 }
@@ -200,17 +207,53 @@ function readUnsentInputFile(path: string): SavedUnsentInput[] | null {
   });
 }
 
+function readUnsentInputAbandonments(path: string): string[] {
+  const parsed = readJsonFileSoft<UnsentInputFile | null>(path, {
+    fallback: () => null,
+    validate: (v): v is UnsentInputFile =>
+      isJsonObject(v) && v.version === 1 && typeof v.savedAtMs === 'number' && Array.isArray(v.inputs),
+    label: 'unsent-input-journal',
+  });
+  return Array.isArray(parsed?.abandonedTurnIds)
+    ? [...new Set(parsed.abandonedTurnIds.filter((id): id is string => typeof id === 'string' && id.length > 0))]
+    : [];
+}
+
+function notAbandoned(entry: SavedUnsentInput, abandoned: ReadonlySet<string>): boolean {
+  return !entry.input.turnId || !abandoned.has(entry.input.turnId);
+}
+
 /** Whose turns wait here for the next worker. */
 export function unsentInputTurnIds(path: string): string[] {
-  return (readUnsentInputFile(path) ?? []).flatMap(entry => entry.input.turnId ?? []);
+  const abandoned = new Set(readUnsentInputAbandonments(path));
+  return (readUnsentInputFile(path) ?? []).filter(entry => notAbandoned(entry, abandoned))
+    .flatMap(entry => entry.input.turnId ?? []);
 }
 
 /** Give up everything saved for a successor, including what an earlier one took
  *  and never settled. Returns whose turns those were. */
-export function discardUnsentInputs(path: string): string[] {
-  const entries = [readUnsentInputFile(takenPath(path)), readUnsentInputFile(path)].flatMap(found => found ?? []);
-  for (const file of [takenPath(path), path]) rmSync(file, { force: true });
-  return [...new Set(entries.map(entry => entry.input.turnId).filter(turnId => turnId !== undefined))];
+export function discardUnsentInputs(path: string, onError?: (error: unknown) => void): string[] {
+  const fenced: string[] = [];
+  for (const [file, entries] of [[takenPath(path), readUnsentInputFile(takenPath(path))], [path, readUnsentInputFile(path)]] as const) {
+    const turnIds = [...new Set((entries ?? []).map(entry => entry.input.turnId).filter((turnId): turnId is string => turnId !== undefined))];
+    try {
+      // A durable journal-local tombstone is the replay fence. If it cannot be
+      // written, leave this file and its IDs for a later answer instead of
+      // pretending they were safely abandoned. Each file settles independently.
+      if (turnIds.length > 0) writeUnsentInputFile(file, entries!, turnIds);
+    } catch (error) {
+      if (!onError) throw error;
+      onError(error);
+      continue;
+    }
+    try { rmSync(file, { force: true }); }
+    catch (error) {
+      if (!onError) throw error;
+      onError(error);
+    }
+    fenced.push(...turnIds);
+  }
+  return [...new Set(fenced)];
 }
 
 /** Take the saved inputs back: `inputs` to deliver (they move aside until
@@ -221,9 +264,10 @@ export function takeUnsentInputs(
   path: string,
   opts: { nowMs?: number; maxAgeMs?: number } = {},
 ): { inputs: PendingCliInput[]; expired: PendingCliInput[]; unconfirmed: PendingCliInput[] } {
-  const stale = readUnsentInputFile(takenPath(path));
+  const abandoned = new Set([...readUnsentInputAbandonments(takenPath(path)), ...readUnsentInputAbandonments(path)]);
+  const stale = readUnsentInputFile(takenPath(path))?.filter(entry => notAbandoned(entry, abandoned));
   rmSync(takenPath(path), { force: true });
-  const saved = readUnsentInputFile(path) ?? [];
+  const saved = (readUnsentInputFile(path) ?? []).filter(entry => notAbandoned(entry, abandoned));
   const savedKeys = new Set(saved.flatMap(entry => entry.keys));
   const unconfirmed = stale?.filter(entry => !entry.ids.every(id => savedKeys.has(id)))
     .map(entry => entry.input) ?? [];

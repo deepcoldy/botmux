@@ -1,5 +1,5 @@
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -200,6 +200,63 @@ it.each(['too old', 'possibly delivered already'])('names the turns it does not 
     reportAbandonedTurns: (turnIds: unknown[]) => abandoned.push(...turnIds) };
   expect(loadWorkerFunction<any>('takeUnsentInputsFromPredecessor', scope)({ cliId: 'claude-code' })).toEqual([]);
   expect(abandoned).toEqual(['om_lost']);
+});
+
+it('does not replay a predecessor turn its owner was already told was abandoned', () => {
+  const path = join(dir, 'told-turn-replay-fence.unsent.json');
+  const toldInput = { turnId: 'om_told', content: 'must not run again' };
+  const liveInput = { turnId: 'om_live', content: 'still needs recovery' };
+  saveUnsentInputs(path, [toldInput, liveInput]);
+  const makeScope = (abandoned: unknown[]) => ({
+    sessionId: 's', restoredUnsentInputs: new Set(), unsentInputJournalPath: () => path,
+    takeUnsentInputs, removeTakenUnsentInputs, settleTakenUnsentInputs,
+    log: () => {}, send: () => {}, t: (x: string) => x,
+    reportAbandonedTurns: (turnIds: unknown[]) => abandoned.push(...turnIds),
+  });
+  const firstAbandoned: unknown[] = [];
+  const first = makeScope(firstAbandoned);
+  expect(loadWorkerFunction<any>('takeUnsentInputsFromPredecessor', first)({
+    cliId: 'claude-code', substituteToldTurnIds: ['om_told'],
+  }).map((input: any) => input.turnId)).toEqual(['om_live']);
+  expect(firstAbandoned).toEqual([]);
+
+  // Even when the residual taken file is read again, the told turn is neither
+  // restored nor re-reported; only the unrelated unconfirmed turn remains.
+  const secondAbandoned: unknown[] = [];
+  const second = makeScope(secondAbandoned);
+  expect(loadWorkerFunction<any>('takeUnsentInputsFromPredecessor', second)({
+    cliId: 'claude-code', substituteToldTurnIds: ['om_told'],
+  })).toEqual([]);
+  expect(secondAbandoned).toEqual(['om_live']);
+  settleTakenUnsentInputs(path);
+});
+
+it('returns journal IDs read before a physical deletion failure and reports the error explicitly', () => {
+  const path = join(dir, 'delete-failure.unsent.json');
+  saveUnsentInputs(path, [{ content: 'saved', turnId: 'om_saved' }]);
+  mkdirSync(`${path}.taken`, { recursive: true });
+  const errors: unknown[] = [];
+  expect(discardUnsentInputs(path, error => errors.push(error))).toEqual(['om_saved']);
+  expect(errors).toHaveLength(1);
+  expect(String(errors[0])).toMatch(/EISDIR|directory/i);
+  // Each file settles independently: the failed .taken cleanup does not stop
+  // the main file from being fenced and removed.
+  expect(existsSync(path)).toBe(false);
+  expect(() => discardUnsentInputs(path)).toThrow();
+  rmSync(path, { force: true });
+  rmSync(`${path}.taken`, { recursive: true, force: true });
+});
+
+it('filters journal-local abandonment tombstones independently of the notification dedup list', () => {
+  const path = join(dir, 'journal-local-tombstone.unsent.json');
+  saveUnsentInputs(path, [{ turnId: 'om_told', content: 'abandoned' }, { turnId: 'om_live', content: 'live' }]);
+  const parsed = JSON.parse(readFileSync(path, 'utf8'));
+  parsed.abandonedTurnIds = ['om_told'];
+  writeFileSync(path, JSON.stringify(parsed));
+  // No substituteToldTurnIds is needed here: the journal itself is the fence.
+  expect(takeUnsentInputs(path).inputs.map(input => input.turnId)).toEqual(['om_live']);
+  expect(takeUnsentInputs(path).unconfirmed.map(input => input.turnId)).toEqual(['om_live']);
+  settleTakenUnsentInputs(path);
 });
 
 describe('trustedCaller.taskContinuation unsent journal recovery (#5261)', () => {

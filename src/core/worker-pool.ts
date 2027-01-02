@@ -329,7 +329,8 @@ import { personalSubstituteReactions } from './personal-substitute-reactions.js'
 import { personalOwnerDeliveryRequestId, reconcileNativeThreadReceipt, sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError, type SubstituteOwnerFinalInput, type SubstituteOwnerFinalReceipt } from './substitute-owner-reply.js';
 import { checkOutboundText, OUTBOUND_CHECK_TRANSPORT, type CheckedText } from './outbound-check.js';
 import { substituteOwnerFailureNoticeKey, terminalSubstituteOwnerSendFailure } from './substitute-owner-send-policy.js';
-import { personalSubstituteStillAnswers, resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
+import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
+import { personalSubstituteStillAnswers, personalSubstituteStillEnabled } from './personal-substitute-current-admission.js';
 import {
   currentPersonalSubstituteOwnerDmTurnId,
   personalSubstituteOwnerDmCardIdentityConflict,
@@ -5550,30 +5551,47 @@ function releaseSubstituteCapacity(ds: DaemonSession, keepWaiting = false): stri
   return read()?.token ? [] : [...record.inFlight, ...record.pending].map(input => input.turnId);
 }
 
-/** A CLI without a worker holds the slot, or what it did with its input is in doubt. */
-function substituteSlotInDoubt(ds: DaemonSession): boolean {
-  if (!ds.session.substitutePersonalBridge || !ds.session.executionCapacity || (ds.worker && !ds.worker.killed)) return false;
+interface SubstituteSlotDoubtEpisode {
+  token?: string;
+  ownerEpoch?: string;
+  workerGeneration?: number;
+}
+
+/** Identity of the exact worker/slot episode whose CLI may still be alive. */
+function substituteSlotDoubtEpisode(ds: DaemonSession): SubstituteSlotDoubtEpisode | undefined {
+  if (!ds.session.substitutePersonalBridge || !ds.session.executionCapacity || (ds.worker && !ds.worker.killed)) return undefined;
   const record = sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId);
-  return record?.phase === 'reconciliation_required'
-    || (!!record?.token && record.inFlight.some(input => input.state !== 'prepared'));
+  return record && (record.phase === 'reconciliation_required'
+    || (!!record.token && record.inFlight.some(input => input.state !== 'prepared')))
+    ? { token: record.token, ownerEpoch: record.ownerEpoch, workerGeneration: record.workerGeneration }
+    : undefined;
 }
 
 /** How long a CLI that lost its worker may be attached again or end by itself. */
 const SUBSTITUTE_SLOT_GRACE_MS = 60_000;
-const substituteSlotInDoubtSince = new WeakMap<DaemonSession, number>();
+const substituteSlotInDoubtSince = new WeakMap<DaemonSession, SubstituteSlotDoubtEpisode & { since: number }>();
+
+function sameSubstituteSlotDoubtEpisode(a: SubstituteSlotDoubtEpisode, b: SubstituteSlotDoubtEpisode): boolean {
+  return a.token === b.token && a.ownerEpoch === b.ownerEpoch && a.workerGeneration === b.workerGeneration;
+}
 
 /** Elsewhere somebody in the chat closes a session whose last inputs are in
  * doubt. Here the next question settles it; until it can, its reader keeps it. */
 function settleSubstituteSlotInDoubt(ds: DaemonSession): { lost: string[]; free: boolean } {
-  if (!substituteSlotInDoubt(ds)) return { lost: [], free: true };
+  if (!substituteSlotDoubtEpisode(ds)) {
+    substituteSlotInDoubtSince.delete(ds);
+    return { lost: [], free: true };
+  }
   const lost = releaseSubstituteCapacity(ds, true);
-  if (substituteSlotInDoubt(ds)) {
-    const since = substituteSlotInDoubtSince.get(ds) ?? Date.now();
-    substituteSlotInDoubtSince.set(ds, since);
+  const episode = substituteSlotDoubtEpisode(ds);
+  if (episode) {
+    const previous = substituteSlotInDoubtSince.get(ds);
+    const since = previous && sameSubstituteSlotDoubtEpisode(previous, episode) ? previous.since : Date.now();
+    substituteSlotInDoubtSince.set(ds, { ...episode, since });
     if (Date.now() - since < SUBSTITUTE_SLOT_GRACE_MS) return { lost, free: false };
     destroyOrphanedBackingSession(ds);
     lost.push(...releaseSubstituteCapacity(ds));
-    if (substituteSlotInDoubt(ds)) return { lost, free: false };
+    if (substituteSlotDoubtEpisode(ds)) return { lost, free: false };
   }
   substituteSlotInDoubtSince.delete(ds);
   return { lost, free: true };
@@ -28514,22 +28532,27 @@ interface ExecutionCapacityReceipt {
 /** Whether an earlier accepted request may still run. A substitute whose Bot is
  * not in the chat admits people by its own rules; the Bot's talk roster does not
  * know them. */
-function askerMayTalk(appId: string, row: DaemonSession['session'],
+function askerMayTalk(appId: string, row: DaemonSession['session'], turnId: string,
   asker: Partial<Pick<TrustedCaller, 'requestUserOpenId' | 'requestUserUnionId'>>): boolean {
   const { requestUserOpenId: openId, requestUserUnionId: unionId } = asker;
   return row.substitutePersonalBridge
-    ? personalSubstituteStillAnswers(appId, { openId, unionId }, row.chatType)
+    ? personalSubstituteStillAnswers(appId, row, turnId, { openId, unionId })
     : canTalk(appId, row.chatId, openId, undefined, unionId, row.chatType);
 }
 function queuedExecutionAllowed(appId: string, row: DaemonSession['session'], request: CapacityRequest): boolean {
   const caller = executionCapacityTrustedCaller(request);
+  // A blank wake only reattaches the CLI; its optional resume caller is not a
+  // new user question and the synthetic capacity-turn-* ID has no gate evidence.
+  const blankWake = request.turnId.startsWith(CAPACITY_WAKE_PREFIX)
+    && request.payload.content.length === 0 && !request.payload.codexAppInput && (request.payload.localImages?.length ?? 0) === 0;
+  if (row.substitutePersonalBridge && blankWake) return personalSubstituteStillEnabled(appId, row.chatType);
   // People who share such a substitute's session are admitted one by one.
   if (!(row.substitutePersonalBridge && caller)
-    && !askerMayTalk(appId, row, { requestUserOpenId: row.creatorOpenId })) return false;
+    && !askerMayTalk(appId, row, request.turnId, { requestUserOpenId: row.creatorOpenId })) return false;
   if (!caller) return true;
   return caller.senderType === 'bot'
     ? evaluateBotTalk(appId, row.chatId, caller.requestUserOpenId, caller.requestUserUnionId, caller.senderAppId).allowed
-    : askerMayTalk(appId, row, caller);
+    : askerMayTalk(appId, row, request.turnId, caller);
 }
 const executionCapacityOwnerReceipts = new WeakMap<DaemonSession, { token: string; ownerEpoch?: string }>();
 const executionCapacityPendingObservers = new WeakMap<DaemonSession, {
@@ -33049,7 +33072,7 @@ function forkWorkerPrepared(
   const continuationStillAllowed = (): boolean => {
     const claim = opts.deploymentContinuation;
     return !claim || (deploymentContinuationClaimCurrent(ds.session, claim)
-      && askerMayTalk(ds.larkAppId, ds.session, claim.caller));
+      && askerMayTalk(ds.larkAppId, ds.session, claim.turnId, claim.caller));
   };
   if (!continuationStillAllowed()) { reportAdmission('rejected'); return false; }
   const gatedPrompt = typeof promptInput === 'string' ? { content: promptInput } : promptInput;
@@ -35415,6 +35438,7 @@ function forkWorkerPrepared(
   initMsg.scheduledRun = scheduledRunForWorker(ds, initMsg.turnId);
   initMsg.scheduledRuns = scheduledRunsForWorker(ds);
   if (ds.session.substitutePersonalBridge) {
+    if (ds.session.substituteToldTurnIds?.length) initMsg.substituteToldTurnIds = [...ds.session.substituteToldTurnIds];
     for (const turnId of unsentInputTurnIds(unsentInputJournalFile(config.session.dataDir, ds.session.sessionId))) {
       personalSubstituteReactions.track(ds, turnId, true);
     }

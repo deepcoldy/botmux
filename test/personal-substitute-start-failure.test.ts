@@ -126,7 +126,8 @@ import { WorkerSessionEventScope } from '../src/services/session-event-scope.js'
 import * as sessionStore from '../src/services/session-store.js';
 import { outputDeliveryJournal } from '../src/services/output-delivery-journal.js';
 import { reconcileExecutionCapacityWorkerExit } from '../src/services/execution-capacity.js';
-import { discardUnsentInputs, hasUnsentInputs, saveUnsentInputs, unsentInputJournalFile } from '../src/services/unsent-input-journal.js';
+import { discardUnsentInputs, hasUnsentInputs, removeTakenUnsentInputs, saveUnsentInputs, settleTakenUnsentInputs, takeUnsentInputs, unsentInputJournalFile } from '../src/services/unsent-input-journal.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const actualPool = await vi.importActual<typeof import('../src/core/worker-pool.js')>('../src/core/worker-pool.js');
 
@@ -1698,6 +1699,78 @@ describe('启动被接受之后才失败', () => {
     expect(taken()).toEqual(['om_a', 'om_b']);
   });
 
+  it('unsent journal 删除失败：仍逐条告诉机主，残留文件不能把已放弃的提问带回去', async () => {
+    useSource('group');
+    const ds = await working('group', 'om_a');
+    const journal = unsentInputJournalFile(config.session.dataDir, ds.session.sessionId);
+    saveUnsentInputs(journal, [{ content: '<<om_saved>>', turnId: 'om_saved' }]);
+    // The first deletion target is a directory, so the real rmSync throws before
+    // it can remove the valid main journal. This is deterministic even as root.
+    mkdirSync(`${journal}.taken`, { recursive: true });
+    clis[0]!.exit();
+    await until(() => reports.length === 2);
+    expect(told()).toEqual(['om_a', 'om_saved']);
+
+    await put('group', 'om_b');
+    expect(taken()).toEqual(['om_a', 'om_b']);
+    expect(clis.at(-1)!.received[0].substituteToldTurnIds).toEqual(expect.arrayContaining(['om_a', 'om_saved']));
+  });
+
+  it('超过 64 条已放弃的残留输入也不会重放', async () => {
+    useSource('group');
+    const ds = await working('group', 'om_a');
+    const journal = unsentInputJournalFile(config.session.dataDir, ds.session.sessionId);
+    saveUnsentInputs(journal, Array.from({ length: 65 }, (_, index) => ({
+      content: `<<om_saved_${index}>>`, turnId: `om_saved_${index}`,
+    })));
+    mkdirSync(`${journal}.taken`, { recursive: true });
+    clis[0]!.exit();
+    await until(() => reports.length === 66);
+    expect(ds.session.substituteToldTurnIds).toHaveLength(64);
+    expect(ds.session.substituteToldTurnIds).not.toContain('om_saved_0');
+
+    rmSync(`${journal}.taken`, { recursive: true, force: true });
+    const abandoned: unknown[] = [];
+    const scope = {
+      sessionId: ds.session.sessionId, restoredUnsentInputs: new Set(), unsentInputJournalPath: () => journal,
+      takeUnsentInputs, removeTakenUnsentInputs, settleTakenUnsentInputs,
+      log: () => {}, send: () => {}, t: (x: string) => x,
+      reportAbandonedTurns: (turnIds: unknown[]) => abandoned.push(...turnIds),
+    };
+    const restored = loadWorkerFunction<any>('takeUnsentInputsFromPredecessor', scope)({
+      cliId: 'claude-code', sessionId: ds.session.sessionId, larkAppId: ds.larkAppId,
+      substituteToldTurnIds: ds.session.substituteToldTurnIds,
+    });
+    expect(restored.map((input: any) => input.turnId)).toEqual([]);
+  });
+
+  it('恢复轮使用原始消息通知去重，journal 仍按恢复 turnId 阻止重放', async () => {
+    useSource('group', { readOnlyTools: false });
+    configure({ defaultWorkingDir: WORK, cliId: 'codex', guestToolPolicy: 'off' });
+    const ds = await working('group', 'om_a');
+    ds.session.replyTargets!['bmx-recovery-1'] = structuredClone(ds.session.replyTargets!.om_a);
+    const journal = unsentInputJournalFile(config.session.dataDir, ds.session.sessionId);
+    saveUnsentInputs(journal, [{ content: 'continue', turnId: 'bmx-recovery-1', failedTurnResendOf: 'om_a' }]);
+    mkdirSync(`${journal}.taken`, { recursive: true });
+    clis[0]!.exit();
+    await until(() => reports.length === 1);
+    expect(told()).toEqual(['om_a']);
+    expect(ds.session.substituteToldTurnIds).not.toContain('bmx-recovery-1');
+
+    rmSync(`${journal}.taken`, { recursive: true, force: true });
+    const scope = {
+      sessionId: ds.session.sessionId, restoredUnsentInputs: new Set(), unsentInputJournalPath: () => journal,
+      takeUnsentInputs, removeTakenUnsentInputs, settleTakenUnsentInputs,
+      log: () => {}, send: () => {}, t: (x: string) => x,
+      reportAbandonedTurns: () => {},
+    };
+    const restored = loadWorkerFunction<any>('takeUnsentInputsFromPredecessor', scope)({
+      cliId: 'codex', sessionId: ds.session.sessionId, larkAppId: ds.larkAppId,
+      substituteToldTurnIds: ds.session.substituteToldTurnIds,
+    });
+    expect(restored.map((input: any) => input.turnId)).toEqual([]);
+  });
+
   it('把提问交给 CLI 时通道刚好断开：没答完的都告诉机主，下一条照常', async () => {
     useSource('group');
     await working('group', 'om_a');
@@ -1877,6 +1950,7 @@ describe('启动被接受之后才失败', () => {
       ['关掉了分身', { enabled: false }],
       ['关掉了群聊', { enableGroup: false }],
       ['屏蔽了提问人', { ignoredSenderOpenIds: ['ou_start_stranger'] }],
+      ['关闭了当前活跃时段', { activeHours: { enabled: true, start: '00:00', end: '00:01' } }],
     ])('排队期间机主%s：不再启动，告诉机主一次', async (_how, patch) => {
       await wait('om_slot_off');
       useSource('group', patch);
@@ -1888,6 +1962,76 @@ describe('启动被接受之后才失败', () => {
       expect(taken()).toEqual(['om_slot_off_busy']);
     });
 
+    it('排队期间从可写收紧到只读：不沿用旧权限启动', async () => {
+      const cap = (totalPerBot: number, guestToolPolicy: BotConfig['guestToolPolicy']) => configure({
+        defaultWorkingDir: WORK, guestToolPolicy,
+        executionConcurrency: { enabled: true, totalPerBot, defaultPerInitiator: 1, maxWaitMs: 600_000 },
+      } as Partial<BotConfig>);
+      cap(1, 'off');
+      actualPool.resumeExecutionCapacityQueue();
+      useSource('p2p', { readOnlyTools: false });
+      await put('p2p', 'om_policy_busy');
+      useSource('group', { readOnlyTools: false });
+      await ask('group', 'om_policy', { text: '<<om_policy>>', sender: 'ou_start_stranger' });
+      const ds = sessions().find(candidate => candidate.session.replyTargets?.om_policy)!;
+      expect(ds.session.personalSubstituteSessionLane).toBe('unrestricted');
+      expect(ds.session.substituteReadOnly).toBeUndefined();
+      expect(taken()).toEqual(['om_policy_busy']);
+
+      cap(2, 'readonly');
+      actualPool.drainExecutionCapacityQueue();
+      await settle();
+      expect(taken()).toEqual(['om_policy_busy']);
+      expect(told()).toEqual(['om_policy']);
+    });
+
+    it('排队期间替换 owner target：旧 @ 证据不再放行', async () => {
+      const cap = (totalPerBot: number) => configure({
+        defaultWorkingDir: WORK, guestToolPolicy: 'off',
+        executionConcurrency: { enabled: true, totalPerBot, defaultPerInitiator: 1, maxWaitMs: 600_000 },
+      } as Partial<BotConfig>);
+      cap(1);
+      actualPool.resumeExecutionCapacityQueue();
+      useSource('p2p', { readOnlyTools: false });
+      await put('p2p', 'om_target_busy');
+      useSource('group', { readOnlyTools: false });
+      await ask('group', 'om_target', { text: '<<om_target>>', sender: 'ou_start_stranger' });
+      expect(taken()).toEqual(['om_target_busy']);
+
+      useSource('group', { readOnlyTools: false, targets: [{ openId: 'ou_replacement_owner', name: 'Replacement' }] });
+      cap(2);
+      actualPool.drainExecutionCapacityQueue();
+      await settle();
+      expect(taken()).toEqual(['om_target_busy']);
+      expect(told()).toEqual(['om_target']);
+    });
+
+    it('排队期间关闭了外部提问：不再启动，告诉机主一次', async () => {
+      limit(1);
+      actualPool.resumeExecutionCapacityQueue();
+      useSource('p2p');
+      await put('p2p', 'om_external_busy');
+      useSource('plugin');
+      await ask('plugin', 'om_external', { text: '<<om_external>>', sender: 'ou_external_guest' });
+      expect(taken()).toEqual(['om_external_busy']);
+      useSource('plugin', { allowExternal: false });
+      limit(2);
+      actualPool.drainExecutionCapacityQueue();
+      await until(() => reports.length === 1);
+      expect(told()).toEqual(['om_external']);
+      expect(taken()).toEqual(['om_external_busy']);
+    });
+
+    it('旧记录没有完整准入证据：恢复时不猜测放行，告诉机主', async () => {
+      await wait('om_legacy');
+      const ds = sessions().find(candidate => candidate.session.replyTargets?.om_legacy)!;
+      delete ds.session.replyTargets!.om_legacy.substituteOwnerPolicy!.personalEvidence;
+      limit(2);
+      actualPool.drainExecutionCapacityQueue();
+      await until(() => reports.length === 1);
+      expect(told()).toEqual(['om_legacy']);
+      expect(taken()).toEqual(['om_legacy_busy']);
+    });
     it('排队期间屏蔽了会话里的另一个人：排着的这位照常启动', async () => {
       useSource('group');
       await ask('group', 'om_first', { text: '<<om_first>>', sender: 'ou_start_first' });
@@ -2003,6 +2147,32 @@ describe('启动被接受之后才失败', () => {
       await settle();
       expect(taken(clis.slice(2))).toEqual(['om_kept_first', 'om_kept', 'om_later']);
       expect(told()).toEqual([]);
+    });
+
+    it('带原 trustedCaller 的空启动排队后照常接回', async () => {
+      const ds = await waitInOldSession('om_blank_caller');
+      limit(2);
+      actualPool.drainExecutionCapacityQueue();
+      await clis.at(-1)!.running();
+      clis.at(-1)!.confirm();
+      answer(clis.at(-1)!, 'om_blank_caller');
+      clis.at(-1)!.report('turn_terminal', { turnId: 'om_blank_caller', status: 'completed' });
+      clis.at(-1)!.report('screen_update', { content: '', status: 'idle' });
+      await until(() => mocks.answer.mock.calls.length === 1);
+      await settle();
+      actualPool.killWorker(ds);
+      await settle();
+
+      limit(1);
+      const before = clis.length;
+      const caller = { senderType: 'user', requestUserOpenId: PEER } as any;
+      expect(actualPool.forkWorker(ds, '', { resume: true, trustedCaller: caller })).toBe(true);
+      limit(2);
+      actualPool.drainExecutionCapacityQueue();
+      await settle();
+      expect(clis.length).toBe(before + 1);
+      expect(clis.at(-1)!.received[0].prompt).toBe('');
+      expect(reports).toEqual([]);
     });
 
     it('没带提问的启动等名额超时：不告诉机主', async () => {

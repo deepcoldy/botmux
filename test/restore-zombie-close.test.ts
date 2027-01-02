@@ -68,8 +68,8 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
   deleteFrozenCards: vi.fn(),
 }));
 
-vi.mock('../src/core/personal-substitute-runtime.js', async () => ({
-  ...await vi.importActual<any>('../src/core/personal-substitute-runtime.js'),
+vi.mock('../src/core/personal-substitute-current-admission.js', async () => ({
+  ...await vi.importActual<any>('../src/core/personal-substitute-current-admission.js'),
   personalSubstituteStillAnswers: vi.fn(),
 }));
 vi.mock('../src/core/worker-pool.js', () => ({
@@ -314,7 +314,7 @@ import { sessionKey } from '../src/core/types.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { logger } from '../src/utils/logger.js';
 import { canTalk } from '../src/im/lark/event-dispatcher.js';
-import { personalSubstituteStillAnswers } from '../src/core/personal-substitute-runtime.js';
+import { personalSubstituteStillAnswers } from '../src/core/personal-substitute-current-admission.js';
 import { setSubstituteUnansweredReporter } from '../src/core/personal-substitute-start-failure.js';
 import { mutatePersistedSessionRow } from './helpers/session-store-disk.js';
 

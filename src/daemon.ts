@@ -732,7 +732,6 @@ import {
 import { assertMessageTopicAvailable, assertSendTopicsAvailable, TopicSendError } from './cli/topic-send-guard.js';
 import { getMessageDetail as getTopicMessageDetail } from './im/lark/client.js';
 import { computeSoloSessionForBot, effectiveReplyDelivery } from './core/reply-delivery.js';
-import { supportsSubstituteDelivery } from './core/personal-substitute-target-policy.js';
 import {
   bindPrincipalLaneAdmissionKeys,
   principalLanePendingAdmissionKey,
@@ -1717,28 +1716,19 @@ import { substituteReadOnlyMcpTools, substituteReadOnlySessionAdmission, substit
 import { guestGuardSupport } from './core/guest-guard/support.js';
 import { createGuestGuardDaemon, type GuardedSession } from './core/guest-guard/daemon.js';
 import { guestCliCommands } from './core/guest-guard/prompt.js';
-import { planPersonalReplyForAdmission, samePersonalTarget } from './core/personal-substitute-reply-plan.js';
 import {
-  evaluatePersonalSubstituteGate,
-  isPersonalSubstituteNativeOwnerColleagueDm,
   isPersonalSubstituteOwnerSender,
-  personalSubstituteOwnerIdentityConflict,
-  personalSubstituteOwnerIdentityMatchesAnyTarget,
-  personalSubstituteTargetIsCurrent,
   personalSubstituteTrustAdmission,
   resolveNativePersonalSubstituteSenderOpenId,
   resolveEffectiveSubstituteMode,
 } from './core/personal-substitute-runtime.js';
 import {
-  personalSubstituteNativeP2pActive,
-  personalSubstituteNativeP2pOwner,
   personalSubstituteNativeP2pOwnerTransport,
-  personalSubstituteNativeGroupActive,
   resolvePersonalSubstituteReactionConfig,
 } from './core/personal-substitute-config.js';
 import { freezePersonalSubstituteOwnerDmCardContext } from './core/personal-substitute-owner-dm-card.js';
 import { nativeP2pAdmissionWrite } from './core/personal-substitute-native-p2p-admission.js';
-import { personalSubstituteInboundRoute } from './core/personal-substitute-inbound-source.js';
+import { validatePersonalSubstituteCurrentAdmission, validatePersonalSubstituteTrustLane } from './core/personal-substitute-current-admission.js';
 import {
   personalSubstituteSessionLaneForTurn,
   personalSubstituteSessionLaneMatches,
@@ -1783,8 +1773,6 @@ import {
 } from './core/personal-substitute-native-group-poller.js';
 import { PersonalSubstituteNativeGroupMembership } from './core/personal-substitute-native-group-membership.js';
 import { nativeSubstituteIngressGapHandlers } from './core/personal-substitute-native-ownership.js';
-import { isPersonalSubstituteOwnerMessage } from './services/personal-substitute-state-store.js';
-import { isSubstituteEnabledForChat } from './services/substitute-chat-toggle-store.js';
 import { resolveSubstituteChatTrust } from './services/substitute-chat-trust.js';
 import { pluginCommandGateway } from './core/plugins/commands/runtime.js';
 import type { PluginCommandTable } from './core/plugins/commands/gateway.js';
@@ -5934,151 +5922,13 @@ async function prepareSubstituteModeAdmission(
   const bot = effectiveBot;
   // Freeze the ingress source before any await or trigger mutation. A legacy
   // hand-off must never be reinterpreted as a personal turn without evidence.
-  const personalSource = trigger.personalSubstitute === true || trigger.ownerPolicy?.personal === true;
   let legacyBridgeGroupPrefixProof: { external: boolean } | undefined;
   const validateCurrent = (mode: ReturnType<typeof resolveEffectiveSubstituteMode>): string | undefined => {
-    legacyBridgeGroupPrefixProof = undefined;
-    const personalCurrent = mode?.personalSubstitute !== undefined;
-    if (personalSource !== personalCurrent) return 'personal_policy_changed';
-    if (personalSource && !trigger.personalEvidence) return 'personal_policy_changed';
-    if (personalSource && mode?.personalSubstitute && trigger.personalEvidence) {
-      const evidence = trigger.personalEvidence;
-      const source = evidence.bridge;
-      const nativeP2p = source?.nativeP2p === true;
-      const nativeGroup = source?.nativeGroup === true;
-      const nativeDirect = nativeP2p || nativeGroup;
-      if (nativeP2p && nativeGroup) return 'personal_inbound_changed';
-      if (source?.unprefixedRequest && (nativeDirect || source.prefixedRequest || !source.reactionPluginId || !source.replyPlan
-          || (source.ownerSelfChat && trigger.ownerPolicy?.ownerSendSignature !== mode.ownerSendSignature))) {
-        return 'personal_inbound_changed';
-      }
-      if ((source?.ownerSelfChat || source?.p2pPeer || source?.unprefixedRequest) && personalBridgeInbound !== true) {
-        return 'personal_inbound_changed';
-      }
-      if (source?.replyPlan) {
-        const plan = planPersonalReplyForAdmission(mode.personalSubstitute, { ...source, chatId, chatType: evidence.chatType,
-          messageId: evidence.messageId, ownerSelfChat: !!source.ownerSelfChat },
-        { ...(nativeP2p ? { nativeP2p: true as const } : {}),
-          ...(nativeGroup ? { nativeGroup: true as const } : {}) });
-        if (!plan || (source.openChatId ?? source.providerChatId) !== chatId
-            || (source.openMessageId ?? source.providerMessageId) !== evidence.messageId
-            || plan.anchor !== source.replyPlan.anchor || plan.scope !== source.replyPlan.scope
-            || !samePersonalTarget(plan.target, source.replyPlan.target)) return 'personal_inbound_changed';
-      }
-      const evidenceChatIds = evidence.bridge
-        ? [...new Set([evidence.bridge.openChatId, evidence.bridge.providerChatId, evidence.bridge.chatId, chatId].filter((id): id is string => !!id))]
-        : [chatId];
-      const evidenceMessageIds = evidence.bridge
-        ? [...new Set([evidence.bridge.openMessageId, evidence.bridge.providerMessageId, evidence.messageId].filter((id): id is string => !!id))]
-        : [evidence.messageId];
-      if (!personalSubstituteTargetIsCurrent(trigger.target, mode.targets)) {
-        return 'personal_gate_target_changed';
-      }
-      const ownerIdentityConflict = personalSubstituteOwnerIdentityConflict(mode.targets, evidence.sender);
-      const ownerMatchesTarget = personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, evidence.sender);
-      const externalNativePrefixAllowed = source?.externalPrefixedRequest === true
-        && source?.external === true
-        && mode.personalSubstitute.allowExternal === true;
-      if (nativeP2p) {
-        const nativeOwner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
-        if (evidence.chatType !== 'p2p' || !personalSubstituteNativeP2pActive(mode.personalSubstitute)
-            || !nativeOwner?.openId
-            || nativeOwner.openId !== trigger.target.openId
-            || evidence.sender.senderType !== 'user'
-            || ownerIdentityConflict) {
-          return 'personal_native_p2p_changed';
-        }
-      }
-      if (nativeGroup) {
-        const nativeOwner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
-        const nativeGroupRejected = evidence.chatType !== 'group'
-            || (source?.chatMode !== 'group' && source?.chatMode !== 'topic')
-            || !personalSubstituteNativeGroupActive(mode.personalSubstitute)
-            || (source?.chatMode === 'topic' && !isNativeTopicId(source.threadId))
-            || !nativeOwner?.openId || nativeOwner.openId !== trigger.target.openId
-            || evidence.sender.senderType !== 'user'
-            || ownerIdentityConflict
-            // Every native-group sender, not only the owner, needs frozen proof
-            // of an explicit prefix. A relaxed live preference or trusted sender
-            // cannot revive a stale/replayed bare turn while it waits in queue.
-            || (source?.prefixedRequest !== true && !externalNativePrefixAllowed);
-        if (nativeGroupRejected) {
-          return 'personal_native_group_changed';
-        }
-      }
-      const expectedTransport = nativeDirect
-        ? personalSubstituteNativeP2pOwnerTransport(mode.personalSubstitute)
-        : mode.personalSubstitute.transport ?? 'plugin';
-      if ((trigger.ownerPolicy?.transport ?? 'plugin') !== expectedTransport) {
-        return 'personal_transport_changed';
-      }
-      if (!nativeDirect) {
-        const route = personalSubstituteInboundRoute(mode.personalSubstitute, evidence.chatType);
-        if (route === 'unavailable' || (evidence.bridge ? route !== 'plugin'
-          : mode.personalSubstitute.transport === 'platform' && route !== 'bot-ws')) {
-          return 'personal_inbound_changed';
-        }
-      }
-      if ((mode.personalSubstitute.transport === 'platform' && !nativeDirect)
-          && (trigger.target.appId || (!trigger.target.openId && !trigger.target.unionId))) {
-        return 'personal_owner_identity_required';
-      }
-      if (!evidence.bridge && evidence.chatType === 'group' && !isSubstituteEnabledForChat(larkAppId, chatId)) {
-        return 'personal_gate_chat_disabled';
-      }
-      const decision = evaluatePersonalSubstituteGate({
-        mode,
-        chatType: evidence.chatType,
-        chatId,
-        chatIds: evidenceChatIds,
-        bridge: evidence.bridge,
-        sender: evidence.sender,
-        text: evidence.gateText,
-        targetMentioned: evidence.targetMentioned,
-        knownOwnerEcho: evidenceMessageIds.some(messageId => evidenceChatIds.some(evidenceChatId =>
-          isPersonalSubstituteOwnerMessage(larkAppId, evidenceChatId, messageId))),
-        now: Date.now(),
-        stewardSignature: bot.steward?.ownerSendSignature,
-        hasAttachments: evidence.hasAttachments,
-      });
-      if (!decision.ok) {
-        const senderExplicitlyBlocked = (!!evidence.sender.openId
-          && mode.personalSubstitute.ignoredSenderOpenIds?.includes(evidence.sender.openId) === true)
-          || mode.personalSubstitute.ignoreMentionsBetweenTargets === true;
-        if (nativeGroup && ownerMatchesTarget && !senderExplicitlyBlocked
-            && (source?.prefixedRequest === true || source?.externalPrefixedRequest === true)
-            && decision.reason === 'sender_ignored' && !decision.explicitPrefix) {
-          return 'personal_policy_changed';
-        }
-        return `personal_gate_${decision.reason}`;
-      }
-      if (decision.ownerBang !== evidence.ownerBang) return 'personal_policy_changed';
-      // The native-group owner exemption above trusts the ingress-verified
-      // prefix evidence; require the live gate to still see that prefix.
-      if (nativeGroup && ownerMatchesTarget
-          && (source?.prefixedRequest === true || source?.externalPrefixedRequest === true)
-          && !decision.explicitPrefix) {
-        return 'personal_policy_changed';
-      }
-      // Legacy generic bridge groups could lack proof even after a valid gate:
-      // plugin transport never froze it, and external platform proof covered
-      // only nativeGroup. Recover just the non-native shape whose complete
-      // current gate and authored-request evidence still pass.
-      if (personalBridgeInbound === true && !nativeDirect && evidence.chatType === 'group'
-          && source?.prefixedRequest !== true && source?.replyPlan
-          && decision.explicitPrefix && !decision.ownerBang && !!decision.promptText?.trim()
-          && evidence.sender.senderType === 'user' && !evidence.hasAttachments && !source.forwarded
-          && (source.external === false
-            || (source.external === true && mode.personalSubstitute.allowExternal === true))) {
-        legacyBridgeGroupPrefixProof = { external: source.external === true };
-      }
-    }
-    if ((mode?.replyAsOwner === true || mode?.readOnlyTools === true)
-      && !supportsSubstituteDelivery(bot, mode.readOnlyTools === true
-        || trigger.personalEvidence?.bridge?.external === true)) {
-      return 'owner_reply_transcript_unsupported';
-    }
-    return undefined;
+    const result = validatePersonalSubstituteCurrentAdmission({
+      larkAppId, bot, chatId, personalBridgeInbound, trigger, mode,
+    });
+    legacyBridgeGroupPrefixProof = result.legacyBridgeGroupPrefixProof;
+    return result.rejection;
   };
 
   const initialMode = resolveEffectiveSubstituteMode(larkAppId);
@@ -6137,6 +5987,7 @@ async function prepareSubstituteModeAdmission(
     : undefined;
   trigger.ownerPolicy = trigger.replyAsOwner ? {
     personal: mode?.personalSubstitute !== undefined,
+    ...(trigger.personalEvidence ? { personalEvidence: structuredClone(trigger.personalEvidence) } : {}),
     ...(mode?.personalSubstitute ? {
       ...(trigger.personalEvidence?.ownerBang && { ownerBang: true as const }),
       transport: nativeDirectSource
@@ -6154,7 +6005,9 @@ async function prepareSubstituteModeAdmission(
           || nativeDirectSource) && trigger.ownerPolicy?.replyFormat
         ? { replyFormat: trigger.ownerPolicy.replyFormat } : {}),
       personalOwner: {
+        ...(trigger.target.appId ? { appId: trigger.target.appId } : {}),
         ...(trigger.target.openId ? { openId: trigger.target.openId } : {}),
+        ...(trigger.target.userId ? { userId: trigger.target.userId } : {}),
         ...(trigger.target.unionId ? { unionId: trigger.target.unionId } : {}),
       },
       ...(freezePersonalSubstituteOwnerDmCardContext(trigger)
@@ -6198,46 +6051,15 @@ async function prepareSubstituteModeAdmission(
       },
     } : {}),
   } : undefined;
-  if (mode?.personalSubstitute) {
-    const evidenceSender = trigger.personalEvidence?.sender;
-    // Native direct evidence must use the same all-ID-consistent matcher as
-    // ingress. The legacy plugin/W S predicate may accept a partial alias ID.
-    const ownerSender = !!trigger.personalEvidence && (nativeDirectSource
-      ? !!evidenceSender
-        && personalSubstituteOwnerIdentityMatchesAnyTarget(mode.targets, evidenceSender)
-      : isPersonalSubstituteOwnerSender(mode, trigger.personalEvidence.sender));
-    const colleagueAudience = !!trigger.personalEvidence
-      && isPersonalSubstituteNativeOwnerColleagueDm(mode, {
-        chatType: trigger.personalEvidence.chatType,
-        chatId,
-        sender: trigger.personalEvidence.sender,
-        bridge: trigger.personalEvidence.bridge,
-      });
-    const admission = personalSubstituteTrustAdmission(mode.personalSubstitute, trust!, {
-      ownerSender,
-      scene: trigger.personalEvidence?.chatType,
-      colleagueAudience,
-    });
-    if (!admission.allow) return 'external_chat_disabled';
-    const readOnly = admission.readOnly || trigger.personalEvidence?.ownerBang === true;
-    const sessionLane = personalSubstituteSessionLaneForTurn(
-      readOnly, mode.personalSubstitute, trigger.personalEvidence?.chatType ?? 'group',
-    );
-    // Routing selected a process slot before the async trust/policy revalidation.
-    // Never overwrite that evidence with a different privilege level: a config or
-    // trust flip keeps this delivery silent instead of entering the wrong process.
-    if (requestedSessionLane !== undefined && requestedSessionLane !== sessionLane) {
-      return 'personal_policy_changed';
-    }
-    trigger.sessionLane = sessionLane;
-    // External/unknown personal turns always use the cropped read-only snapshot,
-    // even when the operator disabled the broader internal read-only preset.
-    if (sessionLane === 'guarded') trigger.guestGuard = trust!;
-    else if (readOnly) trigger.readOnly = trust!;
-  } else if (mode?.readOnlyTools === true) {
-    if (bot.guestToolPolicy === 'guarded') trigger.guestGuard = trust!;
-    else trigger.readOnly = trust!;
-  }
+  const laneDecision = validatePersonalSubstituteTrustLane({
+    bot, chatId, trigger, mode, trust: trust!, requestedSessionLane,
+  });
+  if (laneDecision.rejection) return laneDecision.rejection;
+  if (laneDecision.sessionLane) trigger.sessionLane = laneDecision.sessionLane;
+  // External/unknown personal turns always use the cropped read-only snapshot,
+  // even when the operator disabled the broader internal read-only preset.
+  if (laneDecision.guarded) trigger.guestGuard = trust!;
+  else if (laneDecision.readOnly) trigger.readOnly = trust!;
   if (trigger.guestGuard) return restrictedLaneUnsupportedReason(bot, 'guarded');
   return trigger.readOnly ? restrictedLaneUnsupportedReason(bot, 'read-only') : undefined;
 }
@@ -43566,7 +43388,9 @@ async function handleThreadReplyAdmittedInner(
       // What an earlier CLI left in the session was waiting for this start.
       if (ds!.session.substitutePersonalBridge && !ctx.ingressAdmission?.admitted
         && (!ds!.worker || ds!.worker.killed) && unstartedTurnIds(ds!).length > 0) {
-        void settleFailedSubstituteStart(ds!, 'CLI start was refused');
+        void settleFailedSubstituteStart(ds!, 'CLI start was refused').catch(error => {
+          logger.error(`[${tag(ds!)}] Substitute start-failure settlement failed: ${String(error)}`);
+        });
       }
     }
     if (ctx.ingressAdmission?.admitted && !failedOpeningAdmissionPending) failedOpeningRelease?.commit();
@@ -47269,7 +47093,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   initWorkerPoolWithPiDmResetObservers({
     onOwnerDiagnostic: (ds, diagnostic) =>
       workerOwnerDiagnostics.report(ds.larkAppId, ds.session.sessionId, diagnostic),
-    onSubstituteStartFailed: (ds, turnIds, error) => { void settleFailedSubstituteStart(ds, error, turnIds); },
+    onSubstituteStartFailed: (ds, turnIds, error) => {
+      void settleFailedSubstituteStart(ds, error, turnIds).catch(settlementError => {
+        logger.error(`[${tag(ds)}] Substitute start-failure settlement failed: ${String(settlementError)}`);
+      });
+    },
     onSubstituteQuestionUndelivered: reportUndeliveredQuestion,
     isShuttingDown: () => daemonShuttingDown,
     larkAppId: cfg.larkAppId,

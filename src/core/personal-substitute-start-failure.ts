@@ -109,8 +109,11 @@ export function reportQuestionsLostOnRestart(ds: DaemonSession): void {
  * again. Drop them, hand them to the owner together with `failedTurnIds`, and
  * let the next question start the CLI. */
 export function giveUpUnstartedQuestions(ds: DaemonSession, err: unknown, failedTurnIds: readonly string[] = []): void {
-  const saved = discardUnsentInputs(unsentInputJournalFile(config.session.dataDir, ds.session.sessionId))
-    .filter(turnId => !personalSubstituteReactions.isAnswered(ds, turnId) && !substituteOutcomeRecorded(ds, turnId));
+  const saved = discardUnsentInputs(unsentInputJournalFile(config.session.dataDir, ds.session.sessionId), error => {
+    // substituteToldTurnIds below is the durable replay fence; a leftover file
+    // must not turn a physical cleanup error into an unhandled rejection.
+    logger.warn(`[personal-substitute:${ds.larkAppId}] could not delete abandoned unsent input: ${String(error)}`);
+  }).filter(turnId => !personalSubstituteReactions.isAnswered(ds, turnId) && !substituteOutcomeRecorded(ds, turnId));
   reportUnstartedQuestions(ds, discardUnstartedTurns(ds, [...failedTurnIds, ...saved]), err);
   reconcileQueuedActivationOnWorkerDetach(ds);
 }
