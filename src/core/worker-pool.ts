@@ -50,7 +50,7 @@ import { forgetGroupJoinStatusReceipt, isGroupJoinStatusTurn, publishGroupJoinSt
 import { linkRecoveryOutcomeContinuation, observeRecoveryStarted, observeUnwrittenScheduledReplayRejection } from './recovery-outcome.js';
 import { bridgePostText, finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../services/bridge-fallback-gate.js';
 import { canonicalPathNearest } from './cli-identity.js';
-import { boundLiveActivitySnapshot, boundThoughtHeading, boundToolActivityDetail, isToolActivity, supportsTaskSummary, type LiveActivitySnapshot, type ToolActivity, type ToolProgressFact } from '../services/task-progress-activity.js';
+import { boundLiveActivitySnapshot, boundThoughtHeading, boundToolActivityDetail, isToolActivity, supportsTaskSummary, type LiveActivitySnapshot, type ToolProgressFact } from '../services/task-progress-activity.js';
 import { boundedPublicCommentary } from '../services/codex-app-cot.js';
 import { isAntigravityBackgroundReply, isAntigravityOrdinaryProgress, shouldEmitAntigravityBackgroundReply } from '../services/antigravity-background-reply.js';
 import { ANTIGRAVITY_PROVIDER_DEDUP_MS, antigravityBackgroundDeliveryPath, beginAntigravityBackgroundDelivery, completeAntigravityBackgroundDelivery, handoffAntigravityBackgroundDelivery, readAntigravityBackgroundDelivery, skipAntigravityBackgroundDelivery, type AntigravityBackgroundDeliveryIdentity } from '../services/antigravity-background-delivery.js';
@@ -1812,6 +1812,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     ...(activityStage ? { activityStage } : {}),
     ...(thought ? { thought } : {}),
     ...(liveActivity ? { liveActivity } : {}),
+    ...(taskProgressBotCfg?.thinkingCardToolResult === false ? { toolResultHints: false } : {}),
     ...(recentTools?.length ? { recentTools: recentTools.map(fact => ({ ...fact })) } : {}),
     ...(taskProgress ? { taskProgress } : {}),
     ...(isCodexAppCliId(resolvedCli) && !cotEnabled(ds) ? { executionDetails: codexAppDetailsButton(ds) } : {}),
@@ -39200,14 +39201,20 @@ function setupWorkerHandlers(
           const prevDetail = execution.toolActivityDetail;
           const prevActivityId = execution.toolActivityId;
           let factsChanged = false;
-          let lastStartedActivity: ToolActivity | undefined;
-          let lastStartedDetail: string | undefined;
-          let lastStartedId: string | undefined;
           if (summarySupported) {
             const facts = execution.recentTools ??= [];
             const pushFact = (fact: ToolProgressFact) => {
               facts.push(fact);
-              if (facts.length > MAX_RECENT_TOOL_FACTS) facts.splice(0, facts.length - MAX_RECENT_TOOL_FACTS);
+              if (facts.length > MAX_RECENT_TOOL_FACTS) {
+                // Keep running facts visible: evict the oldest finished fact
+                // first so a burst of completed calls cannot hide a live one.
+                let overflow = facts.length - MAX_RECENT_TOOL_FACTS;
+                for (let i = 0; i < facts.length && overflow > 0;) {
+                  if (facts[i]!.state !== 'running') { facts.splice(i, 1); overflow -= 1; }
+                  else i += 1;
+                }
+                if (facts.length > MAX_RECENT_TOOL_FACTS) facts.splice(0, facts.length - MAX_RECENT_TOOL_FACTS);
+              }
             };
             const markReturned = (id: string | undefined, failed: boolean) => {
               let fact = id ? facts.find(item => item.id === id) : undefined;
@@ -39231,35 +39238,41 @@ function setupWorkerHandlers(
                   const detail = boundToolActivityDetail(update.detail);
                   const existing = id ? facts.find(item => item.id === id) : undefined;
                   if (existing) {
-                    if (existing.activity !== update.activity || existing.detail !== detail || existing.state !== 'running') factsChanged = true;
-                    existing.activity = update.activity;
-                    if (detail) existing.detail = detail; else delete existing.detail;
-                    existing.state = 'running';
+                    // A replayed start for a settled call must neither reopen it
+                    // nor become the current activity.
+                    if (existing.state !== 'running') continue;
+                    if (existing.activity !== update.activity || existing.detail !== detail) {
+                      existing.activity = update.activity;
+                      if (detail) existing.detail = detail; else delete existing.detail;
+                      factsChanged = true;
+                    }
                   } else {
                     pushFact({ ...(id ? { id } : {}), activity: update.activity, ...(detail ? { detail } : {}), state: 'running' });
                     factsChanged = true;
                   }
-                  lastStartedActivity = update.activity;
-                  lastStartedDetail = detail;
-                  if (id) lastStartedId = id;
                 } else if (update.state === 'returned') {
                   markReturned(id, update.failed === true);
                 }
               }
             } else if (msg.stage === 'tool_started' && isToolActivity(msg.toolActivity)) {
-              lastStartedActivity = msg.toolActivity;
-              pushFact({ activity: lastStartedActivity, state: 'running' });
+              pushFact({ activity: msg.toolActivity, state: 'running' });
               factsChanged = true;
             } else if (msg.stage === 'tool_returned') {
               markReturned(undefined, false);
             }
             if (!facts.length) delete execution.recentTools;
           }
-          if (msg.stage === 'tool_started' && lastStartedActivity) {
-            execution.toolActivity = lastStartedActivity;
-            if (lastStartedDetail) execution.toolActivityDetail = lastStartedDetail;
+          // Current activity is whichever call is still running after folding
+          // the whole batch — never the batch's last entry kind (parallel calls
+          // finish out of order) nor a call already returned in this batch.
+          const runningFact = summarySupported
+            ? [...(execution.recentTools ?? [])].reverse().find(fact => fact.state === 'running')
+            : undefined;
+          if (runningFact) {
+            execution.toolActivity = runningFact.activity;
+            if (runningFact.detail) execution.toolActivityDetail = runningFact.detail;
             else delete execution.toolActivityDetail;
-            if (lastStartedId) execution.toolActivityId = lastStartedId;
+            if (runningFact.id) execution.toolActivityId = runningFact.id;
             else delete execution.toolActivityId;
           } else {
             if (execution.toolActivity) delete execution.toolActivity;

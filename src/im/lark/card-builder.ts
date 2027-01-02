@@ -1643,7 +1643,7 @@ function pushStreamBody(
       note(notes[notes.length - 1]));
     else if (!foldAll && recent.length) elements.push(
       { tag: 'markdown', content: en ? '**Latest progress**' : '**最新进展**' },
-      ...buildRecentActivityElements(recent, en));
+      ...buildRecentActivityElements(recent, en, usage?.toolResultHints !== false));
     if (!foldAll && counts.length) elements.push(...counts);
     const folded = foldAll ? notes.slice() : notes.slice(0, -1);
     if (folded.length) elements.push({

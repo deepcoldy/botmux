@@ -148,6 +148,7 @@ import { trackStartingCardPublication } from '../src/core/starting-card-publicat
 import { openCodexAppDetails } from '../src/im/lark/cot-message.js';
 import { sessionExecutionActivity } from '../src/core/session-execution-activity.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
+import { foldToolProgressUpdates } from '../src/services/task-progress-activity.js';
 import type { WorkflowNodeSessionMarker } from '../src/types.js';
 
 describe('cli_install_changed', () => {
@@ -740,6 +741,89 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(snapshot().recentTools!.at(-1)).toMatchObject({ id: 'x5', activity: 'read', state: 'running' });
     expect(snapshot().recentTools!.at(-1)!.detail!.length).toBeLessThanOrEqual(60);
     expect(snapshot().recentTools!.at(-1)!.detail).not.toContain('\n');
+  });
+
+  it('ignores a replayed start for a settled tool fact', () => {
+    const h = setup('p2p', 'claude-code', false, false, { currentTurnId: 'om_turn' });
+    h.start();
+    const snapshot = () => getDaemonStreamingCardUsageSnapshot(h.ds, 'claude-code');
+    const emit = (msg: Record<string, unknown>) => h.worker.emit('message', { turnId: 'om_turn', ...msg });
+
+    emit({ type: 'turn_progress', stage: 'tool_started', toolActivity: 'read',
+      tools: [{ id: 't1', state: 'started', activity: 'read', detail: 'worker-pool.ts' }] });
+    emit({ type: 'turn_progress', stage: 'tool_returned', tools: [{ id: 't1', state: 'returned' }] });
+    emit({ type: 'turn_progress', stage: 'tool_started', toolActivity: 'read',
+      tools: [{ id: 't1', state: 'started', activity: 'read', detail: 'worker-pool.ts' }] });
+    expect(snapshot().toolActivity).toBeUndefined();
+    expect(snapshot().toolActivityId).toBeUndefined();
+    expect(snapshot().toolDetail).toBeUndefined();
+    expect(snapshot().recentTools).toEqual([
+      { id: 't1', activity: 'read', detail: 'worker-pool.ts', state: 'done' },
+    ]);
+  });
+
+  it('does not revive a returned call when the batch ends with an unclassified start', () => {
+    const h = setup('p2p', 'claude-code', false, false, { currentTurnId: 'om_turn' });
+    h.start();
+    const snapshot = () => getDaemonStreamingCardUsageSnapshot(h.ds, 'claude-code');
+    const emit = (msg: Record<string, unknown>) => h.worker.emit('message', { turnId: 'om_turn', ...msg });
+
+    emit({ type: 'turn_progress', stage: 'tool_started',
+      tools: [
+        { id: 't1', state: 'started', activity: 'read', detail: 'worker-pool.ts' },
+        { id: 't1', state: 'returned' },
+      ] });
+    expect(snapshot().toolActivity).toBeUndefined();
+    expect(snapshot().toolActivityId).toBeUndefined();
+    expect(snapshot().toolDetail).toBeUndefined();
+    expect(snapshot().recentTools).toEqual([
+      { id: 't1', activity: 'read', detail: 'worker-pool.ts', state: 'done' },
+    ]);
+  });
+
+  it('keeps a still-running parallel call as current after a sibling returns', () => {
+    const h = setup('p2p', 'claude-code', false, false, { currentTurnId: 'om_turn' });
+    h.start();
+    const snapshot = () => getDaemonStreamingCardUsageSnapshot(h.ds, 'claude-code');
+    const emit = (msg: Record<string, unknown>) => h.worker.emit('message', { turnId: 'om_turn', ...msg });
+
+    emit({ type: 'turn_progress', stage: 'tool_returned',
+      tools: [
+        { id: 'a', state: 'started', activity: 'read', detail: 'a.ts' },
+        { id: 'b', state: 'started', activity: 'test', detail: 'b.test.ts' },
+        { id: 'a', state: 'returned' },
+      ] });
+    expect(snapshot()).toMatchObject({
+      toolActivity: 'test', toolActivityId: 'b', toolDetail: 'b.test.ts', activityStage: 'tool_returned',
+      recentTools: [
+        { id: 'a', activity: 'read', detail: 'a.ts', state: 'done' },
+        { id: 'b', activity: 'test', detail: 'b.test.ts', state: 'running' },
+      ],
+    });
+
+    emit({ type: 'turn_progress', stage: 'tool_returned', tools: [{ id: 'b', state: 'returned' }] });
+    expect(snapshot().toolActivity).toBeUndefined();
+    expect(snapshot().recentTools?.every(fact => fact.state !== 'running')).toBe(true);
+  });
+
+  it('settles a running fact when a trimmed lagged batch keeps its returned update', () => {
+    const h = setup('p2p', 'claude-code', false, false, { currentTurnId: 'om_turn' });
+    h.start();
+    const snapshot = () => getDaemonStreamingCardUsageSnapshot(h.ds, 'claude-code');
+    const emit = (msg: Record<string, unknown>) => h.worker.emit('message', { turnId: 'om_turn', ...msg });
+
+    emit({ type: 'turn_progress', stage: 'tool_started', tools: [
+      { id: 'x', state: 'started', activity: 'read', detail: 'x.ts' },
+      { id: 'y', state: 'started', activity: 'test', detail: 'y.test.ts' },
+    ] });
+    const tools = foldToolProgressUpdates([
+      { id: 'x', state: 'returned' },
+      ...Array.from({ length: 24 }, (_, i) => ({ id: `orphan-${i}`, state: 'returned' as const })),
+    ], new Set(['x', 'y']));
+    emit({ type: 'turn_progress', stage: 'tool_returned', tools });
+    expect(snapshot().recentTools).toContainEqual({ id: 'x', activity: 'read', detail: 'x.ts', state: 'done' });
+    expect(snapshot().toolActivityId).toBe('y');
+    expect(snapshot().recentTools?.find(fact => fact.id === 'y')?.state).toBe('running');
   });
 
   it('projects the latest reasoning heading from the CoT channel while thinking', () => {

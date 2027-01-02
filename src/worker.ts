@@ -916,9 +916,9 @@ import type {
   VcMeetingImTurnOrigin,
 } from './types.js';
 import { CODEX_APP_BTW_WORKER_TIMEOUT_MS, validCodexAppSideQuestion, type CodexAppSideQuestionResult } from './services/codex-app-side-question.js';
-import { classifyLiveToolActivity, classifyToolActivity, supportsTaskSummary, thoughtActivityHeading, toolActivityDetail, toolDisplayDetail, toolResultHint, type LiveActivitySnapshot, type LiveActivityTool, type ToolActivity, type ToolProgressUpdate } from './services/task-progress-activity.js';
+import { classifyLiveToolActivity, classifyToolActivity, foldToolProgressUpdates, supportsTaskSummary, thoughtActivityHeading, toolActivityDetail, toolDisplayDetail, toolResultHint, type LiveActivitySnapshot, type LiveActivityTool, type ToolActivity, type ToolProgressUpdate } from './services/task-progress-activity.js';
 import { normalizeCodexAppCotMarker, boundedPublicCommentary } from './services/codex-app-cot.js';
-import { CompactCodexProgress, cotToolExitCode } from './services/codex-app-progress.js';
+import { CompactCodexProgress, cotToolExitCode, cotToolResultFailed } from './services/codex-app-progress.js';
 import { normalizeDshCotMarker } from './services/dsh-cot.js';
 import { dshTestReadyFlushBarrierContent } from './services/dsh-test-barrier.js';
 import { normalizeAtomcodeCotMarker } from './services/atomcode-cot.js';
@@ -19976,6 +19976,9 @@ const LIVE_ACTIVITY_TOOL_HISTORY_MAX = 12;
 let liveActivityTools: LiveActivityTool[] = [];
 let liveActivityCounts: Partial<Record<ToolActivity, number>> = {};
 let liveActivityThoughts = 0;
+/** Call ids whose structured `started` was sent and whose `returned` has not
+ *  been sent yet; lets a large lagged batch keep every outstanding settlement. */
+let toolProgressRunningIds = new Set<string>();
 
 /** Fold one observed batch into the bounded live-activity state. Returns
  *  whether the snapshot changed (so post-cap flushes still fire). */
@@ -20065,6 +20068,7 @@ function resetLiveActivity(): void {
   liveActivityTools = [];
   liveActivityCounts = {};
   liveActivityThoughts = 0;
+  toolProgressRunningIds = new Set<string>();
 }
 
 /** Whether an entry has the fields its kind promises. Entries are parsed from
@@ -20153,6 +20157,8 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
   }
   // Independent of the capped/display-only CoT buffer. No text, args or results
   // leave this signal; terminal spinners and process heartbeats never count.
+  const key = `${turn.turnId}|${turn.dispatchAttempt ?? ''}`;
+  let foldedToolUpdates: ToolProgressUpdate[] | undefined;
   if (lastInitConfig?.cliId === 'traex'
     || isCodexAppCliId(lastInitConfig?.cliId) || lastInitConfig?.cliId === 'antigravity'
     || isClaudeFamilyCliId(lastInitConfig?.cliId)
@@ -20175,13 +20181,17 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
           const detail = toolActivityDetail(entry, activity);
           tools.push({ id: entry.id, state: 'started', activity, ...(detail ? { detail } : {}) });
         } else if (entry.kind === 'tool_result') {
-          tools.push({ id: entry.id, state: 'returned', ...(entry.failed === true ? { failed: true } : {}) });
+          tools.push({ id: entry.id, state: 'returned',
+            ...(cotToolResultFailed(entry, lastInitConfig?.cliId, exitCode) ? { failed: true } : {}) });
         }
       }
     }
-    // A lagged Codex drain can return a huge batch; only the newest actions
-    // can appear in the card's bounded history.
-    const boundedTools = tools.length > 24 ? tools.slice(-24) : tools;
+    // A lagged Codex drain can return a huge batch. Fold by call id and keep
+    // every outstanding settlement so trimming the prefix can never strand a
+    // running fact in the daemon.
+    const runningIds = key === thinkingTurnKey ? toolProgressRunningIds : new Set<string>();
+    const boundedTools = foldToolProgressUpdates(tools, runningIds);
+    if (boundedTools.length) foldedToolUpdates = boundedTools;
     send({ type: 'turn_progress', turnId: turn.turnId,
       ...(toolActivity ? { toolActivity } : {}),
       ...(boundedTools.length ? { tools: boundedTools } : {}),
@@ -20201,7 +20211,6 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
     const withoutSentinel = cotEntryWithoutSentinel(entry);
     return withoutSentinel ? [withoutSentinel] : [];
   });
-  const key = `${turn.turnId}|${turn.dispatchAttempt ?? ''}`;
   if (key !== thinkingTurnKey) {
     // Preserve the previous turn's trailing update before a steer/new turn
     // replaces the accumulator inside the throttle window. This is the old
@@ -20224,13 +20233,25 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
     thinkingHeading = undefined;
     resetLiveActivity();
   }
+  if (foldedToolUpdates) {
+    for (const update of foldedToolUpdates) {
+      if (!update.id) continue;
+      if (update.state === 'started') toolProgressRunningIds.add(update.id);
+      else toolProgressRunningIds.delete(update.id);
+    }
+  }
   const previousHeading = thinkingHeading;
   for (const entry of kept) {
     if (entry.kind !== 'thinking') continue;
     const heading = thoughtActivityHeading(entry.text);
     if (heading) thinkingHeading = heading;
   }
-  const liveActivityChanged = updateLiveActivity(kept);
+  // Normalize failures per CLI dialect before folding the live snapshot: the
+  // rich activity rows must agree with the compact timeline and the structured
+  // `tools.failed` facts (Codex App `✗` prefix, CLI/TraeX exit codes, Claude is_error).
+  const liveKept = kept.map(entry => entry.kind === 'tool_result' && !entry.failed
+    && cotToolResultFailed(entry, lastInitConfig?.cliId, exitCode) ? { ...entry, failed: true as const } : entry);
+  const liveActivityChanged = updateLiveActivity(liveKept);
   // Heading or live-activity changes after the CoT cap still need a flush: the
   // entry list is unchanged (appendThinkingEntries stops at the cap), but the
   // live card reads the fresh reasoning line and step snapshot. Compact CoT

@@ -5,13 +5,16 @@ import {
   boundToolActivityDetail,
   classifyLiveToolActivity,
   classifyToolActivity,
+  foldToolProgressUpdates,
   isToolActivity,
   thoughtActivityHeading,
+  TOOL_PROGRESS_UPDATES_MAX,
   toolActivityDetail,
   toolDisplayDetail,
   toolResultHint,
   type ToolActivity,
 } from '../src/services/task-progress-activity.js';
+import { cotToolResultFailed } from '../src/services/codex-app-progress.js';
 
 function shell(command: string, extra: Record<string, unknown> = {}) {
   return { kind: 'tool_call' as const, id: 'call', name: 'Bash', args: '{}', subject: command, ...extra };
@@ -52,6 +55,25 @@ describe('classifyToolActivity', () => {
     const call = shell('bunx vitest run --pool forks test/really-long-name.test.ts', { args: '{"command":"bunx vitest run --trun' });
     expect(classifyToolActivity(call)).toBe('test');
     expect(toolActivityDetail(call, 'test')).toBe('really-long-name.test.ts');
+  });
+
+  it.each([
+    ['/bin/bash -c "bun test"', 'test'],
+    ['sh -c "gh pr checks 123"', 'ci'],
+    ['/bin/zsh -c "git status"', 'changes'],
+    ['bash -lc "bun run build"', 'build'],
+  ])('classifies shell wrapper commands like the baseline extractor: %s', (command, activity) => {
+    expect(classifyToolActivity(shell(command))).toBe(activity);
+  });
+
+  it('normalizes wrapper commands from JSON args and pre-extracted subjects alike', () => {
+    const argsOnly = { kind: 'tool_call' as const, id: 'c', name: 'Bash', args: JSON.stringify({ command: '/bin/bash -c "bun test"' }) };
+    expect(classifyToolActivity(argsOnly)).toBe('test');
+    expect(toolActivityDetail(argsOnly, 'test')).toBeUndefined();
+    const subjectOnly = shell('sh -c "gh pr checks 123"', { args: '{}' });
+    expect(classifyToolActivity(subjectOnly)).toBe('ci');
+    expect(toolActivityDetail(subjectOnly, 'ci')).toBe('#123');
+    expect(toolDisplayDetail(subjectOnly, 'ci')).toBe('#123');
   });
 
   it('extracts bounded file/query/description descriptors for non-shell tools', () => {
@@ -212,6 +234,67 @@ describe('toolResultHint', () => {
     expect(toolResultHint('ok', 'command', false)).toBeUndefined();
     expect(toolResultHint('', 'test', true)).toBeUndefined();
     expect(toolResultHint(42, 'test', true)).toBeUndefined();
+  });
+
+  it('skips Codex App status lines instead of treating them as the error body', () => {
+    expect(toolResultHint('✗ 1.2s\nError: private failure', 'build', true)).toBe('private failure');
+    expect(toolResultHint('✗\nENOENT: no such file', 'read', true)).toBe('ENOENT: no such file');
+    expect(toolResultHint('✗ 8s', 'command', true)).toBeUndefined();
+    expect(toolResultHint('✓ 2s\nTests  3 passed (3)', 'test', false)).toBe('3 passed (3)');
+  });
+});
+
+describe('cotToolResultFailed', () => {
+  const result = (value: string, failed?: true) => ({ kind: 'tool_result' as const, id: 'call', result: value, ...(failed ? { failed } : {}) });
+
+  it('normalizes failure facts per CLI dialect', () => {
+    expect(cotToolResultFailed(result('✗ 1.2s\nError: broken'), 'codex-app')).toBe(true);
+    expect(cotToolResultFailed(result('✓ 2s\nok'), 'codex-app')).toBe(false);
+    // Codex/TraeX CLI trust the exit-code map, not stdout text or a missing flag.
+    expect(cotToolResultFailed(result('✗ misleading'), 'codex', { call: 1 })).toBe(true);
+    expect(cotToolResultFailed(result('Error: misleading'), 'traex', { call: 0 })).toBe(false);
+    expect(cotToolResultFailed(result('Error: misleading'), 'codex')).toBe(false);
+    // Claude family carries structured is_error; other CLIs fall back to `failed`.
+    expect(cotToolResultFailed(result('nope', true), 'claude-code')).toBe(true);
+    expect(cotToolResultFailed(result('✗ nope'), 'claude-code')).toBe(false);
+    expect(cotToolResultFailed(result('nope', true), 'doubao')).toBe(true);
+  });
+});
+
+describe('foldToolProgressUpdates', () => {
+  it('keeps outstanding settlements when a large lagged batch is trimmed', () => {
+    const orphans = Array.from({ length: 24 }, (_, i) => ({ id: `orphan-${i}`, state: 'returned' as const }));
+    const folded = foldToolProgressUpdates([{ id: 'x', state: 'returned' }, ...orphans], new Set(['x', 'y']));
+    expect(folded).toContainEqual({ id: 'x', state: 'returned' });
+    expect(folded.length).toBeLessThanOrEqual(TOOL_PROGRESS_UPDATES_MAX);
+    expect(folded).not.toContainEqual({ id: 'orphan-0', state: 'returned' });
+  });
+
+  it('keeps calls still running at batch end and dedupes repeated ids', () => {
+    const folded = foldToolProgressUpdates([
+      { id: 'a', state: 'started', activity: 'read', detail: 'a.ts' },
+      { id: 'a', state: 'started', activity: 'read', detail: 'a.ts' },
+      { id: 'a', state: 'returned' },
+      { id: 'a', state: 'started', activity: 'read', detail: 'replay.ts' },
+      { id: 'b', state: 'started', activity: 'test', detail: 'b.test.ts' },
+    ]);
+    expect(folded).toEqual([
+      { id: 'a', state: 'started', activity: 'read', detail: 'a.ts' },
+      { id: 'a', state: 'returned' },
+      { id: 'b', state: 'started', activity: 'test', detail: 'b.test.ts' },
+    ]);
+  });
+
+  it('trims the oldest self-contained pairs while preserving the newest in order', () => {
+    const updates = Array.from({ length: 20 }, (_, i) => [
+      { id: `p${i}`, state: 'started' as const, activity: 'read' as const },
+      { id: `p${i}`, state: 'returned' as const },
+    ]).flat();
+    const folded = foldToolProgressUpdates(updates);
+    expect(folded.length).toBeLessThanOrEqual(TOOL_PROGRESS_UPDATES_MAX);
+    expect(folded[0]).toEqual({ id: 'p8', state: 'started', activity: 'read' });
+    expect(folded.at(-1)).toEqual({ id: 'p19', state: 'returned' });
+    expect(folded.some(update => update.id === 'p0')).toBe(false);
   });
 });
 

@@ -240,6 +240,92 @@ it('keeps only the newest finished facts in the live activity snapshot', () => {
   expect(live.counts).toEqual({ read: 6 });
 });
 
+it('records a Codex App failed command as failed in both tools and live activity', () => {
+  const w = worker(true);
+  w.lastInitConfig = { cliId: 'codex-app', locale: 'zh' };
+  w.THINKING_ACCUMULATED_CAP = 60_000;
+  const turn = { turnId: 'om_app_fail', dispatchAttempt: 1 };
+  const collector = new CodexAppCotCollector();
+  const item = { type: 'commandExecution', command: 'bun run build', id: 'app-fail' };
+  w.observeCotEntries(collector.observe('item/started', { item }), turn);
+  w.observeCotEntries(collector.observe('item/completed', {
+    item: { ...item, exitCode: 1, durationMs: 1200, aggregatedOutput: 'Error: private failure' },
+  }), turn);
+  expect(w.send.mock.calls.map(([m]: any[]) => m).filter((m: any) => m.type === 'turn_progress').at(-1))
+    .toMatchObject({ stage: 'tool_returned', tools: [{ id: 'app-fail', state: 'returned', failed: true }] });
+  w.thinkingEmitTimer = {};
+  w.flushThinkingUpdate();
+  const update = w.send.mock.calls.map(([m]: any[]) => m).filter((m: any) => m.type === 'thinking_update').at(-1);
+  expect(update.liveActivity).toMatchObject({
+    recent: [{ id: 'app-fail', activity: 'build', detail: 'bun run build', state: 'failed', hint: 'private failure' }],
+    counts: { build: 1 },
+  });
+  expect(update.liveActivity.recent[0].hint).not.toMatch(/✗|1\.2s/);
+  expect(publicReplyCardTools(w.thinkingEntries, true).find(t => t.id === 'app-fail'))
+    .toMatchObject({ compactStatus: 'failed' });
+});
+
+it('records a Codex CLI failed command from the exit-code map in tools and live activity', () => {
+  const w = worker(true);
+  w.lastInitConfig = { cliId: 'codex', codexAppProgress: 'detailed', locale: 'zh' };
+  w.THINKING_ACCUMULATED_CAP = 60_000;
+  const turn = { turnId: 'om_cli_fail', dispatchAttempt: 1 };
+  w.observeCotEntries([
+    { kind: 'tool_call', id: 'cli-fail', name: 'shell', args: JSON.stringify({ command: ['npm', 'run', 'build'] }) },
+  ], turn);
+  w.observeCotEntries([{ kind: 'tool_result', id: 'cli-fail', result: 'Error: broken' }], turn, { 'cli-fail': 1 });
+  expect(w.send.mock.calls.map(([m]: any[]) => m).filter((m: any) => m.type === 'turn_progress').at(-1))
+    .toMatchObject({ stage: 'tool_returned', tools: [{ id: 'cli-fail', state: 'returned', failed: true }] });
+  w.thinkingEmitTimer = {};
+  w.flushThinkingUpdate();
+  const update = w.send.mock.calls.map(([m]: any[]) => m).filter((m: any) => m.type === 'thinking_update').at(-1);
+  expect(update.liveActivity).toMatchObject({
+    recent: [{ id: 'cli-fail', activity: 'build', detail: 'npm run build', state: 'failed', hint: 'broken' }],
+    counts: { build: 1 },
+  });
+});
+
+it('emits only classified calls for a mixed batch ending with an unclassified start', () => {
+  const w = worker();
+  w.lastInitConfig = { cliId: 'claude-code' };
+  const turn = { turnId: 'om_mixed_batch', dispatchAttempt: 1 };
+  w.observeCotEntries([
+    { kind: 'tool_call', id: 't1', name: 'Read', args: '{"file_path":"/repo/worker-pool.ts"}', subject: '/repo/worker-pool.ts' },
+    { kind: 'tool_result', id: 't1', result: 'ok' },
+    { kind: 'tool_call', id: 't2', name: 'private-tool', args: '{}' },
+  ], turn);
+  expect(w.send).toHaveBeenLastCalledWith({
+    ...turn, type: 'turn_progress', stage: 'tool_started',
+    tools: [
+      { id: 't1', state: 'started', activity: 'read', detail: 'worker-pool.ts' },
+      { id: 't1', state: 'returned' },
+    ],
+  });
+});
+
+it('keeps the returned update for an already-running call in a large lagged batch', () => {
+  const w = worker();
+  w.lastInitConfig = { cliId: 'codex' };
+  const turn = { turnId: 'om_lag_batch', dispatchAttempt: 1 };
+  const progress = () => w.send.mock.calls.map(([m]: any[]) => m).filter((m: any) => m.type === 'turn_progress');
+  w.observeCotEntries([
+    { kind: 'tool_call', id: 'x', name: 'shell', args: JSON.stringify({ command: 'cat src/x.ts' }) },
+    { kind: 'tool_call', id: 'y', name: 'shell', args: JSON.stringify({ command: 'bun test' }) },
+  ], turn);
+  const lagged: CotEntry[] = [
+    { kind: 'tool_result', id: 'x', result: 'ok' },
+    ...Array.from({ length: 24 }, (_, i) => ({ kind: 'tool_result' as const, id: `orphan-${i}`, result: 'ok' })),
+  ];
+  w.observeCotEntries(lagged, turn);
+  const settled = progress().at(-1);
+  expect(settled.tools).toContainEqual({ id: 'x', state: 'returned' });
+  expect(settled.tools.length).toBeLessThanOrEqual(24);
+  expect(settled.tools.some((u: any) => u.id === 'orphan-0')).toBe(false);
+  // The other running call still settles on its own later batch.
+  w.observeCotEntries([{ kind: 'tool_result', id: 'y', result: 'ok' }], turn);
+  expect(progress().at(-1).tools).toEqual([{ id: 'y', state: 'returned' }]);
+});
+
 it.each(['codex-app', 'antigravity'])('reports only redacted activity stages for %s', cliId => {
   const w = worker();
   w.lastInitConfig = { cliId };

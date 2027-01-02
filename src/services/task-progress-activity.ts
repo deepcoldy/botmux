@@ -155,7 +155,7 @@ function normalizedCommand(raw: string): string {
     const next = command
       .replace(/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+/, '')
       .replace(/^env\s+(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+)\s+)*/, '')
-      .replace(/^(?:\S+\/)?(?:ba|z)?sh\s+-lc\s+['"]?/, '')
+      .replace(/^(?:\S+\/)?(?:ba|z)?sh\s+-(?:l?c|c)\s+['"]?/, '')
       .replace(/^cd\s+[^;&|\n]+(?:&&|;)\s*/, '')
       .replace(/^export\s+[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|\n]+)\s*(?:&&|;)\s*/, '')
       .replace(/^set\s+[^;&|\n]+(?:&&|;|\n)\s*/, '');
@@ -735,6 +735,9 @@ export function boundToolResultHint(value: unknown): string | undefined {
 }
 
 const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+// Codex App prefixes every result with its own `✓`/`✗ [duration]` status line;
+// it is status, not error body, so it must never become the hint.
+const TOOL_RESULT_STATUS_LINE_RE = /^[✓✗](?:\s+\d+(?:\.\d+)?\s*(?:ms|s))?$/;
 
 /** Short result line for a finished tool: the test summary when present,
  *  otherwise the first meaningful error line for a failed call. */
@@ -752,6 +755,7 @@ export function toolResultHint(result: unknown, activity: ToolActivity, failed: 
   let exitCode: string | undefined;
   for (const line of lines) {
     if (!line) continue;
+    if (TOOL_RESULT_STATUS_LINE_RE.test(line)) continue;
     if (/^Exit code \d+$/i.test(line)) { exitCode ??= line; continue; }
     const cleaned = line
       .replace(/<\/?tool_use_error>/gi, '')
@@ -805,4 +809,94 @@ export function boundLiveActivitySnapshot(raw: unknown): LiveActivitySnapshot | 
     counts,
     thoughts,
   };
+}
+
+/** Upper bound on structured tool updates shipped in one `turn_progress`. */
+export const TOOL_PROGRESS_UPDATES_MAX = 24;
+
+/**
+ * Fold one observed batch of structured tool updates into a bounded payload.
+ *
+ * A lagged drain can return far more updates than the card's bounded history
+ * shows, but trimming the batch prefix drops settlements for calls that were
+ * already running: the daemon has no other way to mark those facts done.
+ * Collapse repeated updates per call id first, always keep outstanding
+ * settlements (calls running before the batch, or still running at its end),
+ * then fill the remaining budget with the newest self-contained groups in
+ * their original order. Orphan results for calls never seen are kept only as
+ * low-priority filler — the daemon ignores them anyway.
+ */
+export function foldToolProgressUpdates(
+  updates: readonly ToolProgressUpdate[],
+  runningIds: ReadonlySet<string> = new Set(),
+  max = TOOL_PROGRESS_UPDATES_MAX,
+): ToolProgressUpdate[] {
+  type Folded = { update: ToolProgressUpdate; critical: boolean; group?: number };
+  const folded: Folded[] = [];
+  const openStarted = new Map<string, Folded>();
+  const settled = new Set<string>();
+  let groupSeq = 0;
+
+  for (const raw of updates) {
+    const update: ToolProgressUpdate = { ...raw };
+    const id = typeof update.id === 'string' && update.id.length > 0 ? update.id : undefined;
+    if (update.state === 'started') {
+      if (!id) { folded.push({ update, critical: true }); continue; }
+      // A replay for a call that already returned in this batch must not
+      // reopen it; a repeated start while still running keeps the latest
+      // descriptor in its original position.
+      if (settled.has(id)) continue;
+      const open = openStarted.get(id);
+      if (open) { open.update = update; continue; }
+      const entry: Folded = { update, critical: runningIds.has(id) };
+      folded.push(entry);
+      openStarted.set(id, entry);
+      continue;
+    }
+    if (!id) { folded.push({ update, critical: true }); continue; }
+    const open = openStarted.get(id);
+    if (open) {
+      openStarted.delete(id);
+      settled.add(id);
+      const critical = runningIds.has(id);
+      const returned: Folded = { update, critical };
+      folded.push(returned);
+      if (!critical) {
+        open.group = groupSeq;
+        returned.group = groupSeq;
+        groupSeq += 1;
+      }
+      continue;
+    }
+    if (settled.has(id)) continue;
+    if (runningIds.has(id)) {
+      settled.add(id);
+      folded.push({ update, critical: true });
+      continue;
+    }
+    const orphan: Folded = { update, critical: false, group: groupSeq };
+    groupSeq += 1;
+    folded.push(orphan);
+  }
+  // Calls started in this batch without a result are still running.
+  for (const open of openStarted.values()) open.critical = true;
+
+  let budget = max - folded.filter(item => item.critical).length;
+  const keptGroups = new Set<number>();
+  const groupSizes = new Map<number, number>();
+  for (const item of folded) {
+    if (item.group === undefined) continue;
+    groupSizes.set(item.group, (groupSizes.get(item.group) ?? 0) + 1);
+  }
+  for (let i = folded.length - 1; i >= 0 && budget > 0; i--) {
+    const group = folded[i]!.group;
+    if (group === undefined || keptGroups.has(group)) continue;
+    const size = groupSizes.get(group) ?? 0;
+    if (size > budget) break;
+    keptGroups.add(group);
+    budget -= size;
+  }
+  return folded
+    .filter(item => item.critical || (item.group !== undefined && keptGroups.has(item.group)))
+    .map(item => item.update);
 }

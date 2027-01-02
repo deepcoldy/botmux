@@ -201,6 +201,65 @@ it('renders current tool detail, thinking phase and structured recent actions wi
   expect(visible(unifiedRich)).toContain('已完成 4 步 · 执行命令 1 · 修改代码 1 · 思考 2');
 });
 
+it('keeps a parallel running tool as the current row when the batch ended with a sibling returning', () => {
+  const elements = JSON.parse(buildStreamingCard('test', 'om_root', '', 'Test', '', 'working', 'claude-code', 'hidden',
+    'nonce', undefined, false, false, 'zh', undefined, undefined, false, {
+      context: null, tokens: null, toolActivity: 'test', toolDetail: 'b.test.ts', toolActivityId: 'b', activityStage: 'tool_returned',
+      recentTools: [
+        { id: 'a', activity: 'read', detail: 'a.ts', state: 'done' },
+        { id: 'b', activity: 'test', detail: 'b.test.ts', state: 'running' },
+      ],
+    })).elements as any[];
+  const row = elements.find((e: any) => e.element_id?.endsWith('_activity'));
+  expect(row.columns[1].elements[0].text).toEqual({ tag: 'plain_text', content: '运行测试 · b.test.ts' });
+  const visible = JSON.stringify(elements.filter((e: any) => e.expanded !== false));
+  expect(visible).toContain('✓ 查阅代码 · a.ts');
+  expect(visible).not.toContain('▶ 运行测试');
+});
+
+it('hides result hints on live cards when the bot turns tool results off', () => {
+  const { config, snapshot } = fixture();
+  const liveActivity = {
+    recent: [
+      { id: 't1', activity: 'command', detail: 'git', state: 'failed', hint: 'private-result-7f3c must stay hidden' },
+      { id: 't2', activity: 'test', detail: 'a.test.ts', state: 'failed', hint: '1 failed | 2 passed (3)' },
+    ],
+    counts: { command: 1, test: 1 }, thoughts: 0,
+  };
+  const streamCard = (usage: any) => {
+    const elements = JSON.parse(buildStreamingCard('test', 'om_root', '', 'Test', '', 'working', 'claude-code', 'hidden',
+      'nonce', undefined, false, false, 'zh', undefined, undefined, false, usage)).elements as any[];
+    return JSON.stringify(elements.filter((e: any) => e.expanded !== false));
+  };
+  const record = {
+    larkAppId: 'cli_test', sessionId: 'sess_1', turnId: 'om_turn_1', mode: 'unified',
+    chatId: 'oc_chat_1', rootId: 'om_root_1', phase: 'working',
+    createdAtMs: 1_700_000_000_000, startedAtMs: 1_700_000_000_000, progress: [], tools: [],
+  } as any;
+  const unifiedCard = (showToolResults: boolean) => JSON.stringify(JSON.parse(buildTurnReplyCard(record, {
+    showProcess: true, showToolResults, canStop: true, codexSummary: true, locale: 'zh',
+    activityStage: 'model_output', liveActivity,
+  })).body.elements);
+
+  // Default (on): hints render on both cards.
+  expect(snapshot().toolResultHints).toBeUndefined();
+  expect(streamCard({ context: null, tokens: null, activityStage: 'model_output', liveActivity })).toContain('private-result-7f3c');
+  expect(unifiedCard(true)).toContain('private-result-7f3c');
+
+  // Off: both cards keep the ✓/✕ status and descriptor but drop raw output hints.
+  Object.assign(config, { thinkingCardToolResult: false });
+  expect(snapshot().toolResultHints).toBe(false);
+  const hiddenStream = streamCard({ context: null, tokens: null, activityStage: 'model_output', liveActivity,
+    toolResultHints: snapshot().toolResultHints });
+  expect(hiddenStream).toContain('✕ 执行命令 · git');
+  expect(hiddenStream).not.toContain('private-result-7f3c');
+  expect(hiddenStream).not.toContain('1 failed | 2 passed');
+  const hiddenUnified = unifiedCard(false);
+  expect(hiddenUnified).toContain('✕ 执行命令 · git');
+  expect(hiddenUnified).not.toContain('private-result-7f3c');
+  expect(hiddenUnified).not.toContain('1 failed | 2 passed');
+});
+
 it('shows the latest reasoning heading as current activity while thinking', () => {
   const card = (usage: any) => JSON.parse(buildStreamingCard('test', 'om_root', '', 'Test', '', 'working', 'claude-code', 'hidden',
     'nonce', undefined, false, false, 'zh', undefined, undefined, false, usage)).elements as any[];

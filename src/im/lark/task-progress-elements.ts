@@ -97,14 +97,21 @@ export function buildCurrentActivityElements(tool: ToolActivity | undefined, en:
   return buildActivityRowElements(toolActivityLabel(tool, en), en, elementId, detail);
 }
 
-/** Bounded recent structured actions used when the model emits no narration. */
-export function buildRecentActivityElements(facts: readonly (ToolProgressFact & { hint?: string })[], en: boolean) {
+/** Bounded recent structured actions used when the model emits no narration.
+ *  Result hints quote raw tool output, so they obey the same
+ *  `thinkingCardToolResult` switch as the CoT bubble: when hidden, the row
+ *  keeps its ✓/✕ status and descriptor only. */
+export function buildRecentActivityElements(
+  facts: readonly (ToolProgressFact & { hint?: string })[],
+  en: boolean,
+  showResultHints = true,
+) {
   const rows: Array<Record<string, unknown>> = [];
   for (const fact of facts) {
     const label = toolActivityLabel(fact.activity, en);
     if (!label) continue;
     const detail = fact.detail ? boundToolActivityDetail(cleanProgressProse(fact.detail)) : undefined;
-    const hint = fact.hint ? boundToolResultHint(cleanProgressProse(fact.hint)) : undefined;
+    const hint = showResultHints && fact.hint ? boundToolResultHint(cleanProgressProse(fact.hint)) : undefined;
     const icon = fact.state === 'failed' ? '✕' : fact.state === 'done' ? '✓' : '▶';
     const parts = [label, detail, hint].filter(Boolean).join(' · ');
     rows.push({ tag: 'div', text: { tag: 'plain_text', content: `${icon} ${parts}` } });
@@ -174,10 +181,11 @@ export function liveProgressView(
   const live = usage?.liveActivity;
   const stageTool = usage?.toolActivity;
   let current: LiveProgressView['current'];
-  // Snapshots that predate the stage field only carry toolActivity while a
-  // tool runs, so an absent stage with a category still means "tool started".
-  const toolStage = usage?.activityStage === 'tool_started'
-    || (usage?.activityStage === undefined && !!stageTool);
+  // The daemon only exposes a category while at least one call is still
+  // running; the stage reflects the batch's last entry kind, which can be a
+  // sibling's `tool_returned` while another call runs in parallel. Snapshots
+  // that predate the stage field only carry toolActivity while a tool runs.
+  const toolStage = !!stageTool || usage?.activityStage === 'tool_started';
   if (opts.working && opts.showTools && toolStage) {
     const rich = live?.current;
     // Compact CoT projection can buffer routine tools, leaving the rich

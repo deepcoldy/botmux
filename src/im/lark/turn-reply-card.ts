@@ -393,7 +393,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
       hasSummary = true;
       card.body.elements.push(
         { tag: 'markdown', content: en ? '**Latest progress**' : '**最新进展**' },
-        ...buildRecentActivityElements(recent, en));
+        ...buildRecentActivityElements(recent, en, presentation.showToolResults));
     } else if (content && (latest || !activity.length)) {
       if (live && latest) inlineProgress = latest;
       // Progress prose is model text rendered as card Markdown: neutralize

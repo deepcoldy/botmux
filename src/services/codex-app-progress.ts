@@ -62,6 +62,26 @@ export function cotToolExitCode(codes: CodexBridgeEvent['cotExitCode'], id: stri
   return typeof codes === 'number' ? codes : codes && Object.hasOwn(codes, id) ? codes[id] : undefined;
 }
 
+/**
+ * Normalize a tool result's failure fact by CLI dialect: Claude carries its
+ * structured `is_error` as `failed`, Codex/TraeX CLI carry per-call exit codes
+ * in the batch's `cotExitCode` map, and Codex App owns the `✓`/`✗` result
+ * prefix. Both the compact CoT projection and the live-activity channel read
+ * failures through here so the card never shows a failed call as done.
+ */
+export function cotToolResultFailed(
+  entry: Extract<CotEntry, { kind: 'tool_result' }>,
+  cliId: string | undefined,
+  codes?: CodexBridgeEvent['cotExitCode'],
+): boolean {
+  if (cliId === 'codex-app') return entry.result.startsWith('✗');
+  if (cliId === 'codex' || cliId === 'traex') {
+    const code = cotToolExitCode(codes, entry.id);
+    return code !== undefined && code !== 0;
+  }
+  return entry.failed === true;
+}
+
 function failureSummary(result: string): string {
   const [status, ...lines] = result.split('\n');
   const error = lines.find(line => /error|fail|exception|错误|失败/i.test(line)) ?? lines.find(line => line.trim());
@@ -104,8 +124,7 @@ export class CompactCodexProgress {
         const cli = this.cliId !== 'codex-app';
         const claude = isClaudeFamilyCliId(this.cliId);
         const exitCode = cotToolExitCode(codes, entry.id);
-        const failed = claude ? entry.failed === true
-          : cli ? exitCode !== undefined && exitCode !== 0 : entry.result.startsWith('✗');
+        const failed = cotToolResultFailed(entry, this.cliId, codes);
         if (!displayed && !failed) {
           this.count(out, entry.id);
           continue;
