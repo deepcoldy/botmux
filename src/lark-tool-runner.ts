@@ -64,11 +64,15 @@ async function mainWithTransport(transport: LarkToolLoopbackTransport): Promise<
     const port = parseDaemonIpcPort(findOnlineDaemon(binding.appId, binding.dataDir)?.ipcPort)
       ?? binding.ipcPort ?? Number(process.env.BOTMUX_DAEMON_IPC_PORT);
     if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) throw new Error('The bound bot daemon is unavailable');
-    const ownerReadOnly = invocation.mode === 'user' && !isPassthrough && invocation.risk === 'read';
+    // An explicit BOTMUX_AS names the turn speaker and takes the ordinary
+    // user-credential path; the Owner read-only delegation marker is mutually
+    // exclusive with `as` in the daemon's request validation.
+    const explicitActor = Boolean(process.env.BOTMUX_AS);
+    const ownerReadOnly = invocation.mode === 'user' && !isPassthrough && invocation.risk === 'read' && !explicitActor;
     const ownerDocumentEditTarget = invocation.mode === 'user' && !isPassthrough && invocation.risk === 'write'
-      && invocation.command.join(' ') === 'docs +update' && !process.env.BOTMUX_AS ? larkDocumentTarget(invocation) : undefined;
+      && invocation.command.join(' ') === 'docs +update' && !explicitActor ? larkDocumentTarget(invocation) : undefined;
     const payload = JSON.stringify({ mode: invocation.mode, ...(isPassthrough ? { policyOnly: true } : {}),
-      ...(invocation.mode === 'user' && process.env.BOTMUX_AS ? { as: process.env.BOTMUX_AS } : {}),
+      ...(invocation.mode === 'user' && explicitActor ? { as: process.env.BOTMUX_AS } : {}),
       ...(ownerReadOnly ? { ownerReadOnly: true } : {}) });
     // `--as user` can run a platform credential grant inside this request.
     const request = async (body: string, timeoutMs = GRANT_ROUTE_CLIENT_TIMEOUT_MS) => {

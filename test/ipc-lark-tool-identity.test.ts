@@ -203,6 +203,14 @@ describe('session application identity route', () => {
     expect(await response.json()).toMatchObject({ ok: true, appId: 'cli_bound', mode: 'bot', hosted: true });
     expect(botToken).not.toHaveBeenCalled();
   });
+  it('rejects an Owner read-only marker together with an explicit as actor', async () => {
+    const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify({ mode: 'user', as: 'ou_actor', ownerReadOnly: true }),
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ ok: false, error: 'invalid_lark_tool_request' });
+  });
   it('forwards bound hosted API bytes while keeping transport credentials on the host', async () => {
     vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkTransport: { mode: 'hosted' } } } as any);
     const forward = vi.fn().mockResolvedValue({ status: 201, data: Buffer.from('{"code":0,"data":{"message_id":"om_created"}}'),
