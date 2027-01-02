@@ -349,7 +349,7 @@ describe('personal substitute admission source freeze', () => {
       return trigger;
     };
     const settings: Partial<PersonalSubstituteGlobalConfig> = {
-      transport: 'platform', inboundTransport: 'auto', triggerPrefixes: ['ask'],
+      transport: 'platform', inboundTransport: 'plugin', triggerPrefixes: ['ask'],
     };
     const accepted = await admit(makeTrigger(), mode(true, settings));
     expect(accepted.rejection).toBeUndefined();
@@ -365,7 +365,7 @@ describe('personal substitute admission source freeze', () => {
       Object.assign(bad.personalEvidence!.bridge!, evidence);
       expect((await admit(bad, mode(true, settings))).rejection).toBe(expected);
     }
-    for (const edit of [{ targets: [{ openId: 'ou_changed' }] }, { triggerPrefixes: ['other'] }]) {
+    for (const edit of [{ targets: [{ openId: 'ou_changed' }] }, { triggerPrefixes: ['other'] }, { inboundTransport: 'auto' as const }]) {
       let calls = 0;
       const changed = await admit(makeTrigger(), () => mode(true, ++calls === 1 ? settings : { ...settings, ...edit }));
       expect(changed.rejection).toBeDefined();
@@ -1253,11 +1253,14 @@ describe('requireMention in a group without the Bot, from polling to the final s
       .resolves.toEqual({ admitted: false });
   });
 
-  it('answers a mentionless question that the plugin saw and declined first', async () => {
-    await expect(ask({ requireMention: false, inboundTransport: 'auto', sender: 'ou_colleague', text: '/bot hello' },
+  it.each(people)('treats a question from $who alike when the plugin sees it before the poller does', async ({ sender }) => {
+    const question = { inboundTransport: 'auto' as const, sender, text: '/bot hello' };
+    await expect(ask({ ...question, requireMention: false }, { pluginCopyFirst: true }))
+      .resolves.toMatchObject({ admitted: true, prompt: 'hello' });
+    await expect(ask({ ...question, requireMention: true }, { pluginCopyFirst: true }))
+      .resolves.toEqual({ admitted: false });
+    await expect(ask({ ...question, requireMention: true, text: '@_user_1 /bot hello', mentions: ownerMention },
       { pluginCopyFirst: true })).resolves.toMatchObject({ admitted: true, prompt: 'hello' });
-    await expect(ask({ requireMention: true, inboundTransport: 'auto', sender: 'ou_colleague', text: '/bot hello' },
-      { pluginCopyFirst: true })).resolves.toEqual({ admitted: false });
   });
 
   it('leaves a question that opens with somebody else\'s mention to that person', async () => {

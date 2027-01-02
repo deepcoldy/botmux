@@ -173,6 +173,7 @@ import {
   isSignedPersonalSubstituteMessage,
   matchOwnerBang,
   matchUnifiedOwnerGroupQuestion,
+  ownerGroupQuestionNeedsMention,
   isUnprefixedMentionlessCandidate,
   matchPersonalSubstitutePrefix,
   personalSubstituteTrustAdmission,
@@ -11147,7 +11148,8 @@ export function createLarkEventDispatcherRuntime(
         const mode = resolveEffectiveSubstituteMode(larkAppId);
         const personal = mode?.personalSubstitute;
         if (personal?.transport === 'platform' && personal.enableGroup !== false && isSubstituteAllowedChat(mode, chatId)) {
-          const ownerQuestion = matchUnifiedOwnerGroupQuestion(mode, chatId, {
+          // One the plugin would turn down for lack of a mention stays here, like a colleague's.
+          const ownerQuestion = !ownerGroupQuestionNeedsMention(personal) && matchUnifiedOwnerGroupQuestion(mode, chatId, {
             senderType: sender.sender_type, openId: sender.sender_id?.open_id,
           }, extractMessageTextForRouting(message) ?? '');
           const owner = usesAllInternalGroups(personal) && mode && boundOwner(mode.targets);

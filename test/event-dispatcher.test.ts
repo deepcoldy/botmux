@@ -12444,14 +12444,16 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
   });
 
-  it.each(['plugin', 'auto'])(
-    'reserves plugin questions before WS can resume an active Bot thread via %s', async inboundTransport => {
+  it.each([
+    { inboundTransport: 'plugin', requireMention: true },
+    { inboundTransport: 'auto', requireMention: false },
+  ])('reserves plugin questions before WS can resume an active Bot thread: %o', async intake => {
     setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_colleague'], regularGroupMentionMode: 'topic', cliId: 'codex-app' });
     const chatId = 'oc_owner_commands';
     const rootId = 'om_active_bot_thread';
     personalRuntimeFixture.global = {
       enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }],
-      requireMention: true, transport: 'platform', inboundTransport,
+      transport: 'platform', ...intake,
       triggerPrefixes: ['legacy'], groupTriggerPrefixes: ['ask'],
       enableDm: true, allowExternal: false,
     };
@@ -12468,7 +12470,9 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     };
     for (const thread of [false, true]) {
       const messageId = thread ? 'om_owner_in_thread' : 'om_owner_top';
+      const lookupsBefore = mockGetChatModeWithFallback.mock.calls.length;
       await send(messageId, 'AsK 查一下测试状态', thread);
+      expect(mockGetChatModeWithFallback.mock.calls.length).toBe(lookupsBefore);
       const lease = personalSubstituteMessageDedup(MY_APP_ID).claimWithLease({
         larkAppId: MY_APP_ID, source: 'user-bridge', chatId, senderId: USER_OPEN_ID,
         text: 'AsK 查一下测试状态', createdAtMs: Date.now(), messageIds: [messageId],
@@ -12494,6 +12498,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
         guestLease.complete();
       }
     }
+    personalRuntimeFixture.global.groupRequirePrefix = true;
     personalRuntimeFixture.echo = true;
     await send('om_provider_receipt', '无签名的回执');
     personalRuntimeFixture.echo = false;
@@ -12505,6 +12510,30 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }]);
     expect(handlers.handleThreadReply).toHaveBeenCalledWith(bot, expect.objectContaining({ anchor: rootId }));
     expect(handlers.handleThreadReply).toHaveBeenCalledTimes(2);
+  });
+
+  it('leaves a question without the required mention to the Bot thread, from the owner as from a colleague', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_colleague'], regularGroupMentionMode: 'topic', cliId: 'codex-app' });
+    const rootId = 'om_active_bot_thread';
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }],
+      requireMention: true, transport: 'platform', inboundTransport: 'auto', triggerPrefixes: ['ask'], allowExternal: false,
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    handlers.isSessionOwner.mockImplementation(anchor => anchor === rootId);
+    for (const senderOpenId of [USER_OPEN_ID, 'ou_colleague']) {
+      for (const mentioned of [false, true]) {
+        handlers.handleThreadReply.mockClear();
+        await capturedHandlers['im.message.receive_v1'](makeUserMessageEvent({
+          senderOpenId, messageId: `om_${senderOpenId}_${mentioned}`, chatId: 'oc_mention_required', rootId,
+          content: JSON.stringify({ text: `${mentioned ? '@_owner ' : ''}ask 查一下测试状态` }),
+          ...(mentioned ? { mentions: [{ key: '@_owner', name: 'Owner', id: { open_id: USER_OPEN_ID } }] } : {}),
+        }));
+        await flushEventWork();
+        // With the mention the plugin answers it, so the Bot thread must not.
+        expect(handlers.handleThreadReply, `${senderOpenId} mentioned=${mentioned}`).toHaveBeenCalledTimes(mentioned ? 0 : 1);
+      }
+    }
   });
 
   it.each(['plugin', 'auto', 'platform'])('personalSubstitute WS yields before a shared claim with explicit inbound=%s', async inboundTransport => {

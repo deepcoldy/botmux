@@ -308,6 +308,15 @@ export function matchOwnerBang(
   return { prefix, text: trimmed.slice(prefix.length).trimStart() };
 }
 
+/** Whether the owner has to mention themselves in a group the plugin reads.
+ * Only intake left to the plugin alone exempts the owner; with automatic intake
+ * the owner follows requireMention like everybody else. */
+export function ownerGroupQuestionNeedsMention(
+  config: Pick<PersonalSubstituteGlobalConfig, 'requireMention' | 'inboundTransport'>,
+): boolean {
+  return config.requireMention !== false && config.inboundTransport !== 'plugin';
+}
+
 /** Reserve the same owner request on WS and the bridge. Only the bridge can
  * subsequently prove that this is an internal, directly authored message. */
 export function matchUnifiedOwnerGroupQuestion(
@@ -610,7 +619,8 @@ export function evaluatePersonalSubstituteGate(
   }
   const prefix = configuredPrefix;
   const explicitPrefix = !!prefix;
-  const directOwnerQuestion = ownerPrefix && input.bridge?.external === false
+  const directOwnerQuestion = ownerPrefix && !ownerGroupQuestionNeedsMention(config)
+    && input.bridge?.external === false
     && (input.bridge.chatMode === 'group' || input.bridge.chatMode === 'topic')
     && !input.bridge.forwarded && !input.bridge.leadingMention
     // Native REST group intake has no synchronized plugin owner-prefix proof,

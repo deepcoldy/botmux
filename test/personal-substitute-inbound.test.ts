@@ -159,8 +159,24 @@ describe('owner questions received by the unified plugin', () => {
       { targets: [...legacy.targets, { openId: 'ou_other' }] }, { transport: 'plugin' as const },
       { inboundTransport: undefined }, { inboundTransport: 'platform' as const }, { triggerPrefixes: [] },
     ]) expect(admit(ask(), { ...policy, ...patch }).ok).toBe(false);
-    expect(admit(ask({ text: '  AsK\n 查 ' }), { ...policy, inboundTransport: 'auto' }))
-      .toMatchObject({ ok: true, promptText: '查', readOnly: false });
+    for (const patch of [{}, { inboundTransport: 'auto' as const, requireMention: false }]) {
+      expect(admit(ask({ text: '  AsK\n 查 ' }), { ...policy, ...patch }))
+        .toMatchObject({ ok: true, promptText: '查', readOnly: false });
+    }
+  });
+
+  it.each(['group', 'topic'] as const)('with automatic intake the owner needs the mention in a %s exactly when it is required', chatMode => {
+    const auto = { ...policy, inboundTransport: 'auto' as const };
+    const chat = { chatMode, ...(chatMode === 'topic' ? { rootMessageId: 'om_root' } : {}) };
+    const mentioned = ask({ ...chat, text: '@本人 ask 查询',
+      mentions: [{ name: '本人', openId: sender.openId, isSelf: true }] });
+    expect(admit(ask(chat), auto)).toMatchObject({ ok: false, reason: 'mention_required' });
+    expect(admit(ask(chat), { ...auto, requireMention: undefined })).toMatchObject({ ok: false, reason: 'mention_required' });
+    expect(admit(ask(chat), { ...auto, requireMention: false }))
+      .toMatchObject({ ok: true, promptText: '查一下测试状态', readOnly: false });
+    for (const requireMention of [true, false]) {
+      expect(admit(mentioned, { ...auto, requireMention })).toMatchObject({ ok: true, promptText: '查询', readOnly: false });
+    }
   });
 
   it.each([
@@ -383,8 +399,10 @@ describe('verified owner self chat through the unified plugin', () => {
     for (const [i, id] of groups.entries()) {
       const group = message({ chatId: id, providerChatId: id, openChatId: id, chatMode: i % 2 ? 'topic' : 'group',
         sender, text: 'ask 查询', mentions: [] });
-      expect(admit(group, policy)).toMatchObject({ ok: true, readOnly: false });
-      expect(admit({ ...group, sender: guest }, policy)).toMatchObject({ ok: false, reason: 'mention_required' });
+      expect(admit(group, { ...policy, inboundTransport: 'plugin' })).toMatchObject({ ok: true, readOnly: false });
+      for (const asker of [sender, guest]) {
+        expect(admit({ ...group, sender: asker }, policy)).toMatchObject({ ok: false, reason: 'mention_required' });
+      }
       expect(admit({ ...group, sender: guest, text: '@本人 ask 查询', mentions: message().mentions }, policy))
         .toMatchObject({ ok: true, readOnly: true });
     }
