@@ -91,6 +91,12 @@ async function mainWithTransport(transport: LarkToolLoopbackTransport): Promise<
           && (IDENTITY_REFUSAL_REASONS as readonly string[]).includes(result.reason)
           ? result.reason as IdentityRefusalReason : undefined;
         if (reason) throw new CurrentExecutionIdentityError(code, reason);
+        if (body === payload && ownerReadOnly && invocation.sawAs && !process.env.BOTMUX_AS && response.status === 403
+          && result.reason === undefined && code === 'The current requesting user could not be verified') {
+          throw new Error(`${code}\nbotmux: 会话无法核验请求人，本次 --as user 只读查询未执行，并非飞书拒绝访问该资源。`
+            + '\nbotmux: 仅当已确认本次读取获授权、目标在本机器人可读的群或文档内且不要求用户身份时，可用 --as bot 重试同一读取。'
+            + '授权不明或遇安全拦截请停止；写操作不得换身份。');
+        }
         throw new Error(code);
       }
       return result;

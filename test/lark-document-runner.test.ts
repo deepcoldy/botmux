@@ -10,8 +10,11 @@ let dir: string, server: Server, binding: LarkToolBinding, bodies: any[], enable
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), 'document-runner-')); bodies = []; enabled = true; status = 'verified'; requiredUnverified = false;
   const cli = join(dir, 'lark-cli');
-  const metadata = { ...LARK_TOOL_HELP, docs: LARK_TOOL_HELP.docs.replace('+fetch      command', '+fetch      command\n  +create      command\n  +update      command'),
-    'docs +create': 'Usage:\n  lark-cli docs +create [flags]\nFlags:\n      --as string   identity\n      --content string   content\n      --title string   title\n      --doc-format string   format\n      --dry-run   preview\n  -h, --help   help\n',
+  const metadata = { ...LARK_TOOL_HELP,
+    'docs +fetch': `${LARK_TOOL_HELP['docs +fetch']}\nRisk: read\n`,
+    'auth check': `${LARK_TOOL_HELP['auth check']}\nRisk: read\n`,
+    docs: LARK_TOOL_HELP.docs.replace('+fetch      command', '+fetch      command\n  +create      command\n  +update      command'),
+    'docs +create': 'Risk: write\nUsage:\n  lark-cli docs +create [flags]\nFlags:\n      --as string   identity\n      --content string   content\n      --title string   title\n      --doc-format string   format\n      --dry-run   preview\n  -h, --help   help\n',
     'docs create': 'Usage:\n  lark-cli docs +create [flags]\nFlags:\n      --as string   identity\n      --title string   title\n  -h, --help   help\n',
     'docs +update': 'Usage:\n  lark-cli docs +update [flags]\nFlags:\n      --as string   identity\n      --doc string   document\n      --command string   edit\n      --content string   content\n  -h, --help   help\n' };
   writeFileSync(cli, `#!${process.execPath}\nconst help=${JSON.stringify(metadata)}; if(process.argv.includes('--help')){process.stdout.write(help[process.argv.slice(2).filter(a=>a!=='--help').join(' ')]||help['']);process.exit(0)} process.stdout.write(JSON.stringify({native:true,args:process.argv.slice(2)}));`); chmodSync(cli, 0o700);
@@ -30,13 +33,53 @@ beforeEach(async () => {
   binding = prepareLarkToolEnv({ env: { PATH: `${dir}:/usr/bin:/bin` }, dataDir: dir, sessionId: 'doc-runner', appId: 'cli_bound', ipcPort: (server.address() as any).port });
 });
 afterEach(async () => { await new Promise<void>(r => server.close(() => r())); rmSync(dir, { recursive: true, force: true }); });
-async function run(args: string[], stdin = '') {
-  const child = spawnTsScript(resolve('src/lark-tool-runner.ts'), ['--binding', larkToolBindingPath(dir, 'doc-runner'), '--', ...args], { cwd: resolve('.'), env: { ...process.env, BOTMUX_DAEMON_IPC_PORT: String((server.address() as any).port) }, stdio: ['pipe', 'pipe', 'pipe'] });
+async function run(args: string[], stdin = '', env: NodeJS.ProcessEnv = {}) {
+  const child = spawnTsScript(resolve('src/lark-tool-runner.ts'), ['--binding', larkToolBindingPath(dir, 'doc-runner'), '--', ...args], { cwd: resolve('.'), env: { ...process.env, ...env, BOTMUX_DAEMON_IPC_PORT: String((server.address() as any).port) }, stdio: ['pipe', 'pipe', 'pipe'] });
   // The public path helper keeps this fixture aligned with identity layout.
   let stdout = '', stderr = ''; child.stdout!.on('data', c => stdout += c); child.stderr!.on('data', c => stderr += c); child.stdin!.end(stdin);
   const code = await new Promise<number | null>(r => child.on('close', r)); return { code, stdout, stderr };
 }
 describe('managed document runner routing', () => {
+  const unverified = 'The current requesting user could not be verified';
+  const read = ['docs', '+fetch', '--doc', 'doc_fixture', '--as', 'user'];
+  it.each([
+    { name: 'initial user read', hint: true },
+    { name: 'user write', args: ['docs', '+create', '--as', 'user'] },
+    { name: 'unclassified risk', args: ['im', '+send', '--as', 'user'] },
+    { name: 'bot read', args: ['docs', '+fetch', '--doc', 'doc_fixture', '--as', 'bot'] },
+    { name: 'foreign profile', args: [...read, '--profile', 'other'] },
+    { name: 'user-only auth check', args: ['auth', 'check', '--scope', 'fixture:read'] },
+    { name: 'explicit actor', actor: 'ou_fixture' },
+    { name: 'different status', httpStatus: 401 },
+    { name: 'security refusal', error: 'Request Blocked by Security Policy' },
+    { name: 'known reason', reason: 'as_not_speaker' },
+    { name: 'unknown reason', reason: 'future_reason' },
+    { name: 'subsequent document policy check', policy: true },
+  ])('scopes the read-only identity hint: $name', async ({ args = read, actor, httpStatus = 403, error = unverified, reason, policy, hint }) => {
+    let requests = 0;
+    server.removeAllListeners('request');
+    server.on('request', (req, res) => {
+      req.resume();
+      // This dev host probes every freshly bound loopback port with GET /; only
+      // the managed runner's POST identity requests belong to this scenario.
+      if (req.method !== 'POST') { res.writeHead(404); res.end(); return; }
+      if (++requests === 1 && policy) return res.end(JSON.stringify({ ok: true, documentDelivery: true }));
+      res.writeHead(httpStatus); res.end(JSON.stringify({ ok: false, error, reason }));
+    });
+    const result = await run(args, '', { BOTMUX_AS: actor });
+    expect(result.code).toBe(77);
+    expect(result.stdout).toBe(''); // The native fixture would have printed JSON.
+    expect(requests).toBe(policy ? 2 : 1);
+    expect(result.stderr).toContain(error);
+    if (hint) {
+      expect(result.stderr).toContain('--as bot');
+    } else if (reason === 'as_not_speaker') {
+      expect(result.stderr).toContain('[reason=as_not_speaker]');
+      expect(result.stderr).not.toContain('--as bot');
+    } else {
+      expect(result.stderr.trimEnd()).toBe(`botmux: ${error}`);
+    }
+  });
   it('normalizes stdin and delegates create to host without running a local native write', async () => {
     const result = await run(['docs', '+create', '--content', '-', '--doc-format', 'markdown', '--as', 'user'], '# Content');
     expect(result.code, result.stderr).toBe(0); expect(JSON.parse(result.stdout)).toMatchObject({ data: { document: { document_id: 'doc_tracked' } } });
