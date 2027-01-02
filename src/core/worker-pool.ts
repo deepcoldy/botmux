@@ -30,9 +30,9 @@ import { executionCapacitySubjectDriver, executionCapacitySubjectDrivers, execut
 import {
   admitExecutionCapacity, dequeueExecutionCapacity, markExecutionCapacityDispatch,
   flushExecutionCapacityTerminals, type ExecutionCapacityState,
-  markExecutionCapacitySpawn, failExecutionCapacityStart, deferExecutionCapacityStart, observeExecutionCapacityInput,
+  markExecutionCapacitySpawn, bindExecutionCapacitySavedInput, failExecutionCapacityStart, deferExecutionCapacityStart, observeExecutionCapacityInput, commitExecutionCapacityInputAcceptance,
   settleExecutionCapacityTurnWithOutcome, observeExecutionCapacityFinalDelivery,
-  rollbackExecutionCapacityPreparedInput, reconcileExecutionCapacityWorkerExit, reconcileExecutionCapacityStaleSlots,
+  rollbackExecutionCapacityPreparedInput, supersedeExecutionCapacityPreparedInput, reconcileExecutionCapacityWorkerExit, reconcileExecutionCapacityStaleSlots,
   rollbackExecutionCapacityUnspawnedStart, discardTransientUnspawnedExecutionCapacityRetry, releaseTransientWorkerSpawnRetryOwner,
   observeExecutionCapacityScreen, reconcileExecutionCapacity,
   CAPACITY_WAKE_PREFIX, abandonUnheldExecutionCapacity, giveUpInputsBehindHeldSlot, releaseExecutionCapacityAfterTeardown, releaseExecutionCapacityAfterSuspend, seedExistingExecutionCapacity, cancelWaitingExecutionCapacity,
@@ -27976,6 +27976,7 @@ export type QueuedActivationJournalSnapshot = Pick<
   Session,
   | 'queuedActivationPending'
   | 'queuedActivationToken'
+  | 'queuedActivationCapacityRequestId'
   | 'queuedActivationInput'
   | 'queuedActivationRawInput'
   | 'queuedActivationRawTurnId'
@@ -27995,6 +27996,7 @@ function snapshotQueuedActivationJournal(session: Session): QueuedActivationJour
   return {
     queuedActivationPending: session.queuedActivationPending,
     queuedActivationToken: session.queuedActivationToken,
+    queuedActivationCapacityRequestId: session.queuedActivationCapacityRequestId,
     queuedActivationInput: session.queuedActivationInput,
     queuedActivationRawInput: session.queuedActivationRawInput,
     queuedActivationRawTurnId: session.queuedActivationRawTurnId,
@@ -28028,6 +28030,7 @@ function clearQueuedActivationJournal(session: Session): void {
   recordCancelledPreparationTurn(session, persistedCancelledCardTurnId(session));
   session.queuedActivationPending = undefined;
   session.queuedActivationToken = undefined;
+  session.queuedActivationCapacityRequestId = undefined;
   session.queuedActivationInput = undefined;
   session.queuedActivationRawInput = undefined;
   session.queuedActivationRawTurnId = undefined;
@@ -28572,7 +28575,7 @@ const executionCapacitySessionOwners = new Map<string, DaemonSession>();
 const executionCapacityWaiterOptions = new Map<string, ForkWorkerOptions>();
 const executionCapacityWaiterKey = (ds: DaemonSession, requestId: string): string =>
   JSON.stringify([ds.larkAppId, ds.session.sessionId, requestId]);
-const executionCapacityObservations = new Map<DaemonSession, Array<{ token: string; ownerEpoch?: string; observe: (ownerEpoch?: string) => unknown }>>();
+const executionCapacityObservations = new Map<DaemonSession, Array<{ token: string; ownerEpoch?: string; status?: 'committed' | 'stale'; observe: (ownerEpoch: string | undefined, token: string) => unknown }>>();
 /** Test carrier: detached metadata only, never called by a runtime hot path. */
 export function __testOnly_executionCapacityRuntimeMetadata() {
   return {
@@ -28734,39 +28737,50 @@ function publishExecutionCapacityProjection(ds: DaemonSession): void {
   dashboardEventBus.publish({ type: 'session.update', body: { sessionId: ds.session.sessionId,
     patch: { executionCapacity: ds.session.executionCapacity ?? null } } });
 }
-function flushCapacityObservations(ds: DaemonSession): void {
+function flushCapacityObservations(ds: DaemonSession): boolean {
   // Startup screen/terminal IPC may precede the proven physical binding. Keep
   // its original ordering until capacity has accepted this observer generation.
-  if (executionCapacityPendingObservers.has(ds)) return;
+  if (executionCapacityPendingObservers.has(ds)) return false;
   const pending = executionCapacityObservations.get(ds);
-  if (!pending) return;
+  if (!pending) return true;
   try {
     while (pending.length) {
       const entry = pending[0];
       const record = sessionStore.readExecutionCapacityRecord(ds.larkAppId, ds.session.sessionId);
-      // A late observation may never borrow a successor's reservation.
-      if (record?.token === entry.token && record.ownerEpoch === entry.ownerEpoch && !capacityAdministrativeStops.has(entry.token)
-          && entry.observe(entry.ownerEpoch)) queueMicrotask(drainExecutionCapacityQueue);
+      const matches = record?.token === entry.token && record.ownerEpoch === entry.ownerEpoch && !capacityAdministrativeStops.has(entry.token);
+      if (matches) {
+        const result = entry.observe(entry.ownerEpoch, entry.token);
+        entry.status = 'committed';
+        if (result) queueMicrotask(drainExecutionCapacityQueue);
+      } else {
+        entry.status = 'stale';
+      }
       pending.shift();
     }
     executionCapacityObservations.delete(ds);
     publishExecutionCapacity(ds);
+    return true;
   } catch (error) {
     // Keep the ordered receipt for timer retry. A later idle frame must not
     // overtake a terminal whose SQLite commit failed.
     logger.error(`[${tag(ds)}] Execution capacity observation failed: ${String(error)}`);
+    return false;
   }
 }
 function observeCapacity(
-  ds: DaemonSession, observe: (ownerEpoch?: string) => unknown,
+  ds: DaemonSession,
+  observe: (ownerEpoch: string | undefined, token: string) => unknown,
   owner: { token: string; ownerEpoch?: string } | undefined = executionCapacityPendingObservers.get(ds)?.receipt.recovery ?? executionCapacityOwnerReceipts.get(ds),
-): void {
+): 'none' | 'pending' | 'committed' | 'stale' {
   const token = owner?.token ?? ds.session.executionCapacity?.token;
-  if (!token) return;
+  if (!token) return 'none';
   const pending = executionCapacityObservations.get(ds) ?? [];
-  pending.push({ token, ownerEpoch: owner?.ownerEpoch, observe });
+  const entry: (typeof pending)[number] = { token, ownerEpoch: owner?.ownerEpoch, observe };
+  pending.push(entry);
   executionCapacityObservations.set(ds, pending);
-  flushCapacityObservations(ds);
+  const flushed = flushCapacityObservations(ds);
+  if (entry.status === 'stale') return 'stale';
+  return flushed && entry.status === 'committed' ? 'committed' : 'pending';
 }
 function withExecutionCapacityIpcBarrier(ds: DaemonSession, receipt: ExecutionCapacityReceipt, callback?: () => void): void {
   const worker = ds.worker;
@@ -28788,6 +28802,27 @@ function capacityRequestFor(ds: DaemonSession, payload: string | CliTurnPayload,
     payload: structuredClone(typeof payload === 'string' ? { content: payload } : payload),
     replyContext: structuredClone(ds.session.turnReplyContexts?.[id] ?? reply),
     state: 'prepared', admittedAt: Date.now() };
+}
+function capacityRequestHasInput(request: CapacityRequest): boolean {
+  return request.payload.content.length > 0 || !!request.payload.codexAppInput || !!request.payload.localImages?.length;
+}
+/** `requestId`, unless the attempt to start it replaced the CLI that ran before:
+ * what that one is doing goes on, and only this request failed. */
+function untouchedCliInput(ds: DaemonSession, workerBefore: DaemonSession['worker'], requestId: string): string | undefined {
+  return workerBefore && !workerBefore.killed && ds.worker === workerBefore ? requestId : undefined;
+}
+function liveWorkerGeneration(ds: DaemonSession): number | undefined {
+  return ds.worker && !ds.worker.killed ? ds.workerGeneration ?? ds.session.workerGeneration ?? 0 : undefined;
+}
+/** The input never reached a worker: give its reservation back, or the session
+ * keeps the slot for good. A failed ledger write is retried on the next drain. */
+function returnUnsentCapacity(ds: DaemonSession, receipt: ExecutionCapacityReceipt, reason: string,
+  outcome: 'not_started' | 'superseded' = 'not_started'): void {
+  observeCapacity(ds, () => {
+    const settle = outcome === 'superseded' ? supersedeExecutionCapacityPreparedInput : rollbackExecutionCapacityPreparedInput;
+    settle(ds.larkAppId, ds.session.sessionId, receipt.token, receipt.requestId, reason, receipt.ownerEpoch);
+    requestExecutionCapacityQueueWake();
+  });
 }
 function capacityColdForkPayload(
   payload: string | CliTurnPayload,
@@ -28943,6 +28978,8 @@ function capacityAdmissionFor(ds: DaemonSession, request: CapacityRequest, botCo
   if (executionCaller?.source === 'schedule_creator' && executionCaller.taskId
     && executionCaller.requestLarkAppId === ds.larkAppId) request.executionKind = 'scheduled';
   executionCapacitySessionOwners.set(ds.session.sessionId, ds);
+  // An input still to be given back would make its own retry look like a repeat.
+  flushCapacityObservations(ds);
   const inDoubt = settleSubstituteSlotInDoubt(ds);
   // A finite cold-start budget must cover direct admission too, not only waiters
   // that happened to form while every slot was occupied. Route new cold workers
@@ -29402,6 +29439,40 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
       publishExecutionCapacity(ds);
       let onCapacityForkAdmission: ForkWorkerOptions['onAdmission'];
       let capacityForkAdmission: WorkerForkAdmission | undefined;
+      const workerLive = !!ds.worker && !ds.worker.killed;
+      const hasInput = capacityRequestHasInput(request);
+      const adopting = !!ds.adoptedFrom && ds.session.projectImportSource !== 'resume_import';
+      const requestedResume = typeof request.resume === 'object' && request.resume !== null
+        ? request.resume.resume === true : request.resume === true;
+      const requestedRestartAttemptId = typeof request.resume === 'object' && request.resume !== null
+        ? request.resume.restartAttemptId : undefined;
+      const currentInit = ds.initConfig;
+      // Only a newly admitted ordinary empty start can coalesce, and only into
+      // a later worker whose launch intent is equivalent. Legacy records and
+      // explicit lifecycle operations must execute rather than report a no-op.
+      const alreadyStarted = workerLive && !hasInput && !adopting && request.coalesceEmptyStart === true
+        && request.replacesGeneration !== undefined && request.replacesGeneration !== liveWorkerGeneration(ds)
+        && currentInit !== undefined && currentInit.remoteResumeMode === undefined && currentInit.adoptMode !== true
+        && currentInit.resume === requestedResume && currentInit.restartAttemptId === requestedRestartAttemptId;
+      const workerBefore = ds.worker;
+      const takeWaiter = (): ForkWorkerOptions | undefined => {
+        const key = executionCapacityWaiterKey(ds, request.id);
+        const waiter = executionCapacityWaiterOptions.get(key);
+        executionCapacityWaiterOptions.delete(key);
+        return waiter;
+      };
+      const answerWaiter = (waiter: ForkWorkerOptions | undefined, accepted: boolean, error?: unknown): void => {
+        try { waiter?.onAdmission?.(accepted ? 'accepted' : 'rejected'); }
+        catch (callbackError) { logger.warn(`[${tag(ds)}] Queued input callback failed: ${String(callbackError)}`); }
+        if (accepted) return;
+        try { waiter?.onDeferredLaunchFailed?.(request.turnId, error); }
+        catch (callbackError) { logger.warn(`[${tag(ds)}] Queued input rejection callback failed: ${String(callbackError)}`); }
+      };
+      // Retried until the ledger takes it: a lost write would keep the slot.
+      const failStart = (reason: string): void => {
+        const inputId = untouchedCliInput(ds, workerBefore, request.id);
+        observeCapacity(ds, () => failExecutionCapacityStart(appId, selected.sessionId, selected.token, reason, selected.ownerEpoch, inputId));
+      };
       let lossReported = false;
       const reportLoss = (error: unknown): void => {
         if (!lossReported) handOffSubstituteStartFailure(ds, request.turnId, error);
@@ -29412,29 +29483,26 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
           (ds.session.turnReplyContexts ??= {})[request.turnId] = structuredClone(request.replyContext);
           sessionStore.updateSession(ds.session);
         }
-        if (ds.worker && !ds.worker.killed
-          && (request.payload.content.length > 0 || !!request.payload.codexAppInput || !!request.payload.localImages?.length)) {
-          const key = executionCapacityWaiterKey(ds, request.id);
-          const waiter = executionCapacityWaiterOptions.get(key);
-          executionCapacityWaiterOptions.delete(key);
+        if (alreadyStarted) {
+          const waiter = takeWaiter();
+          returnUnsentCapacity(ds, { token: selected.token, requestId: request.id, ownerEpoch: selected.ownerEpoch },
+            'capacity_start_already_live', 'superseded');
+          answerWaiter(waiter, true);
+        } else if (workerLive && hasInput) {
+          const waiter = takeWaiter();
           let accepted = false;
           try {
             accepted = sendWorkerInputUnmetered(ds, request.payload, request.turnId, {
               ...request.inputOptions, dispatchAttempt: request.dispatchAttempt, trustedCaller,
             }, receipt);
           } finally {
-            try { waiter?.onAdmission?.(accepted ? 'accepted' : 'rejected'); }
-            catch (error) { logger.warn(`[${tag(ds)}] Queued input callback failed: ${String(error)}`); }
-            if (!accepted) {
-              try { waiter?.onDeferredLaunchFailed?.(request.turnId, new Error('capacity_input_rejected')); }
-              catch (error) { logger.warn(`[${tag(ds)}] Queued input rejection callback failed: ${String(error)}`); }
-            }
+            answerWaiter(waiter, accepted, new Error('capacity_input_rejected'));
           }
           if (!accepted) {
-            failExecutionCapacityStart(appId, selected.sessionId, selected.token, 'capacity_input_rejected', selected.ownerEpoch);
+            failStart('capacity_input_rejected');
             reportLoss('capacity_input_rejected');
           }
-        } else if (ds.adoptedFrom && ds.session.projectImportSource !== 'resume_import') {
+        } else if (adopting) {
           const options = executionCapacityAdoptWaiters.get(`${ds.session.sessionId}:${request.id}`) ?? request.adoptOptions ?? {};
           executionCapacityAdoptWaiters.delete(`${ds.session.sessionId}:${request.id}`);
           startCapacityAdopt(ds, { ...options, payload: request.payload, turnId: request.turnId,
@@ -29493,9 +29561,10 @@ export function drainExecutionCapacityQueue(maxDispatch = 100): void {
         }
       } catch (error) {
         if (capacityForkAdmission !== 'accepted' && capacityForkAdmission !== 'rejected') {
-          onCapacityForkAdmission?.('rejected');
+          if (onCapacityForkAdmission) onCapacityForkAdmission('rejected');
+          else answerWaiter(takeWaiter(), false, error);
         }
-        failExecutionCapacityStart(appId, selected.sessionId, selected.token, `capacity_start_failed: ${String(error)}`, selected.ownerEpoch);
+        failStart(`capacity_start_failed: ${String(error)}`);
         reportLoss(error);
         logger.error(`[${tag(ds)}] Capacity dequeue failed: ${String(error)}`);
       }
@@ -29677,6 +29746,25 @@ function sendWorkerInputUnmetered(
   ds: DaemonSession,
   payload: string | CliTurnPayload,
   turnId?: string,
+  opts: Parameters<typeof sendClaimedWorkerInput>[4] = {},
+  executionCapacityReceipt?: ExecutionCapacityReceipt,
+): boolean {
+  const claim: { unsent?: ExecutionCapacityReceipt } = {};
+  let sent = false;
+  try {
+    sent = sendClaimedWorkerInput(claim, ds, payload, turnId, opts, executionCapacityReceipt);
+    return sent;
+  } finally {
+    if (!sent && claim.unsent) returnUnsentCapacity(ds, claim.unsent, 'capacity_input_not_sent');
+  }
+}
+
+/** `claim.unsent`: the slot taken here for an input nobody else holds yet. */
+function sendClaimedWorkerInput(
+  claim: { unsent?: ExecutionCapacityReceipt },
+  ds: DaemonSession,
+  payload: string | CliTurnPayload,
+  turnId?: string,
   opts: {
     dispatchAttempt?: number;
     durablePrimaryInbox?: true;
@@ -29776,7 +29864,6 @@ function sendWorkerInputUnmetered(
   const bot = getBot(ds.larkAppId);
   // 个人助理模式：活着的 worker 也要按当前归属核对（开模式时没能退役的存量会话、主人已变）。
   if (!assistantLiveInputAdmission(ds, turnId, { notifyRejection: opts.notifyRejection, bot })) return false;
-  let localCapacityReceipt: ExecutionCapacityReceipt | undefined;
   if (!executionCapacityReceipt) {
     const request = capacityRequestFor(ds, payload, turnId, 'input');
     request.dispatchAttempt = opts.dispatchAttempt;
@@ -29803,7 +29890,7 @@ function sendWorkerInputUnmetered(
     }
     if (admission?.kind === 'dispatch') {
       executionCapacityReceipt = { token: admission.token, requestId: request.id, ownerEpoch: admission.ownerEpoch };
-      localCapacityReceipt = executionCapacityReceipt;
+      claim.unsent = executionCapacityReceipt;
       turnId = request.turnId;
     }
   }
@@ -29863,21 +29950,26 @@ function sendWorkerInputUnmetered(
           : {}),
       });
       if (!admitted) return false;
+      claim.unsent = undefined;
       logger.info(
         `[${tag(ds)}] Staged turn ${queuedTurnId} behind queued activation ACK`,
       );
       if (nativeDurableAdmission && !queuedActivationAdmission) {
         // Native P2P must return only after a durable FIFO owns the exact input.
         // Promotion is immediate for an ordinary live session; if its journal
-        // write loses a transient race, one queued retry runs without letting
-        // the poller deliver a second copy. The durable tail survives either way.
+        // write fails, it is retried without letting the poller deliver a second
+        // copy: nobody else hands this entry to a CLI that stays up.
         if (promoteQueuedActivationTail(ds)) return true;
-        queueMicrotask(() => {
-          if (!canForkRegisteredSession(ds)) return;
-          if (!promoteQueuedActivationTail(ds)) {
-            logger.warn(`[${tag(ds)}] Native P2P activation ${queuedTurnId} remains durably queued`);
-          }
-        });
+        let warned = false;
+        const promoteLater = (): void => {
+          if (!canForkRegisteredSession(ds) || !ds.worker || ds.worker.killed
+            || !ds.session.queuedActivationTail?.some(entry => entry.id === admitted.id)
+            || promoteQueuedActivationTail(ds)) return;
+          if (!warned) logger.warn(`[${tag(ds)}] Native P2P activation ${queuedTurnId} remains durably queued`);
+          warned = true;
+          setTimeout(promoteLater, 1000).unref?.();
+        };
+        queueMicrotask(promoteLater);
       }
       opts.onDeferred?.();
       recordAdmittedOrdinaryUserTurn(ds, queuedTurnId, {
@@ -30128,14 +30220,6 @@ function sendWorkerInputUnmetered(
         opts.dispatchAttempt,
       );
       rollbackIdleRetry();
-      if (localCapacityReceipt) {
-        const released = rollbackExecutionCapacityPreparedInput(
-          ds.larkAppId, ds.session.sessionId, localCapacityReceipt.token,
-          localCapacityReceipt.requestId, 'capacity_input_send_failed', localCapacityReceipt.ownerEpoch,
-        );
-        publishExecutionCapacity(ds);
-        if (released) requestExecutionCapacityQueueWake();
-      }
       return false;
     }
     if (ds.crashDiagnosticParked) {
@@ -30154,18 +30238,6 @@ function sendWorkerInputUnmetered(
       opts.dispatchAttempt,
     );
     rollbackIdleRetry();
-    if (localCapacityReceipt) {
-      try {
-        const released = rollbackExecutionCapacityPreparedInput(
-          ds.larkAppId, ds.session.sessionId, localCapacityReceipt.token,
-          localCapacityReceipt.requestId, 'capacity_input_send_error', localCapacityReceipt.ownerEpoch,
-        );
-        publishExecutionCapacity(ds);
-        if (released) requestExecutionCapacityQueueWake();
-      } catch (rollbackError) {
-        logger.warn(`[${tag(ds)}] Prepared capacity rollback failed: ${String(rollbackError)}`);
-      }
-    }
     if (opts.throwOnSendError) throw error;
     return false;
   }
@@ -30648,6 +30720,20 @@ export function promoteQueuedActivationTail(
       + `retrying without resending: ${err instanceof Error ? err.message : String(err)}`,
     );
     return false;
+  }
+
+  if (opts.send !== false && ds.session.executionCapacity?.token) {
+    try {
+      bindExecutionCapacitySavedInput(ds.larkAppId, ds.session.sessionId, head.turnId, head.dispatchAttempt,
+        ds.workerGeneration ?? ds.session.workerGeneration ?? 0, { pid: ds.worker?.pid,
+          procStart: readWorkerProcessStart(ds.worker?.pid), ownerEpoch: executionCapacityOwnerReceipts.get(ds)?.ownerEpoch }, ds.session);
+    } catch (err) {
+      logger.warn(
+        `[${tag(ds)}] Failed to record the worker for activation tail promotion; `
+        + `retrying without resending: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
   }
 
   const priorJournal = snapshotQueuedActivationJournal(ds.session);
@@ -31205,6 +31291,8 @@ export interface HandleQueuedActivationAckDeps {
   msg: { sessionId: string; activationToken: string };
   tag: string;
   ownsLifecycleMutation: () => boolean;
+  /** The worker generation that accepted this activation, captured by the caller. */
+  workerGeneration: number;
   updateSession: (session: Session) => void;
   onQueuedActivationSubmitted?: (
     ds: DaemonSession,
@@ -31258,9 +31346,33 @@ export async function handleQueuedActivationSubmittedAck(
     if (!ownsLifecycleMutation()
       || !ds.session.queuedActivationPending
       || ds.session.queuedActivationToken !== msg.activationToken) return false;
-    clearQueuedActivationJournal(ds.session);
     try {
-      updateSession(ds.session);
+      const acceptedTurnId = journal.queuedActivationTurnId;
+      const outcome = acceptedTurnId && journal.queuedActivationCapacityRequestId
+        ? observeCapacity(ds, (ownerEpoch, token) => {
+          const committed = commitExecutionCapacityInputAcceptance({
+            botId: ds.larkAppId,
+            sessionId: ds.session.sessionId,
+            token,
+            ownerEpoch,
+            turnId: acceptedTurnId,
+            requestId: journal.queuedActivationCapacityRequestId,
+            generation: deps.workerGeneration,
+            dispatchAttempt: journal.queuedActivationDispatchAttempt,
+            updateSession: row => clearQueuedActivationJournal(row),
+          });
+          if (!committed) throw new Error('execution capacity ACK transaction did not commit');
+        }) : 'none';
+      if (outcome === 'pending' || outcome === 'stale') {
+        throw new Error(`execution capacity ACK transaction ${outcome}`);
+      }
+      if (outcome === 'none') {
+        clearQueuedActivationJournal(ds.session);
+        updateSession(ds.session);
+      } else {
+        // Mirror the committed fresh row only after the shared transaction won.
+        clearQueuedActivationJournal(ds.session);
+      }
     } catch (err) {
       restoreQueuedActivationJournal(ds.session, journal);
       const delayMs = Math.min(100 * (2 ** Math.min(attempt, 6)), 5_000);
@@ -31576,6 +31688,8 @@ export type ForkWorkerOptions = {
   preserveResumeImportSettlement?: boolean;
   /** Privileged Remote Runner lifecycle intent for this exact worker spawn. */
   remoteResumeMode?: 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile';
+  /** Explicit import/takeover start: never coalesce it into another live CLI. */
+  lifecycleEmptyStart?: true;
   /** Replace the direct provider reply when the caller owns a durable output lane. */
   onAdmissionBlocked?: (notice: WorkerAdmissionBlockedNotice) => void;
   /** Suppress user-facing rejection reply when the caller owns its own error surface. */
@@ -32248,8 +32362,10 @@ export function forkWorker(
   }
   const receipt = Object.freeze({ ...opts.executionCapacityReceipt });
   let admission: WorkerForkAdmission | undefined;
+  const workerBefore = ds.worker;
   const failStart = (reason: string): void => {
-    failExecutionCapacityStart(ds.larkAppId, ds.session.sessionId, receipt.token, reason, receipt.ownerEpoch);
+    failExecutionCapacityStart(ds.larkAppId, ds.session.sessionId, receipt.token, reason, receipt.ownerEpoch,
+      untouchedCliInput(ds, workerBefore, receipt.requestId));
     publishExecutionCapacity(ds);
   };
   try {
@@ -32354,8 +32470,22 @@ function forkWorkerAdmitted(
     if (typeof resumeOrTurnId === 'object' && resumeOrTurnId !== null) {
       request.resume = { ...resumeOrTurnId, onWorkerGenerationReserved: undefined, onIpcDispatchAttempted: undefined };
     } else request.resume = resumeOrTurnId;
+    // With a CLI running, a start with nothing to say is there to replace it
+    // (another conversation was resumed into this session). Zero is the durable
+    // "no live worker" sentinel; an absent field always means legacy dispatch.
+    if (!capacityRequestHasInput(request)) {
+      request.replacesGeneration = liveWorkerGeneration(ds) ?? 0;
+      const resume = typeof request.resume === 'object' && request.resume !== null ? request.resume : undefined;
+      const remoteResumeMode = opts.remoteResumeMode ?? resume?.remoteResumeMode;
+      const lifecycleImportPending = opts.lifecycleEmptyStart === true
+        || ds.session.pendingSharedResumeImport !== undefined;
+      if (!remoteResumeMode && !opts.reattachLiveBackend && !opts.deploymentContinuation && !lifecycleImportPending) {
+        request.coalesceEmptyStart = true;
+      }
+    }
     request.forkOptions = { memoryNoticeAudience: opts.memoryNoticeAudience,
       deferDuringDeviceIsolation: opts.deferDuringDeviceIsolation, reattachLiveBackend: opts.reattachLiveBackend,
+      ...(opts.remoteResumeMode ? { remoteResumeMode: opts.remoteResumeMode } : {}),
       ...(opts.deploymentContinuation ? { deploymentContinuation: opts.deploymentContinuation } : {}) };
     const admission = capacityAdmissionFor(ds, request, bot.config);
     if (admission?.kind === 'rejected') {
@@ -36037,6 +36167,7 @@ function setupWorkerHandlers(
       msg: { sessionId: ds.session.sessionId, activationToken: token },
       tag: t,
       ownsLifecycleMutation: ownsCodexAppSettlementActivation,
+      workerGeneration,
       updateSession: session => sessionStore.updateSession(session),
       onQueuedActivationSubmitted: cb.onQueuedActivationSubmitted,
       publishActivationStatePatch: publishQueuedActivationStatePatch,
@@ -39918,6 +40049,7 @@ function setupWorkerHandlers(
           msg,
           tag: t,
           ownsLifecycleMutation,
+          workerGeneration,
           updateSession: session => sessionStore.updateSession(session),
           onQueuedActivationSubmitted: cb.onQueuedActivationSubmitted,
           onAcceptedInput: journal => {
@@ -41024,6 +41156,7 @@ function setupWorkerHandlers(
                   msg: { sessionId: ds.session.sessionId, activationToken: ds.session.queuedActivationToken },
                   tag: t,
                   ownsLifecycleMutation,
+                  workerGeneration,
                   updateSession: session => sessionStore.updateSession(session),
                   onQueuedActivationSubmitted: cb.onQueuedActivationSubmitted,
                   onAcceptedInput: () => { deliverBundledFollowUp(); },

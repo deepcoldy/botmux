@@ -216,6 +216,12 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // and cannot see module-scope declarations, so wire the real implementation.
   if (!('clearRemoteTurnTiming' in scope)) scope.clearRemoteTurnTiming = loadWorkerPoolFunction('clearRemoteTurnTiming', scope);
   if (!('observeCapacity' in scope)) scope.observeCapacity = loadWorkerPoolFunction('observeCapacity', scope);
+  // The shared activation ACK records the caller's accepting generation. The
+  // sliced clause has no setupWorkerHandlers closure, so recover that exact
+  // fixture generation from ds unless the test supplies it explicitly.
+  if (!('workerGeneration' in scope)) {
+    scope.workerGeneration = (scope.ds as { workerGeneration?: number } | undefined)?.workerGeneration ?? 0;
+  }
   // PR #5462's screen/terminal/final clauses evaluate activity stamping, the
   // input-pending probe, policy lookup and exact-ledger verification eagerly,
   // and call the outcome/final-delivery capacity writers inside the

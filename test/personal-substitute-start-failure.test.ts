@@ -187,7 +187,9 @@ function acknowledge(ds: DaemonSession): void {
     if (activationToken && [...activeSessions.values()].includes(ds)) {
       void actualPool.handleQueuedActivationSubmittedAck({
         ds, msg: { sessionId: ds.session.sessionId, activationToken }, tag: 'test',
-        ownsLifecycleMutation: () => true, updateSession: sessionStore.updateSession,
+        ownsLifecycleMutation: () => true,
+        workerGeneration: ds.workerGeneration ?? ds.session.workerGeneration ?? 0,
+        updateSession: sessionStore.updateSession,
         onQueuedActivationSubmitted,
       });
     }

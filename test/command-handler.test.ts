@@ -14770,7 +14770,7 @@ describe('handleCommand', () => {
       if (expected === 'current') {
         expect(ds.session.cliSessionId).toBe(expected);
         expect(ds.session.existingAppServerEndpoint).toBe(endpoint);
-        expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+        expect(forkWorker).toHaveBeenCalledWith(ds, '', true, { lifecycleEmptyStart: true });
       } else {
         expect(forkWorker).not.toHaveBeenCalled();
         expect(deps.sessionReply).toHaveBeenCalledTimes(1);
@@ -14873,7 +14873,7 @@ describe('handleCommand', () => {
       expect(ds.session.cliSessionId).toBe('019e-thread-full');
       expect(ds.session.adoptedFrom).toBeUndefined();
       expect(sessionStore.updateSession).toHaveBeenCalledWith(ds.session);
-      expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+      expect(forkWorker).toHaveBeenCalledWith(ds, '', true, { lifecycleEmptyStart: true });
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('已继续 Codex App 对话');
       expect(replyContent).toContain('Fix botmux');
@@ -14977,7 +14977,7 @@ describe('handleCommand', () => {
       expect(ds.session.wrapperCli).toBeUndefined();
       expect(ds.session.serviceTier).toBe('inherit');
       expect(ds.session.agentFrozen).toBeUndefined();
-      expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+      expect(forkWorker).toHaveBeenCalledWith(ds, '', true, { lifecycleEmptyStart: true });
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('已共享接入现有 Codex App 对话');
       expect(replyContent).toContain('不会新建或停止开发机 App Server');

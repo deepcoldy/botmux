@@ -1200,6 +1200,9 @@ export interface Session {
   queuedActivationPending?: boolean;
   /** Generation-scoped identity for the exact queued activation journal. */
   queuedActivationToken?: string;
+  /** Exact execution-capacity request identity stamped when this activation is
+   * bound to a live worker. Absent means legacy or intentionally untracked ACK. */
+  queuedActivationCapacityRequestId?: string;
   /** Exact final worker input retained for retry. This may include a triggering
    * group reply in addition to the original dashboard backlog prompt. */
   queuedActivationInput?: CliTurnPayload;
