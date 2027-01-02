@@ -164,6 +164,19 @@ describe('mixed proposal terminal states', () => {
     }
   });
 
+  it('filters approved edit previews by the stored selection', () => {
+    for (const english of [false, true]) {
+      const wikiOnly = parse({ ...mixed, state: 'approved', selected: [], includeWikiNotes: true }, english);
+      const wikiOnlyText = JSON.stringify(wikiOnly);
+      expect(wikiOnlyText).not.toContain('ROLERATIONALE');
+      expect(wikiOnlyText).not.toContain('ROLEDIFF');
+      expect(wikiOnlyText).toContain('NOTEBODY');
+      expect(stateLabel(wikiOnly)).toBeTruthy();
+      const editsSelected = parse({ ...mixed, state: 'approved', selected: ['team-role'] }, english);
+      expect(JSON.stringify(editsSelected)).toContain('ROLERATIONALE');
+    }
+  });
+
   it('filters rolled_back edit previews by selected', () => {
     const skillEdit = {
       targetId: 'skill-a', target: { kind: 'skill', path: '/tmp/skill-a/SKILL.md', oldSha256: 'a' },

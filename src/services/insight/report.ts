@@ -10,6 +10,7 @@ import { parseClaudeInsight } from './claude-span-reader.js';
 import { parseCodexInsight } from './codex-span-reader.js';
 import { parseQoderInsight } from './qoder-span-reader.js';
 import { FULL_PROMPT_MAX } from './prompt.js';
+import { cleanEvidenceText } from '../oncall-improvement/evidence-text.js';
 import { safeErrorMessage, toSafeSpan } from './redact.js';
 import type {
   AgentSay,
@@ -1219,8 +1220,11 @@ export function buildSafeInsightConversation(
   if (opts.evidenceMode) {
     all = all.filter(message => {
       if (message.role === 'system') return false;
-      if (!message.event) return Boolean(message.text?.trim());
-      return message.event.status === 'error' || Boolean(message.text?.trim());
+      // Reuse the collector's cleanup so attachment/placeholder-only messages
+      // cannot consume the bounded turnAware budget and then serialize as empty.
+      const hasText = Boolean(message.text && cleanEvidenceText(message.text));
+      if (!message.event) return hasText;
+      return message.event.status === 'error' || hasText;
     });
   }
   if (opts.activityWindow) {

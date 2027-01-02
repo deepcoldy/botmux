@@ -554,6 +554,20 @@ describe('structured session turns', () => {
     expect(readRecentSessionTurnRepliesPage(dataDir, sessionId, 1500, 10_000)).toEqual({ replies: [substantive], truncated: false });
   });
 
+  it('caps placeholder scanning and marks truncation instead of walking the whole table', () => {
+    stage('turn-scan-budget');
+    recordSessionTurnInput({ dataDir, sessionId, turnId: 'turn-scan-budget', input: 'investigate', cliId: 'claude-code', at: 1000 });
+    const substantive = { messageId: 'om_substantive', responseKind: 'final' as const, at: 2000, text: 'Conclusion' };
+    recordSessionTurnReplies(dataDir, sessionId, 'turn-scan-budget', [
+      substantive,
+      ...Array.from({ length: 1500 }, (_, index) => ({
+        messageId: `om_attach_${index}`, responseKind: 'final' as const, at: 3000 + index,
+        text: index % 2 === 0 ? '[image:demo]' : '<attachments>attachment</attachments>',
+      })),
+    ]);
+    expect(readRecentSessionTurnRepliesPage(dataDir, sessionId, 1500, 10_000)).toEqual({ replies: [], truncated: true });
+  });
+
   it('reports overflow metadata when more eligible final replies exist than the read limit', () => {
     stage('turn-overflow');
     recordSessionTurnInput({ dataDir, sessionId, turnId: 'turn-overflow', input: 'investigate', cliId: 'claude-code', at: 1000 });

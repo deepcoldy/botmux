@@ -60,9 +60,11 @@ export function buildOncallImprovementCard(proposal: ImprovementProposal, englis
   const state = proposal.state;
   const wikiInbox = proposal.wikiInbox;
   const noteCount = proposal.wikiNotes?.length ?? 0;
-  // Terminal cards only show edits that were actually selected for applying;
-  // a Wiki-only approval stores selected: [] and leaves role/skill files untouched.
-  const selectionScoped = state === 'applied' || state === 'applying' || state === 'rolled_back';
+  // Approved/terminal cards only show edits that were actually selected for
+  // applying; a Wiki-only approval stores selected: [] and leaves role/skill
+  // files untouched.
+  const selectionScoped = state === 'approved' || state === 'applied'
+    || state === 'applying' || state === 'rolled_back';
   const selectedIds = proposal.selected;
   const appliedEdits = selectionScoped && selectedIds
     ? proposal.edits.filter(edit => selectedIds.includes(edit.targetId))

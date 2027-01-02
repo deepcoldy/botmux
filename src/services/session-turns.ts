@@ -748,6 +748,7 @@ export interface RecentSessionTurnRepliesPage {
 }
 
 const RECENT_REPLY_SCAN_PAGE = 50;
+const RECENT_REPLY_SCAN_LIMIT = 1000;
 
 /** Latest persisted final replies for a session inside a time window.
  *  Bounded to the most recent `limit` eligible replies and reports whether
@@ -764,23 +765,34 @@ export function readRecentSessionTurnRepliesPage(
   return accessTurns(dataDir, false, db => {
     const valid: SessionTurnReply[] = [];
     const seenMessages = new Set<string>();
-    const candidatesSql = `
-      SELECT payload FROM events
-      WHERE session_id = ? AND event_key LIKE 'reply:final:%' AND at >= ? AND at <= ?
+    const candidatesWhere = `
+      session_id = ? AND event_key LIKE 'reply:final:%' AND at >= ? AND at <= ?
         AND CASE WHEN json_valid(payload) THEN
           json_type(payload, '$.reply.text') = 'text'
           AND trim(COALESCE(json_extract(payload, '$.reply.text'), '')) <> ''
-        ELSE 0 END
-      ORDER BY at DESC, seq DESC`;
+        ELSE 0 END`;
+    const pageSql = (keyset: boolean) => `
+      SELECT seq, at, payload FROM events
+      WHERE ${candidatesWhere}${keyset ? ' AND (at < ? OR (at = ? AND seq < ?))' : ''}
+      ORDER BY at DESC, seq DESC
+      LIMIT ?`;
     let truncated = false;
-    let offset = 0;
     let exhausted = false;
-    while (!exhausted) {
-      const rows = db.prepare(`${candidatesSql} LIMIT ? OFFSET ?`)
-        .all(sessionId, from, to, RECENT_REPLY_SCAN_PAGE, offset) as { payload: string }[];
+    let scanned = 0;
+    let cursorAt: number | undefined;
+    let cursorSeq: number | undefined;
+    while (scanned < RECENT_REPLY_SCAN_LIMIT && !truncated) {
+      const pageSize = Math.min(RECENT_REPLY_SCAN_PAGE, RECENT_REPLY_SCAN_LIMIT - scanned);
+      const rows = (cursorAt === undefined
+        ? db.prepare(pageSql(false)).all(sessionId, from, to, pageSize)
+        : db.prepare(pageSql(true)).all(sessionId, from, to, cursorAt, cursorAt, cursorSeq!, pageSize)) as
+          { seq: number; at: number; payload: string }[];
       if (!rows.length) { exhausted = true; break; }
-      offset += rows.length;
-      if (rows.length < RECENT_REPLY_SCAN_PAGE) exhausted = true;
+      scanned += rows.length;
+      const last = rows[rows.length - 1]!;
+      cursorAt = last.at;
+      cursorSeq = last.seq;
+      if (rows.length < pageSize) exhausted = true;
       for (const row of rows) {
         let event: TurnEvent;
         try { event = JSON.parse(row.payload) as TurnEvent; } catch { continue; }
@@ -800,6 +812,15 @@ export function readRecentSessionTurnRepliesPage(
       }
       if (truncated) break;
       if (exhausted) break;
+    }
+    if (!truncated && !exhausted) {
+      // Scan budget reached: probe only the next older candidate instead of
+      // walking the rest of the table. Any remaining candidate means older
+      // replies may be missing beyond the budget.
+      const next = db.prepare(pageSql(true)).get(
+        sessionId, from, to, cursorAt!, cursorAt!, cursorSeq!, 1,
+      );
+      truncated = next !== undefined;
     }
     return { replies: valid.reverse(), truncated };
   });

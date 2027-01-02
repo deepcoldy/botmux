@@ -111,6 +111,35 @@ function cardText(body: any): string {
   walk(body?.header, 0);
   walk(body?.body, 0);
   walk(body?.elements, 0);
+  // Template cards carry their rendered conclusion in `data.template_variable`
+  // rather than header/elements; walk the bounded variable tree for text leaves
+  // while skipping interactive controls and template metadata.
+  const skipTemplateKeys = new Set([
+    'actions', 'url', 'href', 'img_key', 'file_key', 'image_key', 'template_id',
+    'tag', 'element_id', 'action_id',
+  ]);
+  const walkTemplateValue = (value: unknown, depth: number) => {
+    if (depth > 16 || size >= CARD_TEXT_LIMIT || nodes >= MAX_CARD_NODES) return;
+    if (typeof value === 'string') { push(value); return; }
+    if (Array.isArray(value)) {
+      for (const child of value) {
+        if (nodes >= MAX_CARD_NODES) break;
+        walkTemplateValue(child, depth + 1);
+      }
+      return;
+    }
+    if (!value || typeof value !== 'object') return;
+    nodes++;
+    if (isSuppressedCardElement(value as Record<string, unknown>)) return;
+    const tag = (value as { tag?: unknown }).tag;
+    if (typeof tag === 'string' && CARD_UI_TAGS.has(tag)) return;
+    for (const [key, child] of Object.entries(value)) {
+      if (skipTemplateKeys.has(key)) continue;
+      walkTemplateValue(child, depth + 1);
+    }
+  };
+  const templateVariables = body?.data?.template_variable;
+  if (templateVariables && typeof templateVariables === 'object') walkTemplateValue(templateVariables, 0);
   return parts.join('\n');
 }
 
@@ -778,8 +807,8 @@ export async function collectImprovementEvidence(input: {
       && transcriptMessages.some(message => (message.turnAtMs ?? 0) >= input.from);
     if (result.status !== 'ok' && !finalReplies.length) { coverage.sessionsSkipped++; continue; }
     if (!hasWindowMessages && !finalReplies.length) {
-      // A failed reply read must not disappear as a silent empty result.
-      if (repliesReadFailed) coverage.sessionsSkipped++;
+      // A failed or capped reply read must not disappear as a silent empty result.
+      if (repliesReadFailed || repliesTruncated) coverage.sessionsSkipped++;
       continue;
     }
     coverage.sessionsRead++;

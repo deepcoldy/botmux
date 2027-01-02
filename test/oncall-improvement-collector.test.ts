@@ -252,6 +252,26 @@ it('extracts text from interactive card messages in group scans', async () => {
   expect(evidence[0]!.text).not.toContain('Open');
 });
 
+it('extracts conclusion text from template card variables without UI controls', async () => {
+  const card = {
+    type: 'template',
+    data: {
+      template_id: 'demo',
+      template_variable: {
+        conclusion: 'Root cause: config mismatch',
+        actions: [{ tag: 'button', text: { tag: 'plain_text', content: 'Open' } }],
+      },
+    },
+  };
+  const read: ReadLark = async () => page([
+    { ...message('oc_bound', 'om_template_card', ''), msg_type: 'interactive', body: { content: JSON.stringify(card) } },
+  ]);
+  const { evidence } = await collectImprovementEvidence({ ...input, groups: ['oc_bound'], read });
+  expect(evidence).toHaveLength(1);
+  expect(evidence[0]!.text).toContain('Root cause: config mismatch');
+  expect(evidence[0]!.text).not.toContain('Open');
+});
+
 it('does not resurrect suppressed task-progress cards through the fallback card text walker', async () => {
   const card = {
     elements: [
@@ -836,6 +856,19 @@ it('records truncated coverage and a session gap when persisted reply reading fa
       status: 'ok', sessionId: 'sess-1', cliId: 'traex', offset: 0, limit: 200, total: 0, hasMore: false, messages: [],
     }),
     sessionReplies: () => { throw new Error('SQLITE_BUSY'); },
+  });
+  expect(evidence).toEqual([]);
+  expect(coverage).toMatchObject({ sessionsRead: 0, sessionsSkipped: 1, truncated: true });
+});
+
+it('records truncated coverage and a session gap when persisted reply scanning is capped empty', async () => {
+  const sessions = [{ sessionId: 'sess-1', larkAppId: input.appId, chatType: 'p2p', ownerOpenId: input.owner }] as Session[];
+  const { evidence, coverage } = await collectImprovementEvidence({
+    ...input, sessions, read: async () => page([]),
+    conversation: () => ({
+      status: 'ok', sessionId: 'sess-1', cliId: 'traex', offset: 0, limit: 200, total: 0, hasMore: false, messages: [],
+    }),
+    sessionReplies: () => ({ replies: [], truncated: true }),
   });
   expect(evidence).toEqual([]);
   expect(coverage).toMatchObject({ sessionsRead: 0, sessionsSkipped: 1, truncated: true });

@@ -65,6 +65,42 @@ describe('oncall improvement evidence selection', () => {
     expect(texts).toContain('SAY_99 narration');
   });
 
+  it('does not let attachment-only prompts consume the turnAware narration budget', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'oncall-evidence-attachment-prompts-'));
+    transcriptPath = join(dir, 'claude.jsonl');
+    const from = Date.parse('2026-06-17T00:00:00Z');
+    let clock = 0;
+    const stamp = () => new Date(from + (++clock) * 1000).toISOString();
+    const lines: string[] = [];
+    for (let turn = 0; turn < 150; turn++) {
+      lines.push(JSON.stringify({
+        type: 'user', timestamp: stamp(),
+        message: { role: 'user', content: `[image:${turn}]` },
+      }));
+      lines.push(JSON.stringify({
+        type: 'assistant', timestamp: stamp(),
+        message: { role: 'assistant', content: [{ type: 'text', text: `SAY_${turn}` }] },
+      }));
+    }
+    writeFileSync(transcriptPath, lines.join('\n') + '\n');
+
+    const sessions = [{
+      sessionId: 'sess-attachment-prompts', larkAppId: 'cli_fixture', cliId: 'claude-code',
+      cliSessionId: 'native-attachment-prompts', chatType: 'p2p', ownerOpenId: 'ou_owner',
+      workingDir: dir, createdAt: new Date(from).toISOString(),
+    }] as Session[];
+    const { evidence } = await collectImprovementEvidence({
+      appId: 'cli_fixture', owner: 'ou_owner', from, to: from + 10_000_000,
+      groups: [], sessions, read: async () => ({ code: 0, data: { items: [], has_more: false } }),
+      signal: new AbortController().signal,
+      protection: { redactMessage: raw => raw, sessionHasProtection: () => false },
+    });
+    const texts = evidence.map(entry => entry.text);
+    expect(texts).toContain('SAY_0');
+    expect(texts).toContain('SAY_149');
+    expect(texts.some(text => text.includes('[image:'))).toBe(false);
+  });
+
   it('does not attribute a sparse newest turn reply to an older same-text narration', async () => {
     dir = mkdtempSync(join(tmpdir(), 'oncall-evidence-sparse-turn-'));
     transcriptPath = join(dir, 'claude.jsonl');
