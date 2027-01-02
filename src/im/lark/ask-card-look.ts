@@ -51,20 +51,26 @@ export const ASK_DENSITIES: readonly AskDensity[] = ['rows', 'compact', 'dropdow
  * Last-resort body for an Ask too large for any control: one Markdown block listing each
  * question and its options (with descriptions); the footer asks for a chat reply instead.
  */
-export function buildAskListBody(ask: PendingAsk, options: { locale: Locale; prompt: (text: string) => string; descriptionCap: number; boldQuestion?: boolean }):
-  { elements: El[]; descriptionsTruncated: boolean } {
+export function buildAskListBody(ask: PendingAsk, options: {
+  locale: Locale; prompt: (text: string) => string; descriptionCap: number; boldQuestion?: boolean; includeI18n?: boolean;
+}): { elements: El[]; descriptionsTruncated: boolean } {
+  const includeI18n = options.includeI18n ?? true;
   let descriptionsTruncated = false;
-  const blocks = ask.questions.map((q, i) => {
-    const lines = q.options.map(o => {
-      const text = optionContent(q, o, options.locale, options.descriptionCap);
-      descriptionsTruncated ||= text.truncated;
-      return `• ${text.content.replace(/\n/g, '\n   ')}`;
-    });
+  const formattedPrompts = ask.questions.map((q, i) => {
     const [first = '', ...rest] = options.prompt(q.prompt).trim().split('\n');
     const line = first.trim();
-    return [`${ask.questions.length > 1 ? `${i + 1}\\. ` : ''}${options.boldQuestion && line ? `**${line}**` : line}`, ...rest, ...lines].join('\n');
+    return [`${ask.questions.length > 1 ? `${i + 1}\\. ` : ''}${options.boldQuestion && line ? `**${line}**` : line}`, ...rest];
   });
-  return { descriptionsTruncated, elements: [{ tag: 'markdown', content: blocks.join('\n\n') }] };
+  const optionEntries = ask.questions.map(q => q.options.map(o => {
+    const entry = localizedOptionContent(q, o, options.locale, options.descriptionCap, {}, includeI18n);
+    descriptionsTruncated ||= entry.truncated;
+    return entry.text;
+  }));
+  const renderFor = (loc: Locale) => ask.questions.map((_q, i) => {
+    const lines = optionEntries[i]!.map(text => `• ${textForLocale(text, loc).replace(/\n/g, '\n   ')}`);
+    return [...formattedPrompts[i]!, ...lines].join('\n');
+  }).join('\n\n');
+  return { descriptionsTruncated, elements: [markdownNode(larkCardText(options.locale, renderFor, includeI18n))] };
 }
 
 /** Which control set an unsettled Ask gets. */
@@ -94,6 +100,45 @@ export function recommendedLabel(label: string): { label: string; recommended: b
   return { label: stripped.trim() ? stripped : label, recommended: true };
 }
 
+export type LarkCardLocaleKey = 'zh_cn' | 'en_us';
+
+/** Card JSON 2.0 localizable text fields: `content` keeps the bot's configured default locale
+ *  as fallback, while `i18n_content` lets Feishu/Lark render system copy in the reader's locale. */
+export interface LarkLocalizedText {
+  content: string;
+  i18n_content?: Record<LarkCardLocaleKey, string>;
+}
+
+export function larkCardText(
+  locale: Locale,
+  render: (loc: Locale) => string,
+  includeI18n = true,
+): LarkLocalizedText {
+  const zh = render('zh');
+  const en = render('en');
+  const content = locale === 'en' ? en : zh;
+  if (!includeI18n || zh === en) return { content };
+  return { content, i18n_content: { zh_cn: zh, en_us: en } };
+}
+
+function textForLocale(text: LarkLocalizedText, loc: Locale): string {
+  return text.i18n_content?.[loc === 'en' ? 'en_us' : 'zh_cn'] ?? text.content;
+}
+
+export function plainText(text: string | LarkLocalizedText): El {
+  return typeof text === 'string' ? { tag: 'plain_text', content: text } : { tag: 'plain_text', ...text };
+}
+
+export function markdownNode(text: string | LarkLocalizedText, extra?: El): El {
+  return typeof text === 'string'
+    ? { tag: 'markdown', ...extra, content: text }
+    : { tag: 'markdown', ...extra, ...text };
+}
+
+function larkMdText(text: string | LarkLocalizedText): El {
+  return typeof text === 'string' ? { tag: 'lark_md', content: text } : { tag: 'lark_md', ...text };
+}
+
 const plain = (content: string): El => ({ tag: 'plain_text', content });
 const grey = (text: string) => `<font color='grey'>${text}</font>`;
 const greyLines = (text: string) => text.split('\n').map(line => line.trim() ? grey(line) : line).join('\n');
@@ -119,6 +164,34 @@ export function optionContent(q: AskQuestion, option: AskOption, locale: Locale,
   return { content: `${label}${tag}${shown ? `\n${greyLines(escapeOptionText(shown))}` : ''}`, truncated };
 }
 
+/** Same as `optionContent`, attaching `i18n_content` ONLY when the system recommended badge is present.
+ *  Caller-authored option labels and descriptions stay byte-for-byte verbatim in every locale. */
+function localizedOptionContent(
+  q: AskQuestion,
+  option: AskOption,
+  locale: Locale,
+  descriptionCap = Infinity,
+  options: { withDescription?: boolean } = {},
+  includeI18n = true,
+): { text: LarkLocalizedText; truncated: boolean } {
+  const label = escapeOptionText(recommendedLabel(option.label || option.key).label.trim() || option.key);
+  const recommended = isRecommended(q, option);
+  const description = option.description ?? '';
+  const hasDesc = !!description && options.withDescription !== false;
+  const truncated = hasDesc && description.length > descriptionCap;
+  const shown = hasDesc
+    ? (truncated ? (descriptionCap > 0 ? `${capChars(description, descriptionCap)}…` : '') : description)
+    : '';
+  const descPart = shown ? `\n${greyLines(escapeOptionText(shown))}` : '';
+  if (!recommended) {
+    return { text: { content: `${label}${descPart}` }, truncated };
+  }
+  return {
+    text: larkCardText(locale, loc => `${label} <text_tag color='green'>${t('card.ask.recommended', undefined, loc)}</text_tag>${descPart}`, includeI18n),
+    truncated,
+  };
+}
+
 function kindOf(q: AskQuestion): { kind: string; color: 'blue' | 'orange' } {
   if (q.input) return { kind: q.input.type === 'number' ? 'card.ask.kind.input_number' : 'card.ask.kind.input_text', color: 'blue' };
   if (q.inputMode === 'text' || !q.options.length) return { kind: 'card.ask.kind.text', color: 'blue' };
@@ -126,11 +199,15 @@ function kindOf(q: AskQuestion): { kind: string; color: 'blue' | 'orange' } {
 }
 
 /** Small coloured label above a question: its kind, and on an open card how to answer it. */
-export function askEyebrow(q: AskQuestion, locale: Locale, how?: string): El {
+export function askEyebrow(q: AskQuestion, locale: Locale, how?: string, includeI18n = true): El {
   const { kind, color } = kindOf(q);
-  const text = t(kind, undefined, locale);
-  return { tag: 'markdown', text_size: 'notation',
-    content: `<font color='${color}'>**${how ? `${text} · ${t(how, undefined, locale)}` : text}**</font>` };
+  return markdownNode(
+    larkCardText(locale, loc => {
+      const text = t(kind, undefined, loc);
+      return `<font color='${color}'>**${how ? `${text} · ${t(how, undefined, loc)}` : text}**</font>`;
+    }, includeI18n),
+    { text_size: 'notation' },
+  );
 }
 
 /** The question in heading size, numbered when the Ask has several; lines after the first stay normal size.
@@ -156,7 +233,7 @@ export const pickName = (questionIndex: number) => `pick_${questionIndex}`;
 
 /** Option controls of one question at a density: checker rows, bare checkers, or one select. */
 export function optionControls(q: AskQuestion, questionIndex: number, selected: ReadonlySet<string>, locale: Locale,
-  density: AskDensity, descriptionCap: number): { elements: El[]; truncated: boolean } {
+  density: AskDensity, descriptionCap: number, includeI18n = true): { elements: El[]; truncated: boolean } {
   if (density === 'dropdown' || density === 'bare') {
     const keys = q.options.filter(o => selected.has(o.key)).map(o => o.key);
     return { truncated: q.options.some(o => o.description), elements: [{
@@ -166,20 +243,23 @@ export function optionControls(q: AskQuestion, questionIndex: number, selected: 
       // left empty. The server explicitly allows an empty multi (with the empty
       // submit confirmation), so opt out of the client-side required gate.
       ...(q.multiSelect ? { required: false as const } : {}),
-      placeholder: plain(t('card.ask.pick_placeholder', undefined, locale)),
+      placeholder: plainText(larkCardText(locale, loc => t('card.ask.pick_placeholder', undefined, loc), includeI18n)),
       options: q.options.map(o => {
         const shown = recommendedLabel(o.label || o.key).label.trim() || o.key;
-        return { text: plain(isRecommended(q, o) ? `${shown} · ${t('card.ask.recommended', undefined, locale)}` : shown), value: o.key };
+        const text = isRecommended(q, o)
+          ? plainText(larkCardText(locale, loc => `${shown} · ${t('card.ask.recommended', undefined, loc)}`, includeI18n))
+          : plain(shown);
+        return { text, value: o.key };
       }),
       ...(keys.length ? q.multiSelect ? { selected_values: keys } : { initial_option: keys[0] } : {}),
     }] };
   }
   let truncated = false;
   const elements = q.options.map((option, j) => {
-    const text = optionContent(q, option, locale, descriptionCap);
-    truncated ||= text.truncated;
+    const entry = localizedOptionContent(q, option, locale, descriptionCap, {}, includeI18n);
+    truncated ||= entry.truncated;
     const checker = { tag: 'checker', name: checkerName(questionIndex, j), checked: selected.has(option.key),
-      overall_checkable: true, text: { tag: 'lark_md', content: text.content } };
+      overall_checkable: true, text: larkMdText(entry.text) };
     return density === 'compact' ? checker : { tag: 'column_set', flex_mode: 'none', background_style: 'bg-white', columns: [{
       tag: 'column', width: 'weighted', weight: 1, padding: '8px 10px 8px 10px', elements: [checker],
     }] };
@@ -187,13 +267,14 @@ export function optionControls(q: AskQuestion, questionIndex: number, selected: 
   return { elements, truncated };
 }
 
-export function customInput(questionIndex: number, value: string, locale: Locale, textQuestion: boolean): El {
+export function customInput(questionIndex: number, value: string, locale: Locale, textQuestion: boolean, includeI18n = true): El {
+  const key = textQuestion ? 'card.ask.text_placeholder' : 'card.ask.custom_placeholder';
   return { tag: 'input', name: `custom_${questionIndex}`, width: 'fill', max_length: ASK_CUSTOM_MAX_LENGTH, default_value: value,
-    placeholder: plain(t(textQuestion ? 'card.ask.text_placeholder' : 'card.ask.custom_placeholder', undefined, locale)) };
+    placeholder: plainText(larkCardText(locale, loc => t(key, undefined, loc), includeI18n)) };
 }
 
-export function submitButton(name: string, label: string, value: Record<string, string>, danger = false): El {
-  return { tag: 'button', name, type: danger ? 'danger_filled' : 'primary_filled', width: 'fill', text: plain(label),
+export function submitButton(name: string, label: string | LarkLocalizedText, value: Record<string, string>, danger = false): El {
+  return { tag: 'button', name, type: danger ? 'danger_filled' : 'primary_filled', width: 'fill', text: plainText(label),
     form_action_type: 'submit', behaviors: [{ type: 'callback', value }] };
 }
 
@@ -235,10 +316,10 @@ export function askButtonRow(ask: Pick<PendingAsk, 'askId' | 'nonce'>, q: AskQue
 }
 
 /** A one-click option: the whole row answers with the existing select action. */
-export function quickRow(content: string, value: Record<string, string>): El {
+export function quickRow(content: string | LarkLocalizedText, value: Record<string, string>): El {
   return { tag: 'interactive_container', width: 'fill', height: 'auto', background_style: 'bg-white', has_border: true,
     border_color: 'grey', corner_radius: '8px', padding: '10px 12px 10px 12px',
-    behaviors: [{ type: 'callback', value }], elements: [{ tag: 'markdown', content }] };
+    behaviors: [{ type: 'callback', value }], elements: [markdownNode(content)] };
 }
 
 export function formatAskDeadline(deadlineAt: number, locale: Locale, createdAt?: number): string {
@@ -267,9 +348,28 @@ function answerable(
   return { mention: `<at id=${ask.answererOpenId}></at>` };
 }
 
+function formatFooterContent(first: string, extraLines: string[] = []): string {
+  return [first, ...extraLines.filter(Boolean).map(greyLines)].join('\n');
+}
+
 /** The last element: deadline and who may answer (or who submitted), then any hint lines, in small grey text. */
 export function askFooter(first: string, extraLines: string[] = []): El {
-  return { tag: 'markdown', text_size: 'notation', content: [first, ...extraLines.filter(Boolean).map(greyLines)].join('\n') };
+  return { tag: 'markdown', text_size: 'notation', content: formatFooterContent(first, extraLines) };
+}
+
+/** Localized footer element whose system phrasing follows the reader's client language. */
+export function askLocalizedFooter(
+  locale: Locale,
+  build: (loc: Locale) => { first: string; extraLines?: string[] },
+  includeI18n = true,
+): El {
+  return markdownNode(
+    larkCardText(locale, loc => {
+      const { first, extraLines } = build(loc);
+      return formatFooterContent(first, extraLines);
+    }, includeI18n),
+    { text_size: 'notation' },
+  );
 }
 
 /** 「截止 … · 本群可对话成员可答」, or 「截止 … · @someone 可答」 for a designated answerer. */
@@ -287,14 +387,42 @@ export function deadlineText(ask: Pick<PendingAsk, 'deadlineAt' | 'createdAt'>, 
   return ask.deadlineAt === 0 ? formatted : t('card.ask.footer.deadline', { deadline: formatted }, locale);
 }
 
-export function settledHeader(ask: PendingAsk, result: AskResult, locale: Locale, permissionHeadline?: string): El {
+function headerStatusTag(
+  statusKey: string,
+  color: string,
+  locale: Locale,
+  includeI18n: boolean,
+): { text_tag_list?: El[]; i18n_text_tag_list?: Record<LarkCardLocaleKey, El[]> } {
+  const zh = t(statusKey, undefined, 'zh');
+  const en = t(statusKey, undefined, 'en');
+  const makeTag = (text: string): El[] => [{ tag: 'text_tag', text: plain(text), color }];
+  if (!includeI18n || zh === en) {
+    return { text_tag_list: makeTag(locale === 'en' ? en : zh) };
+  }
+  return {
+    i18n_text_tag_list: locale === 'en'
+      ? { en_us: makeTag(en), zh_cn: makeTag(zh) }
+      : { zh_cn: makeTag(zh), en_us: makeTag(en) },
+  };
+}
+
+export function settledHeader(
+  ask: PendingAsk,
+  result: AskResult,
+  locale: Locale,
+  permissionHeadline?: string | LarkLocalizedText,
+  includeI18n = true,
+): El {
   if (result.kind === 'answered' && isHookPermissionAsk(ask)) {
-    return permissionAnswerAllows(result) ? askHeader(t('card.ask.header.permission_allowed', undefined, locale), 'green')
-      : askHeader(t('card.ask.header.permission_denied', undefined, locale), 'grey');
+    const key = permissionAnswerAllows(result) ? 'card.ask.header.permission_allowed' : 'card.ask.header.permission_denied';
+    return askHeader(
+      larkCardText(locale, loc => t(key, undefined, loc), includeI18n),
+      permissionAnswerAllows(result) ? 'green' : 'grey',
+    );
   }
   const cancelled = result.kind === 'invalidated' && result.failureCode === 'user_cancelled';
-  // A caller title stays after settlement as it was; the colour changes and the status is a
-  // tag next to it.
+  // A caller title stays after settlement as it was (never translated); the colour changes and
+  // the status is a localized tag next to it.
   if (ask.title !== undefined) {
     // text_tag has no 'grey' (an unknown colour renders blue); 'neutral' is the grey tag.
     const [status, color] = result.kind === 'answered' ? ['card.ask.header.tag_answered', 'green']
@@ -302,30 +430,49 @@ export function settledHeader(ask: PendingAsk, result: AskResult, locale: Locale
         : ['card.ask.header.timed_out', 'neutral']
         : [cancelled ? 'card.ask.header.cancelled' : 'card.ask.header.invalidated', 'neutral'];
     return askHeader(ask.title, result.kind === 'answered' ? 'green' : 'grey', undefined,
-      [{ tag: 'text_tag', text: plain(t(status, undefined, locale)), color }]);
+      headerStatusTag(status, color, locale, includeI18n));
   }
-  const title = result.kind === 'answered' ? t('card.ask.header.answered', undefined, locale)
-    : permissionHeadline ?? t(result.kind === 'timedOut' ? 'card.ask.header.timed_out'
-      : cancelled ? 'card.ask.header.cancelled' : 'card.ask.header.invalidated', undefined, locale);
+  const fallbackKey = result.kind === 'answered' ? 'card.ask.header.answered'
+    : result.kind === 'timedOut' ? 'card.ask.header.timed_out'
+      : cancelled ? 'card.ask.header.cancelled' : 'card.ask.header.invalidated';
+  const title = result.kind === 'answered'
+    ? larkCardText(locale, loc => t('card.ask.header.answered', undefined, loc), includeI18n)
+    : permissionHeadline ?? larkCardText(locale, loc => t(fallbackKey, undefined, loc), includeI18n);
   // `--timeout-default` without `--title`: the default title, plus the same status tag a titled card gets.
   const defaultTag = result.kind === 'timedOut' && result.defaultApplied === true
-    ? [{ tag: 'text_tag', text: plain(t('card.ask.header.tag_timed_out_default', undefined, locale)), color: 'neutral' }]
+    ? headerStatusTag('card.ask.header.tag_timed_out_default', 'neutral', locale, includeI18n)
     : undefined;
   return askHeader(title, result.kind === 'answered' ? 'green' : 'grey', undefined, defaultTag);
 }
 
-export function pendingHeader(ask: PendingAsk, locale: Locale, presentation: AskPresentation): El {
+export function pendingHeader(ask: PendingAsk, locale: Locale, presentation: AskPresentation, includeI18n = true): El {
   const n = ask.questions.length;
-  const title = ask.title ?? t(n === 1 ? 'card.ask.header.pending_one' : 'card.ask.header.pending_many', { n }, locale);
-  const subtitle = presentation === 'quick' ? undefined
-    : t(presentation === 'text_reply' ? 'card.ask.header.subtitle_text_reply'
-      : presentation === 'input_form' ? 'card.ask.header.subtitle_input' : 'card.ask.header.subtitle_form', undefined, locale);
+  const title = ask.title !== undefined
+    ? ask.title
+    : larkCardText(locale, loc => t(n === 1 ? 'card.ask.header.pending_one' : 'card.ask.header.pending_many', { n }, loc), includeI18n);
+  const subtitleKey = presentation === 'quick' ? undefined
+    : presentation === 'text_reply' ? 'card.ask.header.subtitle_text_reply'
+      : presentation === 'input_form' ? 'card.ask.header.subtitle_input' : 'card.ask.header.subtitle_form';
+  const subtitle = subtitleKey
+    ? larkCardText(locale, loc => t(subtitleKey, undefined, loc), includeI18n)
+    : undefined;
   return askHeader(title, ask.template ?? 'blue', subtitle);
 }
 
-function askHeader(title: string, template: string, subtitle?: string, tags?: El[]): El {
-  return { title: plain(title), ...(subtitle ? { subtitle: plain(subtitle) } : {}), ...(tags ? { text_tag_list: tags } : {}),
-    template, padding: '12px 12px 12px 12px' };
+function askHeader(
+  title: string | LarkLocalizedText,
+  template: string,
+  subtitle?: string | LarkLocalizedText,
+  tags?: { text_tag_list?: El[]; i18n_text_tag_list?: Record<LarkCardLocaleKey, El[]> },
+): El {
+  return {
+    title: plainText(title),
+    ...(subtitle ? { subtitle: plainText(subtitle) } : {}),
+    ...(tags?.text_tag_list ? { text_tag_list: tags.text_tag_list } : {}),
+    ...(tags?.i18n_text_tag_list ? { i18n_text_tag_list: tags.i18n_text_tag_list } : {}),
+    template,
+    padding: '12px 12px 12px 12px',
+  };
 }
 
 export interface AskBodyOptions {
@@ -339,6 +486,8 @@ export interface AskBodyOptions {
   boldQuestion?: boolean;
   /** Tags each leaf with its role (the reply card gives them element IDs for the shared-context projection). */
   stamp?: (role: AskElementRole, element: El) => El;
+  /** Attach Card JSON 2.0 `i18n_content` to system prompts/badges (default true; false on tight-budget fallback). */
+  includeI18n?: boolean;
 }
 
 /** `question`: the asked text; `options`: what can be chosen; `control`: kind labels, inputs, buttons, notes. */
@@ -350,22 +499,29 @@ export type AskElementRole = 'question' | 'options' | 'control';
  */
 export function buildAskChoiceBody(ask: PendingAsk, options: AskBodyOptions): { elements: El[]; descriptionsTruncated: boolean } {
   const { locale, density } = options;
+  const includeI18n = options.includeI18n ?? true;
   const stamp = options.stamp ?? ((_role: AskElementRole, element: El) => element);
   const presentation = askPresentation(ask);
   const total = ask.questions.length;
   let descriptionsTruncated = false;
   const wrap = (children: El[]) => density === 'bare' ? children : [questionBlock(children)];
   const head = (q: AskQuestion, i: number, how?: string) => [
-    ...(density === 'bare' ? [] : [stamp('control', askEyebrow(q, locale, how))]),
+    ...(density === 'bare' ? [] : [stamp('control', askEyebrow(q, locale, how, includeI18n))]),
     ...questionHeading(options.prompt(q.prompt), i, total, options.boldQuestion).map(element => stamp('question', element)),
   ];
 
   if (presentation === 'text_reply') {
     return { descriptionsTruncated: false, elements: ask.questions.flatMap((q, i) => {
-      const lines = q.options.map(o => `• ${optionContent(q, o, locale, options.descriptionCap).content.replace(/\n/g, '\n   ')}`);
-      if (q.options.some(o => (o.description?.length ?? 0) > options.descriptionCap)) descriptionsTruncated = true;
-      return wrap([...head(q, i, 'card.ask.how.reply'),
-        ...(lines.length ? [stamp('options', { tag: 'markdown', content: lines.join('\n') })] : [])]);
+      const entries = q.options.map(o => {
+        const entry = localizedOptionContent(q, o, locale, options.descriptionCap, {}, includeI18n);
+        descriptionsTruncated ||= entry.truncated;
+        return entry.text;
+      });
+      const optionsElement = entries.length
+        ? [stamp('options', markdownNode(larkCardText(locale, loc =>
+          entries.map(text => `• ${textForLocale(text, loc).replace(/\n/g, '\n   ')}`).join('\n'), includeI18n)))]
+        : [];
+      return wrap([...head(q, i, 'card.ask.how.reply'), ...optionsElement]);
     }) };
   }
 
@@ -380,9 +536,9 @@ export function buildAskChoiceBody(ask: PendingAsk, options: AskBodyOptions): { 
   if (presentation === 'quick' && (density === 'rows' || density === 'compact')) {
     const q = ask.questions[0]!;
     const rows = q.options.map(o => {
-      const text = optionContent(q, o, locale, options.descriptionCap);
-      descriptionsTruncated ||= text.truncated;
-      return stamp('options', quickRow(text.content, { action: 'ask_select', ask_id: ask.askId, nonce: ask.nonce, key: o.key }));
+      const entry = localizedOptionContent(q, o, locale, options.descriptionCap, {}, includeI18n);
+      descriptionsTruncated ||= entry.truncated;
+      return stamp('options', quickRow(entry.text, { action: 'ask_select', ask_id: ask.askId, nonce: ask.nonce, key: o.key }));
     });
     return { elements: wrap([...head(q, 0, 'card.ask.how.quick'), ...rows]), descriptionsTruncated };
   }
@@ -395,21 +551,22 @@ export function buildAskChoiceBody(ask: PendingAsk, options: AskBodyOptions): { 
     // A stored own answer replaces this question's options (as on the v1 form), so none shows ticked.
     const ticked = new Set(ask.customAnswers?.[i] != null ? [] : selections[i] ?? []);
     const controls = textQuestion ? { elements: [], truncated: false }
-      : optionControls(q, i, ticked, locale, density, options.descriptionCap);
+      : optionControls(q, i, ticked, locale, density, options.descriptionCap, includeI18n);
     descriptionsTruncated ||= controls.truncated;
     const input = ownAnswer && q.allowCustom !== false
-      ? [stamp('control', customInput(i, ask.customAnswers?.[i] ?? '', locale, textQuestion))] : [];
+      ? [stamp('control', customInput(i, ask.customAnswers?.[i] ?? '', locale, textQuestion, includeI18n))] : [];
     return wrap([...head(q, i, how), ...controls.elements.map(element => stamp('options', element)), ...input]);
   });
   const armed = !!options.confirmEmptyArmed;
-  const submit = submitButton('ask_submit', t(armed ? 'card.ask.submit_confirm_empty' : 'card.ask.submit', undefined, locale), {
+  const submitKey = armed ? 'card.ask.submit_confirm_empty' : 'card.ask.submit';
+  const submit = submitButton('ask_submit', larkCardText(locale, loc => t(submitKey, undefined, loc), includeI18n), {
     action: 'ask_choice_submit', ask_id: ask.askId, nonce: ask.nonce,
     ...(ownAnswer ? { revision: String(ask.customRevision ?? 0) } : {}),
     ...(armed ? { confirm_empty: 'true' } : {}),
   }, armed);
   return { descriptionsTruncated, elements: [askForm(ask, [
     ...blocks,
-    ...(armed ? [stamp('control', { tag: 'markdown', content: t('card.ask.empty_warning', undefined, locale) })] : []),
+    ...(armed ? [stamp('control', markdownNode(larkCardText(locale, loc => t('card.ask.empty_warning', undefined, loc), includeI18n)))] : []),
     stamp('control', submit),
   ])] };
 }
@@ -436,58 +593,76 @@ export function askReplyHint(ask: PendingAsk, locale: Locale): string | undefine
  * `list` puts every question in one Markdown element.
  */
 export function buildAskSettledBody(ask: PendingAsk, result: AskResult, options: {
-  locale: Locale; prompt: (text: string) => string; descriptionCap: number; valueCap?: number; detail?: string;
-  density?: AskDensity; boldQuestion?: boolean;
+  locale: Locale; prompt: (text: string) => string; descriptionCap: number; valueCap?: number;
+  detail?: string | LarkLocalizedText; density?: AskDensity; boldQuestion?: boolean; includeI18n?: boolean;
 }): { elements: El[]; descriptionsTruncated: boolean } {
   const flat = options.density === 'bare' || options.density === 'list';
   const { locale } = options;
+  const includeI18n = options.includeI18n ?? true;
   const total = ask.questions.length;
   let descriptionsTruncated = false;
-  const value = (text: string) => {
+  const value = (text: string, loc: Locale) => {
     const cap = options.valueCap ?? Infinity;
     if (text.length <= cap) return escapeAnswerText(text);
-    return `${escapeAnswerText(capChars(text, cap))}${t('card.ask.value_truncated', undefined, locale)}`;
+    return `${escapeAnswerText(capChars(text, cap))}${t('card.ask.value_truncated', undefined, loc)}`;
   };
   const blocks: El[][] = ask.questions.map((q, i) => {
-    const children: El[] = [...(flat ? [] : [askEyebrow(q, locale)]), ...questionHeading(options.prompt(q.prompt), i, total, options.boldQuestion)];
+    const children: El[] = [
+      ...(flat ? [] : [askEyebrow(q, locale, undefined, includeI18n)]),
+      ...questionHeading(options.prompt(q.prompt), i, total, options.boldQuestion),
+    ];
     if (result.kind === 'answered') {
       const custom = result.customAnswers?.[i] ?? result.inputs?.[i];
-      let lines: string[];
-      if (custom) lines = [`✓ ${value(custom)}`];
-      else {
-        lines = (result.answers[i] ?? []).map(key => {
+      if (custom) {
+        children.push(markdownNode(larkCardText(locale, loc => `✓ ${value(custom, loc)}`, includeI18n)));
+      } else {
+        const optionLines = (result.answers[i] ?? []).map(key => {
           const option = q.options.find(o => o.key === key);
-          if (!option) return `✓ ${escapeAnswerText(key)}`;
-          const text = optionContent(q, option, locale, options.descriptionCap);
-          descriptionsTruncated ||= text.truncated;
-          return `✓ ${text.content}`;
+          if (!option) return { content: `✓ ${escapeAnswerText(key)}` } as LarkLocalizedText;
+          const entry = localizedOptionContent(q, option, locale, options.descriptionCap, {}, includeI18n);
+          descriptionsTruncated ||= entry.truncated;
+          return larkCardText(locale, loc => `✓ ${textForLocale(entry.text, loc)}`, includeI18n);
         });
+        const note = result.notes?.[i];
+        const hasNone = !optionLines.length && !result.comment;
+        if (optionLines.length || hasNone || note) {
+          children.push(markdownNode(larkCardText(locale, loc => {
+            const lines = optionLines.map(line => textForLocale(line, loc));
+            if (hasNone) lines.push(grey(t('card.ask.answer.none', undefined, loc)));
+            if (note) lines.push(t('card.ask.note_line', { note: value(note, loc) }, loc));
+            return lines.join('\n');
+          }, includeI18n)));
+        }
       }
-      if (!lines.length && !result.comment) lines = [grey(t('card.ask.answer.none', undefined, locale))];
-      // A note written next to the ticked options follows them.
-      const note = result.notes?.[i];
-      if (note && !custom) lines.push(t('card.ask.note_line', { note: value(note) }, locale));
-      if (lines.length) children.push({ tag: 'markdown', content: lines.join('\n') });
     } else if (result.kind === 'timedOut' && result.defaultApplied === true) {
       // The preset option, where an answer would be, marked as applied on timeout (the footer says nobody chose it).
-      const lines = (result.answers?.[i] ?? []).map(key => {
+      const optionLines = (result.answers?.[i] ?? []).map(key => {
         const option = q.options.find(o => o.key === key);
-        return `⏱ ${option ? optionContent(q, option, locale, options.descriptionCap, { withDescription: false }).content : escapeAnswerText(key)}`;
+        if (!option) return { content: `⏱ ${escapeAnswerText(key)}` } as LarkLocalizedText;
+        const entry = localizedOptionContent(q, option, locale, options.descriptionCap, { withDescription: false }, includeI18n);
+        return larkCardText(locale, loc => `⏱ ${textForLocale(entry.text, loc)}`, includeI18n);
       });
-      if (lines.length) children.push({ tag: 'markdown', content: lines.join('\n') });
+      if (optionLines.length) {
+        children.push(markdownNode(larkCardText(locale, loc =>
+          optionLines.map(line => textForLocale(line, loc)).join('\n'), includeI18n)));
+      }
     }
     return children;
   });
   const elements: El[] = options.density === 'list'
-    ? [{ tag: 'markdown', content: blocks.map(children => children.map(child => child.content).join('\n')).join('\n\n') }]
+    ? [markdownNode(larkCardText(locale, loc =>
+      blocks.map(children => children.map(child => textForLocale(child as LarkLocalizedText, loc)).join('\n')).join('\n\n'), includeI18n))]
     : flat ? blocks.flat() : blocks.map(questionBlock);
   if (result.kind === 'answered' && result.comment) {
     const onlyComment = result.answers.every(keys => !keys.length) && !result.customAnswers?.some(Boolean) && !result.inputs?.some(Boolean);
-    elements.push({ tag: 'markdown', content: onlyComment
-      ? `**${t('card.ask.custom_reply', undefined, locale)}**\n${value(result.comment)}`
-      : t('card.ask.supplement', { comment: value(result.comment) }, locale) });
+    elements.push(markdownNode(larkCardText(locale, loc => onlyComment
+      ? `**${t('card.ask.custom_reply', undefined, loc)}**\n${value(result.comment!, loc)}`
+      : t('card.ask.supplement', { comment: value(result.comment!, loc) }, loc), includeI18n)));
   }
-  if (options.detail) elements.push({ tag: 'markdown', content: options.detail });
+  if (options.detail) {
+    const detail = typeof options.detail === 'string' ? { content: options.detail } : options.detail;
+    if (detail.content) elements.push(markdownNode(detail));
+  }
   return { elements, descriptionsTruncated };
 }
 

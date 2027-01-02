@@ -6,7 +6,7 @@ import type { ReplyCardAsk } from '../../services/turn-reply-card.js';
 import { t, type Locale } from '../../i18n/index.js';
 import { permissionAskSettleStatus } from './ask-permission-status.js';
 import {
-  ASK_CARD_ELEMENT_LIMIT, askFooter, askReplyHint, buildAskChoiceBody, countCardElements, deadlineLine,
+  ASK_CARD_ELEMENT_LIMIT, askLocalizedFooter, askReplyHint, buildAskChoiceBody, countCardElements, deadlineLine,
   escapeAnswerText, escapeQuestion,
   type AskDensity, type AskElementRole,
 } from './ask-card-look.js';
@@ -33,11 +33,11 @@ function roleStamper(askId: string, nonce: string): (role: AskElementRole, eleme
  * JSON fits in 3000 bytes and has at most 16 options, so they cannot crowd out the reply card.
  * `maxElements` is what the rest of the reply card leaves of Feishu's element limit. */
 export function buildTurnReplyAskElements(entry: ReplyCardAsk, locale: Locale = 'zh',
-  maxElements = ASK_CARD_ELEMENT_LIMIT): Array<Record<string, any>> {
+  maxElements = ASK_CARD_ELEMENT_LIMIT, includeI18n = true): Array<Record<string, any>> {
   const { ask } = entry;
   const prompt = embeddedAskPrompt(ask);
   if (hasAskForm(ask.questions)) {
-    const elements = buildAskFormElements(ask, locale, entry.result, undefined, { prompt });
+    const elements = buildAskFormElements(ask, locale, entry.result, undefined, { prompt, includeI18n });
     const stamp = roleStamper(ask.askId, ask.nonce);
     // Forms also end with the shared footer. Bind it to this Ask so a short
     // publisher can retain the host hint without reusing another Ask's footer.
@@ -48,8 +48,11 @@ export function buildTurnReplyAskElements(entry: ReplyCardAsk, locale: Locale = 
   for (const density of densities) {
     const stamp = roleStamper(ask.askId, ask.nonce);
     const body = buildAskChoiceBody(ask, { locale, density, prompt, descriptionCap: Infinity,
-      confirmEmptyArmed: entry.confirmEmptyArmed, stamp });
-    elements = [...body.elements, stamp('control', askFooter(deadlineLine(ask, locale), [askReplyHint(ask, locale) ?? '']))];
+      confirmEmptyArmed: entry.confirmEmptyArmed, stamp, includeI18n });
+    elements = [...body.elements, stamp('control', askLocalizedFooter(locale, loc => ({
+      first: deadlineLine(ask, loc),
+      extraLines: [askReplyHint(ask, loc) ?? ''],
+    }), includeI18n))];
     if (countCardElements(elements) <= maxElements) break;
   }
   return elements;

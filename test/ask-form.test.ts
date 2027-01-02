@@ -178,10 +178,14 @@ describe('production broker and card callback', () => {
     const unrestricted = sent;
     registerAsk(base); await vi.advanceTimersByTimeAsync(0);
     const designated = sent;
-    const footerLines = (ask: PendingAsk, result?: AskResult) => JSON.stringify(renderAskFormBody(ask, 'zh', result)).split('\\n').length;
+    const footer = (ask: PendingAsk, result?: AskResult) => renderAskFormBody(ask, 'zh', result).elements.at(-1)!;
     const invalidated: AskResult = { kind: 'invalidated', reason: 'closed', selected: null, by: null, comment: null, timedOut: false };
     for (const result of [undefined, invalidated]) {
-      expect(footerLines(unrestricted, result)).toBe(footerLines(designated, result) + 1);
+      const openFooter = footer(unrestricted, result);
+      const lockedFooter = footer(designated, result);
+      expect(openFooter.content.split('\n').length).toBe(lockedFooter.content.split('\n').length + 1);
+      expect(openFooter.i18n_content.zh_cn.split('\n').length).toBe(lockedFooter.i18n_content.zh_cn.split('\n').length + 1);
+      expect(openFooter.i18n_content.en_us.split('\n').length).toBe(lockedFooter.i18n_content.en_us.split('\n').length + 1);
     }
   });
   it('keeps native input forms isolated from per-question custom callbacks', async () => {

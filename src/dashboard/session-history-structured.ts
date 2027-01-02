@@ -968,8 +968,13 @@ function extractCardHeader(card: Record<string, unknown>): HistoryCardHeader | u
     ? header.template.trim().toLowerCase()
     : undefined;
   const textTags: Array<{ text: string; color?: string }> = [];
-  if (Array.isArray(header?.text_tag_list)) {
-    for (const tag of header.text_tag_list) {
+  const rawTags = Array.isArray(header?.text_tag_list)
+    ? header.text_tag_list
+    : isPlainObject(header?.i18n_text_tag_list)
+      ? Object.values(header.i18n_text_tag_list).find(Array.isArray)
+      : undefined;
+  if (Array.isArray(rawTags)) {
+    for (const tag of rawTags) {
       if (!isPlainObject(tag)) continue;
       const text = extractCardTextField(tag.text);
       if (!text) continue;

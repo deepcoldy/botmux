@@ -9,7 +9,7 @@ import {
   type ReplyCardTool, type TurnReplyCardRecord, type ReplyCardActivity,
 } from '../../services/turn-reply-card.js';
 import { buildTurnReplyAskElements, turnReplyAskSummary } from './turn-reply-ask-elements.js';
-import { ASK_CARD_COLORS, ASK_CARD_ELEMENT_LIMIT, countCardElements } from './ask-card-look.js';
+import { ASK_CARD_COLORS, ASK_CARD_ELEMENT_LIMIT, countCardElements, larkCardText, markdownNode } from './ask-card-look.js';
 import { buildCardBodyElements, cardUsageFooterSegment, cardUsageRuntimeSegment, createReplyCard, prepareCardMarkdown, stripCardMarkdownImages } from './md-card.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from './turn-reply-card-size.js';
 import { markGroupContextCardPurpose } from './group-context-card.js';
@@ -224,8 +224,14 @@ function processPreview(entries: ProcessEntry[], byteLimit: number, notice: stri
   return { content: content ? `${content}\n\n${notice}` : notice, shownTools: tools.filter(entry => rendered.has(entry)).length };
 }
 
+function stripElementI18n(element: Record<string, any>): Record<string, any> {
+  if (!('i18n_content' in element)) return element;
+  const { i18n_content: _dropped, ...rest } = element;
+  return rest;
+}
+
 /** Reuse only the previous Ask footer, never its authorization or answer state. */
-function restoreStoredAskFooter(elements: Array<Record<string, any>>, lastCard: string, singleAskRecord: boolean): Array<Record<string, any>> {
+function restoreStoredAskFooter(elements: Array<Record<string, any>>, lastCard: string, singleAskRecord: boolean, includeI18n = true): Array<Record<string, any>> {
   try {
     const previous = JSON.parse(lastCard).body?.elements;
     if (!Array.isArray(previous)) return elements;
@@ -234,12 +240,16 @@ function restoreStoredAskFooter(elements: Array<Record<string, any>>, lastCard: 
     return elements.map(element => {
       const id = element.element_id;
       if (typeof id !== 'string' || !id.startsWith('botmux_turn_control_ask_')) return element;
-      if (stored.has(id)) return stored.get(id);
-      // Pre-hash cards used only the numeric suffix. A single-Ask record proves
-      // there is no other question whose footer could be inherited here.
-      const legacyId = singleAskRecord
-        ? id.match(/^(botmux_turn_control_ask_)[0-9a-f]{16}_(\d+)$/)?.slice(1).join('') : undefined;
-      return legacyId && stored.has(legacyId) ? stored.get(legacyId) : element;
+      const restored = stored.has(id) ? stored.get(id)
+        : (() => {
+          // Pre-hash cards used only the numeric suffix. A single-Ask record proves
+          // there is no other question whose footer could be inherited here.
+          const legacyId = singleAskRecord
+            ? id.match(/^(botmux_turn_control_ask_)[0-9a-f]{16}_(\d+)$/)?.slice(1).join('') : undefined;
+          return legacyId && stored.has(legacyId) ? stored.get(legacyId) : undefined;
+        })();
+      if (!restored) return element;
+      return includeI18n ? restored : stripElementI18n(restored);
     });
   } catch {
     return elements;
@@ -297,9 +307,14 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
 
   if (pendingAsks.length) {
     // The Ask itself goes in last (below), once the rest of the card is known.
-    if (pendingAsks.length > 1) card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_control', text_size: 'notation', content: en
-      ? `${pendingAsks.length - 1} more requests will appear after this one is answered.`
-      : `还有 ${pendingAsks.length - 1} 个待回答请求，完成当前问题后依次显示。` });
+    if (pendingAsks.length > 1) {
+      card.body.elements.push(markdownNode(larkCardText(presentation.locale ?? 'zh', loc => loc === 'en'
+        ? `${pendingAsks.length - 1} more requests will appear after this one is answered.`
+        : `还有 ${pendingAsks.length - 1} 个待回答请求，完成当前问题后依次显示。`), {
+        element_id: 'botmux_turn_control',
+        text_size: 'notation',
+      }) as any);
+    }
   }
   let inlineProgress: string | undefined;
   let hasSummary = false;
@@ -494,7 +509,16 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
   }
 
   // A runtime status is separate from a model-authored layout title.
-  if (!compactRuntime && !simpleFinal) card.body.elements.unshift({ tag: 'markdown', element_id: 'botmux_turn_status', content: `${pendingAsks.length ? '🙋' : phaseIcons[record.phase]} **${title}**` });
+  if (!compactRuntime && !simpleFinal) {
+    const durationText = duration !== undefined ? `${(Math.max(0, duration) / 1000).toFixed(1)}s` : '';
+    const statusElement = pendingAsks.length
+      ? markdownNode(larkCardText(presentation.locale ?? 'zh', loc => `🙋 **${[
+        loc === 'en' ? 'Waiting for your response' : '等待你确认',
+        durationText,
+      ].filter(Boolean).join(' · ')}**`), { element_id: 'botmux_turn_status' })
+      : { tag: 'markdown', element_id: 'botmux_turn_status', content: `${phaseIcons[record.phase]} **${title}**` };
+    card.body.elements.unshift(statusElement as any);
+  }
   // Final cards already carry their frozen runtime identity and cost in botmux_reply_footer.
   const usage = record.usage
     ? presentation.showLiveUsage
@@ -538,24 +562,44 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
         ...(controls?.columns ?? []),
       ] } as any);
   }
-  if (pendingAsks.length) {
-    // Built last so it gets what the rest of the card leaves of Feishu's element limit
-    // (two spare for the purpose marker carrier). It sits right under the status line.
-    const renderedAsk = buildTurnReplyAskElements(pendingAsks[0], presentation.locale,
-      ASK_CARD_ELEMENT_LIMIT - 2 - countCardElements(card));
-    const askElements = storedFooterFor.has(pendingAsks[0].ask.askId) && record.lastCard
-      ? restoreStoredAskFooter(renderedAsk, record.lastCard, record.asks?.length === 1) : renderedAsk;
-    card.body.elements.splice(card.body.elements[0]?.element_id === 'botmux_turn_status' ? 1 : 0, 0, ...askElements);
-    const config = card.config as Record<string, any>;
-    card.config = { ...config, style: { ...config.style, color: { ...config.style?.color, ...ASK_CARD_COLORS } } } as unknown as typeof card.config;
-  }
   // Feedback becomes clickable after runtime settlement, avoiding a feedback
   // callback racing with the last status PATCH.
   if (!terminal) card.body.elements = stripFeedbackElements(card.body.elements);
+  let embeddedAskRange: { start: number; count: number } | undefined;
+  const mountPendingAsk = (includeI18n: boolean) => {
+    if (embeddedAskRange) {
+      card.body.elements.splice(embeddedAskRange.start, embeddedAskRange.count);
+    }
+    if (!includeI18n) {
+      for (const element of card.body.elements as Array<Record<string, any>>) {
+        if (element.element_id === 'botmux_turn_status' || element.element_id === 'botmux_turn_control') {
+          delete element.i18n_content;
+        }
+      }
+    }
+    // Built last so it gets what the rest of the card leaves of Feishu's element limit
+    // (two spare for the purpose marker carrier). It sits right under the status line.
+    const renderedAsk = buildTurnReplyAskElements(pendingAsks[0], presentation.locale,
+      ASK_CARD_ELEMENT_LIMIT - 2 - countCardElements(card), includeI18n);
+    const askElements = storedFooterFor.has(pendingAsks[0].ask.askId) && record.lastCard
+      ? restoreStoredAskFooter(renderedAsk, record.lastCard, record.asks?.length === 1, includeI18n) : renderedAsk;
+    const start = card.body.elements[0]?.element_id === 'botmux_turn_status' ? 1 : 0;
+    card.body.elements.splice(start, 0, ...askElements);
+    embeddedAskRange = { start, count: askElements.length };
+  };
+  if (pendingAsks.length) {
+    mountPendingAsk(true);
+    const config = card.config as Record<string, any>;
+    card.config = { ...config, style: { ...config.style, color: { ...config.style?.color, ...ASK_CARD_COLORS } } } as unknown as typeof card.config;
+  }
   // Stamp before sizing so the publisher budget includes the footer carrier.
   const purpose = record.finalCard || pendingAsks.length ? 'turn-message' : 'runtime';
   const serialize = () => markGroupContextCardPurpose(JSON.stringify(card), purpose);
   const fitsCardBudget = (candidate: string) => turnReplyCardRequestBytes(candidate, record.chatId) <= TURN_REPLY_CARD_MAX_BYTES;
+  // Drop embedded ask `i18n_content` before truncating activity or overflowing 30KB.
+  if (pendingAsks.length && !fitsCardBudget(serialize())) {
+    mountPendingAsk(false);
+  }
   const fullProcessSnapshot = setProcessPreview
     ? { content: process.map(entry => entry.content).join('\n'), shownTools: process.filter(entry => entry.kind === 'tool').length }
     : undefined;
