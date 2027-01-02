@@ -1,6 +1,6 @@
 import { isNativeTopicId } from './native-topic-id.js';
 import { larkThreadReply } from '../im/lark/thread-placement.js';
-import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
+import type { FrozenSessionReplyTarget, Session, SubstituteOwnerTurnPolicy } from '../types.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
 
 export interface PersonalReplyPosition {
@@ -161,4 +161,9 @@ export function planPersonalReplyForAdmission(
 export function samePersonalTarget(a: FrozenSessionReplyTarget, b: FrozenSessionReplyTarget): boolean {
   return a.mode === 'plain' ? b.mode === 'plain' && b.chatId === a.chatId
     : b.mode === a.mode && b.rootMessageId === a.rootMessageId;
+}
+
+/** The chat of a personal substitute, as its owner knows it. */
+export function substituteChatName(session: Session, turnId: string | undefined): string | undefined {
+  return session.replyTargets?.[turnId ?? '']?.substituteOwnerPolicy?.ownerDmCard?.chatName ?? session.chatDisplayName;
 }
